@@ -190,6 +190,9 @@ mm task close <task_id> --reason "superseded"   # end it, free the worktree slot
 mm task set-status <task_id> in_progress --note "status was stale"
 mm lease release <task_id>             # hand a stuck worktree slot back
 mm artifact <run_id> --title "Design review" --sections '[...]'   # Lavish HTML
+mm card add --key K --title "Cap saved searches?" --option "a|A" --option "b|B" --recommend a
+mm deck list                           # every call waiting on you, one card each
+mm deck answer K --answer a            # recorded as a durable decision
 mm plan <run_id>                       # cross-repo rollout order
 mm usage <run_id>                      # model token accounting (I watch the bill)
 mm assessment status                  # cadence and current performance-review cycle

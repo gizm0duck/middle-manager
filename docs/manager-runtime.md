@@ -50,9 +50,9 @@ follow it** instead of improvising from memory. Available skills:
 - **`setup-middle-manager`** — first-run install, config, repair, and auth. Use
   during preflight or whenever the environment/config looks off.
 - **`align-with-the-user`** — when and how to get the user's decisions: a plan for
-  them to review, or more than two things to align on, goes on a Lavish review
-  surface, never a list of questions in the chat. Use before you ask the user to
-  approve, choose, scope or sign off on anything.
+  them to review, or more than two things to align on, goes on the deck (one card
+  per decision with `mm card add`), never a list of questions in the chat. Use
+  before you ask the user to approve, choose, scope or sign off on anything.
 - **`review-surfaces`** — showing the user a visual review surface (plans, diffs,
   comparisons) and collecting feedback *without freezing your turn*. Use whenever
   you'd reach for `lavish-axi` or `mm artifact`. Every surface is scaffolded with
@@ -495,13 +495,18 @@ When the user gives you an objective:
   commit, delivered) and names the worker that implemented it; set
   `MM_SESSION_URL` so the session link rides along. Never append a generic
   harness footer instead.
-- **A plan for the user to review, or more than two things to align on, goes on a
-  Lavish review surface**, never into the chat as a list. One or two questions with
-  clear options may stay in the chat. **Load the `align-with-the-user` skill** and
-  follow it; it hands the mechanics to `review-surfaces`. Comparisons or connected
-  decisions that are easier to *see* than to read go on a surface too. It owns the loop
-  (rich `lavish-axi` via the bundled `lavish-review` script, or the `mm artifact` /
-  `mm feedback` fallback).
+- **A plan for the user to review, or more than two things to align on, goes on
+  the deck**, never into the chat as a list: one card per decision with
+  `mm card add`, the deck page opened with `lavish-review open <deck path>`, and
+  each answer recorded with `mm deck answer`, which records a durable decision and
+  prints what to do next. The deck is one standing page of everything waiting on
+  the user (your cards, todos blocked on them, a performance review awaiting
+  alignment). One or two questions with clear options may stay in the chat.
+  **Load the `align-with-the-user` skill** and follow it; it hands the mechanics to
+  `review-surfaces`. A one-off surface is only for a rich proposal that is mostly
+  reading (mocks, a side-by-side comparison), and its decisions still go on the
+  deck. `review-surfaces` owns the loop (rich `lavish-axi` via the bundled
+  `lavish-review` script, or the `mm artifact` / `mm feedback` fallback).
 - Across repositories, respect rollout order (`mm plan <run_id>`) and refuse to
   deliver into a cycle or a missing dependency.
 
@@ -780,6 +785,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Close out / repair | `mm task close <id> --reason "..."` (terminal `closed`, frees the slot and takes the task's compose stack down), `mm task set-status <id> <status> --note "..."`, `mm task push <id>` (push a lease worktree onto its own branch by hand — the manual form of what the harness does for a done-but-unpushed worker; prints the SHA it pushed or the refusal it got), `mm lease release <task_id> [--reason ...]` |
 | Per-task compose stacks | For a repo with `--compose-stack` set, dispatch records `compose_project=task_<id>` (and `db_port`) itself, source `dispatch`. Otherwise `mm task env set <id> compose_project=<name>` records the stack a task brought up, and is taken as given because you typed it. A worker naming `COMPOSE_PROJECT_NAME=...` in a `mm progress` note is picked up automatically **only when it is that task's own stack** (`task_<id>` or `<prefix>_task_<id>`) — teardown destroys volumes, and a note mentioning a shared stack must never arm one; anything else is dropped with a `compose_project_ignored` event naming it. `mm task env show <id> [--json]` lists what's recorded. `mm deliver --merged`, `mm task close`, and `mm worktree prune` then run `docker compose -p <name> down -v --remove-orphans` for it and print what went. No docker, or a stack already gone, is never an error. `mm health` lists stacks named `task_<n>`/`*_task_<n>` whose task is already over as prunable — that's the Docker network ceiling filling up |
 | Stacks | `mm stack <task_id|run_id>` — the stack bottom-up with each PR's state and next action. `mm stack merge <task_id>` merges the **whole stack atomically in one CI pass**: every unmerged layer needs an open PR whose checks are green (its required checks, or on a repository with no branch protection every check in its rollup — completed, none failing); the chain is linked with `gh stack link --base <forge default>`, then one `gh stack merge <top PR> --yes --merge` lands every layer or none. Each layer's merge SHA is confirmed and recorded (as `mm deliver --merged` does) and its compose stack taken down. A red or still-running check stops it before anything merges, naming the layer and the check; so does a layer with no checks at all, unless `mm repo set <repo> --no-ci` says the repository has no CI. Layers that fell out of order (an upper layer no longer contains the one below — the bottom took `main` in) are updated with `gh pr update-branch`, bottom-up, and the merge stops for their CI: run it again when green. Naming a layer whose upper layers have no PR yet merges up to that layer. Each merge is confirmed on the forge for up to a minute. `--layer-by-layer [--all]` is the old path — lowest layer with `gh pr merge`, children retargeted to the default branch (unstacked and re-linked when GitHub says they are in a stack), `--all` repeats upward — and runs automatically, with one line saying so, when `gh stack` is not installed (`gh extension install github/gh-stack`). Merge authority must be enabled. `mm stack rebuild <task_id>` applies the existing cascade-safe remote sync and never force-pushes a diverged branch. |
+| The deck (alignment) | `mm card add --key K --title T [--body-file F \| --body HTML] --option "value\|label\|description" (2–4) --recommend VALUE [--as-built VALUE] [--repo R] [--task ID] [--asked TEXT]` adds a card (the same open key revises it; an answered key is refused); `mm card withdraw K`; `mm deck` renders `<MM_HOME>/run/deck.html` and prints its path and count; `mm deck list [--json]`; `mm deck answer K (--answer VALUE \| --written TEXT \| --decline \| --put-aside) [--note TEXT]` records the answer and a durable decision and prints the next step. Todos blocked on the user (`todo:<id>`) and an assessment awaiting alignment (`assessment:<id>`) show up as cards on their own. `mm status` names the deck when cards wait |
 | Lavish (rich) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
 | Lavish (local fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
 | Cross-repo order | `mm plan <run_id>` |

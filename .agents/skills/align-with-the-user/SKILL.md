@@ -2,9 +2,9 @@
 name: align-with-the-user
 description: >-
   When and how to get the user's decisions so it happens the same way every time:
-  a plan for them to review, or more than two things to align on, goes on a Lavish
-  review surface they can annotate and answer, never a list of questions in the
-  chat. Use whenever you are about to ask the user to approve, choose, rank, scope,
+  a plan for them to review, or more than two things to align on, goes on the deck
+  (one standing Lavish page, one card per decision, `mm card add`), never a list
+  of questions in the chat. Use whenever you are about to ask the user to approve, choose, rank, scope,
   or sign off on something, when you have put together a plan or proposal for
   review, and when the user asks to "align", "review the plan", "walk me through
   the options" or "what do you need from me".
@@ -24,51 +24,75 @@ between options, or plan they must approve is one thing.
 
 | What you have | Where it goes |
 | --- | --- |
-| A plan or proposal for the user to review, of any size | A Lavish review surface |
-| More than two things to align on | A Lavish review surface |
+| A plan or proposal for the user to review, of any size | The deck: a card to approve it, one card per decision in it |
+| More than two things to align on | The deck: one card per decision |
+| A rich proposal that is mostly reading (mocks, a side-by-side comparison) | A one-off Lavish review surface for the reading, and its decisions as cards on the deck |
 | One or two questions with clear options | The chat, each question standing on its own |
 | A status report, an outcome, a finished answer | The chat |
 
 Don't split a larger set across several chat turns to stay under the line. When
-the count is borderline, use the surface.
+the count is borderline, use the deck.
 
-Lavish beats any page or artifact tool the harness offers for this, because the
-user's answers come back into the session (`lavish-review drain`) instead of
-staying in a browser tab.
+The deck is one standing page (`mm deck` renders it from mm state) holding every
+call that waits on the user, one card at a time: your cards, todos blocked on
+them, a performance review awaiting alignment. The user always answers in the
+same place, and their answers come back into the session (`lavish-review drain`)
+instead of staying in a browser tab.
 
-## Before you build it
+## Before you add a card
 
-- **Decide what is yours to decide.** Only put a question on the surface when the
+- **Decide what is yours to decide.** Only put a question on the deck when the
   answer is genuinely the user's: irreversible, outward-facing, a product or scope
   call, or something you could not resolve from the code, the docs or durable
-  memory. Decide the rest yourself and list it on the surface under "Decided — tell
-  me if any of these is wrong", so the user can still overturn it.
-- **Recommend.** Every decision carries your recommendation and the reason, with
-  the recommended option first and preselected. The user should be able to agree
-  with everything in one pass.
+  memory. Decide the rest yourself and say so in the card body ("Decided, tell me
+  if this is wrong"), so the user can still overturn it.
+- **One card, one decision.** Two to four options, each with a short label and
+  what it means or costs. Mark the one that matches today's build with
+  `--as-built` when there is one.
+- **Recommend.** Every card carries your pick (`--recommend`, preselected on the
+  page) and the body says why. The user should be able to agree with everything in
+  one pass.
+- **Quote them.** When the user's own words prompted the question, pass them as
+  `--asked` so the card shows "You asked: …".
 - **Describe, don't cite.** Say what each thing is. Never use a bare label like
   "1B", "§5" or "rev3" (the `review-surfaces` skill has the full rule).
 
-## Build and hand off
+## Add the cards and hand off
 
-Load the `review-surfaces` skill and follow it for the mechanics. In short:
+1. One `mm card add` per decision:
 
-1. `lavish-review new <file> --title "…"` scaffolds the surface in the
-   installation's design.
-2. Fill it in this order: what you need from the user and by when, the
-   recommendation in a sentence, one card per decision (what it is, the options,
-   your pick and why, what it unblocks, a *Queue answer* form), then the decided
-   list, then the evidence, folded.
-3. `lavish-review open <file>`, then tell the user in one line that it's up, with
-   its URL, and end your turn. Never hold the turn open for the answer.
-4. On their next message, or when they say they've answered, `lavish-review drain
-   <file>`, act on every answer, and report what you did. Don't ask again in the
-   chat what is already on the surface.
-5. `lavish-review stop <file>` once the alignment is settled.
+   ```bash
+   mm card add --key saved-searches-limit --title "Cap saved searches per user?" \
+     --body-file body.html \
+     --option "none|No limit|What users get today" \
+     --option "fifty|Fifty|Covers every account we have seen" \
+     --recommend fifty --as-built none --repo web-app --asked "can we cap these?"
+   ```
+
+   The key is stable: adding it again while the card is open revises it in place
+   (the user sees a new revision); a key the user already answered is refused, so
+   a new question gets a new key. The body is HTML you write (context, evidence,
+   a small table inside `.ads-table-wrap`). `mm card withdraw <key>` takes a card
+   off when the question goes away. Each command re-renders the deck and prints its
+   path.
+2. Load the `review-surfaces` skill for the loop: `lavish-review open <deck path>`,
+   then tell the user in one line that the deck is up, and end your turn. Never
+   hold the turn open for the answer. The deck is one file, so if it is already
+   open, re-rendering is enough; tell the user to reload.
+3. On their next message, or when they say they've answered, `lavish-review drain
+   <deck path>`. Each queued answer names its card and carries the command that
+   records it: run `mm deck answer <key> (--answer VALUE | --written TEXT |
+   --decline | --put-aside) [--note TEXT]` for every one. That records a durable
+   decision (so the same question is never asked twice) and prints what to do
+   next for that card. Do it, and report what you did. Don't ask again in the chat
+   what is already on the deck.
+4. A put-aside card stays on the deck, last; leave it until the user comes back
+   to it. `mm deck list` shows what is still open.
 
 ## When Lavish isn't there
 
-If `lavish-axi` is missing, use mm's local surface (`mm artifact` and
-`mm feedback`). If neither works, ask in the chat as a numbered list, each item
-standing on its own with your recommendation, and say why the surface wasn't
-available so the cause gets fixed.
+The deck still works: each card's *Send answer* shows the `mm deck answer`
+command for the user to paste back. If the page can't be opened at all, ask in
+the chat as a numbered list, each item standing on its own with your
+recommendation, record each answer with `mm deck answer`, and say why the deck
+wasn't available so the cause gets fixed.

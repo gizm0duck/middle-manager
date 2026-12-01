@@ -4,7 +4,8 @@ description: >-
   How Middle Manager gives the user a visual review surface (plans, diffs,
   comparisons, connected decisions) and collects their feedback without freezing
   the conversation. Use for every alignment the `align-with-the-user` skill sends
-  here (a plan for review, or more than two things to align on), and whenever you
+  here (a plan for review, or more than two things to align on), which goes on the
+  deck (`mm card add`, then the loop below on the deck page), and whenever you
   want to show the user something richer than prose and get annotations back. Mechanics live in the bundled `lavish-review` script and
   in `mm`; this skill owns the judgment — when to use a surface and how to run the
   loop.
@@ -14,14 +15,38 @@ user-invocable: false
 # review-surfaces
 
 A plan for the user to review, or more than two things to align on, always goes on
-a review surface: the `align-with-the-user` skill owns that rule and the shape of
-an alignment surface, and this skill owns the mechanics. Beyond that, use a surface
-whenever a comparison or set of connected decisions is easier to *see* than to
-read. Either way, put it on the surface and hand control back to the user. The cardinal
+the deck: the `align-with-the-user` skill owns that rule and the shape of a card,
+and this skill owns the mechanics. Beyond that, use a one-off surface only for a
+rich proposal that is mostly reading (mocks, a side-by-side comparison), and put
+its decisions on the deck as cards. Either way, put it on the surface and hand control back to the user. The cardinal
 rule: **never hold your turn open waiting for their feedback.** A review is a
 hand-off — you open the surface, step back, and pick up their notes later.
 
-## Pick a surface
+## The deck: where alignments go
+
+The deck is one standing page of every call waiting on the user, one card at a
+time, rendered by mm from its own state in the house design. You don't author its
+HTML; you author cards:
+
+```bash
+mm card add --key K --title "…" --body-file body.html \
+  --option "value|label|what it means" --option "…" --recommend value   # per decision
+mm deck                     # re-render; prints the deck path and a count
+scripts/lavish-review open <deck path>
+# ... end your turn; the user answers card by card, then presses Send to Agent ...
+scripts/lavish-review drain <deck path>
+mm deck answer K --answer value [--note "…"]   # for each queued answer
+```
+
+Each card is one form that queues exactly one prompt, keyed by the card, so the
+user can change an answer before sending. A queued answer names the card key, its
+title, the option chosen and the note, and carries the `mm deck answer` command
+that records it; without Lavish the page shows that command for the user to paste
+back. The deck also shows todos blocked on the user and a performance review
+awaiting alignment, so `mm deck list` is the one answer to "what do you need from
+me". Keep the poller on the deck between alignments; `stop` it when nothing waits.
+
+## Pick a surface (for a one-off reading surface)
 
 - **Rich (preferred when available): `lavish-axi`.** An interactive HTML surface the
   user can annotate. Drive it with the bundled script, never by calling
