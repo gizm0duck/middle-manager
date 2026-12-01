@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -406,6 +406,93 @@ CREATE TABLE IF NOT EXISTS plan_steps (
     done_at TEXT,
     updated_at TEXT NOT NULL,
     UNIQUE (plan_id, step)
+);
+
+-- The Command Center (see command_center/): a local web app over this state.
+-- ``app_meta`` holds small facts the app shows: when the manager last ran a
+-- manager-side command, the Slack connection state and when it last synced.
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at TEXT NOT NULL
+);
+
+-- Something the user did in the browser that the manager has to act on: a card
+-- answered, a comment on a proposal, a reply drafted or sent. Each also raised an
+-- event of the same ``kind``. ``ack`` is the exact command that handles it;
+-- ``seen_at`` is when `mm app pending` last showed it, ``handled_at`` when it
+-- was handled.
+CREATE TABLE IF NOT EXISTS app_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    ack TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    event_id INTEGER,
+    run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    seen_at TEXT,
+    handled_at TEXT,
+    handled_note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_app_requests_open ON app_requests(handled_at, id);
+
+-- A proposal the manager wrote for the user to read and comment on (`mm doc
+-- add`). ``sections`` is a JSON list of {slug, heading, html, hash,
+-- changed_revision}; ``viewed_revision`` is the revision the user last opened,
+-- so a revision marks the sections that changed since.
+CREATE TABLE IF NOT EXISTS docs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    format TEXT NOT NULL,
+    sections TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    viewed_revision INTEGER NOT NULL DEFAULT 0,
+    viewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS doc_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    section TEXT NOT NULL,
+    body TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    resolved_at TEXT,
+    resolution TEXT
+);
+
+-- Slack mentions waiting on the user's reply, pushed in by the manager session
+-- (`mm inbox sync`); mm itself never talks to Slack. ``thread`` is a JSON list of
+-- {sender, user_id, text, ts}; ``users`` a JSON object of user id -> display
+-- name. ``state`` is open, sent or dropped.
+CREATE TABLE IF NOT EXISTS inbox_items (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT,
+    channel_name TEXT,
+    sender TEXT,
+    sender_id TEXT,
+    text TEXT NOT NULL DEFAULT '',
+    permalink TEXT,
+    thread TEXT NOT NULL DEFAULT '[]',
+    users TEXT NOT NULL DEFAULT '{}',
+    ts TEXT,
+    state TEXT NOT NULL DEFAULT 'open',
+    draft TEXT,
+    draft_at TEXT,
+    draft_requested_at TEXT,
+    send_text TEXT,
+    send_requested_at TEXT,
+    sent_ts TEXT,
+    sent_at TEXT,
+    first_seen_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
 );
 """
 

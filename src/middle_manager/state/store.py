@@ -244,6 +244,11 @@ ACTIONABLE_KINDS = (
     "worker_quiet",
     "plan_missing",
     "continuation_deferred",
+    # The user acted in the Command Center (see command_center/wake.py).
+    "app_card_answered",
+    "app_doc_comment",
+    "inbox_draft_requested",
+    "inbox_send_requested",
 )
 
 

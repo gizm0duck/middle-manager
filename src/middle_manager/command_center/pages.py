@@ -1,0 +1,797 @@
+"""The Command Center's four sections: Waiting on you, Replies, Proposals and History.
+
+Each section registers its nav entry and its routes with :mod:`web`; a later
+section (Maps, Routines) does the same from its own module, imported at the end
+of this file.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import re
+import sqlite3
+from typing import Any
+from urllib.parse import quote
+
+from middle_manager import deck, deck_page, merge_card
+from middle_manager.command_center import docs, history, inbox, wake
+from middle_manager.command_center.web import (
+    NavItem,
+    Request,
+    Response,
+    esc,
+    json_response,
+    page,
+    register_nav,
+    register_route,
+    time_tag,
+    when,
+)
+
+# --------------------------------------------------------------------------- Waiting on you
+
+
+def answer_card(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    action: str,
+    value: str | None = None,
+    written: str | None = None,
+    note: str | None = None,
+) -> tuple[deck.Card, deck.Outcome, str, int]:
+    """Answer a card the way ``mm deck answer`` does, and raise the event that wakes the manager."""
+    kw: dict[str, Any] = {}
+    if action == "answer":
+        kw["value"] = value
+    elif action == "written":
+        kw["written"] = written
+    card, outcome, next_step = deck.answer(conn, key, action=action, note=note, **kw)
+    said = {
+        "answer": f"“{outcome.label}”",
+        "written": f"“{outcome.written}”",
+        "decline": "declined",
+        "put_aside": "put aside",
+    }[action]
+    request_id = wake.raise_request(
+        conn,
+        kind=wake.CARD_ANSWERED,
+        subject=f"Card “{card.title}”: {said}",
+        summary=f"next: {next_step}",
+        ack="mm app ack {id}",
+        payload={
+            "card": card.key,
+            "action": action,
+            "answer": outcome.answer,
+            "written": outcome.written,
+            "note": outcome.note,
+            "decision_id": outcome.decision_id,
+            "next_step": next_step,
+        },
+        run_id=card.run_id,
+        task_id=card.task_id,
+    )
+    with contextlib.suppress(OSError):
+        deck_page.write(conn)  # the static fallback stays current
+    return card, outcome, next_step, request_id
+
+
+_DECK_SCRIPT = r"""
+(function () {
+  function setBusy(f, on) {
+    Array.prototype.forEach.call(f.querySelectorAll('button'), function (b) { b.disabled = on; });
+  }
+  var cards = Array.prototype.slice.call(document.querySelectorAll('.deck-card'));
+  var m = /card=([^&]+)/.exec(location.hash || '');
+  if (m) {
+    var want = decodeURIComponent(m[1]);
+    var at = cards.findIndex(function (c) { return c.dataset.key === want; });
+    if (at > 0) for (var i = 0; i < at; i++) document.querySelector('[data-deck-next]').click();
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.deck-form'), function (f) {
+    var status = f.querySelector('.ads-form__status');
+    f.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var action = (e.submitter && e.submitter.value) || 'answer';
+      var fd = new FormData(f);
+      var data = { key: f.dataset.key, note: String(fd.get('note') || '').trim() };
+      var said;
+      if (action === 'answer') {
+        var picked = f.querySelector('input[name="choice"]:checked');
+        if (!picked) { status.textContent = 'Pick an option first.'; return; }
+        if (picked.value === '__WRITTEN__') {
+          data.written = String(fd.get('written') || '').trim();
+          if (!data.written) { status.textContent = 'Write your answer in the box first.'; return; }
+          action = 'written'; said = '“' + data.written + '”';
+        } else { data.value = picked.value; said = '“' + picked.dataset.label + '”'; }
+      } else { said = action === 'decline' ? 'declined' : 'put aside'; }
+      data.action = action;
+      setBusy(f, true);
+      status.textContent = 'Sending…';
+      mm.post('/api/deck/answer', data).then(function (r) {
+        if (!r.ok) {
+          status.textContent = r.error || 'That did not go through.';
+          setBusy(f, false);
+          return;
+        }
+        mm.flash('Sent: ' + f.dataset.title + ' — ' + said + '. The manager will pick it up.');
+        location.hash = '';
+        location.reload();
+      });
+    });
+  });
+})();
+""".replace("__WRITTEN__", deck_page.WRITTEN)
+
+_DECK_FOOTER = """
+  <footer class="ads-subtlest ads-small">
+    <kbd>[</kbd> and <kbd>]</kbd> move between cards; <kbd>1</kbd>&ndash;<kbd>9</kbd> pick an
+    option. Each answer goes straight to the manager.
+  </footer>"""
+
+
+def _deck_page(req: Request) -> Response:
+    cards = deck.open_cards(req.conn)
+    waiting = sum(1 for c in cards if c.status == "open")
+    aside = len(cards) - waiting
+    count = f"{waiting} waiting on you" + (f", {aside} put aside" if aside else "")
+    body = f"""
+<header class="ads-header">
+  <div class="ads-row"><span class="ads-lozenge ads-lozenge--inprogress">{esc(count)}</span></div>
+  <h1>Waiting on you</h1>
+  <p class="ads-lede">Every call that waits on you, one card at a time. Pick an answer and send
+  it; the manager picks it up on its next check.</p>
+</header>{deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER)}"""
+    return page(
+        req,
+        active="deck",
+        title="Waiting on you",
+        body=body,
+        css=deck_page.css(),
+        script=deck_page.PAGER_SCRIPT + _DECK_SCRIPT,
+    )
+
+
+def _deck_answer(req: Request) -> Response:
+    f = req.form
+    action = f.get("action", "answer")
+    if action not in deck.ACTIONS:
+        return json_response({"ok": False, "error": "unknown action"}, 400)
+    try:
+        card, outcome, _next, request_id = answer_card(
+            req.conn,
+            f.get("key", ""),
+            action=action,
+            value=f.get("value"),
+            written=f.get("written"),
+            note=f.get("note"),
+        )
+    except deck.CardError as exc:
+        return json_response({"ok": False, "error": str(exc)}, 409)
+    return json_response(
+        {"ok": True, "card": card.key, "decision_id": outcome.decision_id, "request": request_id}
+    )
+
+
+def _waiting(conn: sqlite3.Connection) -> int:
+    return deck.waiting_count(conn)
+
+
+register_nav(NavItem("deck", "Waiting on you", "/", 10, _waiting))
+register_route("GET", "/", _deck_page)
+register_route("POST", "/api/deck/answer", _deck_answer)
+
+
+# --------------------------------------------------------------------------- Replies
+
+
+def _connection_message(req: Request) -> str:
+    st = inbox.status(req.conn, req.check_minutes, now=req.now)
+    synced = (
+        f"Last checked {when(st['synced_at'], req.now)}."
+        if st["synced_at"]
+        else "Never checked yet."
+    )
+    if st["state"] == "ok":
+        return f'<p class="ads-subtlest ads-small" data-inbox-state="ok">{esc(synced)}</p>'
+    tone = "error" if st["state"] in ("needs_auth", "error") else "warning"
+    title = {
+        "not_configured": "Slack isn't connected",
+        "needs_auth": "Slack needs you to sign in again",
+        "error": "The last Slack check failed",
+        "stale": "The list may be out of date",
+        "never": "Slack hasn't been checked yet",
+    }[st["state"]]
+    detail = f"<p class='ads-muted'>{esc(st['detail'])}</p>" if st.get("detail") else ""
+    return f"""<div class="ads-message ads-message--{tone}" role="status"
+     data-inbox-state="{esc(st["state"])}">
+  <span class="ads-message__icon" aria-hidden="true">!</span>
+  <div class="ads-message__body"><p class="ads-message__title">{esc(title)}</p>
+  <p>{esc(st["instructions"] or "")}</p><p>{esc(synced)}</p>{detail}</div></div>"""
+
+
+def _ago_of_ts(row: sqlite3.Row, req: Request) -> str:
+    at = inbox.message_time(row["ts"])
+    return time_tag(at.isoformat() if at else row["first_seen_at"], req.now)
+
+
+_PHASE_WORDS = {
+    "new": "",
+    "drafting": "Drafting…",
+    "drafted": "Draft ready",
+    "sending": "Sending…",
+    "sent": "Sent",
+    "dropped": "Replied elsewhere",
+}
+
+
+def _replies_page(req: Request) -> Response:
+    items = inbox.open_items(req.conn)
+    if items:
+        lis = []
+        for row in items:
+            users = inbox.users_of(row)
+            phase = inbox.phase(row)
+            tag = (
+                f' <span class="ads-lozenge ads-lozenge--inprogress">{esc(_PHASE_WORDS[phase])}'
+                "</span>"
+                if _PHASE_WORDS.get(phase)
+                else ""
+            )
+            channel = f"#{row['channel_name']}" if row["channel_name"] else "a direct message"
+            lis.append(
+                f'<li><a class="cc-item" href="/replies/{quote(row["id"])}">'
+                f"<div><strong>{esc(row['sender'] or 'Someone')}</strong> in {esc(channel)}{tag}"
+                f'</div><div class="cc-item__meta">{_ago_of_ts(row, req)}</div>'
+                f'<div class="cc-preview">{inbox.render_text(row["text"], users)}</div></a></li>'
+            )
+        listing = f'<ul class="cc-list" aria-label="Mentions">{"".join(lis)}</ul>'
+    else:
+        listing = """<section class="ads-empty"><h2>No one is waiting on a reply</h2>
+<p>Mentions that need your reply show up here after the manager's next Slack check.</p>
+</section>"""
+    body = f"""
+<header class="ads-header">
+  <h1>Replies</h1>
+  <p class="ads-lede">Slack mentions waiting on your reply. Ask for a draft, edit it, and send it;
+  the manager sends it from your Slack and never sends anything on its own.</p>
+</header>
+{_connection_message(req)}
+{listing}"""
+    return page(req, active="replies", title="Replies", body=body)
+
+
+_REPLY_SCRIPT = r"""
+(function () {
+  var root = document.querySelector('[data-reply]');
+  if (!root) return;
+  var id = root.dataset.reply, phase = root.dataset.phase;
+  var users = JSON.parse(root.dataset.users || '{}');
+  var status = root.querySelector('[data-reply-status]');
+  function go(url, data, flash) {
+    mm.post(url, data).then(function (r) {
+      if (!r.ok) { if (status) status.textContent = r.error || 'That did not go through.'; return; }
+      if (flash) mm.flash(flash);
+      location.reload();
+    });
+  }
+  var ask = root.querySelector('[data-ask-draft]');
+  if (ask) ask.addEventListener('click', function () {
+    ask.disabled = true;
+    go('/api/replies/' + encodeURIComponent(id) + '/draft', {},
+       'Asked for a draft. The manager writes it on its next check.');
+  });
+  var form = root.querySelector('[data-send-form]');
+  var box = root.querySelector('textarea[name="text"]');
+  var preview = root.querySelector('[data-preview]');
+  function render() {
+    if (!preview || !box) return;
+    preview.textContent = '';
+    var re = /<@([A-Z0-9]{2,32})(?:\|([^>]{1,80}))?>/g, last = 0, m, text = box.value;
+    while ((m = re.exec(text))) {
+      preview.appendChild(document.createTextNode(text.slice(last, m.index)));
+      var s = document.createElement('span');
+      s.className = 'cc-mention'; s.title = m[1];
+      s.textContent = '@' + (users[m[1]] || m[2] || m[1]);
+      preview.appendChild(s);
+      last = re.lastIndex;
+    }
+    preview.appendChild(document.createTextNode(text.slice(last)));
+  }
+  if (box) { box.addEventListener('input', render); render(); }
+  if (form) form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var text = box.value.trim();
+    if (!text) { status.textContent = 'There is nothing to send.'; return; }
+    form.querySelector('button[type="submit"]').disabled = true;
+    go('/api/replies/' + encodeURIComponent(id) + '/send', { text: text },
+       'Sent to the manager to post. It shows as sent once Slack confirms.');
+  });
+  if (phase === 'drafting' || phase === 'sending') {
+    setInterval(function () {
+      fetch('/api/replies/' + encodeURIComponent(id), { credentials: 'same-origin' })
+        .then(function (r) { return r.json(); })
+        .then(function (j) { if (j.phase && j.phase !== phase) location.reload(); });
+    }, 4000);
+  }
+})();
+"""
+
+
+def _thread_html(row: sqlite3.Row, users: dict[str, str], req: Request) -> str:
+    thread = inbox.thread_of(row)
+    if not thread:
+        return ""
+    items = []
+    for entry in thread:
+        at = inbox.message_time(entry.get("ts"))
+        stamp = time_tag(at.isoformat(), req.now) if at else ""
+        items.append(
+            f'<li><div class="cc-item__meta"><strong>{esc(entry.get("sender") or "Someone")}'
+            f"</strong> {stamp}</div>"
+            f'<div class="cc-quote">{inbox.render_text(str(entry.get("text") or ""), users)}'
+            "</div></li>"
+        )
+    return (
+        '<section class="ads-section"><h2>The thread</h2>'
+        f'<ul class="cc-list ads-stack">{"".join(items)}</ul></section>'
+    )
+
+
+def _reply_page(req: Request) -> Response:
+    item_id = req.match.group("id") if req.match else ""
+    try:
+        row = inbox.get(req.conn, item_id)
+    except inbox.InboxError:
+        return _not_found(req, "replies", "That mention isn't in the list any more.")
+    users = inbox.users_of(row)
+    phase = inbox.phase(row)
+    channel = f"#{row['channel_name']}" if row["channel_name"] else "a direct message"
+    link = row["permalink"] or ""
+    open_link = (
+        f'<a href="{esc(link)}" rel="noreferrer" target="_blank">Open in Slack</a>'
+        if link.startswith("https://")
+        else ""
+    )
+    if phase == "new":
+        action = """<div class="ads-row"><button type="button" class="ads-btn ads-btn--primary"
+  data-ask-draft>Propose a response</button></div>"""
+    elif phase == "drafting":
+        action = f"""<div class="ads-message ads-message--discovery" role="status">
+  <span class="ads-message__icon" aria-hidden="true">…</span>
+  <div class="ads-message__body"><p class="ads-message__title">Drafting…</p>
+  <p>You asked {esc(when(row["draft_requested_at"], req.now))}. The draft shows up here once the
+  manager writes it.</p></div></div>"""
+    elif phase == "drafted":
+        action = f"""<form class="ads-form" data-send-form>
+  <div class="ads-field"><span class="ads-label">Preview</span>
+    <div class="cc-quote" data-preview>{inbox.render_text(row["draft"], users)}</div></div>
+  <div class="ads-field"><label class="ads-label" for="reply-text">Your reply</label>
+    <textarea class="ads-textarea" id="reply-text" name="text" rows="6">{
+            esc(row["draft"])
+        }</textarea>
+    <p class="ads-help">Drafted {esc(when(row["draft_at"], req.now))}. Edit it as you like;
+    the manager sends exactly this text.</p></div>
+  <div class="ads-form__actions">
+    <button type="submit" class="ads-btn ads-btn--primary">Send</button>
+    <button type="button" class="ads-btn ads-btn--subtle" data-ask-draft>Propose another</button>
+  </div></form>"""
+    elif phase == "sending":
+        action = f"""<div class="ads-message ads-message--discovery" role="status">
+  <span class="ads-message__icon" aria-hidden="true">…</span>
+  <div class="ads-message__body"><p class="ads-message__title">Sending…</p>
+  <p>You sent it {esc(when(row["send_requested_at"], req.now))}; the manager posts it on its next
+  check.</p><div class="cc-quote">{inbox.render_text(row["send_text"] or "", users)}</div>
+  </div></div>"""
+    elif phase == "sent":
+        action = f"""<div class="ads-message ads-message--success" role="status">
+  <span class="ads-message__icon" aria-hidden="true">&#10003;</span>
+  <div class="ads-message__body"><p class="ads-message__title">Sent</p>
+  <p>Posted {esc(when(row["sent_at"], req.now))}.</p>
+  <div class="cc-quote">{inbox.render_text(row["send_text"] or row["draft"] or "", users)}</div>
+  </div></div>"""
+    else:
+        action = '<p class="ads-muted">This mention was replied to outside the Command Center.</p>'
+    body = f"""
+<nav class="ads-breadcrumbs"><a href="/replies">Replies</a></nav>
+<header class="ads-header">
+  <h1>{esc(row["sender"] or "Someone")} in {esc(channel)}</h1>
+  <div class="ads-row"><span class="ads-lozenge">{_ago_of_ts(row, req)}</span>{open_link}</div>
+</header>
+<article class="ads-card" data-reply="{esc(row["id"])}" data-phase="{esc(phase)}"
+         data-users="{esc(json.dumps(users))}">
+  <div class="cc-quote">{inbox.render_text(row["text"], users)}</div>
+  <section class="ads-section"><h2>Your reply</h2>{action}
+    <p class="ads-form__status" role="status" data-reply-status></p></section>
+</article>
+{_thread_html(row, users, req)}"""
+    return page(req, active="replies", title="Reply", body=body, script=_REPLY_SCRIPT)
+
+
+def _reply_json(req: Request) -> Response:
+    try:
+        row = inbox.get(req.conn, req.match.group("id"))
+    except inbox.InboxError as exc:
+        return json_response({"ok": False, "error": str(exc)}, 404)
+    return json_response({"ok": True, **inbox.to_dict(row)})
+
+
+def _reply_draft(req: Request) -> Response:
+    try:
+        request_id = inbox.request_draft(req.conn, req.match.group("id"))
+    except inbox.InboxError as exc:
+        return json_response({"ok": False, "error": str(exc)}, 409)
+    return json_response({"ok": True, "request": request_id})
+
+
+def _reply_send(req: Request) -> Response:
+    try:
+        request_id = inbox.request_send(req.conn, req.match.group("id"), req.form.get("text", ""))
+    except inbox.InboxError as exc:
+        return json_response({"ok": False, "error": str(exc)}, 409)
+    return json_response({"ok": True, "request": request_id})
+
+
+_ITEM = r"(?P<id>[A-Za-z0-9][A-Za-z0-9._:-]{0,127})"
+register_nav(NavItem("replies", "Replies", "/replies", 20, inbox.open_count))
+register_route("GET", "/replies", _replies_page)
+register_route("GET", f"/replies/{_ITEM}", _reply_page)
+register_route("GET", f"/api/replies/{_ITEM}", _reply_json)
+register_route("POST", f"/api/replies/{_ITEM}/draft", _reply_draft)
+register_route("POST", f"/api/replies/{_ITEM}/send", _reply_send)
+
+
+# --------------------------------------------------------------------------- Proposals
+
+_LINK = re.compile(r"\[([^\]\n]{1,200})\]\((/[^)\s]*|https://[^)\s]+)\)")
+
+
+def markdown_html(text: str) -> str:
+    """A Markdown section as safe HTML: escaped, with links to the app or to https pages."""
+    out = merge_card.text_html(text)
+    return _LINK.sub(r'<a href="\2" rel="noreferrer">\1</a>', out)
+
+
+def _frame(body: str) -> str:
+    """Manager-authored HTML in a sandboxed frame: no scripts, links open in the app."""
+    doc = (
+        '<!doctype html><html><head><meta charset="utf-8"><base target="_top">'
+        f"<style>{deck_page.stylesheet()}\nbody{{margin:0;background:transparent}}</style>"
+        f'</head><body><div class="cc-section-body">{body}</div></body></html>'
+    )
+    return (
+        '<iframe class="cc-doc-frame" sandbox="allow-same-origin '
+        'allow-top-navigation-by-user-activation" title="Section content" '
+        f'srcdoc="{esc(doc)}" data-autosize></iframe>'
+    )
+
+
+_DOC_SCRIPT = r"""
+(function () {
+  function size(f) {
+    try { f.style.height = (f.contentDocument.documentElement.scrollHeight + 4) + 'px'; }
+    catch (e) {}
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('iframe[data-autosize]'), function (f) {
+    f.addEventListener('load', function () { size(f); });
+    size(f);
+  });
+  window.addEventListener('resize', function () {
+    Array.prototype.forEach.call(document.querySelectorAll('iframe[data-autosize]'), size);
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-comment-form]'), function (f) {
+    var status = f.querySelector('.ads-form__status');
+    f.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var text = f.querySelector('textarea').value.trim();
+      if (!text) { status.textContent = 'Write a comment first.'; return; }
+      f.querySelector('button').disabled = true;
+      mm.post(f.dataset.url, { section: f.dataset.section, body: text }).then(function (r) {
+        if (!r.ok) { status.textContent = r.error || 'That did not go through.';
+          f.querySelector('button').disabled = false; return; }
+        mm.flash('Comment sent. The manager will reply under it.');
+        location.hash = f.dataset.section;
+        location.reload();
+      });
+    });
+  });
+})();
+"""
+
+
+def _proposals_page(req: Request) -> Response:
+    rows = docs.list_docs(req.conn)
+    if rows:
+        lis = []
+        for row in rows:
+            changed = len(docs.changed_since_viewed(row))
+            open_comments = docs.unresolved_count(req.conn, row["id"])
+            tags = []
+            if row["viewed_revision"] == 0:
+                tags.append('<span class="ads-lozenge ads-lozenge--new">New</span>')
+            elif changed:
+                tags.append(
+                    f'<span class="ads-lozenge ads-lozenge--moved">{changed} section'
+                    f"{'s' if changed != 1 else ''} changed</span>"
+                )
+            if open_comments:
+                tags.append(
+                    f'<span class="ads-lozenge">{open_comments} open comment'
+                    f"{'s' if open_comments != 1 else ''}</span>"
+                )
+            lis.append(
+                f'<li><a class="cc-item" href="/proposals/{quote(row["key"])}">'
+                f"<div><strong>{esc(row['title'])}</strong> {''.join(tags)}</div>"
+                f'<div class="cc-item__meta">revision {int(row["revision"])} · updated '
+                f"{time_tag(row['updated_at'], req.now)}</div></a></li>"
+            )
+        listing = f'<ul class="cc-list">{"".join(lis)}</ul>'
+    else:
+        listing = """<section class="ads-empty"><h2>No proposals yet</h2>
+<p>When the manager writes something up for you to read and comment on, it shows up here.</p>
+</section>"""
+    body = f"""
+<header class="ads-header"><h1>Proposals</h1>
+<p class="ads-lede">Write-ups from the manager, section by section. Comment on any section; the
+manager reads it and replies under your comment. Decisions are cards in Waiting on you.</p>
+</header>{listing}"""
+    return page(req, active="proposals", title="Proposals", body=body)
+
+
+def _comment_html(c: sqlite3.Row, req: Request) -> str:
+    reply = (
+        f'<div class="cc-comment__reply"><strong>Manager:</strong> {esc(c["resolution"])}'
+        f' <span class="ads-subtlest ads-small">{time_tag(c["resolved_at"], req.now)}</span></div>'
+        if c["resolved_at"]
+        else '<div class="ads-subtlest ads-small">Waiting on the manager</div>'
+    )
+    return (
+        f'<li class="cc-comment"><div><strong>You</strong> '
+        f'<span class="ads-subtlest ads-small">{time_tag(c["created_at"], req.now)}</span></div>'
+        f"<div>{esc(c['body'])}</div>{reply}</li>"
+    )
+
+
+def _proposal_page(req: Request) -> Response:
+    key = req.match.group("key")
+    try:
+        row = docs.get(req.conn, key)
+    except docs.DocError:
+        return _not_found(req, "proposals", "There is no proposal by that name.")
+    changed = docs.changed_since_viewed(row)
+    comments: dict[str, list[sqlite3.Row]] = {}
+    for c in docs.comments(req.conn, key):
+        comments.setdefault(c["section"], []).append(c)
+    blocks = []
+    for s in docs.sections(row):
+        slug = s["slug"]
+        mark = (
+            ' <span class="ads-lozenge ads-lozenge--moved">Changed since you last looked</span>'
+            if slug in changed
+            else ""
+        )
+        content = markdown_html(s["body"]) if row["format"] == "markdown" else _frame(s["body"])
+        said = "".join(_comment_html(c, req) for c in comments.get(slug, []))
+        said_html = f'<ul class="cc-list ads-stack">{said}</ul>' if said else ""
+        blocks.append(
+            f'<section class="ads-card{" cc-changed" if slug in changed else ""}" id="{esc(slug)}">'
+            f'<h2 class="ads-card__title">{esc(s["heading"])}{mark}</h2>'
+            f'<div class="cc-section-body">{content}</div>'
+            f"{said_html}"
+            f'<form class="ads-form" data-comment-form data-section="{esc(slug)}" '
+            f'data-url="/api/proposals/{quote(key)}/comment">'
+            f'<label class="ads-label" for="c-{esc(slug)}">Comment on this section</label>'
+            f'<textarea class="ads-textarea" id="c-{esc(slug)}" rows="2"></textarea>'
+            '<div class="ads-form__actions"><button type="submit" class="ads-btn">Comment'
+            '</button></div><p class="ads-form__status" role="status"></p></form></section>'
+        )
+    revised = (
+        f'<span class="ads-lozenge ads-lozenge--moved">{len(changed)} section'
+        f"{'s' if len(changed) != 1 else ''} changed since you last looked</span>"
+        if changed
+        else ""
+    )
+    body = f"""
+<nav class="ads-breadcrumbs"><a href="/proposals">Proposals</a></nav>
+<header class="ads-header"><h1>{esc(row["title"])}</h1>
+<div class="ads-row"><span class="ads-lozenge">revision {int(row["revision"])}</span>
+<span class="ads-lozenge">updated {time_tag(row["updated_at"], req.now)}</span>{revised}</div>
+</header>
+<div class="ads-stack">{"".join(blocks)}</div>"""
+    response = page(req, active="proposals", title=row["title"], body=body, script=_DOC_SCRIPT)
+    docs.mark_viewed(req.conn, key)
+    return response
+
+
+def _proposal_comment(req: Request) -> Response:
+    try:
+        comment_id = docs.add_comment(
+            req.conn, req.match.group("key"), req.form.get("section", ""), req.form.get("body", "")
+        )
+    except docs.DocError as exc:
+        return json_response({"ok": False, "error": str(exc)}, 409)
+    return json_response({"ok": True, "comment": comment_id})
+
+
+_KEY = r"(?P<key>[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+register_nav(NavItem("proposals", "Proposals", "/proposals", 30))
+register_route("GET", "/proposals", _proposals_page)
+register_route("GET", f"/proposals/{_KEY}", _proposal_page)
+register_route("POST", f"/api/proposals/{_KEY}/comment", _proposal_comment)
+
+
+# --------------------------------------------------------------------------- History
+
+
+def _history_tabs(active: str) -> str:
+    tabs = [
+        ("tasks", "/history", "Runs and tasks"),
+        ("decisions", "/history/decisions", "Decisions"),
+    ]
+    return (
+        '<nav class="ads-row" aria-label="History views">'
+        + "".join(
+            f'<a class="ads-btn ads-btn--sm ads-btn--{"primary" if k == active else "subtle"}"'
+            f' href="{href}"{" aria-current=page" if k == active else ""}>{label}</a>'
+            for k, href, label in tabs
+        )
+        + "</nav>"
+    )
+
+
+def _status_lozenge(status: str) -> str:
+    tone = {
+        "delivered": "success",
+        "in_progress": "inprogress",
+        "failed": "removed",
+        "needs_recovery": "removed",
+        "worker_stopped": "moved",
+        "blocked": "moved",
+        "worker_done": "new",
+    }.get(status, "")
+    cls = f" ads-lozenge--{tone}" if tone else ""
+    return f'<span class="ads-lozenge{cls}">{esc(status.replace("_", " "))}</span>'
+
+
+def _history_page(req: Request) -> Response:
+    repo = req.query.get("repo") or None
+    status = req.query.get("status") or None
+    repos = [r["name"] for r in req.conn.execute("SELECT name FROM repos ORDER BY name")]
+    runs = history.runs(req.conn, repo=repo, status=status)
+
+    def options(values: list[str], chosen: str | None, empty: str) -> str:
+        out = [f'<option value="">{esc(empty)}</option>']
+        for v in values:
+            sel = " selected" if v == chosen else ""
+            out.append(f'<option value="{esc(v)}"{sel}>{esc(v.replace("_", " "))}</option>')
+        return "".join(out)
+
+    filters = f"""<form class="cc-filters" method="get" action="/history">
+  <div class="ads-field"><label class="ads-label" for="f-repo">Repository</label>
+    <select class="ads-input" id="f-repo" name="repo">{options(repos, repo, "All")}</select></div>
+  <div class="ads-field"><label class="ads-label" for="f-status">Status</label>
+    <select class="ads-input" id="f-status" name="status">{
+        options(list(history.TASK_STATUSES), status, "Any")
+    }</select></div>
+  <button type="submit" class="ads-btn">Filter</button>
+</form>"""
+    if runs:
+        cards = []
+        for entry in runs:
+            run = entry["run"]
+            tasks = "".join(
+                f'<li><a class="cc-item" href="/history/task/{int(t["row"]["id"])}">'
+                f"<div>{_status_lozenge(t['row']['status'])} <strong>{esc(t['row']['title'])}"
+                f"</strong></div>"
+                f'<div class="cc-item__meta">task {int(t["row"]["id"])}'
+                f"{' · ' + esc(t['repo']) if t['repo'] else ''} · updated "
+                f"{time_tag(t['row']['updated_at'], req.now)}</div></a></li>"
+                for t in entry["tasks"]
+            )
+            tasks_html = (
+                f'<ul class="cc-list">{tasks}</ul>'
+                if tasks
+                else '<p class="ads-muted">No tasks in this run.</p>'
+            )
+            cards.append(
+                f'<section class="ads-card"><div class="ads-row">'
+                f'<span class="ads-lozenge">run {int(run["id"])}</span>'
+                f"{_status_lozenge(run['status'])}"
+                '<span class="ads-subtlest ads-small">started '
+                f"{time_tag(run['created_at'], req.now)}</span></div>"
+                f'<h2 class="ads-card__title">{esc(run["objective"])}</h2>'
+                f"{tasks_html}</section>"
+            )
+        listing = f'<div class="ads-stack">{"".join(cards)}</div>'
+    else:
+        what = "matches those filters" if (repo or status) else "has run yet"
+        listing = f"""<section class="ads-empty"><h2>Nothing {esc(what)}</h2>
+<p>Every run and task the manager starts is recorded here.</p></section>"""
+    body = f"""
+<header class="ads-header"><h1>History</h1>
+<p class="ads-lede">Everything the team has done, newest first, from Middle Manager's own
+record.</p>
+</header>{_history_tabs("tasks")}{filters}{listing}"""
+    return page(req, active="history", title="History", body=body)
+
+
+def _task_page(req: Request) -> Response:
+    task_id = int(req.match.group("id"))
+    task = req.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if task is None:
+        return _not_found(req, "history", "There is no task with that number.")
+    repo = req.conn.execute("SELECT name FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+    entries = history.timeline(req.conn, task_id)
+    if entries:
+        items = "".join(
+            f'<li><div class="cc-timeline__when"><strong>{esc(e.label)}</strong> · '
+            f"{time_tag(e.at, req.now)}</div>"
+            f'<div class="cc-timeline__body">{e.body}</div></li>'
+            for e in entries
+        )
+        timeline = f'<ol class="cc-timeline">{items}</ol>'
+    else:
+        timeline = '<p class="ads-muted">Nothing has been recorded for this task yet.</p>'
+    facts = [f"task {task_id}", f"run {int(task['run_id'])}"]
+    if repo:
+        facts.append(repo["name"])
+    if task["branch"]:
+        facts.append(task["branch"])
+    body = f"""
+<nav class="ads-breadcrumbs"><a href="/history">History</a></nav>
+<header class="ads-header"><h1>{esc(task["title"])}</h1>
+<div class="ads-row">{_status_lozenge(task["status"])}{
+        "".join(f'<span class="ads-lozenge">{esc(f)}</span>' for f in facts)
+    }</div></header>
+<section class="ads-section" aria-label="Timeline">{timeline}</section>"""
+    return page(req, active="history", title=task["title"], body=body, css=merge_card.MERGE_CSS)
+
+
+def _decisions_page(req: Request) -> Response:
+    q = (req.query.get("q") or "").strip()
+    rows = history.decision_rows(req.conn, query=q or None)
+    if rows:
+        table = (
+            '<div class="ads-table-wrap"><table class="ads-table"><thead><tr><th>Asked</th>'
+            "<th>Answer</th><th>Note</th><th>When</th><th>Scope</th></tr></thead><tbody>"
+            + "".join(history.decision_row_html(d, req.now) for d in rows)
+            + "</tbody></table></div>"
+        )
+    else:
+        what = f"matches “{esc(q)}”" if q else "has been decided yet"
+        table = f'<section class="ads-empty"><h2>No decision {what}</h2></section>'
+    body = f"""
+<header class="ads-header"><h1>History</h1>
+<p class="ads-lede">Every decision you have made and every card you answered.</p></header>
+{_history_tabs("decisions")}
+<form class="cc-filters" method="get" action="/history/decisions" role="search">
+  <div class="ads-field"><label class="ads-label" for="q">Search</label>
+  <input class="ads-input" id="q" name="q" type="search" value="{esc(q)}"
+         placeholder="Words from the question, answer or note"></div>
+  <button type="submit" class="ads-btn">Search</button>
+</form>{table}"""
+    return page(req, active="history", title="Decisions", body=body)
+
+
+register_nav(NavItem("history", "History", "/history", 40))
+register_route("GET", "/history", _history_page)
+register_route("GET", r"/history/task/(?P<id>\d{1,9})", _task_page)
+register_route("GET", "/history/decisions", _decisions_page)
+
+
+# --------------------------------------------------------------------------- shared
+
+
+def _not_found(req: Request, active: str, text: str) -> Response:
+    body = f'<section class="ads-empty"><h2>Not found</h2><p>{esc(text)}</p></section>'
+    response = page(req, active=active, title="Not found", body=body)
+    response.status = 404
+    return response
+
+
+def _ping(req: Request) -> Response:
+    return json_response({"ok": True, "app": "middle-manager-command-center"})
+
+
+register_route("GET", "/api/ping", _ping)

@@ -175,6 +175,24 @@ class ForgePolicy:
     twg_path: str = ""
 
 
+#: The Command Center's default port on 127.0.0.1.
+DEFAULT_APP_PORT = 7717
+
+
+@dataclass
+class AppPolicy:
+    """The Command Center: the local web app the supervisor runs (see command_center/).
+
+    ``port`` is on 127.0.0.1 only. ``check_minutes`` is how often the manager
+    session is expected to check in (poll Slack, pick up the browser's requests);
+    the app calls the session stale after two missed checks.
+    """
+
+    enabled: bool = True
+    port: int = DEFAULT_APP_PORT
+    check_minutes: int = 10
+
+
 @dataclass
 class MMConfig:
     manager: ManagerProfile = field(default_factory=ManagerProfile)
@@ -187,6 +205,7 @@ class MMConfig:
     usage: UsagePolicy = field(default_factory=UsagePolicy)
     claude: ClaudeProfile = field(default_factory=ClaudeProfile)
     forge: ForgePolicy = field(default_factory=ForgePolicy)
+    app: AppPolicy = field(default_factory=AppPolicy)
 
     def validate(self) -> None:
         if self.manager.provider not in PROVIDERS:
@@ -262,6 +281,18 @@ class MMConfig:
             raise ConfigError(f"forge.kind must be one of {FORGES}")
         if not isinstance(self.forge.twg_path, str):
             raise ConfigError("forge.twg_path must be a path string (empty for PATH lookup)")
+        if (
+            isinstance(self.app.port, bool)
+            or not isinstance(self.app.port, int)
+            or not 1 <= self.app.port <= 65535
+        ):
+            raise ConfigError("app.port must be a port number between 1 and 65535")
+        if (
+            isinstance(self.app.check_minutes, bool)
+            or not isinstance(self.app.check_minutes, int)
+            or self.app.check_minutes < 1
+        ):
+            raise ConfigError("app.check_minutes must be a positive number of minutes")
         if self.claude.permission_mode not in CLAUDE_PERMISSION_MODES:
             raise ConfigError(
                 f"claude.permission_mode must be one of {list(CLAUDE_PERMISSION_MODES)}; "
@@ -292,6 +323,8 @@ class MMConfig:
         # config is exactly what it was before forges were configurable.
         if self.forge != ForgePolicy():
             data["forge"] = asdict(self.forge)
+        if self.app != AppPolicy():
+            data["app"] = asdict(self.app)
         return data
 
 
@@ -313,6 +346,7 @@ def _from_dict(data: dict) -> MMConfig:
         usage=UsagePolicy(**data.get("usage", {})),
         claude=ClaudeProfile(**data.get("claude", {})),
         forge=ForgePolicy(**data.get("forge", {})),
+        app=AppPolicy(**data.get("app", {})),
     )
     return cfg
 
@@ -347,6 +381,14 @@ def default_worker_provider() -> str:
         return load_config().worker.provider
     except ConfigError:
         return WorkerCeiling().provider
+
+
+def app_policy() -> AppPolicy:
+    """The Command Center settings; the defaults when there is no usable config."""
+    try:
+        return load_config().app
+    except (ConfigError, OSError, TypeError, ValueError):
+        return AppPolicy()
 
 
 def save_config(cfg: MMConfig, path: Path | None = None) -> Path:

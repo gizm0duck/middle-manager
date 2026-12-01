@@ -418,9 +418,20 @@ def tick(
         "plans": plan_news,
         "usage_advisories": health.usage_advisories(conn),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
+        "browser": _browser_pending(conn),
     }
     snapshot["idle"] = is_idle(snapshot)
     return snapshot
+
+
+def _browser_pending(conn: sqlite3.Connection) -> int:
+    """How many things the user asked for in the Command Center are still unhandled."""
+    try:
+        from middle_manager.command_center import wake
+
+        return len(wake.pending(conn))
+    except sqlite3.Error:
+        return 0
 
 
 def is_idle(snapshot: dict[str, Any]) -> bool:
@@ -479,6 +490,8 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | merged: " + landed
     if snapshot.get("plans"):
         line += " | plans: " + "; ".join(snapshot["plans"])
+    if snapshot.get("browser"):
+        line += f" | browser: {snapshot['browser']} waiting (`mm app pending`)"
     if snapshot.get("usage_advisories"):
         line += " | " + "; ".join(
             health.describe_usage_advisory(item) for item in snapshot["usage_advisories"]

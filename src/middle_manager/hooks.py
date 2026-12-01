@@ -85,6 +85,10 @@ def session_start_context(conn) -> str | None:
     assessment = assessments.hook_context(conn)
     if assessment:
         parts.append(assessment)
+    with contextlib.suppress(Exception):  # a hook must never break the harness
+        from middle_manager.command_center import wake
+
+        parts.append(wake.session_context(conn) or "")
     return "\n\n".join(p for p in parts if p) or None
 
 
@@ -125,6 +129,12 @@ def stop_block_reason(conn, payload: dict[str, Any] | None = None) -> str | None
         plain = plain_language.stop_reason_for(payload or {})
         if plain:
             reasons.append(plain)
+    with contextlib.suppress(Exception):  # a hook must never break the harness
+        from middle_manager.command_center import wake
+
+        browser = wake.stop_reason(conn)
+        if browser:
+            reasons.append(browser)
     return "\n\n".join(reasons) or None
 
 

@@ -52,7 +52,9 @@ def default_socket_path() -> str:
 
 
 class SupervisorServer:
-    def __init__(self, socket_path: str | None = None) -> None:
+    def __init__(self, socket_path: str | None = None, *, app: bool = False) -> None:
+        """``app``: also run the Command Center (the real ``mm supervisor`` paths do;
+        tests that start a supervisor leave it off so they never bind a fixed port)."""
         ensure_layout()
         self.socket_path = socket_path or default_socket_path()
         self.supervisor = Supervisor()
@@ -67,6 +69,11 @@ class SupervisorServer:
         self._plan_thread: threading.Thread | None = None
         self._quiet_flagged: set[int] = set()
         self._plan_flagged: set[int] = set()
+        self._run_app = app
+        self._app_server = None
+        #: Where the Command Center answers once started, or why it could not start.
+        self.app_url: str | None = None
+        self.app_error: str | None = None
 
     def start_background(self) -> None:
         self._bind()
@@ -112,6 +119,39 @@ class SupervisorServer:
         except BaseException:
             self._release_owner_lock()
             raise
+        if self._run_app:
+            self.start_app()
+
+    def start_app(self, port: int | None = None) -> str | None:
+        """Start the Command Center on its own thread, on the configured port.
+
+        Never fatal: a port already taken (say by ``mm app serve``) or the app
+        turned off in config leaves the supervisor running without it, and
+        ``app_error`` says why.
+        """
+        from middle_manager.config import app_policy
+
+        policy = app_policy()
+        if not policy.enabled and port is None:
+            self.app_error = "turned off in config ([app] enabled = false)"
+            return None
+        try:
+            from middle_manager.command_center import server as app_server
+
+            app = app_server.from_config(supervisor_up=lambda: True)
+            self._app_server, _thread = app_server.start_background(app, port)
+        except Exception as exc:  # noqa: BLE001 - the app must never take down dispatch
+            self.app_error = str(exc)
+            return None
+        self.app_url = app_server.url(app.port)
+        return self.app_url
+
+    def stop_app(self) -> None:
+        server, self._app_server = self._app_server, None
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.shutdown()
+                server.server_close()
 
     def _bind_socket(self) -> None:
         if os.path.exists(self.socket_path):
@@ -330,6 +370,7 @@ class SupervisorServer:
         self._cleanup()
 
     def _cleanup(self) -> None:
+        self.stop_app()
         if self._sock is not None:
             with contextlib.suppress(OSError):
                 self._sock.close()

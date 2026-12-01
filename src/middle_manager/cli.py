@@ -330,6 +330,12 @@ def _cmd_repo(args: argparse.Namespace) -> int:
     return 2
 
 
+def _app_line(server) -> str:
+    if server.app_url:
+        return f"Command Center at {server.app_url}"
+    return f"Command Center not started: {server.app_error or 'unknown reason'}"
+
+
 def _cmd_supervisor(args: argparse.Namespace) -> int:
     from middle_manager import daemon
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
@@ -348,7 +354,7 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         def body(ready) -> None:
             import signal as _signal
 
-            server = SupervisorServer()
+            server = SupervisorServer(app=True)
             try:
                 server._bind()
             except SupervisorOwned as exc:
@@ -356,6 +362,7 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
                 return
             _signal.signal(_signal.SIGTERM, lambda *_: server._stop.set())
             print(f"supervisor listening on {server.socket_path} (detached)", flush=True)
+            print(_app_line(server), flush=True)
             ready("ok")
             server._serve_loop()
 
@@ -368,13 +375,14 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         return 0
 
     if args.supervisor_cmd == "serve":
-        server = SupervisorServer()
+        server = SupervisorServer(app=True)
         try:
             server._bind()
         except SupervisorOwned as exc:
             print(f"refusing to start: {exc}", file=sys.stderr)
             return 1
         print(f"supervisor listening on {server.socket_path} (Ctrl-C to stop)")
+        print(_app_line(server))
         try:
             server._serve_loop()
         except KeyboardInterrupt:
@@ -1886,6 +1894,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
         nxt = board.next_steps(conn)
         blocked = board.waiting(conn)
         print(f"todos:   {len(nxt)} next, {len(blocked)} waiting")
+        from middle_manager.command_center import wake
+        from middle_manager.config import app_policy
+
+        asks = wake.pending(conn)
+        print(
+            f"app:     http://127.0.0.1:{app_policy().port}/"
+            + (f" ({len(asks)} browser request(s) waiting: `mm app pending`)" if asks else "")
+        )
         for t in nxt[:3]:
             print(f"  next:  #{t['id']} {t['text']}")
         for advisory in health.usage_advisories(conn):
@@ -2771,6 +2787,10 @@ def build_parser() -> argparse.ArgumentParser:
     deck_cli.add_parsers(sub)
     report_cli.add_parser(sub)
 
+    from middle_manager.command_center import cli as command_center_cli
+
+    command_center_cli.add_parsers(sub)
+
     board_cmd = sub.add_parser("board", help="render the work board from ledger + live state")
     board_cmd.add_argument("--write", action="store_true", help="also refresh .mm/memory/tasks.md")
     board_cmd.set_defaults(func=_cmd_board)
@@ -2985,8 +3005,20 @@ def _normalize_argv(argv: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(_normalize_argv(list(argv if argv is not None else sys.argv[1:])))
+    argv = _normalize_argv(list(argv if argv is not None else sys.argv[1:]))
+    args = parser.parse_args(argv)
+    _check_in(argv)
     return args.func(args)
+
+
+def _check_in(argv: list[str]) -> None:
+    """A manager-side command is the manager checking in; the Command Center shows when."""
+    from middle_manager.command_center import wake
+
+    if not wake.is_checkin(argv):
+        return
+    with contextlib.suppress(Exception):  # bookkeeping must never stop the command itself
+        wake.touch_manager()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,716 @@
+"""The Command Center: its security, its pages, and how the browser's answers reach the manager."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import stat
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urlencode
+
+import pytest
+
+from middle_manager import board, cli, deck, hooks, watch
+from middle_manager.command_center import docs, history, inbox, server, wake
+from middle_manager.config import AppPolicy
+from middle_manager.state import init_db, store
+
+HOSTILE = '<script>alert("x")</script><img src=x onerror=alert(1)>'
+TOKEN = "t" * 43
+
+
+class Headers(dict):
+    """A header mapping with the ``get`` the handler uses, like ``http.client`` gives it."""
+
+
+@pytest.fixture
+def conn(mm_home):
+    c = init_db()
+    store.add_repo(
+        c, name="web-app", origin="/o", local_path="/l", default_branch="main", base_sha="0" * 40
+    )
+    return c
+
+
+@pytest.fixture
+def app(conn):
+    return server.App(port=7717, token=TOKEN, supervisor_up=lambda: True)
+
+
+def _get(app, path, host="127.0.0.1:7717"):
+    return app.handle("GET", path, Headers(Host=host), b"")
+
+
+def _post(app, path, data, *, token=TOKEN, cookie=TOKEN, origin="http://127.0.0.1:7717", host=None):
+    headers = Headers(Host=host or "127.0.0.1:7717")
+    if origin is not None:
+        headers["Origin"] = origin
+    if cookie is not None:
+        headers["Cookie"] = f"{server.COOKIE}={cookie}"
+    if token is not None:
+        headers[server.TOKEN_HEADER] = token
+    headers["Content-Type"] = "application/x-www-form-urlencoded"
+    return app.handle("POST", path, headers, urlencode(data).encode())
+
+
+def _card(conn, key="limit", title="Cap saved searches?"):
+    return deck.add_card(
+        conn,
+        key=key,
+        title=title,
+        options=[deck.Option("none", "No limit"), deck.Option("fifty", "Fifty")],
+        recommend="fifty",
+    )
+
+
+# --------------------------------------------------------------------------- security
+
+
+def test_a_request_for_another_host_is_refused(app) -> None:
+    for host in ("evil.test:7717", "127.0.0.1:9999", "", "127.0.0.1.evil.test:7717"):
+        response = _get(app, "/", host=host)
+        assert response.status == 421, host
+        assert "Waiting on you" not in response.body
+    assert _get(app, "/", host="localhost:7717").status == 200
+
+
+def test_a_post_without_the_token_or_from_another_origin_changes_nothing(app, conn) -> None:
+    _card(conn)
+    data = {"key": "limit", "action": "answer", "value": "fifty"}
+    cases = [
+        {"token": None},
+        {"token": "wrong"},
+        {"cookie": None},
+        {"cookie": "wrong"},
+        {"origin": None},
+        {"origin": "http://evil.test"},
+        {"origin": "http://127.0.0.1:7717.evil.test"},
+        {"host": "evil.test:7717"},
+    ]
+    for case in cases:
+        response = _post(app, "/api/deck/answer", data, **case)
+        assert response.status in (403, 421), case
+        assert deck.find(conn, "limit") is not None, case
+    assert wake.pending(conn) == []
+    assert _post(app, "/api/deck/answer", data).status == 200
+    assert deck.find(conn, "limit") is None
+
+
+def test_a_get_never_changes_state(app, conn) -> None:
+    _card(conn)
+    response = _get(app, "/api/deck/answer?key=limit&action=answer&value=fifty")
+    assert response.status == 405
+    assert deck.find(conn, "limit") is not None
+    assert _get(app, "/nowhere").status == 404
+
+
+def test_the_token_is_owner_only_and_stable(mm_home) -> None:
+    first = server.load_token()
+    assert len(first) >= 32
+    mode = stat.S_IMODE(os.stat(server.token_path()).st_mode)
+    assert mode == 0o600
+    assert server.load_token() == first
+
+
+def test_the_real_server_binds_loopback_and_sets_a_strict_cookie(conn) -> None:
+    app = server.App(port=0, token=TOKEN, supervisor_up=lambda: False)
+    httpd, _thread = server.start_background(app)
+    try:
+        host, port = httpd.server_address
+        assert host == "127.0.0.1" and port == app.port
+        c = http.client.HTTPConnection(host, port, timeout=5)
+        c.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+        r = c.getresponse()
+        body = r.read().decode()
+        assert r.status == 200
+        cookie = r.getheader("Set-Cookie")
+        assert f"{server.COOKIE}={TOKEN}" in cookie and "SameSite=Strict" in cookie
+        assert r.getheader("X-Frame-Options") == "DENY"
+        assert "frame-ancestors 'none'" in r.getheader("Content-Security-Policy")
+        assert "Supervisor not running" in body
+        c.request("GET", "/", headers={"Host": "evil.test"})
+        assert c.getresponse().status == 421
+        assert server.is_running(port)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# --------------------------------------------------------------------------- the title bar
+
+
+def test_the_title_bar_counts_open_cards_and_unanswered_mentions(app, conn) -> None:
+    _card(conn, "a")
+    _card(conn, "b", "Rename the button?")
+    board.add("Pick a launch date", blocked_on="user", conn=conn)
+    inbox.sync(conn, [{"id": "m1", "text": "hi", "ts": "1"}, {"id": "m2", "text": "yo", "ts": "2"}])
+    body = _get(app, "/").body
+    assert 'Waiting on you <span class="cc-badge" aria-label="3 open">3</span>' in body
+    assert 'Replies <span class="cc-badge" aria-label="2 open">2</span>' in body
+    assert "Supervisor running · 0 workers" in body
+    for label in ("Proposals", "History"):
+        assert f">{label}</a>" in body
+    assert "Maps" not in body and "Routines" not in body
+    assert "Middle Manager" in body and "COMMAND CENTER" in body
+    assert 'rel="icon" href="data:image/svg+xml,' in body
+
+
+def test_a_stale_manager_shows_amber_with_what_to_do(app, conn) -> None:
+    body = _get(app, "/").body
+    assert "Manager hasn't checked in yet" in body
+    assert "Open Claude Code or Codex in the Middle Manager folder" in body
+    wake.touch_manager(conn)
+    body = _get(app, "/").body
+    assert "Manager last checked in just now" in body
+    assert "cc-checkin cc-checkin--stale" not in body
+    old = (datetime.now(UTC) - timedelta(minutes=25)).isoformat()
+    wake.set_meta(conn, wake.MANAGER_SEEN, old)
+    body = _get(app, "/").body
+    assert "Manager last checked in 25 min ago" in body and "cc-checkin cc-checkin--stale" in body
+
+
+def test_freshness_is_stale_after_two_missed_checks() -> None:
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    at = lambda minutes: (now - timedelta(minutes=minutes)).isoformat()  # noqa: E731
+    assert wake.freshness(at(19), 10, now=now).stale is False
+    assert wake.freshness(at(21), 10, now=now).stale is True
+    assert wake.freshness(at(21), 15, now=now).stale is False
+    assert wake.freshness(None, 10, now=now).never
+    assert wake.freshness(at(3), 10, now=now).ago == "3 min ago"
+
+
+def test_manager_side_commands_count_as_checking_in(mm_home, capsys) -> None:
+    assert wake.is_checkin(["status"]) and wake.is_checkin(["app", "pending"])
+    assert wake.is_checkin(["inbox", "sync", "--file", "x"]) and wake.is_checkin(["deck"])
+    assert not wake.is_checkin(["app", "serve"]) and not wake.is_checkin(["progress", "1"])
+    conn = init_db()
+    assert wake.get_meta(conn, wake.MANAGER_SEEN) is None
+    assert cli.main(["app", "pending"]) == 0
+    assert wake.get_meta(conn, wake.MANAGER_SEEN) is not None
+
+
+# --------------------------------------------------------------------------- Waiting on you
+
+
+def test_answering_in_the_browser_uses_deck_answer_runs_hooks_and_wakes_the_manager(
+    app, conn, monkeypatch
+) -> None:
+    seen = []
+    monkeypatch.setattr(
+        deck, "ANSWER_HOOKS", [*deck.ANSWER_HOOKS, lambda c, card, o: seen.append(card.key)]
+    )
+    _card(conn)
+    response = _post(
+        app,
+        "/api/deck/answer",
+        {"key": "limit", "action": "answer", "value": "fifty", "note": "ok"},
+    )
+    data = json.loads(response.body)
+    assert data["ok"] and data["decision_id"]
+    assert seen == ["limit"]
+    decision = conn.execute(
+        "SELECT * FROM decisions WHERE id = ?", (data["decision_id"],)
+    ).fetchone()
+    assert decision["answer"] == "Fifty (fifty)" and decision["rationale"] == "ok"
+    event = conn.execute("SELECT * FROM events WHERE kind = 'app_card_answered'").fetchone()
+    assert json.loads(event["payload"])["card"] == "limit"
+    assert "app_card_answered" in store.ACTIONABLE_KINDS
+    (req,) = wake.pending(conn)
+    assert req["ack"] == f"mm app ack {req['id']}"
+    assert "next:" in req["summary"]
+    # The answered card is gone; answering again is refused, not recorded twice.
+    assert "Cap saved searches?" not in _get(app, "/").body
+    again = _post(app, "/api/deck/answer", {"key": "limit", "action": "answer", "value": "fifty"})
+    assert again.status == 409
+
+
+def test_a_plan_approved_in_the_browser_records_its_chain(app, conn, tmp_path) -> None:
+    from middle_manager import plan_parts
+    from test_plan_parts import _sample, _write
+
+    plan_parts.add_plan(
+        conn, key="p", title="Add saved searches", file=_write(tmp_path, _sample(tmp_path))
+    )
+    response = _post(
+        app, "/api/deck/answer", {"key": "plan:p", "action": "answer", "value": "approve"}
+    )
+    assert json.loads(response.body)["ok"]
+    assert conn.execute("SELECT status FROM plans WHERE key = 'p'").fetchone()[0] == "approved"
+
+
+def test_the_deck_page_shows_every_kind_and_escapes_todos(app, conn, tmp_path) -> None:
+    from middle_manager import plan_parts
+    from test_merge_card import _delivered
+    from test_plan_parts import _sample, _write
+
+    _card(conn)
+    board.add(HOSTILE, blocked_on="user", conn=conn)
+    plan_parts.add_plan(
+        conn, key="p", title="Add saved searches", file=_write(tmp_path, _sample(tmp_path))
+    )
+    _delivered(conn, tmp_path)
+    body = _get(app, "/").body
+    for key in ("limit", "todo:1", "plan:p", "merge:1"):
+        assert f'data-key="{key}"' in body, key
+    assert HOSTILE not in body and "&lt;script&gt;alert" in body
+    assert "Send to Agent" not in body and "queuePrompt" not in body
+
+
+def test_the_deck_page_has_an_empty_state(app) -> None:
+    body = _get(app, "/").body
+    assert "Nothing waits on you" in body
+
+
+def test_mm_deck_still_writes_the_static_fallback(app, conn) -> None:
+    from middle_manager import deck_page
+
+    _card(conn)
+    _post(app, "/api/deck/answer", {"key": "limit", "action": "decline"})
+    assert deck_page.deck_path().exists()
+
+
+# --------------------------------------------------------------------------- mm app pending
+
+
+def test_app_pending_lists_requests_with_their_command_and_ack_handles_them(conn, capsys) -> None:
+    _card(conn)
+    from middle_manager.command_center import pages
+
+    pages.answer_card(conn, "limit", action="answer", value="fifty")
+    inbox.sync(conn, [{"id": "m1", "sender": "Ana", "text": "hi", "ts": "1"}])
+    inbox.request_draft(conn, "m1")
+    assert cli.main(["app", "pending"]) == 0
+    out = capsys.readouterr().out
+    assert "app_card_answered" in out and "mm app ack 1" in out
+    assert "inbox_draft_requested" in out and "mm inbox draft m1 --file draft.txt" in out
+    assert wake.unseen(conn) == []  # pending marks them seen
+    assert cli.main(["app", "ack", "1"]) == 0
+    assert cli.main(["app", "ack", "1"]) == 1
+    capsys.readouterr()
+    assert cli.main(["app", "pending", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["kind"] for r in rows] == ["inbox_draft_requested"]
+
+
+def test_browser_requests_reach_the_hooks_and_the_heartbeat(conn, monkeypatch) -> None:
+    monkeypatch.delenv("MM_DEV", raising=False)
+    _card(conn)
+    from middle_manager.command_center import pages
+
+    pages.answer_card(conn, "limit", action="answer", value="fifty")
+    reason = hooks.stop_block_reason(conn, {})
+    assert reason and "mm app pending" in reason
+    assert "mm app pending" in (hooks.session_start_context(conn) or "")
+    snapshot = watch.tick(conn, since_event_id=0)
+    assert snapshot["new_events"].get("app_card_answered") == 1
+    assert "browser: 1 waiting" in watch.render(snapshot)
+    wake.mark_seen(conn, [r["id"] for r in wake.pending(conn)])
+    assert "Command Center" not in (hooks.stop_block_reason(conn, {}) or "")
+
+
+def test_mm_wait_returns_once_on_a_browser_request(conn) -> None:
+    from middle_manager.supervisor.core import Supervisor
+
+    run_id = store.create_run(conn, "r")
+    store.add_task(conn, run_id=run_id, title="t")
+    _card(conn)
+    from middle_manager.command_center import pages
+
+    pages.answer_card(conn, "limit", action="answer", value="fifty")
+    sup = Supervisor()
+    first = sup.wait_actionable(run_id, timeout=0.2)
+    assert [b["kind"] for b in first["browser"]] == ["app_card_answered"]
+    second = sup.wait_actionable(run_id, timeout=0.2)
+    assert second.get("timed_out")
+
+
+# --------------------------------------------------------------------------- Proposals
+
+DOC = """# Title line
+
+Lead paragraph.
+
+## Where we are
+Fast, but people **lose** searches.
+
+```
+## not a heading
+```
+
+## What next
+- Share by link. [the card](/#card=share)
+- A weekly email.
+"""
+
+
+def test_markdown_is_split_on_level_two_headings(conn) -> None:
+    row, changed = docs.add(conn, key="next", title="Next", text=DOC, fmt="markdown")
+    heads = [s["heading"] for s in docs.sections(row)]
+    assert heads == ["Overview", "Where we are", "What next"]
+    assert changed == heads
+    assert "## not a heading" in docs.sections(row)[1]["body"]
+
+
+def test_html_is_split_on_sections_or_h2() -> None:
+    with_sections = "<section><h2>One</h2><p>a</p></section><section><h2>Two</h2></section>"
+    assert [h for h, _ in docs.split_html(with_sections)] == ["One", "Two"]
+    with_h2 = "<h1>T</h1><p>lead</p><h2>One</h2><p>a</p><h2>Two &amp; more</h2><p>b</p>"
+    assert [h for h, _ in docs.split_html(with_h2)] == ["Overview", "One", "Two & more"]
+
+
+def test_a_revision_marks_only_the_sections_that_changed_since_the_user_looked(app, conn) -> None:
+    docs.add(conn, key="next", title="Next", text=DOC, fmt="markdown")
+    assert "Changed since you last looked" not in _get(app, "/proposals/next").body
+    row, changed = docs.add(
+        conn,
+        key="next",
+        title="Next",
+        text=DOC.replace("A weekly email.", "A daily email."),
+        fmt="markdown",
+    )
+    assert changed == ["What next"] and row["revision"] == 2
+    assert docs.changed_since_viewed(row) == {"what-next"}
+    body = _get(app, "/proposals").body
+    assert "1 section changed" in body
+    body = _get(app, "/proposals/next").body
+    assert body.count("Changed since you last looked") == 1
+    assert docs.changed_since_viewed(docs.get(conn, "next")) == set()
+
+
+def test_comments_wake_the_manager_and_its_reply_shows_under_them(app, conn, capsys) -> None:
+    docs.add(conn, key="next", title="Next", text=DOC, fmt="markdown")
+    response = _post(app, "/api/proposals/next/comment", {"section": "what-next", "body": HOSTILE})
+    comment_id = json.loads(response.body)["comment"]
+    (req,) = wake.pending(conn)
+    assert req["kind"] == "app_doc_comment"
+    assert req["ack"] == f'mm doc resolve next {comment_id} --note "<your reply>"'
+    assert _post(app, "/api/proposals/next/comment", {"section": "nope", "body": "x"}).status == 409
+    assert cli.main(["doc", "comments", "next", "--unread"]) == 0
+    assert HOSTILE in capsys.readouterr().out
+    assert cli.main(["doc", "comments", "next", "--unread"]) == 0
+    assert "no new comments" in capsys.readouterr().out
+    assert cli.main(["doc", "resolve", "next", str(comment_id), "--note", "Yes, opt-in."]) == 0
+    assert wake.pending(conn) == []
+    body = _get(app, "/proposals/next").body
+    assert "Yes, opt-in." in body
+    assert HOSTILE not in body and "&lt;script&gt;" in body
+
+
+def test_markdown_is_escaped_and_html_is_sandboxed(app, conn) -> None:
+    docs.add(
+        conn,
+        key="md",
+        title="Md",
+        text=f"## One\n{HOSTILE}\n[x](javascript:alert(1))",
+        fmt="markdown",
+    )
+    body = _get(app, "/proposals/md").body
+    assert HOSTILE not in body and 'href="javascript' not in body
+    docs.add(conn, key="h", title="H", text="<h2>One</h2><p>trusted <b>html</b></p>", fmt="html")
+    body = _get(app, "/proposals/h").body
+    assert '<iframe class="cc-doc-frame" sandbox="allow-same-origin' in body
+    assert "allow-scripts" not in body
+    assert "&lt;b&gt;html&lt;/b&gt;" in body  # inside srcdoc, escaped once
+
+
+def test_the_doc_link_to_a_card_survives(app, conn) -> None:
+    docs.add(conn, key="next", title="Next", text=DOC, fmt="markdown")
+    assert (
+        '<a href="/#card=share" rel="noreferrer">the card</a>' in _get(app, "/proposals/next").body
+    )
+
+
+def test_doc_cli_add_list_and_revise(mm_home, tmp_path, capsys) -> None:
+    f = tmp_path / "p.md"
+    f.write_text(DOC)
+    assert cli.main(["doc", "add", "--key", "next", "--title", "Next", "--file", str(f)]) == 0
+    assert "3 section(s)" in capsys.readouterr().out
+    f.write_text(DOC.replace("Fast", "Quick"))
+    assert cli.main(["doc", "add", "--key", "next", "--title", "Next", "--file", str(f)]) == 0
+    out = capsys.readouterr().out
+    assert "revision 2" in out and "changed: Where we are" in out
+    assert cli.main(["doc", "list"]) == 0
+    assert "next r2 (not opened yet" in capsys.readouterr().out
+
+
+def test_the_proposals_page_has_an_empty_state(app) -> None:
+    assert "No proposals yet" in _get(app, "/proposals").body
+
+
+# --------------------------------------------------------------------------- Replies
+
+
+def _mention(item_id="m1", **extra):
+    return {
+        "id": item_id,
+        "channel_id": "C1",
+        "channel_name": "web-app",
+        "sender": "Ana Lima",
+        "sender_id": "U0ANA",
+        "text": "<@U0ME> can you look?",
+        "permalink": "https://example.slack.test/archives/C1/p1",
+        "ts": "1764590000.000100",
+        "thread": [{"sender": "Ben", "user_id": "U0BEN", "text": "+1", "ts": "1764590100.0"}],
+        **extra,
+    }
+
+
+def test_sync_upserts_and_drops_replied_and_missing_items(conn) -> None:
+    counts = inbox.sync(conn, [_mention("m1"), _mention("m2")], users={"U0ME": "you"})
+    assert counts == {"added": 2, "updated": 0, "dropped": 0}
+    row = inbox.get(conn, "m1")
+    assert row["sender_id"] == "U0ANA"
+    assert inbox.users_of(row) == {"U0ME": "you", "U0ANA": "Ana Lima", "U0BEN": "Ben"}
+    assert inbox.thread_of(row)[0]["user_id"] == "U0BEN"
+    assert inbox.sync(conn, [_mention("m1", replied=True)])["dropped"] == 1
+    assert [r["id"] for r in inbox.open_items(conn)] == ["m2"]
+    inbox.sync(conn, [_mention("m3")])  # not complete: m2 stays
+    assert {r["id"] for r in inbox.open_items(conn)} == {"m2", "m3"}
+    inbox.sync(conn, [_mention("m3")], complete=True)
+    assert [r["id"] for r in inbox.open_items(conn)] == ["m3"]
+    inbox.sync(conn, [_mention("m2")])  # back again without a reply: open again
+    assert {r["id"] for r in inbox.open_items(conn)} == {"m2", "m3"}
+    assert wake.get_meta(conn, inbox.SYNCED_KEY)
+
+
+def test_sync_file_shapes_and_bad_input(mm_home, tmp_path, capsys) -> None:
+    f = tmp_path / "m.json"
+    f.write_text(json.dumps({"complete": True, "users": {"U0ME": "you"}, "mentions": [_mention()]}))
+    assert cli.main(["inbox", "sync", "--file", str(f)]) == 0
+    assert "1 new" in capsys.readouterr().out
+    f.write_text(json.dumps([_mention("m2")]))
+    assert cli.main(["inbox", "sync", "--file", str(f)]) == 0
+    f.write_text(json.dumps([{"id": "bad id!"}]))
+    assert cli.main(["inbox", "sync", "--file", str(f)]) == 1
+    f.write_text("not json")
+    assert cli.main(["inbox", "sync", "--file", str(f)]) == 1
+
+
+def test_connection_states_and_staleness(conn) -> None:
+    now = datetime.now(UTC)
+    assert inbox.status(conn, 10)["state"] == "never"
+    inbox.set_status(conn, "not_configured")
+    st = inbox.status(conn, 10)
+    assert st["state"] == "not_configured" and "Add the Slack connector" in st["instructions"]
+    inbox.set_status(conn, "needs_auth", "token expired")
+    st = inbox.status(conn, 10)
+    assert "type /mcp, choose Slack" in st["instructions"] and st["detail"] == "token expired"
+    inbox.sync(conn, [])
+    assert inbox.status(conn, 10)["state"] == "ok"
+    wake.set_meta(conn, inbox.SYNCED_KEY, (now - timedelta(minutes=21)).isoformat())
+    st = inbox.status(conn, 10)
+    assert st["state"] == "stale" and "so the checks resume" in st["instructions"]
+    with pytest.raises(inbox.InboxError):
+        inbox.set_status(conn, "bogus")
+
+
+def test_the_replies_page_shows_each_state(app, conn) -> None:
+    body = _get(app, "/replies").body
+    assert "No one is waiting on a reply" in body and 'data-inbox-state="never"' in body
+    inbox.set_status(conn, "needs_auth")
+    assert "type /mcp, choose Slack" in _get(app, "/replies").body
+    inbox.sync(conn, [_mention(text=HOSTILE)], users={"U0ME": "you"})
+    body = _get(app, "/replies").body
+    assert 'data-inbox-state="ok"' in body and "Ana Lima" in body and "#web-app" in body
+    assert HOSTILE not in body and "&lt;script&gt;" in body
+
+
+def test_the_full_reply_loop(app, conn, capsys) -> None:
+    inbox.sync(conn, [_mention(text=f"<@U0ME> {HOSTILE}")], users={"U0ME": "you"})
+    body = _get(app, "/replies/m1").body
+    assert "Propose a response" in body and "@you" in body and HOSTILE not in body
+    assert "+1" in body and "Open in Slack" in body
+    assert json.loads(_post(app, "/api/replies/m1/draft", {}).body)["ok"]
+    assert json.loads(_get(app, "/api/replies/m1").body)["phase"] == "drafting"
+    assert "Drafting…" in _get(app, "/replies/m1").body
+    assert cli.main(["inbox", "pending"]) == 0
+    assert "DRAFT a reply to Ana Lima" in capsys.readouterr().out
+    (req,) = wake.pending(conn)
+    assert req["kind"] == "inbox_draft_requested"
+    inbox.write_draft(conn, "m1", "<@U0ANA> yes, and <@U0BEN> too")
+    assert wake.pending(conn) == []
+    body = _get(app, "/replies/m1").body
+    assert "@Ana Lima" in body and "@Ben" in body
+    assert "&lt;@U0ANA&gt; yes, and &lt;@U0BEN&gt; too</textarea>" in body  # raw in the box
+    assert json.loads(_post(app, "/api/replies/m1/send", {"text": "<@U0ANA> edited"}).body)["ok"]
+    (req,) = wake.pending(conn)
+    assert req["kind"] == "inbox_send_requested" and "<@U0ANA> edited" in req["summary"]
+    assert cli.main(["inbox", "pending", "--json"]) == 0
+    (p,) = json.loads(capsys.readouterr().out)
+    assert p["wants"] == "send" and p["text"] == "<@U0ANA> edited" and p["channel_id"] == "C1"
+    assert cli.main(["inbox", "sent", "m1", "--ts", "1764590200.0"]) == 0
+    assert wake.pending(conn) == [] and inbox.open_items(conn) == []
+    body = _get(app, "/replies/m1").body
+    assert ">Sent</p>" in body
+    assert "m1" not in _get(app, "/replies").body.split("cc-list")[-1]
+
+
+def test_mentions_render_as_names_and_unknown_ones_as_ids() -> None:
+    users = {"U0ANA": "Ana <Lima>"}
+    out = inbox.render_text("hi <@U0ANA> and <@U0ZED> and <@U0BOB|bob> & <b>", users)
+    assert "@Ana &lt;Lima&gt;</span>" in out
+    assert '<span class="cc-mention" title="U0ZED">@U0ZED</span>' in out
+    assert "@bob</span>" in out
+    assert "&amp; &lt;b&gt;" in out
+
+
+def test_draft_and_send_are_refused_on_a_closed_item(conn) -> None:
+    inbox.sync(conn, [_mention()])
+    inbox.mark_sent(conn, "m1", "1.0")
+    with pytest.raises(inbox.InboxError):
+        inbox.request_draft(conn, "m1")
+    with pytest.raises(inbox.InboxError):
+        inbox.request_send(conn, "m1", "x")
+    with pytest.raises(inbox.InboxError):
+        inbox.mark_sent(conn, "m1", "1.0")
+
+
+def test_inbox_status_cli(mm_home, capsys) -> None:
+    assert cli.main(["inbox", "status", "--state", "not_configured"]) == 0
+    assert "Add the Slack connector" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- History
+
+
+def _task_with_story(conn):
+    from middle_manager import decisions, progress
+
+    run_id = store.create_run(conn, "Saved searches")
+    repo_id = store.get_repo(conn, "web-app")["id"]
+    task_id = store.add_task(conn, run_id=run_id, title="Saved searches", repo_id=repo_id)
+    store.append_event(
+        conn, kind="dispatched", payload={"provider": "codex"}, run_id=run_id, task_id=task_id
+    )
+    progress.record(task_id, phase="plan", note=HOSTILE, conn=conn)
+    store.append_event(
+        conn,
+        kind="reviewed",
+        payload={"verdict": "approved", "head_sha": "a" * 40, "note": "fine"},
+        run_id=run_id,
+        task_id=task_id,
+    )
+    store.append_event(conn, kind="hook_stop", payload={}, run_id=run_id, task_id=task_id)
+    decisions.record_decision(
+        conn, question="Cap at fifty?", answer="Fifty", scope="task", run_id=run_id, task_id=task_id
+    )
+    return run_id, task_id
+
+
+def test_the_timeline_merges_events_and_decisions_in_order(app, conn) -> None:
+    _run, task_id = _task_with_story(conn)
+    labels = [e.label for e in history.timeline(conn, task_id)]
+    assert labels == ["Dispatched to a worker", "Progress note", "Code review", "Decision"]
+    body = _get(app, f"/history/task/{task_id}").body
+    assert HOSTILE not in body and "&lt;script&gt;" in body
+    assert "Approved at commit aaaaaaaa" in body and "Cap at fifty?" in body
+
+
+def test_history_lists_runs_newest_first_and_filters(app, conn) -> None:
+    _task_with_story(conn)
+    other = store.create_run(conn, "Newer run")
+    store.add_task(conn, run_id=other, title="Other task")
+    body = _get(app, "/history").body
+    assert body.index("Newer run") < body.index("Saved searches")
+    body = _get(app, "/history?repo=web-app").body
+    assert "Newer run" not in body and "Saved searches" in body
+    body = _get(app, "/history?status=delivered").body
+    assert "Nothing matches those filters" in body
+    assert "Nothing has run yet" not in body
+
+
+def test_history_empty_state(app) -> None:
+    assert "Nothing has run yet" in _get(app, "/history").body
+
+
+def test_decisions_view_is_searchable_and_shows_card_notes(app, conn) -> None:
+    _task_with_story(conn)
+    _card(conn)
+    deck.answer(conn, "limit", action="answer", value="none", note=HOSTILE)
+    body = _get(app, "/history/decisions").body
+    assert "Cap at fifty?" in body and "Cap saved searches?" in body
+    assert HOSTILE not in body and "&lt;script&gt;" in body
+    body = _get(app, "/history/decisions?q=saved").body
+    assert "Cap saved searches?" in body and "Cap at fifty?" not in body
+    assert "No decision matches" in _get(app, "/history/decisions?q=zzz").body
+
+
+def test_a_missing_task_is_a_404_page(app) -> None:
+    assert _get(app, "/history/task/999").status == 404
+
+
+def test_a_final_report_shows_with_its_radar(app, conn, tmp_path) -> None:
+    from test_merge_card import _delivered
+
+    task_id = _delivered(conn, tmp_path)
+    body = _get(app, f"/history/task/{task_id}").body
+    assert "Final report" in body and "merge-radar__svg" in body and "Delivered" in body
+
+
+# --------------------------------------------------------------------------- the supervisor
+
+
+def test_the_supervisor_starts_the_app_on_the_configured_port(mm_home, monkeypatch) -> None:
+    from middle_manager import config
+    from middle_manager.supervisor.server import SupervisorServer
+
+    monkeypatch.setattr(config, "app_policy", lambda: AppPolicy(port=0))
+    srv = SupervisorServer(app=True)
+    srv.start_background()
+    try:
+        assert srv.app_url and srv.app_url.startswith("http://127.0.0.1:")
+        port = int(srv.app_url.rsplit(":", 1)[1].strip("/"))
+        assert server.is_running(port)
+    finally:
+        srv.stop()
+    assert not server.is_running(port)
+
+
+def test_the_supervisor_runs_without_the_app_when_it_cannot_start(mm_home, monkeypatch) -> None:
+    from middle_manager import config
+    from middle_manager.supervisor.server import SupervisorServer
+
+    monkeypatch.setattr(config, "app_policy", lambda: AppPolicy(enabled=False))
+    srv = SupervisorServer(app=True)
+    srv.start_background()
+    try:
+        assert srv.app_url is None and "turned off" in srv.app_error
+    finally:
+        srv.stop()
+    plain = SupervisorServer()
+    plain.start_background()
+    try:
+        assert plain.app_url is None and plain.app_error is None
+    finally:
+        plain.stop()
+
+
+def test_the_app_port_is_validated_and_round_trips(tmp_path) -> None:
+    from middle_manager import config
+
+    cfg = config.MMConfig()
+    cfg.app.port = 0
+    with pytest.raises(config.ConfigError):
+        cfg.validate()
+    cfg.app = AppPolicy(port=8123, check_minutes=5)
+    path = config.save_config(cfg, tmp_path / "c.toml")
+    assert config.load_config(path).app == AppPolicy(port=8123, check_minutes=5)
+    assert "[app]" not in config._dumps_toml(config.MMConfig().to_dict())
+
+
+def test_demo_seeds_every_section(tmp_path, monkeypatch, capsys) -> None:
+    home = tmp_path / "demo" / ".mm"
+    monkeypatch.setenv("MM_HOME", str(tmp_path / "elsewhere"))
+    assert cli.main(["app", "demo", "--home", str(home)]) == 0
+    assert "mm app serve" in capsys.readouterr().out
+    monkeypatch.setenv("MM_HOME", str(home))
+    conn = init_db()
+    keys = [c.key for c in deck.open_cards(conn)]
+    assert (
+        "share-scope" in keys
+        and "plan:sharing" in keys
+        and any(k.startswith("merge:") for k in keys)
+    )
+    assert inbox.open_count(conn) == 2 and len(docs.list_docs(conn)) == 1
+    assert cli.main(["app", "demo", "--home", str(home)]) == 1  # never over a used home
