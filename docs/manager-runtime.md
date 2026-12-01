@@ -730,6 +730,19 @@ ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
 check intervals, so keep checking in.
 
+Every page notices what arrives after it was loaded. It asks `GET /api/changes`
+every 15 seconds while its tab is visible (loopback Host and the session cookie
+required) and, when something new is there (a card you added or revised, a
+mention you synced, a draft you wrote, a map or proposal you added or revised,
+your reply to a comment, a routine run that finished or waits on you), shows a
+quiet banner such as "3 new since you loaded this page: 1 card, 2 mentions" with
+the list, a Refresh button and a dismiss, updates the nav badges in place and puts
+the count in the tab title. It never reloads by itself, so the user loses nothing
+they were typing, and what they did in that tab (an answer, a comment, a run they
+started) is not counted. Desktop notifications are a toggle in the title bar's
+menu, off until the user turns them on. So anything you put in front of the user
+reaches an open tab within a poll; you don't need to tell them to refresh.
+
 What the user does there is an event that wakes you the way a finished worker
 does: `mm wait` returns on it, `mm watch` counts it, the session-start hook lists
 what is still open, and the Stop hook hands your turn back once while something

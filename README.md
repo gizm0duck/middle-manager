@@ -127,6 +127,9 @@ works end to end right now:
   button and every past run; my write-ups to comment
   on, section by section; and the history of every run, task and decision. Answer
   there and I pick it up on my next check. You don't have to tell me in the chat.
+  An open page tells you when something new arrives since you loaded it (a banner,
+  badges that update and a count in the tab title, with optional desktop
+  notifications) and never reloads under you.
 - **Pinned, verified companions.** treehouse (worktrees), gh-axi (delivery), and
   lavish-axi (a fallback review surface for where the Command Center can't run),
   downloaded, checksum-verified, and pinned during setup.
