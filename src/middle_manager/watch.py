@@ -346,6 +346,13 @@ def tick(
     for entry in in_flight:
         entry["phase"] = _latest_phase(conn, entry["task_id"])
     prs = pr_states(conn, settled=settled_prs)
+    # The deck's merge card reads the last look at each pull request (its checks,
+    # and whether it has merged or closed) from state, never from the forge.
+    from middle_manager import merge_card
+
+    for entry in prs:
+        if entry.get("known") and entry.get("pr") is not None:
+            merge_card.record_observation(conn, int(entry["task_id"]), entry)
     recorded_merges: list[dict[str, Any]] = []
     for entry in prs:
         if entry.get("state") != "MERGED" or entry.get("merged") is not True:

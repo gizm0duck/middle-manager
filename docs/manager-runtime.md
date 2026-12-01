@@ -513,7 +513,14 @@ When the user gives you an objective:
   each answer recorded with `mm deck answer`, which records a durable decision and
   prints what to do next. The deck is one standing page of everything waiting on
   the user (your cards, todos blocked on them, a performance review awaiting
-  alignment). One or two questions with clear options may stay in the chat.
+  alignment, and a **merge card** for every delivered pull request that is open
+  and not merged). The merge card tells the change's story from the final report
+  (why, what changed, before/after pictures, what is not done) with a seven-point
+  risk radar and a facts strip, so the user decides without reading the diff. Its
+  options are Merge (recommended), Ask for an independent review, and Send back
+  with notes. A "merge" answer records the user's consent and prints the command
+  to run (`mm stack merge <task_id>`, which still checks merge authority); the
+  deck never merges by itself. One or two questions with clear options may stay in the chat.
   **Load the `align-with-the-user` skill** and follow it; it hands the mechanics to
   `review-surfaces`. A one-off surface is only for a rich proposal that is mostly
   reading (mocks, a side-by-side comparison), and its decisions still go on the

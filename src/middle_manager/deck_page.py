@@ -100,9 +100,14 @@ def _age(created_at: str, now: datetime) -> str:
     return f"{days} day{'s' if days != 1 else ''} old"
 
 
+def _none(_card: deck.Card) -> list[str]:
+    return []
+
+
 def _lozenges(card: deck.Card, now: datetime) -> str:
     kind = deck.kind_of(card)
-    items = [f'<span class="ads-lozenge ads-lozenge--new">{_e(kind.label)}</span>']
+    items = [f'<span class="ads-lozenge ads-lozenge--{_e(kind.tone)}">{_e(kind.label)}</span>']
+    items += [f'<span class="ads-lozenge">{_e(x)}</span>' for x in (kind.lozenges or _none)(card)]
     if card.status == "put_aside":
         items.append('<span class="ads-lozenge ads-lozenge--moved">Put aside</span>')
     if card.blocks_worker:
@@ -310,6 +315,7 @@ def render(cards: list[deck.Card], *, now: datetime | None = None) -> str:
 <style>
 {stylesheet()}
 {_DECK_CSS}
+{"".join(k.css for k in deck.KINDS.values())}
 </style>
 </head>
 <body>

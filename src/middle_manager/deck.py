@@ -36,8 +36,14 @@ logic:
 - ``KINDS`` (add with :func:`register_kind`): a :class:`CardKind` has the
   lozenge ``label``, ``body_html(card) -> str`` (the card body as HTML; anything
   not authored by the manager must be escaped here), ``next_step(card, outcome)
-  -> str`` (the line ``mm deck answer`` prints: what the manager does next), and
-  ``authorable`` (whether ``mm card add --kind`` may create it).
+  -> str`` (the line ``mm deck answer`` prints: what the manager does next),
+  ``authorable`` (whether ``mm card add --kind`` may create it), and optionally
+  ``tone`` (the label lozenge's style), ``lozenges(card) -> list[str]`` (extra
+  plain-text lozenges after the label) and ``css`` (rules its body needs, included
+  in the page once).
+
+The merge card (``merge:<task_id>``, in :mod:`middle_manager.merge_card`) is a
+kind and a source registered from outside this file, the way a later kind should be.
 
 Order: open cards oldest first, but a card whose task has a running worker comes
 first; put-aside cards come last.
@@ -176,6 +182,12 @@ class CardKind:
     body_html: Callable[[Card], str]
     next_step: Callable[[Card, Outcome], str]
     authorable: bool = False
+    #: The lozenge style of the kind label (``ads-lozenge--<tone>``).
+    tone: str = "new"
+    #: Extra lozenges after the kind label, as plain text (the page escapes them).
+    lozenges: Callable[[Card], list[str]] | None = None
+    #: Stylesheet rules the kind's body needs; the page includes each kind's once.
+    css: str = ""
 
 
 @dataclass(frozen=True)
@@ -752,3 +764,8 @@ def answer(
     else:
         _write_overlay(conn, card, status=status, outcome=outcome)
     return card, outcome, kind_of(card).next_step(card, outcome)
+
+
+# The merge card registers its own kind and source; imported last so it can use
+# everything above.
+from middle_manager import merge_card  # noqa: E402,F401
