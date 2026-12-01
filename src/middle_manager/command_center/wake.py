@@ -1,9 +1,9 @@
 """What the browser asked the manager for, and when the manager last checked in.
 
 Every action the user takes in the Command Center (answering a card, commenting
-on a proposal, asking for a reply draft, sending a reply) is recorded twice: as a
-row in ``app_requests``, which stays open until the manager handles it, and as an
-event of the same kind, which is what wakes the manager. The event reaches it the
+on a proposal or a map, asking for a reply draft, sending a reply) is recorded
+twice: as a row in ``app_requests``, which stays open until the manager handles
+it, and as an event of the same kind, which is what wakes the manager. The event reaches it the
 way every other event does: ``mm wait`` returns on it (it is in
 ``store.ACTIONABLE_KINDS``), ``mm watch`` counts it in its next line, the session
 start hook lists what is still open, and the Stop hook hands the turn back once
@@ -11,8 +11,8 @@ while something the manager has not seen yet is waiting.
 
 Each request carries the exact ``mm`` command that handles it. Most are handled
 by the command that finishes the work (``mm inbox draft``, ``mm inbox sent``,
-``mm doc resolve``); a card answer is handled with ``mm app ack`` once its next
-step is done.
+``mm doc resolve``, ``mm map resolve``); a card answer is handled with ``mm app
+ack`` once its next step is done.
 
 "Manager last checked in" is the last time any manager-side command ran (see
 ``CHECKIN_COMMANDS``). The app shows it so a stopped session never looks like an
@@ -31,22 +31,24 @@ from middle_manager.state import store
 
 CARD_ANSWERED = "app_card_answered"
 DOC_COMMENT = "app_doc_comment"
+MAP_COMMENT = "app_map_comment"
 DRAFT_REQUESTED = "inbox_draft_requested"
 SEND_REQUESTED = "inbox_send_requested"
 #: Every event kind the browser raises; each is actionable for ``mm wait``.
-KINDS = (CARD_ANSWERED, DOC_COMMENT, DRAFT_REQUESTED, SEND_REQUESTED)
+KINDS = (CARD_ANSWERED, DOC_COMMENT, MAP_COMMENT, DRAFT_REQUESTED, SEND_REQUESTED)
 
 #: What the manager does about each kind, in the words ``mm app pending`` prints.
 REACTIONS = {
     CARD_ANSWERED: "the user answered a card in the browser: do its next step, then ack it",
     DOC_COMMENT: "the user commented on a proposal: read it, act, and reply with doc resolve",
+    MAP_COMMENT: "the user commented on a piece of a map: read it, act, reply with map resolve",
     DRAFT_REQUESTED: "the user wants a reply drafted: write it and hand it back with inbox draft",
     SEND_REQUESTED: "the user approved a reply: send exactly this text, then confirm it is sent",
 }
 
 #: Top-level ``mm`` commands that only the manager session runs; each one counts
 #: as the manager checking in. ``app`` counts only for ``mm app pending``.
-CHECKIN_COMMANDS = ("status", "wait", "run", "watch", "inbox", "deck", "card", "doc")
+CHECKIN_COMMANDS = ("status", "wait", "run", "watch", "inbox", "deck", "card", "doc", "map")
 
 MANAGER_SEEN = "manager_seen_at"
 

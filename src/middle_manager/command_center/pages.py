@@ -795,3 +795,8 @@ def _ping(req: Request) -> Response:
 
 
 register_route("GET", "/api/ping", _ping)
+
+
+# --------------------------------------------------------------------------- later sections
+
+from middle_manager.command_center import maps_page as _maps_page  # noqa: E402,F401,I001

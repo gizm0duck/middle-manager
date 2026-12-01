@@ -1,4 +1,4 @@
-"""``mm app``, ``mm doc`` and ``mm inbox``: the command surface of the Command Center."""
+"""``mm app``, ``mm doc``, ``mm map`` and ``mm inbox``: the Command Center's command surface."""
 
 from __future__ import annotations
 
@@ -48,6 +48,25 @@ def add_parsers(sub) -> None:
     dres.add_argument("comment_id", type=int)
     dres.add_argument("--note", required=True)
     doc.set_defaults(func=_cmd_doc)
+
+    mp = sub.add_parser("map", help="maps of many connected pieces for the user to explore")
+    msub = mp.add_subparsers(dest="map_cmd", required=True)
+    madd = msub.add_parser("add", help="add a map from a JSON spec, or revise it (same key)")
+    madd.add_argument("--file", type=Path, required=True, help="the map spec (JSON)")
+    mlist = msub.add_parser("list", help="every map, newest first")
+    mlist.add_argument("--json", action="store_true")
+    mshow = msub.add_parser("show", help="one map: its pieces, arrows, changes and decisions")
+    mshow.add_argument("key")
+    mshow.add_argument("--json", action="store_true")
+    mcom = msub.add_parser("comments", help="the user's comments on a map")
+    mcom.add_argument("key")
+    mcom.add_argument("--unread", action="store_true", help="only new ones (marks them read)")
+    mcom.add_argument("--json", action="store_true")
+    mres = msub.add_parser("resolve", help="reply to a comment; the reply shows under it")
+    mres.add_argument("key")
+    mres.add_argument("comment_id", type=int)
+    mres.add_argument("--note", required=True)
+    mp.set_defaults(func=_cmd_map)
 
     ibx = sub.add_parser("inbox", help="Slack mentions waiting on the user's reply")
     isub = ibx.add_subparsers(dest="inbox_cmd", required=True)
@@ -244,6 +263,150 @@ def _cmd_doc(args: argparse.Namespace) -> int:
             print(f"comment #{args.comment_id} on {args.key} resolved; the reply shows under it")
             return 0
     except (docs.DocError, OSError, UnicodeDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 2
+
+
+# --------------------------------------------------------------------------- mm map
+
+
+def _map_summary(conn, row) -> dict:
+    from middle_manager.command_center import maps
+
+    spec = maps.spec_of(row)
+    return {
+        "key": row["key"],
+        "title": row["title"],
+        "revision": row["revision"],
+        "viewed_revision": row["viewed_revision"],
+        "nodes": len(spec["nodes"]),
+        "changed_since_viewed": sorted(maps.changed_since_viewed(row)),
+        "open_decisions": maps.open_decisions(conn, row),
+        "open_comments": maps.unresolved_count(conn, row["id"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _cmd_map(args: argparse.Namespace) -> int:
+    from middle_manager.command_center import maps, server
+    from middle_manager.config import app_policy
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    base = server.url(app_policy().port).rstrip("/")
+    try:
+        if args.map_cmd == "add":
+            try:
+                spec = json.loads(args.file.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise maps.MapError(f"{args.file} is not valid JSON: {exc}") from exc
+            row, changed, notes = maps.add(conn, spec)
+            data = maps.spec_of(row)
+            decisions = sum(1 for n in data["nodes"] if n.get("decision"))
+            verb = "added" if row["revision"] == 1 else f"revised (revision {row['revision']})"
+            print(
+                f"map {row['key']} {verb}: {len(data['nodes'])} node(s), "
+                f"{len(data['edges'])} edge(s), {decisions} decision(s) on the deck"
+            )
+            if row["revision"] > 1:
+                titles = {n["id"]: n["title"] for n in data["nodes"]}
+                print("changed: " + (", ".join(titles[c] for c in changed) or "nothing"))
+            for note in notes:
+                print(f"note: {note}")
+            print(f"show the user: {base}/maps/{row['key']}")
+            return 0
+        if args.map_cmd == "list":
+            rows = maps.list_maps(conn)
+            if args.json:
+                print(json.dumps([_map_summary(conn, r) for r in rows], indent=2))
+                return 0
+            if not rows:
+                print("no maps")
+            for r in rows:
+                d = _map_summary(conn, r)
+                seen = (
+                    "not opened yet"
+                    if not d["viewed_revision"]
+                    else f"read r{d['viewed_revision']}"
+                )
+                print(
+                    f"{d['key']} r{d['revision']} ({seen}, {d['open_decisions']} open "
+                    f"decision(s), {d['open_comments']} open comment(s)): {d['title']}"
+                )
+            return 0
+        if args.map_cmd == "show":
+            row = maps.get(conn, args.key)
+            spec = maps.spec_of(row)
+            rows = maps.layout(spec)
+            cards = maps.decision_cards(conn, row)
+            changed = maps.changed_since_viewed(row)
+            if args.json:
+                out = {
+                    **_map_summary(conn, row),
+                    "url": f"{base}/maps/{row['key']}",
+                    "spec": spec,
+                    "rows": rows,
+                    "cards": {
+                        nid: {"key": c["key"], "status": c["status"], "answer": c["answer"]}
+                        for nid, c in cards.items()
+                    },
+                }
+                print(json.dumps(out, indent=2))
+                return 0
+            print(f"{spec['title']}  (map {row['key']}, revision {row['revision']})")
+            for para in spec["summary"]:
+                print(f"  {para}")
+            status = {s["id"]: s for s in spec["statuses"]}
+            titles = {n["id"]: n["title"] for n in spec["nodes"]}
+            for lane in spec["lanes"]:
+                print(f"\n{lane['title']}")
+                members = [n for n in spec["nodes"] if n["lane"] == lane["id"]]
+                for n in sorted(members, key=lambda n: rows[n["id"]]):
+                    marks = []
+                    if n["id"] in changed:
+                        marks.append("changed")
+                    if n["id"] in cards:
+                        c = cards[n["id"]]
+                        marks.append(
+                            f"decision {c['status']}"
+                            + (
+                                f": {c['answer'] or c['written']}"
+                                if c["answer"] or c["written"]
+                                else ""
+                            )
+                        )
+                    tail = f" [{', '.join(marks)}]" if marks else ""
+                    print(f"  {n['id']}: {n['title']} ({status[n['status']]['label']}){tail}")
+            if spec["edges"]:
+                print("\nedges:")
+                for e in spec["edges"]:
+                    print(
+                        f"  {titles[e['from']]} -> {titles[e['to']]}: {e['reason']} ({e['kind']})"
+                    )
+            for w in spec["walks"]:
+                print(f"walk {w['id']} ({w['mode']}): {' -> '.join(titles[p] for p in w['path'])}")
+            print(f"\nshow the user: {base}/maps/{row['key']}")
+            return 0
+        if args.map_cmd == "comments":
+            row = maps.get(conn, args.key)
+            rows = maps.comments(conn, args.key, unread=args.unread, mark_read=True)
+            if args.json:
+                print(json.dumps([dict(r) for r in rows], indent=2))
+                return 0
+            if not rows:
+                print("no new comments" if args.unread else "no comments")
+            for r in rows:
+                state = f"resolved: {r['resolution']}" if r["resolved_at"] else "open"
+                print(f"#{r['id']} on {r['node']} (r{r['revision']}, {r['created_at']}) [{state}]")
+                print(f"    {r['body']}")
+                print(f"    {base}{maps.node_url(row['key'], r['node'])}")
+            return 0
+        if args.map_cmd == "resolve":
+            maps.resolve(conn, args.key, args.comment_id, args.note)
+            print(f"comment #{args.comment_id} on {args.key} resolved; the reply shows under it")
+            return 0
+    except (maps.MapError, OSError, UnicodeDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 2

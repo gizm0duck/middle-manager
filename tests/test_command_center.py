@@ -149,9 +149,9 @@ def test_the_title_bar_counts_open_cards_and_unanswered_mentions(app, conn) -> N
     assert 'Waiting on you <span class="cc-badge" aria-label="3 open">3</span>' in body
     assert 'Replies <span class="cc-badge" aria-label="2 open">2</span>' in body
     assert "Supervisor running · 0 workers" in body
-    for label in ("Proposals", "History"):
+    for label in ("Maps", "Proposals", "History"):
         assert f">{label}</a>" in body
-    assert "Maps" not in body and "Routines" not in body
+    assert "Routines" not in body
     assert "Middle Manager" in body and "COMMAND CENTER" in body
     assert 'rel="icon" href="data:image/svg+xml,' in body
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -460,6 +460,45 @@ CREATE TABLE IF NOT EXISTS doc_comments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
     section TEXT NOT NULL,
+    body TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    resolved_at TEXT,
+    resolution TEXT
+);
+
+-- A map the manager drew for the user (`mm map add`): pieces in lanes, the
+-- arrows between them and the walks through them. ``spec`` is the validated JSON
+-- the manager wrote; ``node_changes`` is a JSON object of node id -> the revision
+-- that last changed it, so the app marks what changed since ``viewed_revision``.
+CREATE TABLE IF NOT EXISTS maps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    node_changes TEXT NOT NULL DEFAULT '{}',
+    revision INTEGER NOT NULL DEFAULT 1,
+    viewed_revision INTEGER NOT NULL DEFAULT 0,
+    viewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Every spec a map has had, so a revision never loses the one before it.
+CREATE TABLE IF NOT EXISTS map_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    map_id INTEGER NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    spec TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (map_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS map_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    map_id INTEGER NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
+    node TEXT NOT NULL,
     body TEXT NOT NULL,
     revision INTEGER NOT NULL,
     created_at TEXT NOT NULL,

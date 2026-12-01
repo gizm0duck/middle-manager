@@ -1,8 +1,9 @@
 """``mm app demo``: seed a throwaway home so the Command Center has something to show.
 
 Everything here is invented: a repository called ``web-app``, people called Ana
-and Ben, a channel called ``#web-app``. It never touches the caller's own home;
-the caller points ``MM_HOME`` at a fresh directory first.
+and Ben, a channel called ``#web-app``, and four services in a sample map. It
+never touches the caller's own home; the caller points ``MM_HOME`` at a fresh
+directory first.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import time
 from pathlib import Path
 
 from middle_manager import deck, final_report, plan_parts, progress
-from middle_manager.command_center import docs, inbox, wake
+from middle_manager.command_center import docs, inbox, maps, wake
 from middle_manager.state import init_db, store
 
 BRIEF = """# {title}
@@ -70,6 +71,242 @@ day before. Saved searches (now waiting on your merge) fix the first half.
 The one call this needs from you is on the deck:
 [should shared searches be visible to the whole workspace?](/#card=share-scope)
 """
+
+
+_EX = "https://example.test/acme"
+
+
+def launch_map() -> dict:
+    """A made-up launch of one feature across four services: lanes, mixed statuses,
+    one decision and two walks."""
+
+    def node(nid, lane, title, sub, status, owners, desc, links=(), **extra):
+        return {
+            "id": nid,
+            "lane": lane,
+            "title": title,
+            "sub": sub,
+            "status": status,
+            "owners": list(owners),
+            "desc": desc,
+            "links": [{"label": label, "url": url} for label, url in links],
+            **extra,
+        }
+
+    return {
+        "key": "sharing-launch",
+        "title": "Sharing can launch once the access check lands; the rest is ready or close",
+        "summary": [
+            "Shared searches touch four services. Three are done or in review; the access "
+            "check in the auth service is the one piece that blocks turning it on.",
+            "The access check waits on the call about who can open a shared link (on your "
+            "deck). Once that is answered it is about two days of work, then an internal trial.",
+            "One call is on this map for you: whether to turn sharing on for everyone at once "
+            "or ramp it up by workspace.",
+        ],
+        "statuses": [
+            {"id": "done", "label": "Done", "icon": "✓", "tone": "good"},
+            {"id": "review", "label": "In review", "icon": "◐", "tone": "active"},
+            {"id": "todo", "label": "To do", "icon": "·", "tone": "todo"},
+            {"id": "call", "label": "Needs a call", "icon": "?", "tone": "warn"},
+            {"id": "blocked", "label": "Blocked", "icon": "✕", "tone": "risk"},
+        ],
+        "lanes": [
+            {"id": "web", "title": "Web app", "sub": "what people click"},
+            {"id": "search", "title": "Search API", "sub": "stores and serves links"},
+            {"id": "notify", "title": "Notifications", "sub": "emails about shares"},
+            {"id": "auth", "title": "Auth service", "sub": "who may see what"},
+            {"id": "launch", "title": "Launch", "sub": "steps to turn it on"},
+        ],
+        "nodes": [
+            node(
+                "dialog",
+                "web",
+                "Share dialog",
+                "pull request #52",
+                "review",
+                ["Ana Lima"],
+                "The button and dialog that create a share link. In review; one comment left "
+                "about the copy on the confirm button.",
+                [("Pull request #52", f"{_EX}/web-app/pull/52")],
+                evidence="The review thread on #52 lists one open comment.",
+            ),
+            node(
+                "flag",
+                "web",
+                "Feature flag",
+                "sharing-enabled",
+                "done",
+                ["Ana Lima"],
+                "Hides everything about sharing until it is turned on. Merged and off.",
+                [("Pull request #47", f"{_EX}/web-app/pull/47")],
+            ),
+            node(
+                "shared-page",
+                "web",
+                "Shared search page",
+                "not started",
+                "todo",
+                ["Ben Ortiz"],
+                "The page a recipient lands on. It shows the results the recipient is allowed "
+                "to see, never the sharer's.",
+            ),
+            node(
+                "endpoint",
+                "search",
+                "Share endpoint",
+                "POST /shares",
+                "done",
+                ["Ben Ortiz"],
+                "Creates a share link for a saved search and returns its address.",
+                [("Pull request #61", f"{_EX}/search-api/pull/61")],
+            ),
+            node(
+                "links-table",
+                "search",
+                "Share links table",
+                "migration 0042",
+                "done",
+                ["Ben Ortiz"],
+                "Stores each link, who made it and when it expires.",
+                [("Pull request #60", f"{_EX}/search-api/pull/60")],
+            ),
+            node(
+                "filter",
+                "search",
+                "Filter results by access",
+                "pull request #64",
+                "review",
+                ["Ben Ortiz"],
+                "Runs the shared search as the recipient and drops results they cannot see. "
+                "Calls the access check for each project.",
+                [("Pull request #64", f"{_EX}/search-api/pull/64")],
+            ),
+            node(
+                "share-email",
+                "notify",
+                "Share email",
+                "template and sender",
+                "review",
+                ["Chris Park"],
+                "Tells the recipient someone shared a search with them, with the link.",
+                [("Pull request #18", f"{_EX}/notify-service/pull/18")],
+            ),
+            node(
+                "digest",
+                "notify",
+                "Weekly digest",
+                "later",
+                "todo",
+                ["Chris Park"],
+                "A weekly email of new results for a saved search. Reuses the share email's "
+                "template; not needed for launch.",
+            ),
+            node(
+                "access",
+                "auth",
+                "Access check",
+                "can this person see it?",
+                "blocked",
+                ["Dana Ruiz"],
+                "One call that answers whether a person may see a project's results. Blocked "
+                "on the call about who can open a shared link.",
+                [("The call on your deck", "/#card=share-scope")],
+                evidence="The auth service has no per-project check today; see its design note.",
+            ),
+            node(
+                "trial",
+                "launch",
+                "Internal trial",
+                "one week, our workspace",
+                "todo",
+                ["Ana Lima"],
+                "Turn the flag on for our own workspace for a week and watch the "
+                "error rate and the support queue.",
+            ),
+            node(
+                "help",
+                "launch",
+                "Help article",
+                "draft",
+                "todo",
+                ["Chris Park"],
+                "How to share a search and who can open the link.",
+            ),
+            node(
+                "rollout",
+                "launch",
+                "Rollout plan",
+                "your call",
+                "call",
+                [],
+                "How sharing reaches everyone once the trial is clean.",
+                decision={
+                    "question": "Turn sharing on for everyone at once, or ramp up by workspace?",
+                    "options": [
+                        {
+                            "value": "all",
+                            "label": "Everyone at once",
+                            "description": "Simplest; one announcement.",
+                        },
+                        {
+                            "value": "ramp",
+                            "label": "Ramp by workspace",
+                            "description": "Ten percent, then half, then all, a few days apart.",
+                        },
+                    ],
+                    "recommend": "ramp",
+                },
+            ),
+            node(
+                "go",
+                "launch",
+                "Turn it on",
+                "flag on for everyone",
+                "todo",
+                ["Ana Lima"],
+                "Flip the flag for every workspace, the way the rollout call says.",
+            ),
+        ],
+        "edges": [
+            {"from": "dialog", "to": "endpoint", "reason": "creates a link", "kind": "flow"},
+            {"from": "endpoint", "to": "links-table", "reason": "stores it", "kind": "flow"},
+            {"from": "endpoint", "to": "share-email", "reason": "notifies", "kind": "flow"},
+            {"from": "share-email", "to": "shared-page", "reason": "links to", "kind": "flow"},
+            {"from": "shared-page", "to": "filter", "reason": "asks for results", "kind": "flow"},
+            {"from": "filter", "to": "access", "reason": "checks access", "kind": "flow"},
+            {"from": "links-table", "to": "filter", "reason": "reads the link", "kind": "feeds"},
+            {"from": "digest", "to": "share-email", "reason": "reuses template", "kind": "feeds"},
+            {"from": "flag", "to": "trial", "reason": "turns it on", "kind": "feeds"},
+            {"from": "access", "to": "trial", "reason": "must land first", "kind": "blocks"},
+            {"from": "trial", "to": "go", "reason": "proves it", "kind": "feeds"},
+            {"from": "help", "to": "go", "reason": "ready before", "kind": "feeds"},
+            {"from": "rollout", "to": "go", "reason": "decides how", "kind": "decides"},
+        ],
+        "walks": [
+            {
+                "id": "one-share",
+                "label": "Follow one share",
+                "mode": "path",
+                "path": ["dialog", "endpoint", "share-email", "shared-page", "filter", "access"],
+            },
+            {
+                "id": "blockers",
+                "label": "What blocks launch",
+                "mode": "spotlight",
+                "path": ["access", "trial", "help", "rollout", "go"],
+            },
+        ],
+        "not_verified": [
+            "The two-day estimate for the access check is the auth team's guess, not measured.",
+            "Whether the weekly digest can reuse the share email's template unchanged.",
+        ],
+        "sources": [
+            {"label": "Search: what's next", "url": "/proposals/search-next"},
+            {"label": "Share API pull request", "url": f"{_EX}/search-api/pull/61"},
+            {"label": "Auth service design note"},
+        ],
+    }
 
 
 def _git(path: Path, *args: str) -> str:
@@ -251,5 +488,23 @@ def seed(home: Path) -> dict[str, object]:
     docs.add_comment(
         conn, "search-next", "what-i-propose-next", "Can the weekly email be opt-in per search?"
     )
+    # A map, opened once and then revised, so its changed pieces show.
+    spec = launch_map()
+    first_spec = json.loads(json.dumps(spec))
+    for n in first_spec["nodes"]:
+        if n["id"] == "access":
+            n["status"], n["sub"] = "todo", "not started"
+    maps.add(conn, first_spec)
+    maps.mark_viewed(conn, spec["key"])
+    maps.add(conn, spec)
+    maps.add_comment(
+        conn, spec["key"], "trial", "Can the trial include the support team's workspace too?"
+    )
     wake.touch_manager(conn)
-    return {"home": str(home), "task": task_id, "plan": "sharing", "mentions": [first, second]}
+    return {
+        "home": str(home),
+        "task": task_id,
+        "plan": "sharing",
+        "map": "sharing-launch",
+        "mentions": [first, second],
+    }
