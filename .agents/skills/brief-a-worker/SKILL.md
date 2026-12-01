@@ -108,6 +108,13 @@ brief and the packet the worker receives after a steer.
   package release and its API, a route, an envelope field — is stated with its source
   (file and line in a local clone, or the release tag) or explicitly marked `unknown`.
   Four tasks lost time to unstated external facts (237, 241, 242, 243).
+- **Facts about the target repository come from a command run while writing the
+  brief.** The next migration number, the files that register a new package, the
+  number of locale files: run `ls`, `git grep` or `git ls-files` on the starting
+  commit and paste the command with its result. Written from a plan or from memory,
+  they go stale: four of nine workers in one window found a wrong number, a wrong
+  registration file or an unstated tool requirement, and one closeout checklist
+  could not be satisfied because it repeated the stale number.
 - **Release and version-bump briefs.** The file list is the output of
   `git show --stat <previous release commit>`, pasted with that command, never
   transcribed; the previous release commit is the release commit, not the merge.
