@@ -578,6 +578,17 @@ CREATE TABLE IF NOT EXISTS inbox_items (
     first_seen_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- What the Command Center's changes feed (command_center/changes.py) reads every
+-- 15 seconds per open tab: the latest stamp of each kind, and the rows since one.
+CREATE INDEX IF NOT EXISTS idx_inbox_first_seen ON inbox_items(first_seen_at);
+CREATE INDEX IF NOT EXISTS idx_inbox_draft_at ON inbox_items(draft_at);
+CREATE INDEX IF NOT EXISTS idx_docs_updated ON docs(updated_at);
+CREATE INDEX IF NOT EXISTS idx_maps_updated ON maps(updated_at);
+CREATE INDEX IF NOT EXISTS idx_doc_comments_resolved ON doc_comments(resolved_at);
+CREATE INDEX IF NOT EXISTS idx_map_comments_resolved ON map_comments(resolved_at);
+CREATE INDEX IF NOT EXISTS idx_routine_runs_finished ON routine_runs(finished_at);
+CREATE INDEX IF NOT EXISTS idx_routine_runs_status ON routine_runs(status, updated_at);
 """
 
 

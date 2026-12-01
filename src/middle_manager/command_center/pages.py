@@ -15,13 +15,14 @@ from typing import Any
 from urllib.parse import quote
 
 from middle_manager import deck, deck_page, merge_card
-from middle_manager.command_center import docs, history, inbox, wake
+from middle_manager.command_center import changes, docs, history, inbox, wake
 from middle_manager.command_center.web import (
     NavItem,
     Request,
     Response,
     esc,
     json_response,
+    nav_counts,
     page,
     register_nav,
     register_route,
@@ -795,6 +796,36 @@ def _ping(req: Request) -> Response:
 
 
 register_route("GET", "/api/ping", _ping)
+
+
+def _changes(req: Request) -> Response:
+    """Each section's badge, what arrived since ``since``, and the cursor to ask with next."""
+    raw = req.query.get("since", "")
+    cursor = changes.decode(raw) if raw else None
+    reset = cursor is None
+    mine = {m for m in req.query.get("mine", "").split(",") if m}
+    mine = set(sorted(mine)[: changes.MAX_MINE])
+    if cursor is None:
+        items, after = [], changes.now(req.conn)
+    else:
+        items, after = changes.since(req.conn, cursor, mine)
+    kinds: dict[str, int] = {}
+    for item in items:
+        kinds[item.kind] = kinds.get(item.kind, 0) + 1
+    return json_response(
+        {
+            "ok": True,
+            "cursor": after.encode(),
+            "badges": nav_counts(req.conn),
+            "count": len(items),
+            "kinds": kinds,
+            "items": [i.to_dict() for i in items[-changes.MAX_ITEMS :]],
+            "reset": reset and bool(raw),
+        }
+    )
+
+
+register_route("GET", "/api/changes", _changes, private=True)
 
 
 # --------------------------------------------------------------------------- later sections

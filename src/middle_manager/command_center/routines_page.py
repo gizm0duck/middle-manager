@@ -928,6 +928,7 @@ def _api_run(req: Request) -> Response:
             "run": run_id,
             "url": f"/routines/{quote(routine.name)}/runs/{quote(run_id)}",
             "judgment": routine.has_judgment,
+            "mine": f"run:{run_id}",
         }
     )
 

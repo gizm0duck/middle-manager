@@ -13,6 +13,9 @@ passes these checks before a page or an action runs:
   can make the browser send the cookie only without ``SameSite``, and can never
   read the token to echo it.
 - **Origin.** A POST must carry an ``Origin`` of this server's own address.
+- **Private reads.** A ``GET`` route registered ``private=True`` (``/api/changes``)
+  also requires the cookie, so a page on another site can't read what arrived even
+  through a request that slipped past the Host check.
 - Every response forbids framing and sets a content security policy that allows
   no outside source at all.
 
@@ -34,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+from middle_manager.command_center import changes
 from middle_manager.command_center import pages as _pages  # noqa: F401 - registers routes
 from middle_manager.command_center.web import Request, Response, find_route, json_response
 from middle_manager.paths import mm_home
@@ -120,15 +124,19 @@ class App:
             origin = headers.get("Origin")
             if origin not in allowed_origins(self.port):
                 return 403, "the request did not come from the Command Center"
-            cookie = SimpleCookie()
-            try:
-                cookie.load(headers.get("Cookie", ""))
-            except Exception:  # noqa: BLE001 - a malformed cookie is simply no cookie
-                return 403, "missing token"
-            sent = cookie.get(COOKIE)
-            if sent is None or not hmac.compare_digest(sent.value, self.token):
+            if not self.cookie_ok(headers):
                 return 403, "missing or wrong token"
         return None
+
+    def cookie_ok(self, headers) -> bool:
+        """Does the request carry this installation's session cookie?"""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(headers.get("Cookie", ""))
+        except Exception:  # noqa: BLE001 - a malformed cookie is simply no cookie
+            return False
+        sent = cookie.get(COOKIE)
+        return sent is not None and hmac.compare_digest(sent.value, self.token)
 
     def handle(self, method: str, raw_path: str, headers, body: bytes) -> Response:
         refused = self.refuse(method, headers, raw_path)
@@ -158,8 +166,15 @@ class App:
             if other:
                 return json_response({"ok": False, "error": "method not allowed"}, 405)
             return json_response({"ok": False, "error": "not found"}, 404)
+        if route.private and not self.cookie_ok(headers):
+            return json_response({"ok": False, "error": "missing or wrong token"}, 403)
         conn = self.connect()
         try:
+            # A page's changes cursor is taken before its handler reads anything, so
+            # what is written while the page is built shows up in the next poll.
+            cursor = None
+            if method == "GET" and not parts.path.startswith("/api/"):
+                cursor = changes.now(conn).encode()
             req = Request(
                 method=method,
                 path=parts.path,
@@ -170,6 +185,7 @@ class App:
                 match=match,
                 form=form,
                 supervisor_up=self.supervisor_up,
+                cursor=cursor,
             )
             return route.handler(req)
         finally:

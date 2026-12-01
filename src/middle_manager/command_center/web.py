@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import quote
 
 from middle_manager import deck_page
-from middle_manager.command_center import wake
+from middle_manager.command_center import changes, wake
 
 esc = html.escape
 
@@ -48,6 +48,8 @@ _FAVICON_SVG = LOGO_SVG.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg
 FAVICON = "data:image/svg+xml," + quote(_FAVICON_SVG, safe="")
 
 APP_NAME = "Middle Manager Command Center"
+#: How often every page asks ``/api/changes`` what arrived, while its tab is visible.
+POLL_SECONDS = 15
 
 
 @dataclass
@@ -62,6 +64,9 @@ class Request:
     form: dict[str, str] = field(default_factory=dict)
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
     supervisor_up: Callable[[], bool] = lambda: False
+    #: The changes cursor for the moment this page was rendered (see ``changes.py``);
+    #: the server takes it before the handler runs, so nothing written meanwhile is lost.
+    cursor: str | None = None
 
 
 @dataclass
@@ -86,6 +91,8 @@ class Route:
     method: str
     pattern: re.Pattern[str]
     handler: Callable[[Request], Response]
+    #: A ``GET`` that returns private data: the server also requires the session cookie.
+    private: bool = False
 
 
 NAV: list[NavItem] = []
@@ -97,10 +104,16 @@ def register_nav(item: NavItem) -> NavItem:
     return item
 
 
-def register_route(method: str, pattern: str, handler: Callable[[Request], Response]) -> None:
+def register_route(
+    method: str,
+    pattern: str,
+    handler: Callable[[Request], Response],
+    *,
+    private: bool = False,
+) -> None:
     compiled = re.compile(f"^{pattern}$")
     ROUTES[:] = [r for r in ROUTES if not (r.method == method and r.pattern == compiled)]
-    ROUTES.append(Route(method, compiled, handler))
+    ROUTES.append(Route(method, compiled, handler, private))
 
 
 def find_route(method: str, path: str) -> tuple[Route | None, re.Match[str] | None, bool]:
@@ -184,10 +197,39 @@ body { margin: 0; }
 .cc-doc-frame { width: 100%; border: 0; min-height: 80px; display: block; }
 .cc-section-body { overflow-wrap: anywhere; }
 .cc-section-body > * + * { margin-top: var(--ads-space-100); }
+.cc-offline { color: #f5cd47; }
+.cc-menu { position: relative; }
+.cc-menu > summary { list-style: none; cursor: pointer; color: #b6c2cf; padding: 4px 10px;
+  border-radius: 6px; font-size: 18px; line-height: 22px; }
+.cc-menu > summary::-webkit-details-marker { display: none; }
+.cc-menu > summary:hover, .cc-menu[open] > summary { background: #1d2a44; color: #fff; }
+.cc-menu__panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 6; width: 280px;
+  background: var(--ads-surface-raised); color: var(--ads-color-text);
+  border-radius: var(--ads-radius-medium); box-shadow: var(--ads-shadow-overlay);
+  padding: var(--ads-space-150); }
+.cc-menu__item { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+.cc-menu__hint { margin: 6px 0 0; color: var(--ads-color-text-subtle); font-size: 12px; }
+.cc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
+  white-space: nowrap; margin: -1px; }
+.cc-notify { background: var(--ads-bg-information); color: var(--ads-color-text);
+  border-bottom: 1px solid var(--ads-border-brand); }
+.cc-notify__inner { max-width: 1120px; margin: 0 auto; padding: 8px var(--ads-space-300);
+  display: flex; align-items: center; gap: var(--ads-space-100); flex-wrap: wrap; }
+.cc-notify__dot { width: 8px; height: 8px; border-radius: 50%; flex: none;
+  background: var(--ads-border-brand); }
+.cc-notify__text { margin: 0; font-weight: 600; flex: 1 1 260px; }
+.cc-notify__list { max-width: 1120px; margin: 0 auto; list-style: none;
+  padding: 0 var(--ads-space-300) var(--ads-space-150); }
+.cc-notify__list li { padding: 4px 0; display: flex; gap: var(--ads-space-100);
+  align-items: baseline; flex-wrap: wrap; }
+.cc-notify__list a { overflow-wrap: anywhere; }
+.cc-notify__when { color: var(--ads-color-text-subtlest); font-size: 12px; }
 @media (max-width: 720px) {
   .cc-status { margin-left: 0; text-align: left; width: 100%; }
   .cc-status__line { justify-content: flex-start; }
   .cc-checkin__help { margin-left: 0; }
+  .cc-bar__inner { position: relative; }
+  .cc-menu { position: absolute; top: 10px; right: var(--ads-space-300); }
 }
 """
 
@@ -202,17 +244,30 @@ def _workers(conn: sqlite3.Connection) -> int:
     )
 
 
-def title_bar(req: Request, active: str) -> str:
-    links = []
+def nav_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Each nav section's badge count, as the title bar shows it and ``/api/changes`` sends it."""
+    counts: dict[str, int] = {}
     for item in NAV:
         count = 0
         if item.badge is not None:
             try:
-                count = int(item.badge(req.conn))
+                count = int(item.badge(conn))
             except Exception:  # noqa: BLE001 - a badge must never take a page down
                 count = 0
+        counts[item.key] = count
+    return counts
+
+
+def title_bar(req: Request, active: str) -> str:
+    links = []
+    counts = nav_counts(req.conn)
+    for item in NAV:
+        count = counts.get(item.key, 0)
         current = ' aria-current="page"' if item.key == active else ""
-        links.append(f'<a href="{esc(item.path)}"{current}>{esc(item.label)}{_badge(count)}</a>')
+        links.append(
+            f'<a href="{esc(item.path)}" data-nav="{esc(item.key)}"{current}>'
+            f"{esc(item.label)}{_badge(count)}</a>"
+        )
     up = req.supervisor_up()
     workers = _workers(req.conn)
     supervisor = (
@@ -244,7 +299,18 @@ def title_bar(req: Request, active: str) -> str:
         esc(checkin, quote=False)
     }</div>
     {help_line}
+    <div class="cc-status__line cc-offline" data-offline hidden><span class="cc-dot cc-dot--stale">
+      </span>Can't reach mm, retrying</div>
   </div>
+  <details class="cc-menu">
+    <summary aria-label="Settings"><span aria-hidden="true">&#8943;</span></summary>
+    <div class="cc-menu__panel">
+      <label class="cc-menu__item"><input type="checkbox" data-desktop-toggle>
+        Desktop notifications</label>
+      <p class="cc-menu__hint" data-desktop-hint>Off. When on, your browser shows a notice
+        when something new arrives while you're in another window.</p>
+    </div>
+  </details>
 </div></header>"""
 
 
@@ -261,8 +327,22 @@ mm.post = function (url, data) {
     headers: { 'X-MM-Token': mm.token }
   }).then(function (r) {
     return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; })
-      .then(function (j) { if (!r.ok && j.ok === undefined) j.ok = false; return j; });
+      .then(function (j) {
+        if (!r.ok && j.ok === undefined) j.ok = false;
+        if (j && j.mine) mm.remember(j.mine);
+        return j;
+      });
   });
+};
+// What this tab itself started (a routine run, say): the changes feed leaves it out.
+mm.mine = function () {
+  try { return JSON.parse(sessionStorage.getItem('mm-mine') || '[]'); } catch (e) { return []; }
+};
+mm.remember = function (ref) {
+  var refs = mm.mine().filter(function (r) { return r !== ref; });
+  refs.push(String(ref));
+  try { sessionStorage.setItem('mm-mine', JSON.stringify(refs.slice(-__MAX_MINE__))); }
+  catch (e) {}
 };
 mm.flash = function (text, tone) {
   try { sessionStorage.setItem('mm-flash', JSON.stringify({ text: text, tone: tone })); }
@@ -280,7 +360,240 @@ mm.flash = function (text, tone) {
   box.className = 'ads-message cc-flash ads-message--' + (f.tone || 'success');
   box.querySelector('.ads-message__body').textContent = f.text;
 })();
+""".replace("__MAX_MINE__", str(changes.MAX_MINE))
+
+
+_NOTIFY_HTML = """<div class="cc-notify" data-notify role="region"
+  aria-label="New since you loaded this page" hidden>
+  <div class="cc-notify__inner">
+    <span class="cc-notify__dot" aria-hidden="true"></span>
+    <p class="cc-notify__text" data-notify-text></p>
+    <button type="button" class="ads-btn ads-btn--subtle ads-btn--sm" data-notify-show
+      aria-expanded="false" aria-controls="cc-notify-list">Show</button>
+    <button type="button" class="ads-btn ads-btn--primary ads-btn--sm" data-notify-refresh
+      >Refresh</button>
+    <button type="button" class="ads-btn ads-btn--subtle ads-btn--sm" data-notify-dismiss
+      aria-label="Dismiss">Dismiss</button>
+  </div>
+  <ul class="cc-notify__list" id="cc-notify-list" data-notify-list hidden></ul>
+</div>
+<p class="cc-sr" aria-live="polite" data-notify-live></p>"""
+
+#: Every page polls ``/api/changes`` with the cursor it was rendered with. It never
+#: reloads by itself: the banner offers Refresh, and Refresh asks first when a form
+#: on the page has unsaved text.
+_NOTIFY_SCRIPT = r"""
+(function () {
+  var meta = document.querySelector('meta[name="mm-cursor"]');
+  var box = document.querySelector('[data-notify]');
+  if (!meta || !box || !window.fetch) return;
+  var cursor = meta.content;
+  var BASE = __POLL_MS__, MAX = 300000, delay = BASE, timer = null;
+  var baseTitle = document.title, total = 0, kinds = {}, order = [], items = [];
+  var text = box.querySelector('[data-notify-text]');
+  var list = box.querySelector('[data-notify-list]');
+  var show = box.querySelector('[data-notify-show]');
+  var live = document.querySelector('[data-notify-live]');
+  var offline = document.querySelector('[data-offline]');
+  var NOUNS = {
+    card: ['card', 'cards'], mention: ['mention', 'mentions'], draft: ['draft', 'drafts'],
+    proposal: ['proposal', 'proposals'], map: ['map', 'maps'], reply: ['reply', 'replies'],
+    routine: ['routine run', 'routine runs']
+  };
+  function noun(kind, n) {
+    var w = NOUNS[kind] || ['item', 'items'];
+    return n + ' ' + w[n === 1 ? 0 : 1];
+  }
+  function summary(n, counts, keys) {
+    return n + ' new since you loaded this page: ' +
+      keys.map(function (k) { return noun(k, counts[k]); }).join(', ');
+  }
+  function ago(iso) {
+    var s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + ' min ago';
+    return Math.round(s / 3600) + ' h ago';
+  }
+  function paintList() {
+    list.textContent = '';
+    items.slice().reverse().forEach(function (it) {
+      var li = document.createElement('li');
+      var tag = document.createElement('span');
+      tag.className = 'ads-lozenge';
+      tag.textContent = (NOUNS[it.kind] || ['item'])[0];
+      var a = document.createElement(it.link && it.link.charAt(0) === '/' ? 'a' : 'span');
+      if (a.tagName === 'A') a.href = it.link;
+      a.textContent = it.title;
+      var when = document.createElement('time');
+      when.className = 'cc-notify__when';
+      when.dateTime = it.at;
+      when.textContent = ago(it.at);
+      li.appendChild(tag); li.appendChild(a); li.appendChild(when);
+      list.appendChild(li);
+    });
+  }
+  function paint() {
+    if (!total) {
+      box.hidden = true;
+      document.title = baseTitle;
+      return;
+    }
+    text.textContent = summary(total, kinds, order);
+    paintList();
+    box.hidden = false;
+    document.title = '(' + total + ') ' + baseTitle;
+  }
+  function announce(line) {
+    live.textContent = '';
+    setTimeout(function () { live.textContent = line; }, 50);
+  }
+  function setBadges(badges) {
+    Object.keys(badges || {}).forEach(function (key) {
+      var link = document.querySelector('.cc-nav a[data-nav="' + CSS.escape(key) + '"]');
+      if (!link) return;
+      var n = Number(badges[key]) || 0;
+      var badge = link.querySelector('.cc-badge');
+      if (!n) { if (badge) badge.remove(); return; }
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'cc-badge';
+        link.appendChild(document.createTextNode(' '));
+        link.appendChild(badge);
+      }
+      badge.textContent = String(n);
+      badge.setAttribute('aria-label', n + ' open');
+    });
+  }
+  var DESKTOP = 'mm-desktop-notify';
+  function desktopOn() {
+    try { return localStorage.getItem(DESKTOP) === 'on'; } catch (e) { return false; }
+  }
+  function notify(n, counts, keys) {
+    if (!desktopOn() || !('Notification' in window)) return;
+    if (Notification.permission !== 'granted' || document.hasFocus()) return;
+    var icon = document.querySelector('link[rel="icon"]');
+    var note = new Notification('Middle Manager', {
+      body: summary(n, counts, keys).replace(' since you loaded this page', ''),
+      tag: 'mm-changes', icon: icon ? icon.href : undefined
+    });
+    note.onclick = function () { window.focus(); note.close(); };
+  }
+  function arrived(j) {
+    var fresh = j.items || [];
+    var n = Number(j.count) || fresh.length;
+    if (!n) return;
+    var counts = {}, keys = [];
+    Object.keys(j.kinds || {}).forEach(function (k) {
+      counts[k] = j.kinds[k]; keys.push(k);
+      if (!(k in kinds)) { kinds[k] = 0; order.push(k); }
+      kinds[k] += j.kinds[k];
+    });
+    total += n;
+    items = items.concat(fresh).slice(-__MAX_ITEMS__);
+    paint();
+    announce(text.textContent);
+    notify(n, counts, keys);
+  }
+  function schedule(ms) {
+    clearTimeout(timer);
+    timer = document.hidden ? null : setTimeout(poll, ms === undefined ? delay : ms);
+  }
+  function poll() {
+    timer = null;
+    if (document.hidden) return;
+    var url = '/api/changes?since=' + encodeURIComponent(cursor);
+    var mine = mm.mine ? mm.mine() : [];
+    if (mine.length) url += '&mine=' + encodeURIComponent(mine.join(','));
+    fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (j) {
+        if (!j.ok) throw new Error(j.error || 'refused');
+        if (offline) offline.hidden = true;
+        delay = BASE;
+        cursor = j.cursor || cursor;
+        setBadges(j.badges);
+        arrived(j);
+        schedule();
+      })
+      .catch(function () {
+        if (offline) offline.hidden = false;
+        delay = Math.min(delay * 2, MAX);
+        schedule();
+      });
+  }
+  function dirty() {
+    var fields = document.querySelectorAll('main textarea, main input, main select');
+    return Array.prototype.some.call(fields, function (el) {
+      if (el.type === 'checkbox' || el.type === 'radio') return el.checked !== el.defaultChecked;
+      if (el.tagName === 'SELECT') {
+        return Array.prototype.some.call(el.options, function (o) {
+          return o.selected !== o.defaultSelected;
+        });
+      }
+      if (/^(hidden|submit|button|reset)$/.test(el.type)) return false;
+      return el.value !== el.defaultValue;
+    });
+  }
+  show.addEventListener('click', function () {
+    var open = show.getAttribute('aria-expanded') !== 'true';
+    show.setAttribute('aria-expanded', String(open));
+    show.textContent = open ? 'Hide' : 'Show';
+    list.hidden = !open;
+  });
+  box.querySelector('[data-notify-refresh]').addEventListener('click', function () {
+    if (dirty() && !window.confirm('You have unsaved text on this page. Refresh and lose it?')) {
+      return;
+    }
+    location.reload();
+  });
+  box.querySelector('[data-notify-dismiss]').addEventListener('click', function () {
+    total = 0; kinds = {}; order = []; items = [];
+    live.textContent = '';
+    paint();
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { clearTimeout(timer); timer = null; } else { schedule(0); }
+  });
+  var toggle = document.querySelector('[data-desktop-toggle]');
+  var hint = document.querySelector('[data-desktop-hint]');
+  function paintToggle() {
+    if (!toggle) return;
+    if (!('Notification' in window)) {
+      toggle.checked = false; toggle.disabled = true;
+      hint.textContent = "This browser can't show desktop notifications.";
+      return;
+    }
+    var on = desktopOn() && Notification.permission === 'granted';
+    toggle.checked = on;
+    if (on) {
+      hint.textContent = 'On. You get one notice per check while you are in another window.';
+    } else if (desktopOn() || Notification.permission === 'denied') {
+      hint.textContent = 'Your browser blocks notifications for this page; allow them in its ' +
+        'site settings, then turn this on again.';
+    } else {
+      hint.textContent = 'Off. When on, your browser shows a notice when something new ' +
+        'arrives while you are in another window.';
+    }
+  }
+  function setDesktop(on) {
+    try { localStorage.setItem(DESKTOP, on ? 'on' : 'off'); } catch (e) {}
+  }
+  if (toggle) {
+    toggle.addEventListener('change', function () {
+      if (!toggle.checked) { setDesktop(false); paintToggle(); return; }
+      Promise.resolve(Notification.requestPermission()).then(function (p) {
+        setDesktop(p === 'granted');
+        paintToggle();
+      });
+    });
+    paintToggle();
+  }
+  schedule();
+})();
 """
+_NOTIFY_SCRIPT = _NOTIFY_SCRIPT.replace("__POLL_MS__", str(POLL_SECONDS * 1000)).replace(
+    "__MAX_ITEMS__", str(changes.MAX_ITEMS)
+)
 
 
 def page(
@@ -292,13 +605,21 @@ def page(
     css: str = "",
     script: str = "",
 ) -> Response:
-    """Wrap a page body in the shared frame: the title bar, the house design and the token."""
+    """Wrap a page body in the shared frame: the title bar, the house design and the token.
+
+    The page also carries the changes cursor for the moment it was rendered, and the
+    script that polls ``/api/changes`` with it (see :data:`_NOTIFY_SCRIPT`).
+    """
+    cursor = req.cursor
+    if cursor is None:
+        cursor = changes.now(req.conn).encode()
     doc = f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="mm-token" content="{esc(req.token)}">
+<meta name="mm-cursor" content="{esc(cursor)}">
 <link rel="icon" href="{FAVICON}">
 <title>{esc(title)} · {APP_NAME}</title>
 <style>
@@ -309,6 +630,7 @@ def page(
 </head>
 <body>
 {title_bar(req, active)}
+{_NOTIFY_HTML}
 <main class="ads-page">
 {body}
 </main>
@@ -317,6 +639,7 @@ def page(
   <div class="ads-message__body"></div>
 </div>
 <script>{_FRAME_SCRIPT}</script>
+<script>{_NOTIFY_SCRIPT}</script>
 <script>{script}</script>
 </body>
 </html>
