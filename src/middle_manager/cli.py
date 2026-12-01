@@ -1886,6 +1886,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(f"review:  assessment {row['id']} {row['status']}")
     except Exception:  # noqa: BLE001 - status must never crash
         pass
+    try:
+        from middle_manager import deck, deck_page
+        from middle_manager.state import init_db
+
+        waiting = deck.waiting_count(init_db())
+        if waiting:
+            path = deck_page.deck_path()
+            print(f"deck:    {waiting} card(s) wait on you — `mm deck` renders {path}")
+    except Exception:  # noqa: BLE001 - status must never crash
+        pass
     return 0
 
 
@@ -2710,6 +2720,10 @@ def build_parser() -> argparse.ArgumentParser:
     tlist.add_argument("--run", dest="run_id", type=int, default=None)
     tlist.add_argument("--json", action="store_true")
     todo.set_defaults(func=_cmd_todo)
+
+    from middle_manager import deck_cli
+
+    deck_cli.add_parsers(sub)
 
     board_cmd = sub.add_parser("board", help="render the work board from ledger + live state")
     board_cmd.add_argument("--write", action="store_true", help="also refresh .mm/memory/tasks.md")

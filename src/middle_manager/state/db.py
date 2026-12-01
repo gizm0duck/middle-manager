@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -290,6 +290,36 @@ CREATE INDEX IF NOT EXISTS idx_improvement_actions_assessment
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_assessment
     ON assessment_cycles ((status IN ('ready', 'awaiting_user')))
     WHERE status IN ('ready', 'awaiting_user');
+
+-- The deck: every call waiting on the user, one card each (see deck.py). A row
+-- is either a card the manager authored with `mm card add`, or the user's answer
+-- to a card derived from other state (a todo blocked on the user, an assessment
+-- awaiting alignment), keyed by that card's stable key so it is not shown again.
+-- ``options`` is a JSON list of {value, label, description, recommended,
+-- as_built}; ``prior_body`` keeps the body a revision replaced.
+CREATE TABLE IF NOT EXISTS cards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    prior_body TEXT,
+    options TEXT NOT NULL DEFAULT '[]',
+    repo TEXT,
+    run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    asked TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    answer TEXT,
+    written TEXT,
+    note TEXT,
+    decision_id INTEGER REFERENCES decisions(id) ON DELETE SET NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status, created_at);
 """
 
 
