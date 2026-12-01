@@ -229,7 +229,6 @@ _MAP_SCRIPT = r"""
   var width = X0 * 2 + data.lanes.length * LANE_W + (data.lanes.length - 1) * GAP;
   var height = ROW0 + maxRow * STEP + H + 32;
   svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
-  svg.style.minWidth = Math.round(width * 0.85) + 'px';
   function laneX(id) { return X0 + laneAt[id] * (LANE_W + GAP); }
   function pos(n) { return { x: laneX(n.lane) + PAD, y: ROW0 + n.row * STEP }; }
 
@@ -500,7 +499,7 @@ _MAP_SCRIPT = r"""
     }
     kids.push(h('h4', { text: 'Comes from' })); kids.push(relList(ups, 'a'));
     kids.push(h('h4', { text: 'Leads to' })); kids.push(relList(downs, 'b'));
-    kids.push(h('h4', { text: 'Comments' }));
+    if (data.comments !== false) kids.push(h('h4', { text: 'Comments' }));
     if (n.comments.length) {
       kids.push(h('ul', { cls: 'cc-list ads-stack' }, n.comments.map(function (c) {
         return h('li', { cls: 'cc-comment' }, [
@@ -512,22 +511,37 @@ _MAP_SCRIPT = r"""
             : h('div', { cls: 'ads-subtlest ads-small', text: 'Waiting on the manager' })]);
       })));
     }
-    kids.push(commentForm(n));
+    if (data.comments !== false) kids.push(commentForm(n));
     panel.textContent = '';
     panel.appendChild(h('div', { cls: 'mp-panel-inner' }, kids));
     panel.setAttribute('aria-labelledby', 'mp-panel-title');
   }
+  // With the panel open beside it, the map may shrink further before it scrolls, so
+  // the first lane stays in view where the width allows; the panel is never taller
+  // than the map, so no empty space opens under it.
+  var wide = window.matchMedia('(min-width: 981px)');
+  function fitOpen() {
+    var beside = !!selected && wide.matches;
+    svg.style.minWidth = Math.round(width * (beside ? 0.72 : 0.85)) + 'px';
+    panel.style.maxHeight = beside ? Math.max(wrap.offsetHeight, 320) + 'px' : '';
+  }
+  function reveal(id) {
+    var r = nodeEls[id].getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    if (r.right > wr.right) wrap.scrollLeft += r.right - wr.right + 16;
+    else if (r.left < wr.left) wrap.scrollLeft -= wr.left - r.left + 16;
+  }
+  window.addEventListener('resize', fitOpen);
   function select(id, fromHash) {
     if (!byId[id]) return;
     selected = id; renderPanel(id); stage.classList.add('mp-open');
     if (!fromHash) history.replaceState(null, '', '#node=' + encodeURIComponent(id));
-    paint();
+    paint(); fitOpen(); reveal(id);
   }
   function closePanel(refocus) {
     var was = selected;
     selected = null; stage.classList.remove('mp-open'); panel.textContent = '';
     history.replaceState(null, '', location.pathname + location.search);
-    paint();
+    paint(); fitOpen();
     if (refocus && was && nodeEls[was]) nodeEls[was].focus();
   }
   function fromHash() {
@@ -536,8 +550,6 @@ _MAP_SCRIPT = r"""
     var id = decodeURIComponent(m[1]);
     if (!byId[id]) return;
     select(id, true);
-    var g = nodeEls[id], r = g.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
-    if (r.left < wr.left || r.right > wr.right) wrap.scrollLeft += r.left - wr.left - 40;
   }
   window.addEventListener('hashchange', fromHash);
 
@@ -649,6 +661,7 @@ _MAP_SCRIPT = r"""
     if (selected) closePanel(true);
   });
 
+  fitOpen();
   paint();
   fromHash();
 })();
@@ -818,33 +831,17 @@ _LEGEND = """<div class="mp-legend" aria-label="How to read the map">
 </div>"""
 
 
-def _map_page(req: Request) -> Response:
-    key = req.match.group("key")
-    try:
-        row = maps.get(req.conn, key)
-    except maps.MapError:
-        body = (
-            '<section class="ads-empty"><h2>Not found</h2>'
-            "<p>There is no map by that name.</p></section>"
-        )
-        response = page(req, active="maps", title="Not found", body=body)
-        response.status = 404
-        return response
-    spec = maps.spec_of(row)
-    changed = maps.changed_since_viewed(row)
-    removed = maps.removed_since_viewed(req.conn, row)
-    cards = maps.decision_cards(req.conn, row)
+def map_data(
+    spec: dict[str, Any],
+    *,
+    changed: set[str] | None = None,
+    cards: dict[str, sqlite3.Row] | None = None,
+    said: dict[str, list[dict[str, Any]]] | None = None,
+    comments: bool = True,
+) -> dict[str, Any]:
+    """What the map script draws: the spec with each node's row, marks and comments."""
+    changed, cards, said = changed or set(), cards or {}, said or {}
     rows = maps.layout(spec)
-    said: dict[str, list[dict[str, Any]]] = {}
-    for c in maps.comments(req.conn, key):
-        said.setdefault(c["node"], []).append(
-            {
-                "id": c["id"],
-                "body": c["body"],
-                "when": wake.ago((req.now - wake.parse_time(c["created_at"])).total_seconds()),
-                "reply": c["resolution"] if c["resolved_at"] else None,
-            }
-        )
     nodes = []
     for n in spec["nodes"]:
         card = cards.get(n["id"])
@@ -863,15 +860,31 @@ def _map_page(req: Request) -> Response:
                 },
             }
         )
-    data = {
+    return {
         "key": spec["key"],
         "statuses": spec["statuses"],
         "lanes": spec["lanes"],
         "nodes": nodes,
         "edges": spec["edges"],
         "walks": spec["walks"],
+        "comments": comments,
     }
 
+
+def explore_html(
+    spec: dict[str, Any],
+    data: dict[str, Any],
+    *,
+    changed: set[str] | None = None,
+    cards: dict[str, sqlite3.Row] | None = None,
+    heading: str = "Explore how the pieces connect",
+) -> str:
+    """The interactive map, its controls, legend and table, and the data it draws.
+
+    One per page: the script (``_MAP_SCRIPT``, styled by ``MAP_CSS``) finds it by
+    id. A routine's ``map`` view section reuses it this way, without comments.
+    """
+    changed, cards = changed or set(), cards or {}
     chips = "".join(
         f'<button type="button" class="mp-chip mp-tone-{esc(s["tone"])}" aria-pressed="true" '
         f'data-status="{esc(s["id"])}"><span class="mp-icon" aria-hidden="true">{esc(s["icon"])}'
@@ -893,6 +906,64 @@ def _map_page(req: Request) -> Response:
         f'data-walk="{esc(w["id"])}">{esc(w["label"])}</button>'
         for w in spec["walks"]
     )
+    what = (
+        "Click it for the\ndetails, its links and a comment box."
+        if data.get("comments", True)
+        else "Click it for the\ndetails and its links."
+    )
+    return f"""<section class="ads-section" aria-labelledby="mp-explore">
+<h2 class="mp-h2" id="mp-explore">{esc(heading)}</h2>
+<p class="ads-subtlest">Hover or focus a box to light up what it touches and why. {what}
+Filter by status, owner or words, or run a walk.</p>
+<div class="mp-controls" role="toolbar" aria-label="Map filters and walks">
+  <div class="mp-chips" role="group" aria-label="Show statuses">{chips}</div>
+  {owner_select}
+  <input type="search" id="mp-q" placeholder="Search the map" aria-label="Search the map">
+  <span class="mp-spacer"></span>
+  <div class="mp-walks" role="group" aria-label="Walks">{walks}
+  <button type="button" class="ads-btn ads-btn--sm ads-btn--subtle" id="mp-reset">Reset</button>
+  </div>
+</div>
+<p class="mp-live" id="mp-live" aria-live="polite"></p>
+<div class="mp-stage" id="mp-stage">
+  <div class="mp-mapwrap" id="mp-mapwrap"><svg id="mp-map" role="group"
+    aria-label="{esc(spec["title"])}"></svg></div>
+  <aside class="mp-panel" id="mp-panel" aria-live="polite"></aside>
+  <div class="mp-tip" id="mp-tip" role="tooltip"></div>
+</div>
+{_LEGEND}
+{_table(spec, changed, cards)}
+</section>
+<script type="application/json" id="mp-data">{_json_script(data)}</script>"""
+
+
+def _map_page(req: Request) -> Response:
+    key = req.match.group("key")
+    try:
+        row = maps.get(req.conn, key)
+    except maps.MapError:
+        body = (
+            '<section class="ads-empty"><h2>Not found</h2>'
+            "<p>There is no map by that name.</p></section>"
+        )
+        response = page(req, active="maps", title="Not found", body=body)
+        response.status = 404
+        return response
+    spec = maps.spec_of(row)
+    changed = maps.changed_since_viewed(row)
+    removed = maps.removed_since_viewed(req.conn, row)
+    cards = maps.decision_cards(req.conn, row)
+    said: dict[str, list[dict[str, Any]]] = {}
+    for c in maps.comments(req.conn, key):
+        said.setdefault(c["node"], []).append(
+            {
+                "id": c["id"],
+                "body": c["body"],
+                "when": wake.ago((req.now - wake.parse_time(c["created_at"])).total_seconds()),
+                "reply": c["resolution"] if c["resolved_at"] else None,
+            }
+        )
+    data = map_data(spec, changed=changed, cards=cards, said=said)
     tags = [
         f'<span class="ads-lozenge">revision {int(row["revision"])}</span>',
         f'<span class="ads-lozenge">last changed {time_tag(row["updated_at"], req.now)}</span>',
@@ -935,32 +1006,9 @@ def _map_page(req: Request) -> Response:
 <div class="ads-row">{"".join(tags)}</div></header>
 {removed_html}
 <div class="mp-summary">{summary}</div>
-<section class="ads-section" aria-labelledby="mp-explore">
-<h2 class="mp-h2" id="mp-explore">Explore how the pieces connect</h2>
-<p class="ads-subtlest">Hover or focus a box to light up what it touches and why. Click it for the
-details, its links and a comment box. Filter by status, owner or words, or run a walk.</p>
-<div class="mp-controls" role="toolbar" aria-label="Map filters and walks">
-  <div class="mp-chips" role="group" aria-label="Show statuses">{chips}</div>
-  {owner_select}
-  <input type="search" id="mp-q" placeholder="Search the map" aria-label="Search the map">
-  <span class="mp-spacer"></span>
-  <div class="mp-walks" role="group" aria-label="Walks">{walks}
-  <button type="button" class="ads-btn ads-btn--sm ads-btn--subtle" id="mp-reset">Reset</button>
-  </div>
-</div>
-<p class="mp-live" id="mp-live" aria-live="polite"></p>
-<div class="mp-stage" id="mp-stage">
-  <div class="mp-mapwrap" id="mp-mapwrap"><svg id="mp-map" role="group"
-    aria-label="{esc(spec["title"])}"></svg></div>
-  <aside class="mp-panel" id="mp-panel" aria-live="polite"></aside>
-  <div class="mp-tip" id="mp-tip" role="tooltip"></div>
-</div>
-{_LEGEND}
-{_table(spec, changed, cards)}
-</section>
+{explore_html(spec, data, changed=changed, cards=cards)}
 {not_verified}
-{sources}
-<script type="application/json" id="mp-data">{_json_script(data)}</script>"""
+{sources}"""
     response = page(
         req, active="maps", title=spec["title"], body=body, css=MAP_CSS, script=_MAP_SCRIPT
     )
