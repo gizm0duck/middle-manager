@@ -16,6 +16,12 @@ Two kinds of finding:
 - **What is private anywhere.** Email addresses outside a short allowlist, and
   absolute paths into a user's home directory.
 
+A third kind is about paths, not text: **local state is never committed.**
+Anything under ``.mm/``, and any file of a routine (a folder under a
+``routines/`` directory that holds a ``routine.json``), is refused even when
+``.gitignore`` was bypassed with ``git add -f``. Routines are local to the
+installation that made them.
+
 Only added lines are read, so existing text never blocks a commit. Text that
 leaves the installation another way, such as an issue's title and body or a
 pull request description, is checked whole with ``--text-file``. A line that
@@ -265,6 +271,42 @@ def diff_for(*, staged: bool, revision_range: str | None, cwd: str | None) -> st
     return proc.stdout
 
 
+def changed_paths(*, staged: bool, revision_range: str | None, cwd: str | None) -> list[str]:
+    """The files a staged change or a revision range adds or modifies."""
+    args = ["git", "diff", "--name-only", "--no-renames", "--diff-filter=ACMR"]
+    if revision_range:
+        args.append(revision_range)
+    elif staged:
+        args.append("--cached")
+    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Finding]:
+    """Paths that are this installation's own state: ``.mm/`` and routine folders."""
+    root = Path(cwd or ".")
+    listed = set(paths)
+    findings = []
+    for path in paths:
+        parts = Path(path).parts
+        if ".mm" in parts:
+            findings.append(Finding(path, 0, path, "local state under .mm/ is never committed"))
+            continue
+        for i, part in enumerate(parts[:-2]):
+            if part != "routines":
+                continue
+            folder = Path(*parts[: i + 2])
+            manifest = (folder / "routine.json").as_posix()
+            if manifest in listed or (root / manifest).is_file():
+                findings.append(
+                    Finding(
+                        path, 0, path, "a routine is local to its installation, never committed"
+                    )
+                )
+                break
+    return findings
+
+
 def messages_for(revision_range: str, cwd: str | None) -> list[tuple[str, int, str]]:
     proc = subprocess.run(
         ["git", "log", "--format=%H%x00%B%x01", revision_range],
@@ -310,8 +352,11 @@ def check(
         lines += message_lines(Path(message_file).read_text(encoding="utf-8"))
     for path in text_files or []:
         lines += text_lines(Path(path).read_text(encoding="utf-8"), path)
+    found: list[Finding] = []
     if staged or revision_range:
         lines += added_lines(diff_for(staged=staged, revision_range=revision_range, cwd=cwd))
+        paths = changed_paths(staged=staged, revision_range=revision_range, cwd=cwd)
+        found += local_state_findings(paths, cwd)
     if revision_range:
         lines += messages_for(revision_range, cwd)
-    return scan_lines(lines, terms)
+    return found + scan_lines(lines, terms)

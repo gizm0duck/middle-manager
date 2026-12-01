@@ -40,6 +40,11 @@ def _cmd_hygiene_check(args: argparse.Namespace) -> int:
     print("hygiene: private information would leave this installation:", file=sys.stderr)
     for finding in findings:
         print(f"  {finding.render()}", file=sys.stderr)
+    if any(f.line == 0 for f in findings):
+        print(
+            "Local state stays on this machine: unstage it with `git rm --cached <path>`.",
+            file=sys.stderr,
+        )
     print(
         "Middle Manager is public: describe the situation without the name, path or "
         'address (for example "a large monorepo"). A line that must keep it carries '
