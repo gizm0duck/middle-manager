@@ -313,6 +313,17 @@ quietly; do not narrate the steps or report diagnostics.
    never restart it after a dispatch: the process stays alive and your monitor
    stays armed.
 
+   A completion watcher you write yourself (a loop waiting for a task to leave
+   `in_progress`) must tell "finished" from "couldn't read". Run it where `mm`
+   itself runs: a harness sandbox can block `uv` or the state database, and then
+   every `mm task show` comes back empty. Treat an empty or failed read as
+   *unknown*, keep waiting, and say so. Never count it as a terminal state, and
+   never end the loop on it. Match the states you wait for exactly (`worker_done`,
+   `blocked`, `failed`, `needs_recovery`, `closed`), not "anything but
+   `in_progress`". On 2026-11-20 a watcher ran in a sandbox that blocked `mm`, read
+   three empty statuses, and reported all three workers stopped while all three
+   were still running.
+
    The heartbeat only knows about pull requests. For records it does not own —
    external tickets, threads, anything with a comment feed you sweep — keep the
    same per-record state yourself with `mm watermark`: before a sweep, `mm
