@@ -25,6 +25,7 @@ between options, or plan they must approve is one thing.
 | What you have | Where it goes |
 | --- | --- |
 | A plan or proposal for the user to review, of any size | The deck: a card to approve it, one card per decision in it |
+| Work split into several pull requests | The deck: one plan card (`mm plan add`), approved once; the parts then start themselves |
 | More than two things to align on | The deck: one card per decision |
 | A rich proposal that is mostly reading (mocks, a side-by-side comparison) | A one-off Lavish review surface for the reading, and its decisions as cards on the deck |
 | One or two questions with clear options | The chat, each question standing on its own |
@@ -88,6 +89,19 @@ instead of staying in a browser tab.
    what is already on the deck.
 4. A put-aside card stays on the deck, last; leave it until the user comes back
    to it. `mm deck list` shows what is still open.
+
+## A plan in several parts
+
+When the work splits into several pull requests, the user approves the chain once,
+on a plan card, instead of a card per part. Write the plan file (parts with their
+briefs and what each waits for; the steps only the user can do) and run `mm plan
+add --key K --title T --file plan.json`; the runtime contract's "Work in several
+parts" has the format. The card puts the user's own steps at the top and says, for
+every part, when it starts. Default to stacked and parallel: a part with
+`stack_on` starts as soon as the part below has a branch. Ask for `merged` only
+when the later part truly cannot start before. Once approved, every part starts by
+itself when its turn comes, and each user step comes back as its own card at the
+moment it is needed. Don't put the parts on the deck one at a time as well.
 
 ## When Lavish isn't there
 

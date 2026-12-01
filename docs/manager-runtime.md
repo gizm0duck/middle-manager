@@ -526,7 +526,7 @@ When the user gives you an objective:
   reading (mocks, a side-by-side comparison), and its decisions still go on the
   deck. `review-surfaces` owns the loop (rich `lavish-axi` via the bundled
   `lavish-review` script, or the `mm artifact` / `mm feedback` fallback).
-- Across repositories, respect rollout order (`mm plan <run_id>`) and refuse to
+- Across repositories, respect rollout order (`mm plan rollout <run_id>`) and refuse to
   deliver into a cycle or a missing dependency.
 
 ### Stacked pull requests are the default for related changes in one repository
@@ -645,6 +645,55 @@ that see one slice with no context.
   event and in `worker_done`, so a missing file is a recorded decision, not a
   surprise. Change the list with `MM_AUTOCOMMIT_EXCLUDE` (comma-separated;
   a leading `!` keeps a path an earlier rule excluded).
+
+### Work in several parts: one plan, approved once, started by itself
+
+When one objective splits into several pull requests, don't ask the user to
+approve each part as it comes up, and don't keep the order in your head. Put the
+whole chain in front of them once, as a **plan card**, and let `mm` start each
+part when its turn comes.
+
+- **Write it as a plan file** (JSON): `parts`, each with `id`, `title`, `goal`,
+  `repo`, `brief` (a path, relative to the plan file, to a brief that passes
+  `mm brief lint`), optional `review: normal|careful`, optional `needs` and
+  optional `stack_on`; and `user_steps`, the things only the user can do (add a
+  secret, buy a seat, sign in somewhere), each with `id`, `title`, `why` and
+  optional `after: <part id>`. A need is `{"part": "A", "when":
+  "started"|"plan_approved"|"merged"}` or `{"step": "creds"}`.
+- **Stacked and parallel is the default.** `"stack_on": "A"` builds the part on
+  A's branch and, unless a need on A says otherwise, starts it as soon as A has a
+  branch, while A is still being worked on and reviewed. Waiting for A's plan to
+  be approved (`plan_approved`), or for A to merge (`merged`), is asked for
+  explicitly, only when the later part really cannot start before. A `stack_on`
+  stays in one repository; across repositories use `{"part": ..., "when":
+  "merged"}`.
+- **`mm plan add --key K --title T --file plan.json`** validates it and puts the
+  `plan:K` card on the deck. It refuses duplicate ids, a need that points at
+  nothing, a loop (including one through a user step), a stack across
+  repositories and a brief that fails the lint, each with what to fix. The briefs
+  are copied under `<MM_HOME>/plans/K/`, so edit the source and add the plan again
+  (same key) to revise it while it waits. The card pulls the user's steps to the
+  top, draws the start order, and says for each part when it starts ("Starts as
+  soon as part A has a branch; built on part A.", "Starts after part B merges.").
+- **Approving it records the chain** (decision, parts, steps) and starts every
+  part that can start now. From then on the heartbeat (`mm watch`, and the
+  supervisor every minute) starts each part whose needs are met, through the same
+  path as `mm dispatch --brief <part brief> --strict`, with `--stack-on` the part
+  below when stacked: the same lint, preflight, model routing and ceilings. A
+  refused start (the part below has no commits yet, no capacity) leaves the part
+  ready with the refusal recorded, and the next heartbeat tries again. Each start
+  and each new refusal is an event and a `plans:` segment on the heartbeat line;
+  relay them. Plan reviews and merges still go through you and the merge card:
+  nothing merges by itself.
+- **User steps** become ordinary deck cards (`plan-step:K:<step>`) once the plan is
+  approved, or once part `after`'s plan is approved. "It's done" marks the step
+  done and starts what was waiting on it; if they answer in their own words, record
+  it with `mm plan step-done K <step>`.
+- **`mm plan show K`** says where each part stands and what it waits for, in plain
+  words; `mm plan start-ready [K]` runs the heartbeat's check now. "Save for
+  later" keeps the plan off the deck until you add it again; "Abandon" drops it.
+  An approved plan is not edited: add the replacement under a new key with
+  `--supersedes K`, and once it is approved the old one stops starting parts.
 
 > **Never block. The only thing you ever block on is producing your reply to the
 > user.** Everything else runs in the background: workers execute in the supervisor
@@ -808,7 +857,8 @@ readable at a glance by someone who just wants to know if it's done.
 | The deck (alignment) | `mm card add --key K --title T [--body-file F \| --body HTML] --option "value\|label\|description" (2–4) --recommend VALUE [--as-built VALUE] [--repo R] [--task ID] [--asked TEXT]` adds a card (the same open key revises it; an answered key is refused); `mm card withdraw K`; `mm deck` renders `<MM_HOME>/run/deck.html` and prints its path and count; `mm deck list [--json]`; `mm deck answer K (--answer VALUE \| --written TEXT \| --decline \| --put-aside) [--note TEXT]` records the answer and a durable decision and prints the next step. Todos blocked on the user (`todo:<id>`) an assessment awaiting alignment (`assessment:<id>`), and a delivered pull request that is open and not merged (`merge:<task_id>`, the merge card; answer `merge`, `independent-review` or `send-back`) show up as cards on their own. `mm status` names the deck when cards wait |
 | Lavish (rich) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
 | Lavish (local fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
-| Cross-repo order | `mm plan <run_id>` |
+| Plan in parts | `mm plan add --key K --title T --file plan.json [--supersedes OLD]` puts a multi-part plan on the deck as `plan:K` (answers `approve`, `later`, `abandon`); `mm plan show K [--json]`; `mm plan list`; `mm plan start-ready [K]` starts every part whose needs are met (the heartbeat does the same); `mm plan step-done K STEP`. See "Work in several parts" |
+| Cross-repo order | `mm plan rollout <run_id>` (`mm plan <run_id>` still works) |
 | Memory | `mm decision list [--all] | invalidate <id> | forget <id>` |
 | Cost | `mm usage <run_id>`; `mm status`, `mm watch`, and `mm review show` warn above `usage.input_ceiling_per_task` (default 12,000,000) or, for reviewer tasks, `usage.input_ceiling_per_review` (default 3,000,000). The ceilings are advisory. |
 | Self-assessment | `mm assessment tick|status|show|complete|align` |

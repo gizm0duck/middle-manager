@@ -111,8 +111,13 @@ works end to end right now:
   and nudge them back on course — all without breaking their concentration or bugging you
   for a status update. (Machine-local and gitignored — your business stays yours.)
 - **Cross-repo aware.** Multi-repo runs are modeled as one run of dependency-linked
-  tasks, and I can compute a rollout order (`mm plan`) so shared-contract changes
-  ship in a sane sequence.
+  tasks, and I can compute a rollout order (`mm plan rollout`) so shared-contract
+  changes ship in a sane sequence.
+- **One approval for work in several parts.** When a change needs several pull
+  requests, you approve the whole plan once on a single card that shows when each
+  part starts and pulls the steps only you can do to the top. Then I start each part
+  myself the moment it can start, stacked and in parallel unless you asked to wait
+  for a merge.
 - **Pinned, verified companions.** treehouse (worktrees), lavish-axi (rich review),
   gh-axi (delivery) — downloaded, checksum-verified, and pinned during setup.
 
@@ -194,7 +199,9 @@ mm artifact <run_id> --title "Design review" --sections '[...]'   # Lavish HTML
 mm card add --key K --title "Cap saved searches?" --option "a|A" --option "b|B" --recommend a
 mm deck list                           # every call waiting on you, one card each (merges too)
 mm deck answer K --answer a            # recorded as a durable decision
-mm plan <run_id>                       # cross-repo rollout order
+mm plan add --key K --title T --file plan.json   # several PRs, approved once on one card
+mm plan show K                         # each part's state and what it waits for
+mm plan rollout <run_id>               # cross-repo rollout order (`mm plan <run_id>` works too)
 mm usage <run_id>                      # model token accounting (I watch the bill)
 mm assessment status                  # cadence and current performance-review cycle
 ```

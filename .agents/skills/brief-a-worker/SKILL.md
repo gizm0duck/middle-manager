@@ -289,6 +289,18 @@ A repo registered with `--sparse` hands the worker a sparse worktree holding onl
 directories; when the task reaches past them, the brief says so and the worker runs
 `git sparse-checkout add <dir>` in its own worktree (never edit the base clone).
 
+## 7a. Briefs for a plan in parts
+
+When the work is several pull requests approved together as one plan (`mm plan
+add`; see the runtime contract, "Work in several parts"), every part has its own
+brief and the plan file points at it. Each one must pass `mm brief lint` with no
+findings, or the plan is refused, and it is linted again, strictly, when the part
+starts. Nobody is watching at that moment. A part that is stacked starts from the
+branch of the part below while that part is still being written, so its brief says
+what it may assume from the part below (the names and files that part's own brief
+commits to), not what that part's finished diff will contain. A part that waits
+for a merge starts from `main` after the merge, and its brief says so.
+
 ## 8. Before you send it
 
 `test -s` the file; `mm brief lint` it (the four outcome sections, and the defect

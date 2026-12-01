@@ -50,6 +50,16 @@ requires `--reason`. Each
 accepted check is recorded on the task as a `preflight_accepted` event carrying
 the reason and the refusal it waved through. There is no blanket skip.
 
+A part of an approved plan (`mm plan`, see the runtime contract's "Work in several
+parts") is dispatched by the heartbeat through exactly these checks, with
+`--strict` and never with `--accept-preflight`. A refusal creates no task: the part
+stays `ready` with the refusal recorded (a `plan_part_refused` event the first time
+it says something new), and the next heartbeat tries again. An `empty-parent`
+refusal is the usual one for a stacked part whose parent has not committed yet; it
+clears on the parent's first commit. A part that starts is linked to its task, with
+`task_deps` rows to the parts it waited on and `stacked_on_task` when it is stacked
+(a `plan_part_started` event).
+
 Every fresh lease is moved onto its starting branch before the `lease` check:
 the `--base` / `--stack-on` branch when one is named, and otherwise the repo's
 default branch, fetched from its forge and `git reset --hard` onto. A reused pool
