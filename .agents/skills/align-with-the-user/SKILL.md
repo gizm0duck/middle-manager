@@ -3,9 +3,10 @@ name: align-with-the-user
 description: >-
   When and how to get the user's decisions so it happens the same way every time:
   a plan for them to review, or more than two things to align on, goes on the deck
-  (one standing Lavish page, one card per decision, `mm card add`), never a list
-  of questions in the chat. Use whenever you are about to ask the user to approve, choose, rank, scope,
-  or sign off on something, when you have put together a plan or proposal for
+  in the Command Center (one card per decision, `mm card add`), and a proposal to
+  read goes in as a document (`mm doc add`), never a list of questions in the
+  chat. Use whenever you are about to ask the user to approve, choose, rank,
+  scope, or sign off on something, when you have put together a plan or proposal for
   review, and when the user asks to "align", "review the plan", "walk me through
   the options" or "what do you need from me".
 user-invocable: true
@@ -27,18 +28,20 @@ between options, or plan they must approve is one thing.
 | A plan or proposal for the user to review, of any size | The deck: a card to approve it, one card per decision in it |
 | Work split into several pull requests | The deck: one plan card (`mm plan add`), approved once; the parts then start themselves |
 | More than two things to align on | The deck: one card per decision |
-| A rich proposal that is mostly reading (mocks, a side-by-side comparison) | A one-off Lavish review surface for the reading, and its decisions as cards on the deck |
+| A rich proposal that is mostly reading (a write-up, mocks, a side-by-side comparison) | A proposal in the Command Center (`mm doc add`) for the reading, and its decisions as cards on the deck |
 | One or two questions with clear options | The chat, each question standing on its own |
 | A status report, an outcome, a finished answer | The chat |
 
 Don't split a larger set across several chat turns to stay under the line. When
 the count is borderline, use the deck.
 
-The deck is one standing page (`mm deck` renders it from mm state) holding every
-call that waits on the user, one card at a time: your cards, todos blocked on
-them, a performance review awaiting alignment. The user always answers in the
-same place, and their answers come back into the session (`lavish-review drain`)
-instead of staying in a browser tab.
+The deck is the Command Center's *Waiting on you* page: the local web app the
+supervisor runs, rendered live from mm state, holding every call that waits on the
+user, one card at a time: your cards, todos blocked on them, plans, merges, a
+performance review awaiting alignment. The user always answers in the same place.
+An answer there is recorded straight into state (the same path as `mm deck
+answer`, so it becomes a durable decision) and raises an event that wakes you; you
+never have to ask them to paste anything back.
 
 ## Before you add a card
 
@@ -74,21 +77,33 @@ instead of staying in a browser tab.
    (the user sees a new revision); a key the user already answered is refused, so
    a new question gets a new key. The body is HTML you write (context, evidence,
    a small table inside `.ads-table-wrap`). `mm card withdraw <key>` takes a card
-   off when the question goes away. Each command re-renders the deck and prints its
-   path.
-2. Load the `review-surfaces` skill for the loop: `lavish-review open <deck path>`,
-   then tell the user in one line that the deck is up, and end your turn. Never
-   hold the turn open for the answer. The deck is one file, so if it is already
-   open, re-rendering is enough; tell the user to reload.
-3. On their next message, or when they say they've answered, `lavish-review drain
-   <deck path>`. Each queued answer names its card and carries the command that
-   records it: run `mm deck answer <key> (--answer VALUE | --written TEXT |
-   --decline | --put-aside) [--note TEXT]` for every one. That records a durable
-   decision (so the same question is never asked twice) and prints what to do
-   next for that card. Do it, and report what you did. Don't ask again in the chat
-   what is already on the deck.
+   off when the question goes away. The app shows the change on the next load.
+2. Tell the user in one line that it is waiting for them, with the app's URL
+   (`mm app` prints it, `http://127.0.0.1:7717/` by default; a single card is
+   `<url>#card=<key>`). Never point them at a Lavish page or a file path. End
+   your turn; never hold it open for the answer.
+3. Their answer arrives as an `app_card_answered` event: `mm wait`, `mm watch`
+   and the session hooks surface it. Run `mm app pending`: each answered card is
+   already recorded (its decision is durable, so the same question is never asked
+   twice) and its line says what to do next. Do it, then `mm app ack <id>`, and
+   report what you did. Don't ask again in the chat what is already on the deck.
+   When the user answers in the chat instead, record it yourself with `mm deck
+   answer <key> (--answer VALUE | --written TEXT | --decline | --put-aside)
+   [--note TEXT]`.
 4. A put-aside card stays on the deck, last; leave it until the user comes back
    to it. `mm deck list` shows what is still open.
+
+## A proposal to read
+
+A write-up the user should read and react to (a design, a comparison, a plan in
+prose) goes into the app as a proposal: `mm doc add --key K --title T --file
+proposal.md` (Markdown split on `##` headings, or HTML split on `<section>` or
+`<h2>`). Adding the same key again revises it, and the user sees which sections
+changed since they last looked. They comment per section; each comment wakes you
+(`app_doc_comment`). Read new ones with `mm doc comments K --unread` and answer
+each with `mm doc resolve K <comment id> --note "…"`, which shows your reply under
+it. Every decision in the proposal is its own card (`mm card add`), linked from
+the document as `[the question](/#card=<key>)`, never a form in the document.
 
 ## A plan in several parts
 
@@ -103,10 +118,13 @@ when the later part truly cannot start before. Once approved, every part starts 
 itself when its turn comes, and each user step comes back as its own card at the
 moment it is needed. Don't put the parts on the deck one at a time as well.
 
-## When Lavish isn't there
+## When the app can't run
 
-The deck still works: each card's *Send answer* shows the `mm deck answer`
-command for the user to paste back. If the page can't be opened at all, ask in
-the chat as a numbered list, each item standing on its own with your
-recommendation, record each answer with `mm deck answer`, and say why the deck
-wasn't available so the cause gets fixed.
+The app needs the supervisor (or `mm app serve`) on this machine. If it can't run
+(the port is taken, the machine has no browser the user can reach), `mm deck`
+still writes the deck as one static page; open it with the `review-surfaces`
+skill's Lavish loop, the only place Lavish is still used, and each card's *Send
+answer* shows the `mm deck answer` command for the user to paste back. If no page
+can be opened at all, ask in the chat as a numbered list, each item standing on
+its own with your recommendation, record each answer with `mm deck answer`, and
+say why the app wasn't available so the cause gets fixed.

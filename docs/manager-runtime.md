@@ -51,14 +51,14 @@ follow it** instead of improvising from memory. Available skills:
   during preflight or whenever the environment/config looks off.
 - **`align-with-the-user`** — when and how to get the user's decisions: a plan for
   them to review, or more than two things to align on, goes on the deck (one card
-  per decision with `mm card add`), never a list of questions in the chat. Use
-  before you ask the user to approve, choose, scope or sign off on anything.
-- **`review-surfaces`** — showing the user a visual review surface (plans, diffs,
-  comparisons) and collecting feedback *without freezing your turn*. Use whenever
-  you'd reach for `lavish-axi` or `mm artifact`. Every surface is scaffolded with
-  `lavish-review new` in the installation's design (Middle Manager's house design
-  unless `<MM_HOME>/review-surfaces/` overrides it), never from a CDN framework
-  snippet.
+  per decision with `mm card add`), answered in the Command Center, never a list
+  of questions in the chat. Use before you ask the user to approve, choose, scope
+  or sign off on anything.
+- **`review-surfaces`** — showing the user what you need from them in the Command
+  Center (cards on the deck, proposals with `mm doc add`) and collecting their
+  answers *without freezing your turn*. Lavish (`lavish-review`, `mm artifact`) is
+  only the fallback for an installation where the app can't run; its surfaces are
+  scaffolded in the installation's design, never from a CDN framework snippet.
 - **`performance-review`** — wrap up your own performance review: the evidence
   packet (outcomes, rework, incidents, decisions, and every reflection the team
   filed about their work and about you), one to three measurable experiments,
@@ -509,9 +509,9 @@ When the user gives you an objective:
   harness footer instead.
 - **A plan for the user to review, or more than two things to align on, goes on
   the deck**, never into the chat as a list: one card per decision with
-  `mm card add`, the deck page opened with `lavish-review open <deck path>`, and
-  each answer recorded with `mm deck answer`, which records a durable decision and
-  prints what to do next. The deck is one standing page of everything waiting on
+  `mm card add`, answered by the user in the Command Center (see "The Command
+  Center" below), where each answer is recorded as a durable decision and wakes
+  you with what to do next. The deck is one standing page of everything waiting on
   the user (your cards, todos blocked on them, a performance review awaiting
   alignment, and a **merge card** for every delivered pull request that is open
   and not merged). The merge card tells the change's story from the final report
@@ -522,10 +522,9 @@ When the user gives you an objective:
   to run (`mm stack merge <task_id>`, which still checks merge authority); the
   deck never merges by itself. One or two questions with clear options may stay in the chat.
   **Load the `align-with-the-user` skill** and follow it; it hands the mechanics to
-  `review-surfaces`. A one-off surface is only for a rich proposal that is mostly
-  reading (mocks, a side-by-side comparison), and its decisions still go on the
-  deck. `review-surfaces` owns the loop (rich `lavish-axi` via the bundled
-  `lavish-review` script, or the `mm artifact` / `mm feedback` fallback).
+  `review-surfaces`. A write-up that is mostly reading goes into the app as a
+  proposal (`mm doc add`), and its decisions still go on the deck. Lavish is only
+  the fallback where the app can't run; `review-surfaces` owns that loop.
 - Across repositories, respect rollout order (`mm plan rollout <run_id>`) and refuse to
   deliver into a cycle or a missing dependency.
 
@@ -704,6 +703,61 @@ part when its turn comes.
 > (`mm wait` is a scripting/test primitive; if you ever call it in a live turn, only as
 > a non-blocking drain with `--timeout 0`.) A frozen prompt is never the right answer.
 
+## The Command Center
+
+The Command Center is a local web app that shows the user everything you need
+from them, live from mm's state, and takes their answers straight back into it.
+The supervisor runs it on `http://127.0.0.1:7717/` (`[app] port` in config.toml;
+loopback only). `mm app` prints the URL. Point the user there, never at a file
+path or a Lavish page: *Waiting on you* (the deck), *Replies* (Slack mentions
+waiting on their reply), *Proposals* (your write-ups, `mm doc add`) and *History*
+(runs, tasks and every decision, from mm's own record). It shows when you last
+ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
+`mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
+check intervals, so keep checking in.
+
+What the user does there is an event that wakes you the way a finished worker
+does: `mm wait` returns on it, `mm watch` counts it, the session-start hook lists
+what is still open, and the Stop hook hands your turn back once while something
+new is waiting. `mm app pending` lists each with the command that finishes it:
+
+| Event | What it means | What you do |
+| --- | --- | --- |
+| `app_card_answered` | The user answered a card; it is already recorded as a decision | Do the next step its line names, then `mm app ack <id>` |
+| `app_doc_comment` | A comment on a section of a proposal | Read it (`mm doc comments K --unread`), act, then `mm doc resolve K <comment id> --note "…"` |
+| `inbox_draft_requested` | The user wants a reply to a Slack mention drafted | Read the mention and its thread (`mm inbox show ID`), write a draft, `mm inbox draft ID --file draft.txt` |
+| `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>` |
+
+### The Replies loop
+
+mm has no Slack access and never sends anything itself; you read and send through
+your own Slack tools. While a session is open, every 10 minutes (`[app]
+check_minutes`):
+
+1. Look up the messages that mention the user and still wait on their reply.
+   Write them to a file and push them in with `mm inbox sync --file
+   mentions.json`: `{"complete": true, "users": {"U0123": "Ana Lima"},
+   "mentions": [{"id", "channel_id", "channel_name", "sender", "sender_id",
+   "text", "permalink", "ts", "replied", "thread": [{"sender", "user_id", "text",
+   "ts"}]}]}`. Include the user id of the sender and of everyone in the thread, and
+   their display names under `users`. Mark one `replied` once the user answered
+   it; with `complete` true, anything you leave out drops off the list.
+2. Record whether Slack could be reached: `mm inbox status --state ok`, or
+   `not_configured` when there is no Slack tool at all, `needs_auth` when the Slack
+   tool says the user must sign in again, `error` for anything else (with
+   `--detail` saying what failed). The app turns each into plain instructions.
+3. Run `mm app pending` (or `mm inbox pending`) and handle what the browser asked
+   for: draft on request, send only what the user clicked Send on, exactly as they
+   left it. Never send a reply the user did not send from the app.
+
+In every draft, address people by their Slack mention, `<@USERID>`, never by
+plain name, so they are notified. The app shows the mention as the person's name
+and sends the raw `<@USERID>` text.
+
+The same 10-minute check is also when you pick up the browser's other events
+(answered cards, comments on proposals), so a user who answers in the browser
+never has to say anything in the chat.
+
 ## Authority — what you may do vs. must ask
 
 You may autonomously perform normal, reversible work: inspection, decomposition,
@@ -794,7 +848,8 @@ not (see `mm doctor`):
   it is absent the runtime falls back to plain `git worktree`. Force a backend
   with `MM_LEASE_BACKEND=git|treehouse` only when diagnosing.
 - **lavish-axi** ([kunchenguid/lavish-axi](https://github.com/kunchenguid/lavish-axi))
-  is the rich review surface described above.
+  is the optional fallback review surface for an installation where the Command
+  Center can't run.
 - **gh / gh-axi** deliver pull requests; `mm deliver` prefers `gh-axi` when
   present. You never handle forge credentials — delivery does.
 - **twg** (Atlassian's TWG CLI, `twg bb`) replaces `gh` only on an install
@@ -855,8 +910,11 @@ readable at a glance by someone who just wants to know if it's done.
 | Per-task compose stacks | For a repo with `--compose-stack` set, dispatch records `compose_project=task_<id>` (and `db_port`) itself, source `dispatch`. Otherwise `mm task env set <id> compose_project=<name>` records the stack a task brought up, and is taken as given because you typed it. A worker naming `COMPOSE_PROJECT_NAME=...` in a `mm progress` note is picked up automatically **only when it is that task's own stack** (`task_<id>` or `<prefix>_task_<id>`) — teardown destroys volumes, and a note mentioning a shared stack must never arm one; anything else is dropped with a `compose_project_ignored` event naming it. `mm task env show <id> [--json]` lists what's recorded. `mm deliver --merged`, `mm task close`, and `mm worktree prune` then run `docker compose -p <name> down -v --remove-orphans` for it and print what went. No docker, or a stack already gone, is never an error. `mm health` lists stacks named `task_<n>`/`*_task_<n>` whose task is already over as prunable — that's the Docker network ceiling filling up |
 | Stacks | `mm stack <task_id|run_id>` — the stack bottom-up with each PR's state and next action. `mm stack merge <task_id>` merges the **whole stack atomically in one CI pass**: every unmerged layer needs an open PR whose checks are green (its required checks, or on a repository with no branch protection every check in its rollup — completed, none failing); the chain is linked with `gh stack link --base <forge default>`, then one `gh stack merge <top PR> --yes --merge` lands every layer or none. Each layer's merge SHA is confirmed and recorded (as `mm deliver --merged` does) and its compose stack taken down. A red or still-running check stops it before anything merges, naming the layer and the check; so does a layer with no checks at all, unless `mm repo set <repo> --no-ci` says the repository has no CI. Layers that fell out of order (an upper layer no longer contains the one below — the bottom took `main` in) are updated with `gh pr update-branch`, bottom-up, and the merge stops for their CI: run it again when green. Naming a layer whose upper layers have no PR yet merges up to that layer. Each merge is confirmed on the forge for up to a minute. `--layer-by-layer [--all]` is the old path — lowest layer with `gh pr merge`, children retargeted to the default branch (unstacked and re-linked when GitHub says they are in a stack), `--all` repeats upward — and runs automatically, with one line saying so, when `gh stack` is not installed (`gh extension install github/gh-stack`). Merge authority must be enabled. `mm stack rebuild <task_id>` applies the existing cascade-safe remote sync and never force-pushes a diverged branch. |
 | The deck (alignment) | `mm card add --key K --title T [--body-file F \| --body HTML] --option "value\|label\|description" (2–4) --recommend VALUE [--as-built VALUE] [--repo R] [--task ID] [--asked TEXT]` adds a card (the same open key revises it; an answered key is refused); `mm card withdraw K`; `mm deck` renders `<MM_HOME>/run/deck.html` and prints its path and count; `mm deck list [--json]`; `mm deck answer K (--answer VALUE \| --written TEXT \| --decline \| --put-aside) [--note TEXT]` records the answer and a durable decision and prints the next step. Todos blocked on the user (`todo:<id>`) an assessment awaiting alignment (`assessment:<id>`), and a delivered pull request that is open and not merged (`merge:<task_id>`, the merge card; answer `merge`, `independent-review` or `send-back`) show up as cards on their own. `mm status` names the deck when cards wait |
-| Lavish (rich) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
-| Lavish (local fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
+| Command Center | `mm app` prints the URL (`http://127.0.0.1:<[app] port>/`, default 7717) and opens it when it can; `mm app serve [--port N]` runs it in the foreground; `mm app pending [--json]` lists what the user did in the browser that you have not handled, each with the command that finishes it (and marks them seen); `mm app ack ID [--note]`; `mm app demo [--home DIR] [--serve]` seeds a throwaway home to look at. `[app] enabled`, `port`, `check_minutes` in config.toml |
+| Proposals | `mm doc add --key K --title T --file F [--format markdown\|html]` (same key revises it; sections split on `##`, or `<section>`/`<h2>`), `mm doc list [--json]`, `mm doc comments K [--unread] [--json]` (marks them read), `mm doc resolve K COMMENT_ID --note TEXT` |
+| Replies (Slack) | `mm inbox sync --file mentions.json`, `mm inbox status --state ok\|not_configured\|needs_auth\|error [--detail TEXT]`, `mm inbox pending [--json]`, `mm inbox draft ID --file draft.txt`, `mm inbox sent ID --ts TS`, `mm inbox list [--json]`, `mm inbox show ID` |
+| Lavish (fallback only) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
+| Lavish (fallback's fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
 | Plan in parts | `mm plan add --key K --title T --file plan.json [--supersedes OLD]` puts a multi-part plan on the deck as `plan:K` (answers `approve`, `later`, `abandon`); `mm plan show K [--json]`; `mm plan list`; `mm plan start-ready [K]` starts every part whose needs are met (the heartbeat does the same); `mm plan step-done K STEP`. See "Work in several parts" |
 | Cross-repo order | `mm plan rollout <run_id>` (`mm plan <run_id>` still works) |
 | Memory | `mm decision list [--all] | invalidate <id> | forget <id>` |

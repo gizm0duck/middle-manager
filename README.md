@@ -118,8 +118,15 @@ works end to end right now:
   part starts and pulls the steps only you can do to the top. Then I start each part
   myself the moment it can start, stacked and in parallel unless you asked to wait
   for a merge.
-- **Pinned, verified companions.** treehouse (worktrees), lavish-axi (rich review),
-  gh-axi (delivery) — downloaded, checksum-verified, and pinned during setup.
+- **A Command Center for you.** One local web page (`mm app` prints the address,
+  `http://127.0.0.1:7717/`) with everything I need from you: the calls waiting on
+  you, one card at a time; Slack mentions waiting on your reply, with a draft I
+  write when you ask and send only when you click Send; my write-ups to comment
+  on, section by section; and the history of every run, task and decision. Answer
+  there and I pick it up on my next check. You don't have to tell me in the chat.
+- **Pinned, verified companions.** treehouse (worktrees), gh-axi (delivery), and
+  lavish-axi (a fallback review surface for where the Command Center can't run),
+  downloaded, checksum-verified, and pinned during setup.
 
 Want the milestone-by-milestone paper trail and the stuff I'm still building? It's
 in [`docs/tasks.md`](docs/tasks.md) and
@@ -195,10 +202,23 @@ mm deliver <task_id> --merged <sha>    # PR merged on GitHub by hand: record it,
 mm task close <task_id> --reason "superseded"   # end it, free the worktree slot
 mm task set-status <task_id> in_progress --note "status was stale"
 mm lease release <task_id>             # hand a stuck worktree slot back
-mm artifact <run_id> --title "Design review" --sections '[...]'   # Lavish HTML
+mm app                                 # the Command Center's address (the supervisor runs it)
+mm app serve                           # or run it in the foreground
+mm app pending                         # what you did in the browser that I still owe you
+mm app ack <id>                        # done with one of those
+mm app demo --serve                    # a throwaway home full of sample state, to look around
 mm card add --key K --title "Cap saved searches?" --option "a|A" --option "b|B" --recommend a
 mm deck list                           # every call waiting on you, one card each (merges too)
-mm deck answer K --answer a            # recorded as a durable decision
+mm deck answer K --answer a            # recorded as a durable decision (the app does this for you)
+mm doc add --key K --title T --file proposal.md   # a write-up for you to comment on
+mm doc comments K --unread             # your new comments
+mm doc resolve K <comment id> --note "Done."      # my reply, shown under your comment
+mm inbox sync --file mentions.json     # Slack mentions waiting on your reply (I fetch, mm stores)
+mm inbox status --state needs_auth     # whether I could reach Slack
+mm inbox pending                       # drafts and sends you asked for
+mm inbox draft <id> --file draft.txt   # the draft you asked for
+mm inbox sent <id> --ts <slack ts>     # the reply you approved went out
+mm artifact <run_id> --title "Design review" --sections '[...]'   # Lavish fallback only
 mm plan add --key K --title T --file plan.json   # several PRs, approved once on one card
 mm plan show K                         # each part's state and what it waits for
 mm plan rollout <run_id>               # cross-repo rollout order (`mm plan <run_id>` works too)

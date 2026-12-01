@@ -1,14 +1,15 @@
 ---
 name: review-surfaces
 description: >-
-  How Middle Manager gives the user a visual review surface (plans, diffs,
-  comparisons, connected decisions) and collects their feedback without freezing
-  the conversation. Use for every alignment the `align-with-the-user` skill sends
-  here (a plan for review, or more than two things to align on), which goes on the
-  deck (`mm card add`, then the loop below on the deck page), and whenever you
-  want to show the user something richer than prose and get annotations back. Mechanics live in the bundled `lavish-review` script and
-  in `mm`; this skill owns the judgment — when to use a surface and how to run the
-  loop.
+  How Middle Manager shows the user what it needs from them and collects their
+  answers without freezing the conversation: the Command Center, the local web app
+  the supervisor runs, with the deck of decisions (`mm card add`) and proposals to
+  comment on (`mm doc add`). Use for every alignment the `align-with-the-user`
+  skill sends here (a plan for review, or more than two things to align on), and
+  whenever you want to show the user something richer than prose and get comments
+  back. Lavish (the bundled `lavish-review` script) is only the fallback for an
+  installation where the app can't run. Mechanics live in `mm`; this skill owns
+  the judgment: when to use a surface and how to run the loop.
 user-invocable: false
 ---
 
@@ -16,21 +17,50 @@ user-invocable: false
 
 A plan for the user to review, or more than two things to align on, always goes on
 the deck: the `align-with-the-user` skill owns that rule and the shape of a card,
-and this skill owns the mechanics. Beyond that, use a one-off surface only for a
-rich proposal that is mostly reading (mocks, a side-by-side comparison), and put
-its decisions on the deck as cards. Either way, put it on the surface and hand control back to the user. The cardinal
-rule: **never hold your turn open waiting for their feedback.** A review is a
-hand-off — you open the surface, step back, and pick up their notes later.
+and this skill owns the mechanics. Beyond that, a write-up that is mostly reading
+goes into the app as a proposal, and its decisions go on the deck as cards. Either
+way, put it in the app and hand control back to the user. The cardinal rule:
+**never hold your turn open waiting for their feedback.** A review is a hand-off:
+you put it up, step back, and pick up their answers when they arrive.
 
-## The deck: where alignments go
+## The Command Center: where alignments go
 
-The deck is one standing page of every call waiting on the user, one card at a
-time, rendered by mm from its own state in the house design. You don't author its
-HTML; you author cards:
+The Command Center is a local web app (`mm app` prints its URL, by default
+`http://127.0.0.1:7717/`) that the supervisor runs, rendered live from mm's state
+in the house design. You don't author its pages; you author cards and proposals:
 
 ```bash
 mm card add --key K --title "…" --body-file body.html \
   --option "value|label|what it means" --option "…" --recommend value   # per decision
+mm doc add --key K --title "…" --file proposal.md                       # a write-up to read
+mm app                      # the URL to give the user
+# ... end your turn; the user answers and comments in the browser ...
+mm app pending              # what they did, each with the command that finishes it
+mm app ack ID               # after doing an answered card's next step
+mm doc resolve K ID --note "…"   # your reply to a comment, shown under it
+```
+
+*Waiting on you* is the deck: every call waiting on the user, one card at a time
+(your cards, todos blocked on them, plans, merges, a performance review awaiting
+alignment). An answer there goes through the same path as `mm deck answer`, so it
+is a durable decision at once, and it raises an event (`app_card_answered`) that
+wakes you through `mm wait`, `mm watch` and the session hooks. *Proposals* holds
+your write-ups section by section with a comment box on each; a comment raises
+`app_doc_comment`. Link a decision from a proposal as `[the question](/#card=K)`.
+`mm deck list` is still the one answer to "what do you need from me".
+
+The app shows when you last checked in (any `mm status`, `mm wait`, `mm deck`,
+`mm inbox sync` or `mm app pending`), so the user can tell a quiet day from a
+stopped session.
+
+## When the app can't run: Lavish
+
+Use this only on an installation where the Command Center can't run. `mm deck`
+still writes the deck as one static page (`<MM_HOME>/run/deck.html`), and each
+card's form queues one Lavish prompt carrying the `mm deck answer` command that
+records it; without Lavish the page shows that command for the user to paste back.
+
+```bash
 mm deck                     # re-render; prints the deck path and a count
 scripts/lavish-review open <deck path>
 # ... end your turn; the user answers card by card, then presses Send to Agent ...
@@ -38,15 +68,7 @@ scripts/lavish-review drain <deck path>
 mm deck answer K --answer value [--note "…"]   # for each queued answer
 ```
 
-Each card is one form that queues exactly one prompt, keyed by the card, so the
-user can change an answer before sending. A queued answer names the card key, its
-title, the option chosen and the note, and carries the `mm deck answer` command
-that records it; without Lavish the page shows that command for the user to paste
-back. The deck also shows todos blocked on the user and a performance review
-awaiting alignment, so `mm deck list` is the one answer to "what do you need from
-me". Keep the poller on the deck between alignments; `stop` it when nothing waits.
-
-## Pick a surface (for a one-off reading surface)
+## Pick a Lavish surface (fallback only, for a one-off reading surface)
 
 - **Rich (preferred when available): `lavish-axi`.** An interactive HTML surface the
   user can annotate. Drive it with the bundled script, never by calling
@@ -103,7 +125,7 @@ product, render offline, and never depend on a CDN.
   write it, then `mm feedback <artifact_id>` to read the sidecar. Same shape:
   produce, hand back, drain later.
 
-## The loop
+## The Lavish loop (fallback only)
 
 1. Produce the surface (Lavish HTML, or `mm artifact`).
 2. `lavish-review open <file>` (or just tell the user where the artifact is).
