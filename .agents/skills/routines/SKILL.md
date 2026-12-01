@@ -1,0 +1,164 @@
+---
+name: routines
+description: >-
+  Turn work the user asks for again and again into a routine: a local folder
+  with scripts for the mechanical part, a SKILL.md for the judgment, incremental
+  state, a view in the Command Center made for the decision it supports, and a
+  history of every run. Use when the same kind of request or check has come up
+  about three times (offer it once with `mm routine suggest`), when the user asks
+  to "make this a routine", "run it every time", or "automate this check", when
+  running one (`mm routine run`, `continue`, `finish`), when an `app_routine_run`
+  event arrives, and when a routine's trend shows it getting slower or dearer.
+user-invocable: true
+---
+
+# routines
+
+Some asks come back: every morning "what needs my review", every Monday "which
+dependencies are behind", after every deploy "did the error rate move". Doing each
+one from scratch costs the same tokens and the same minutes every time, and the
+user never sees how it went last time. A routine is that ask made efficient,
+inspectable and repeatable. It lives in `<MM_HOME>/routines/<name>/` on this machine
+and **is never committed**: `.mm/` is gitignored, and `mm hygiene check` refuses a
+routine's files even under `git add -f`.
+
+## Noticing: offer once, then respect the answer
+
+Detecting repetition is your judgment. mm gives you only the mechanics.
+
+- **Watch for the same kind of request or check about three times.** It counts
+  when the same question shows up in different words, against different dates or
+  repositories. One-off investigations don't count.
+- **Then offer once,** with a concrete draft. Write the draft `routine.json` (see
+  below) and run:
+
+  ```bash
+  mm routine suggest --title "Morning PR triage" \
+    --why "You asked which pull requests to review first on three mornings this week" \
+    --draft draft.json
+  ```
+
+  The card says what the user keeps doing, shows the draft's steps and view, and
+  offers **Create it** (recommended), **Not now** and **Never for this**.
+- **Never nag.** The same title revises the open card rather than adding one.
+  "Not now" holds the offer back for 14 days. "Never for this" is a standing
+  decision: `mm routine suggest` refuses it from then on, and so should you. Don't
+  reword the title to get around it.
+- **Create it** scaffolds the routine from your draft. The next step on the card
+  tells you where. Then write its real scripts and `SKILL.md` before the first run.
+
+## Building an efficient routine
+
+**Always make routines as efficient as possible.** That is the point of them.
+
+- **Scripts do everything that isn't judgment:** fetching, filtering, diffing,
+  formatting, counting. A script is free next to a model call, and it is the same
+  every time.
+- **Keep incremental state** in `$MM_STATE_DIR` (a watermark, the ids already
+  seen, the last result), so a run reads only what is new and nothing is read
+  twice.
+- **Judgment steps get the smallest possible input** (the script's filtered
+  output, not the raw source) **and the cheapest model that can do them.** Set
+  `efficiency.model_tier` to that tier and stick to it.
+- **Measure every run.** Script steps are timed by mm. For judgment, pass
+  `--tokens`, `--cost` and `--model` to `continue` or `finish`.
+- **Design the view around the decision the user makes from the output,** not
+  around the raw data. If they decide "what do I review first", lead with the
+  queue sorted by urgency, not a table of every field.
+- **Review the trend.** The Routines page draws each routine's duration (and cost)
+  over its last 20 runs. A line in red is getting slower. Make it cheaper: cache,
+  narrow the fetch, shrink the judgment input, drop a step.
+
+### The folder
+
+| Path | What it holds |
+| --- | --- |
+| `routine.json` | The manifest (below). Validated like a map spec: every problem at once, unknown fields refused |
+| `SKILL.md` | The goal, what the scripts do, what only the model decides, what a good result looks like |
+| `scripts/` | The mechanical steps |
+| `state/` | What one run leaves for the next |
+| `runs/<run_id>/` | `inputs.json`, each step's `<step>.json`, `logs/<step>.stdout.txt` and `.stderr.txt`, judgment files, `output.json`, `summary.txt` |
+| `view.html` (optional) | A fully custom view, shown in a frame that runs no script; `{{ path }}` placeholders are filled with escaped values |
+
+### The manifest
+
+```json
+{
+  "name": "morning-pr-triage",
+  "title": "Morning PR triage",
+  "goal": "Which pull requests to review first this morning, and why.",
+  "inputs": [{"name": "limit", "type": "integer", "default": 10, "label": "At most"}],
+  "steps": [
+    {"id": "collect", "type": "script", "run": ["python3", "scripts/collect.py"], "timeout": 60},
+    {"id": "triage", "type": "judgment", "prompt": "Give each a priority and one line why.",
+     "input": "collect.json", "output": "triage.json"}
+  ],
+  "outputs": {"summary": "string", "queue": "list", "events": "list"},
+  "view": {"sections": [
+    {"type": "list", "title": "Review queue", "path": "queue",
+     "item": {"title": "title", "meta": "meta", "body": "why", "link": "url", "tone": "priority"},
+     "tones": {"now": "risk", "today": "warn", "later": "todo"}},
+    {"type": "timeline", "path": "events", "item": {"when": "at", "title": "title", "body": "body"}}
+  ]},
+  "efficiency": {"expected_seconds": 90, "model_tier": "small"}
+}
+```
+
+- Input types: `string`, `integer`, `number`, `boolean`, `choice` (with
+  `choices`). An input without a default is required.
+- A script step's `run` is an interpreter (`python3`, `python`, `sh`, `bash`,
+  `node`) followed by a file in the routine folder, or that file alone. It runs
+  with no shell, in the routine folder, killed at `timeout` seconds. It gets a
+  small fixed environment plus `MM_ROUTINE_DIR`, `MM_RUN_ID`, `MM_RUN_DIR`,
+  `MM_STATE_DIR`, `MM_INPUTS`, `MM_INPUT_<NAME>`, `MM_PREV_OUTPUT`,
+  `MM_STEP_OUTPUT` (write the step's JSON here) and `MM_OUTPUT` (the run's
+  `output.json`). Tokens and other secrets in your own environment are not passed
+  on.
+- A judgment step's `input` is a file an earlier step wrote (the previous step's
+  output by default); `output` is the file you write.
+- `outputs` names the top-level fields of `output.json` with their types. The run
+  fails if one is missing.
+- View sections, each bound to a dotted path in the output: `stats` (`items` of
+  label, path, tone, unit), `table` (`columns` of key, label, `tones` from value to
+  tone, `link` naming the field with the URL), `list` (`item` fields title, meta,
+  body, link, tone), `timeline` (`item` fields when, title, body), `text` (a
+  Markdown string), `map` (a connected-map spec, at most one), and `compare` (this
+  run against the previous one by `key`, with the `fields` that count as a
+  change). Tones: good, active, todo, warn, risk, neutral.
+
+`mm routine new NAME --title T --goal G` scaffolds a folder with a sample script,
+a `SKILL.md` template and a default view to start from.
+
+## Running one
+
+- **From the command line:** `mm routine run NAME [--input k=v]`. A routine that
+  is all scripts finishes there. At the first judgment step the run waits and the
+  command prints exactly what to do: read the routine's `SKILL.md`, read the input
+  file, decide, write the output file, then
+  `mm routine continue RUN_ID --tokens N --cost USD --model M` (when steps remain)
+  or `mm routine finish RUN_ID --output <file> --summary "<one sentence>" --tokens N
+  --cost USD --model M` (when the judgment is the last step).
+- **From the app:** the Run button on a routine's page runs the scripts. For a
+  routine with a judgment step it then raises `app_routine_run`; `mm app pending`
+  lists it with the files to read and write and the command that finishes it.
+  Finishing the run handles the request.
+- **Respect the routine's own `SKILL.md`.** It is the judgment for that routine,
+  written when it was built; follow it over your habits. When it is wrong, fix it
+  there, not just this once.
+- `mm routine list`, `mm routine show NAME`, and `mm routine runs NAME [--json]`
+  show what exists and how its runs went. Point the user at
+  `http://127.0.0.1:<port>/routines/<name>` for the view and the history.
+
+## What the browser can and can't run
+
+The Run button runs only the steps in a manifest already on disk. The request
+names a routine and carries input values; values are checked against their
+declared types and reach the scripts only as environment variables and
+`inputs.json`, never in an argument list or through a shell. One run per routine
+at a time. The browser never starts a model: the judgment is always yours.
+
+## Never committed
+
+Routines are local to this installation. Don't copy one into the repository, a
+pull request, an issue or a skill. Describe the pattern generically if it is worth
+sharing.

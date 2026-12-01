@@ -1,4 +1,4 @@
-"""``mm app``, ``mm doc``, ``mm map`` and ``mm inbox``: the Command Center's command surface."""
+"""``mm app``, ``doc``, ``map``, ``routine`` and ``inbox``: the Command Center's commands."""
 
 from __future__ import annotations
 
@@ -67,6 +67,50 @@ def add_parsers(sub) -> None:
     mres.add_argument("comment_id", type=int)
     mres.add_argument("--note", required=True)
     mp.set_defaults(func=_cmd_map)
+
+    rt = sub.add_parser(
+        "routine", help="recurring work made repeatable: run, inspect and offer routines"
+    )
+    rsub = rt.add_subparsers(dest="routine_cmd", required=True)
+    rlist = rsub.add_parser("list", help="every routine on this machine")
+    rlist.add_argument("--json", action="store_true")
+    rshow = rsub.add_parser("show", help="one routine: its steps, inputs, view and last runs")
+    rshow.add_argument("name")
+    rshow.add_argument("--json", action="store_true")
+    rnew = rsub.add_parser("new", help="scaffold a routine: a sample script, SKILL.md, a view")
+    rnew.add_argument("name")
+    rnew.add_argument("--title", required=True)
+    rnew.add_argument("--goal", required=True)
+    rrun = rsub.add_parser("run", help="run its scripts; stop at the first judgment step")
+    rrun.add_argument("name")
+    rrun.add_argument("--input", action="append", default=[], metavar="NAME=VALUE")
+    rrun.add_argument("--json", action="store_true")
+    usage_help = {
+        "--tokens": "tokens the judgment used",
+        "--cost": "what it cost, in US dollars",
+        "--model": "the model that did it",
+    }
+    rcont = rsub.add_parser("continue", help="after a judgment step: run the rest")
+    rcont.add_argument("run_id")
+    rfin = rsub.add_parser("finish", help="close a run whose last step is the judgment")
+    rfin.add_argument("run_id")
+    rfin.add_argument("--output", type=Path, required=True, help="the run's output (JSON)")
+    rfin.add_argument("--summary", required=True)
+    for p in (rcont, rfin):
+        p.add_argument("--tokens", type=int, default=None, help=usage_help["--tokens"])
+        p.add_argument("--cost", type=float, default=None, help=usage_help["--cost"])
+        p.add_argument("--model", default=None, help=usage_help["--model"])
+        p.add_argument("--json", action="store_true")
+    rruns = rsub.add_parser("runs", help="a routine's run history, newest first")
+    rruns.add_argument("name")
+    rruns.add_argument("--json", action="store_true")
+    rsug = rsub.add_parser(
+        "suggest", help="offer the user a routine on the deck for something they keep asking"
+    )
+    rsug.add_argument("--title", required=True)
+    rsug.add_argument("--why", required=True, help="what the user keeps asking for")
+    rsug.add_argument("--draft", type=Path, required=True, help="a draft routine.json")
+    rt.set_defaults(func=_cmd_routine)
 
     ibx = sub.add_parser("inbox", help="Slack mentions waiting on the user's reply")
     isub = ibx.add_subparsers(dest="inbox_cmd", required=True)
@@ -409,6 +453,177 @@ def _cmd_map(args: argparse.Namespace) -> int:
     except (maps.MapError, OSError, UnicodeDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    return 2
+
+
+# --------------------------------------------------------------------------- mm routine
+
+
+def _run_dict(row) -> dict:
+    from middle_manager.command_center import routines
+
+    out = {k: row[k] for k in row.keys() if k not in ("steps", "inputs")}  # noqa: SIM118
+    out["steps"] = routines.steps_of(row)
+    out["inputs"] = json.loads(row["inputs"] or "{}")
+    return out
+
+
+def _print_run(row, routine, as_json: bool) -> None:
+    from middle_manager.command_center import routines
+
+    if as_json:
+        out = _run_dict(row)
+        if row["status"] == "waiting":
+            out["judgment"] = routines.judgment_brief(routine, row)
+        print(json.dumps(out, indent=2))
+        return
+    if row["status"] == "waiting":
+        print(routines.describe_wait(routines.judgment_brief(routine, row)))
+        return
+    seconds = row["duration_s"] or 0
+    if row["status"] == "succeeded":
+        print(f"run {row['run_id']} succeeded in {seconds:.1f} s: {row['summary']}")
+        print(f"output: {row['output_path']}")
+    else:
+        print(f"run {row['run_id']} {row['status']}: {row['error'] or row['summary']}")
+        print(f"logs: {Path(row['run_dir']) / 'logs'}")
+
+
+def _cmd_routine(args: argparse.Namespace) -> int:
+    from middle_manager.command_center import routines, server
+    from middle_manager.config import app_policy
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    base = server.url(app_policy().port).rstrip("/")
+    try:
+        cmd = args.routine_cmd
+        if cmd == "list":
+            found = routines.list_routines()
+            if args.json:
+                out = []
+                for name, routine, problem in found:
+                    last = routines.runs_of(conn, name, 1)
+                    out.append(
+                        {
+                            "name": name,
+                            "title": routine.title if routine else None,
+                            "problem": problem,
+                            "last_run": _run_dict(last[0]) if last else None,
+                        }
+                    )
+                print(json.dumps(out, indent=2))
+                return 0
+            if not found:
+                print(f"no routines (they live in {routines.routines_dir()})")
+            for name, routine, problem in found:
+                if routine is None:
+                    print(f"{name}: cannot load: {problem}")
+                    continue
+                last = routines.runs_of(conn, name, 1)
+                tail = (
+                    f"last run {last[0]['status']} {last[0]['started_at']}" if last else "never run"
+                )
+                print(f"{name}: {routine.title} ({tail})")
+            return 0
+        if cmd == "new":
+            routine = routines.scaffold(args.name, args.title, args.goal)
+            print(f"routine {routine.name} scaffolded at {routine.folder}")
+            print(
+                "next: write scripts/ and SKILL.md so they do the real work, then "
+                f"`mm routine run {routine.name}`"
+            )
+            print(f"show the user: {base}/routines/{routine.name}")
+            return 0
+        if cmd == "show":
+            routine = routines.load(args.name)
+            rows = routines.runs_of(conn, routine.name, 5)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "name": routine.name,
+                            "folder": str(routine.folder),
+                            "manifest": routine.manifest,
+                            "url": f"{base}/routines/{routine.name}",
+                            "runs": [_run_dict(r) for r in rows],
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+            m = routine.manifest
+            print(f"{m['title']}  (routine {routine.name}, {routine.folder})")
+            print(f"  {m['goal']}")
+            eff = m["efficiency"]
+            print(f"  expected {eff['expected_seconds']} s; judgment tier {eff['model_tier']}")
+            for i in m["inputs"]:
+                default = "" if i["default"] is None else f" = {i['default']!r}"
+                print(f"  input {i['name']} ({i['type']}){default}")
+            for n, s in enumerate(m["steps"], 1):
+                if s["type"] == "script":
+                    print(f"  {n}. {s['id']}: script `{' '.join(s['run'])}` ({s['timeout']} s)")
+                else:
+                    print(f"  {n}. {s['id']}: judgment, {s['input']} -> {s['output']}")
+            kinds = ", ".join(sec["type"] for sec in m["view"]["sections"])
+            print(f"  view: {kinds}")
+            for r in rows:
+                print(f"  run {r['run_id']} {r['status']}: {r['summary'] or r['error'] or ''}")
+            print(f"show the user: {base}/routines/{routine.name}")
+            return 0
+        if cmd == "run":
+            routine = routines.load(args.name)
+            given = routines.parse_assignments(args.input)
+            row = routines.start_run(conn, routine, given, started_by="cli")
+            row = routines.advance(conn, row["run_id"])
+            _print_run(row, routine, args.json)
+            return 0 if row["status"] != "failed" else 1
+        if cmd in ("continue", "finish"):
+            usage = {"tokens": args.tokens, "cost": args.cost, "model": args.model}
+            if cmd == "continue":
+                row = routines.continue_run(conn, args.run_id, **usage)
+            else:
+                row = routines.finish_run(
+                    conn, args.run_id, output=args.output, summary=args.summary, **usage
+                )
+            _print_run(row, routines.load(row["routine"]), args.json)
+            return 0 if row["status"] != "failed" else 1
+        if cmd == "runs":
+            routines.load(args.name)
+            rows = routines.runs_of(conn, args.name)
+            if args.json:
+                print(json.dumps([_run_dict(r) for r in rows], indent=2))
+                return 0
+            if not rows:
+                print("no runs yet")
+            for r in rows:
+                seconds = f"{r['duration_s']:.1f} s" if r["duration_s"] is not None else "-"
+                cost = f" ${r['cost']:.4f}" if r["cost"] else ""
+                tokens = f" {r['tokens']} tokens" if r["tokens"] else ""
+                print(
+                    f"{r['run_id']} [{r['status']}] by {r['started_by']}, {seconds}{tokens}{cost}: "
+                    f"{r['summary'] or r['error'] or ''}"
+                )
+            return 0
+        if cmd == "suggest":
+            try:
+                draft = json.loads(args.draft.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise routines.RoutineError(f"{args.draft} is not valid JSON: {exc}") from exc
+            key, verb = routines.suggest(conn, title=args.title, why=args.why, draft=draft)
+            print(f"{verb}: card {key} is on the deck (Create it, Not now, Never for this)")
+            print(f"show the user: {base}/#card={key}")
+            return 0
+    except (routines.RoutineError, OSError, UnicodeDecodeError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:  # deck.CardError from suggest
+        from middle_manager import deck
+
+        if isinstance(exc, deck.CardError):
+            print(str(exc), file=sys.stderr)
+            return 1
+        raise
     return 2
 
 

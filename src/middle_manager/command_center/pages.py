@@ -800,3 +800,4 @@ register_route("GET", "/api/ping", _ping)
 # --------------------------------------------------------------------------- later sections
 
 from middle_manager.command_center import maps_page as _maps_page  # noqa: E402,F401,I001
+from middle_manager.command_center import routines_page as _routines_page  # noqa: E402,F401,I001

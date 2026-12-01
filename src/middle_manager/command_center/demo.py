@@ -1,7 +1,8 @@
 """``mm app demo``: seed a throwaway home so the Command Center has something to show.
 
 Everything here is invented: a repository called ``web-app``, people called Ana
-and Ben, a channel called ``#web-app``, and four services in a sample map. It
+and Ben, a channel called ``#web-app``, four services in a sample map, and two
+routines that read bundled sample files. It
 never touches the caller's own home; the caller points ``MM_HOME`` at a fresh
 directory first.
 """
@@ -14,7 +15,7 @@ import time
 from pathlib import Path
 
 from middle_manager import deck, final_report, plan_parts, progress
-from middle_manager.command_center import docs, inbox, maps, wake
+from middle_manager.command_center import docs, inbox, maps, routine_demo, wake
 from middle_manager.state import init_db, store
 
 BRIEF = """# {title}
@@ -500,8 +501,12 @@ def seed(home: Path) -> dict[str, object]:
     maps.add_comment(
         conn, spec["key"], "trial", "Can the trial include the support team's workspace too?"
     )
+    # Two routines with past runs; the newest triage run waits on the manager.
+    routine_runs = routine_demo.seed(conn)
     wake.touch_manager(conn)
     return {
+        "routines": ["dependency-freshness", "morning-pr-triage"],
+        "waiting_run": routine_runs["waiting"],
         "home": str(home),
         "task": task_id,
         "plan": "sharing",

@@ -248,6 +248,7 @@ ACTIONABLE_KINDS = (
     "app_card_answered",
     "app_doc_comment",
     "app_map_comment",
+    "app_routine_run",
     "inbox_draft_requested",
     "inbox_send_requested",
 )

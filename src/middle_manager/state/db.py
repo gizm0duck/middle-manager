@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -505,6 +505,51 @@ CREATE TABLE IF NOT EXISTS map_comments (
     read_at TEXT,
     resolved_at TEXT,
     resolution TEXT
+);
+
+-- One run of a routine (`mm routine run`, or the Run button in the app). The
+-- routine itself is a folder under <MM_HOME>/routines/; the run's files are in
+-- ``run_dir``. ``steps`` is a JSON list of {id, type, status, started_at,
+-- seconds, exit_code}; ``current_step`` is where a waiting run resumes.
+CREATE TABLE IF NOT EXISTS routine_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    routine TEXT NOT NULL,
+    run_id TEXT NOT NULL UNIQUE,
+    started_by TEXT NOT NULL DEFAULT 'cli',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    duration_s REAL,
+    steps TEXT NOT NULL DEFAULT '[]',
+    current_step INTEGER NOT NULL DEFAULT 0,
+    inputs TEXT NOT NULL DEFAULT '{}',
+    tokens INTEGER,
+    cost REAL,
+    model TEXT,
+    summary TEXT,
+    output_path TEXT,
+    run_dir TEXT NOT NULL,
+    error TEXT,
+    request_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS routine_runs_by_routine ON routine_runs (routine, started_at);
+
+-- A routine the manager offered the user on the deck (`mm routine suggest`),
+-- one row per fingerprint of its title, so an offer is never made twice.
+CREATE TABLE IF NOT EXISTS routine_suggestions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    why TEXT NOT NULL,
+    draft TEXT NOT NULL,
+    card_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    routine TEXT,
+    offers INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    answered_at TEXT
 );
 
 -- Slack mentions waiting on the user's reply, pushed in by the manager session

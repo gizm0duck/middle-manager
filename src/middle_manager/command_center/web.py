@@ -6,8 +6,8 @@ A later section touches neither this file's logic nor the other pages:
 
 - :func:`register_nav` adds a :class:`NavItem` to the title bar: a ``key`` (the
   page passes it as ``active``), the ``label``, the ``path`` it links to, an
-  ``order`` (Waiting on you is 10, Maps 15, Replies 20, Proposals 30, History 40;
-  leave gaps), and optionally ``badge(conn) -> int`` for a count shown beside it.
+  ``order`` (Waiting on you is 10, Maps 15, Replies 20, Routines 25, Proposals 30,
+  History 40; leave gaps), and optionally ``badge(conn) -> int`` for a count shown beside it.
 - :func:`register_route` maps a method and a path regex to a handler,
   ``handler(req: Request) -> Response``. Use :func:`page` to wrap a body in the
   frame (title bar, house stylesheet, theme) and :func:`json_response` for a small
@@ -16,7 +16,7 @@ A later section touches neither this file's logic nor the other pages:
 - Everything shown that did not come from the manager is escaped (``esc``).
 
 Import the module that registers the section from ``command_center/pages.py``'s
-last lines, the way Maps (``maps_page.py``) is.
+last lines, the way Maps (``maps_page.py``) and Routines (``routines_page.py``) are.
 """
 
 from __future__ import annotations
