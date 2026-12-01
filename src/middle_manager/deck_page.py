@@ -197,7 +197,7 @@ def _card(index: int, card: deck.Card, now: datetime) -> str:
     </article>"""
 
 
-_SCRIPT = r"""
+PAGER_SCRIPT = r"""
 (function () {
   var cards = Array.prototype.slice.call(document.querySelectorAll('.deck-card'));
   var pos = document.querySelector('.deck-pager__pos');
@@ -225,6 +225,13 @@ _SCRIPT = r"""
       if (r) { r.checked = true; r.focus(); e.preventDefault(); }
     }
   });
+  show(0);
+})();
+"""
+
+#: Without the app: each card's submit queues a Lavish prompt, or shows the command.
+LAVISH_SCRIPT = r"""
+(function () {
   function q(s) { return "'" + String(s).replace(/'/g, "'\\''") + "'"; }
   Array.prototype.forEach.call(document.querySelectorAll('.deck-form'), function (f) {
     var status = f.querySelector('.ads-form__status');
@@ -271,20 +278,35 @@ _SCRIPT = r"""
       }
     });
   });
-  show(0);
 })();
 """.replace("__WRITTEN__", WRITTEN)
+_SCRIPT = PAGER_SCRIPT + LAVISH_SCRIPT
 
 
-def render(cards: list[deck.Card], *, now: datetime | None = None) -> str:
-    now = now or datetime.now(UTC)
-    stamp = now.strftime("%Y-%m-%d %H:%M UTC")
-    waiting = sum(1 for c in cards if c.status == "open")
-    aside = len(cards) - waiting
-    count = f"{waiting} waiting on you" + (f", {aside} put aside" if aside else "")
-    if cards:
-        many = " data-many" if len(cards) > 1 else ""
-        body = f"""
+def css() -> str:
+    """The deck's rules and every card kind's, for a page that shows cards."""
+    return _DECK_CSS + "".join(k.css for k in deck.KINDS.values())
+
+
+_FOOTER = """
+  <footer class="ads-subtlest ads-small">
+    <kbd>[</kbd> and <kbd>]</kbd> move between cards; <kbd>1</kbd>&ndash;<kbd>9</kbd> pick an
+    option. Send each card, then press <em>Send to Agent</em>.
+  </footer>"""
+
+EMPTY = """
+  <section class="ads-empty" aria-label="Cards">
+    <h2>Nothing waits on you</h2>
+    <p>Every call is made. New ones will show up here.</p>
+  </section>"""
+
+
+def stack_html(cards: list[deck.Card], now: datetime, *, footer: str = _FOOTER) -> str:
+    """The pager and the pile of cards (the shown one first), or the empty state."""
+    if not cards:
+        return EMPTY
+    many = " data-many" if len(cards) > 1 else ""
+    return f"""
   <section class="deck-stack" aria-label="Cards">
     <div class="ads-row ads-row--between deck-pager">
       <button type="button" class="ads-btn ads-btn--subtle ads-btn--sm" data-deck-prev
@@ -295,17 +317,16 @@ def render(cards: list[deck.Card], *, now: datetime | None = None) -> str:
     </div>
     <div class="deck-pile"{many}>{"".join(_card(i, c, now) for i, c in enumerate(cards))}
     </div>
-  </section>
-  <footer class="ads-subtlest ads-small">
-    <kbd>[</kbd> and <kbd>]</kbd> move between cards; <kbd>1</kbd>&ndash;<kbd>9</kbd> pick an
-    option. Send each card, then press <em>Send to Agent</em>.
-  </footer>"""
-    else:
-        body = """
-  <section class="ads-empty" aria-label="Cards">
-    <h2>Nothing waits on you</h2>
-    <p>Every call is made. New ones will show up here.</p>
-  </section>"""
+  </section>{footer}"""
+
+
+def render(cards: list[deck.Card], *, now: datetime | None = None) -> str:
+    now = now or datetime.now(UTC)
+    stamp = now.strftime("%Y-%m-%d %H:%M UTC")
+    waiting = sum(1 for c in cards if c.status == "open")
+    aside = len(cards) - waiting
+    count = f"{waiting} waiting on you" + (f", {aside} put aside" if aside else "")
+    body = stack_html(cards, now)
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -314,8 +335,7 @@ def render(cards: list[deck.Card], *, now: datetime | None = None) -> str:
 <title>Waiting on you ({waiting})</title>
 <style>
 {stylesheet()}
-{_DECK_CSS}
-{"".join(k.css for k in deck.KINDS.values())}
+{css()}
 </style>
 </head>
 <body>
