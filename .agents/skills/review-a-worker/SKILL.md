@@ -96,6 +96,14 @@ and re-runs all gates each round.
   capture directory named. A done note that says "all gates pass" without per-command
   numbers is not evidence — ask for the numbers, or run the commands yourself at head,
   before approving (2026-08-31, task 36).
+- **Risk ratings**: `mm review show` prints the seven ratings from the worker's final
+  report at this head (blast radius, behavior, undo, evidence, sensitivity, novelty,
+  dependencies). Check each against the diff, not against the reason: a "low" blast
+  radius on a change to a shared helper, or "shown end to end" evidence with no
+  capture, is wrong. Approve with `--risk "<axis>=<level>: <why>"` for each one you
+  change; the user's merge card shows your value, marked as adjusted. No report at
+  this head means delivery will refuse: ask the worker to file it (`mm report`),
+  don't approve around it.
 - **Open the captures.** For anything with a visual surface, view at least one
   after-capture — the state the change most affects — before `mm review approve`. A
   report saying "screenshots captured" is not evidence; the pixels are. An action-sheet
@@ -122,7 +130,8 @@ worker's choice matches the source, the checkpoint was wrong — say so in the l
 
 ## 5. Approve, deliver, and say what shipped
 
-`mm review approve <id>` at the exact head, then `mm deliver <id>` — it opens the
+`mm review approve <id>` at the exact head (with any `--risk` changes), then
+`mm deliver <id>`, which also needs the final report bound to that head — it opens the
 pull request against the task's recorded stack parent (dispatched with `--base`),
 or against `main` for a bottom layer; pass `--base` only to override. Then tell the
 user in plain terms what landed, what was flagged and not done, and what needs them,

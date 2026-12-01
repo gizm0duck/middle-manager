@@ -21,8 +21,11 @@ next brief.
 
 ## When
 
-Right before the final `mm progress <task_id> --phase done` — after verification,
-while the task is still fresh. Also after giving up on a task (`--phase blocked`),
+Right before your final report (`mm report <task_id> --file <markdown>`, then the
+last `mm progress <task_id> --phase done` or `--phase review`) — after verification,
+while the task is still fresh. The reflection is about the work and the manager;
+the final report is the change's story and its seven risk ratings for the user, so
+keep them apart. Also after giving up on a task (`--phase blocked`),
 which is when the reflection matters most.
 
 ## What to write

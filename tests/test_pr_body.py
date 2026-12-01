@@ -114,7 +114,7 @@ def test_the_body_is_composed_from_the_brief_the_reports_and_the_approval(
 
     body = pr_body.compose(task.id, head_sha="b" * 40, conn=task.conn)
 
-    assert "## Why" in body
+    assert "## Intent" in body
     assert "nothing to read" in body  # from the brief's first section
     assert "The panel now renders the worker's own report first." in body
     assert "Bumped the linter pin" in body
@@ -140,12 +140,13 @@ def test_a_section_the_closing_report_missed_is_carried_from_an_earlier_report(
     progress.record(task.id, phase="done", note="Finished the panel.", conn=task.conn)
     body = pr_body.compose(task.id, head_sha="b" * 40, conn=task.conn)
     assert "Finished the panel." in body
-    assert "**Flagged, not done**" in body
-    assert "The migration needs a second pass." in body
+    # It lands under its own heading now, not as a bold lead inside What changed.
+    not_done = body[body.index("## Not done") : body.index("## Stack")]
+    assert "The migration needs a second pass." in not_done
 
 
 def test_a_brief_whose_first_section_is_why_says_why_once(task) -> None:
-    """The composed "## Why" already names the section; a bold lead repeats the word."""
+    """A brief's "## Why" is the reason itself; under "## Intent" its bold lead adds nothing."""
     preflight.archive_brief(
         "papaya",
         task.id,
@@ -154,7 +155,7 @@ def test_a_brief_whose_first_section_is_why_says_why_once(task) -> None:
     )
     body = pr_body.compose(task.id, head_sha="b" * 40, conn=task.conn)
     assert "**Why**" not in body
-    assert body.count("## Why") == 1
+    assert "## Why" not in body and body.count("## Intent") == 1
     assert "Shane, 2026-09-04: every body was rewritten by hand." in body
     assert "The three fixes." not in body  # the next section of the same depth ends it
 
@@ -199,7 +200,7 @@ def test_the_newest_report_stands_in_when_the_done_note_has_not_landed(task) -> 
 
 def test_a_task_with_no_brief_and_no_reports_still_produces_a_valid_body(task) -> None:
     body = pr_body.compose(task.id, head_sha="c" * 40, conn=task.conn)
-    for heading in ("## Why", "## What", "## Verification", "## Stack"):
+    for heading in ("## Intent", "## What changed", "## Verified", "## Risk", "## Not done"):
         assert heading in body
     assert "No brief was archived" in body
     assert '"Rebuild the review surface"' in body
@@ -255,7 +256,7 @@ def test_deliver_opens_the_pull_request_with_the_composed_body(task, monkeypatch
 
     argv = next(a for a in calls if a[:3] == ["gh", "pr", "create"])
     body = argv[argv.index("--body") + 1]
-    assert "## Why" in body
+    assert "## Intent" in body
     assert "nothing to read" in body
     assert argv[argv.index("--title") + 1] == "Rebuild the review surface"
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -320,6 +320,42 @@ CREATE TABLE IF NOT EXISTS cards (
     answered_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status, created_at);
+
+-- A worker's final report (see final_report.py): five sections and seven risk
+-- ratings, bound to the worktree head it was filed at. Delivery refuses unless
+-- one is bound to the approved head. ``sections`` is a JSON object keyed by
+-- heading; ``ratings`` a JSON object keyed by axis, each {level, reason};
+-- ``figures`` a JSON list of before/after pictures copied under MM_HOME.
+CREATE TABLE IF NOT EXISTS final_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    head_sha TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sections TEXT NOT NULL,
+    ratings TEXT NOT NULL,
+    figures TEXT NOT NULL DEFAULT '[]',
+    added INTEGER,
+    removed INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_final_reports_task ON final_reports(task_id, head_sha);
+
+-- The manager's change to a worker's risk rating, made with `mm review approve
+-- --risk`. The worker's own rating stays on the report; this row says who moved
+-- which axis from what to what, and why.
+CREATE TABLE IF NOT EXISTS risk_adjustments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    report_id INTEGER NOT NULL REFERENCES final_reports(id) ON DELETE CASCADE,
+    review_id INTEGER REFERENCES reviews(id) ON DELETE SET NULL,
+    axis TEXT NOT NULL,
+    worker_level TEXT NOT NULL,
+    level TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    adjusted_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_risk_adjustments_report ON risk_adjustments(report_id, id);
 """
 
 

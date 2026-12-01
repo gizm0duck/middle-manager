@@ -185,7 +185,15 @@ of re-reading the brief for it.
 - **Evidence contract.** Which artefacts count as proof and how each is named or sized —
   one line per artefact. The directory is the environment block's `.mm-evidence/` inside
   the worktree (the worker creates it); do not name another. "Capture screenshots" with no destination produced two receipt-less
-  deliveries in one window (2026-09-01).
+  deliveries in one window (2026-09-01). The contract ends with the **final report**:
+  the worker files `mm report <task_id> --file <markdown>` after its last commit, with
+  the five headings Intent, What changed, Verified, Risk and Not done, and under Risk
+  seven `- <Axis>: low|medium|high — <why>` lines (blast radius, behavior, undo,
+  evidence, sensitivity, novelty, dependencies; reasons at most 100 characters).
+  Before/after captures go under Verified as `![Before: caption](path)` /
+  `![After: caption](path)`, so the user's merge card shows them. Delivery refuses
+  without a report bound to the approved head; the worker preamble already says
+  this, so the brief only names which captures count as the before and the after.
 - **Standing gate policy.** Which single gate is authoritative; what a flaky gate means
   (re-run once, then report the flake with both outputs — never loosen it, never skip
   it, never call it unrelated without checking the base branch's own runs); and when a

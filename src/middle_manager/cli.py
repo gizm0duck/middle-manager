@@ -1130,6 +1130,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
             if note:
                 print(f"note on the standing approval: {note}")
                 print()
+            from middle_manager import final_report
+
+            print(final_report.show_block(conn, args.task_id, bundle.head_sha))
+            print()
             plan_record = plan_review_cli.show_block(args.task_id)
             if plan_record:
                 print(plan_record)
@@ -1159,10 +1163,40 @@ def _cmd_review(args: argparse.Namespace) -> int:
             print(bundle.diffstat or "(no changes)")
             return 0
         if args.review_cmd == "approve":
+            from middle_manager import final_report
+            from middle_manager.review import head_sha
+            from middle_manager.state import init_db, store
+
+            conn = init_db()
+            task = store.get_task(conn, args.task_id)
+            head = head_sha(task["worktree_path"]) if task is not None else ""
+            try:
+                # Check every override (and that there is a report to override) before
+                # the approval is written, so a typo cannot leave half a review behind.
+                for spec in args.risk:
+                    final_report.parse_override(spec)
+                if args.risk:
+                    final_report.require_report_at(conn, args.task_id, head)
+            except final_report.ReportError as exc:
+                print(f"review error: {exc}", file=sys.stderr)
+                return 1
             res = record_review(args.task_id, "approved", args.findings or "", note=args.note or "")
             print(f"approved task {args.task_id} at {res['head_sha'][:8]}")
             if res["note"]:
                 print(f"note recorded with the approval: {res['note']}")
+            if args.risk:
+                review_row = conn.execute(
+                    "SELECT id FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                    (args.task_id,),
+                ).fetchone()
+                for change in final_report.record_overrides(
+                    conn, args.task_id, res["head_sha"], args.risk, review_id=review_row["id"]
+                ):
+                    print(
+                        f"risk adjusted: {change['axis']} {change['from'] or '-'} -> "
+                        f"{change['to']} ({change['reason']})"
+                    )
+            print(final_report.show_block(conn, args.task_id, res["head_sha"]))
             return 0
         if args.review_cmd == "request-changes":
             res = record_review(args.task_id, "changes_requested", args.findings or "")
@@ -2628,6 +2662,17 @@ def build_parser() -> argparse.ArgumentParser:
                     "in the pull request `mm deliver` opens"
                 ),
             )
+            p.add_argument(
+                "--risk",
+                action="append",
+                default=[],
+                metavar="'<axis>=<level>: <why>'",
+                help=(
+                    "change one of the worker's seven risk ratings after checking it "
+                    "(repeatable); recorded as the manager's adjustment, shown on the merge "
+                    "card and in the pull request"
+                ),
+            )
     from middle_manager import plan_review_cli
 
     plan_review_cli.add_parser(rvsub)
@@ -2721,9 +2766,10 @@ def build_parser() -> argparse.ArgumentParser:
     tlist.add_argument("--json", action="store_true")
     todo.set_defaults(func=_cmd_todo)
 
-    from middle_manager import deck_cli
+    from middle_manager import deck_cli, report_cli
 
     deck_cli.add_parsers(sub)
+    report_cli.add_parser(sub)
 
     board_cmd = sub.add_parser("board", help="render the work board from ledger + live state")
     board_cmd.add_argument("--write", action="store_true", help="also refresh .mm/memory/tasks.md")
