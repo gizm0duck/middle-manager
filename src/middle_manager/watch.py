@@ -379,6 +379,15 @@ def tick(
                 "note": result.note,
             }
         )
+    # Parts of an approved plan start themselves here, through `mm dispatch`'s own
+    # path, once what they wait on has happened (see plan_parts.py).
+    plan_news: list[str] = []
+    try:
+        from middle_manager import plan_parts
+
+        plan_news = plan_parts.advance(conn)
+    except Exception:  # noqa: BLE001 - a plan must never take the heartbeat down
+        plan_news = []
     marks = ",".join("?" for _ in NEEDS_ME)
     needs_me = [
         dict(r)
@@ -406,6 +415,7 @@ def tick(
         "open_todos": len(board.open_todos(conn)),
         "prs": prs,
         "recorded_merges": recorded_merges,
+        "plans": plan_news,
         "usage_advisories": health.usage_advisories(conn),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
     }
@@ -429,6 +439,8 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
     if snapshot["in_flight"] or snapshot["needs_me"]:
         return False
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
+        return False
+    if snapshot.get("plans"):
         return False
     return not any(entry.get("ci") in ("pending", "fail") for entry in snapshot["prs"])
 
@@ -465,6 +477,8 @@ def render(snapshot: dict[str, Any]) -> str:
             for m in snapshot["recorded_merges"]
         )
         line += " | merged: " + landed
+    if snapshot.get("plans"):
+        line += " | plans: " + "; ".join(snapshot["plans"])
     if snapshot.get("usage_advisories"):
         line += " | " + "; ".join(
             health.describe_usage_advisory(item) for item in snapshot["usage_advisories"]

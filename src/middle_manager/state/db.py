@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -356,6 +356,57 @@ CREATE TABLE IF NOT EXISTS risk_adjustments (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_risk_adjustments_report ON risk_adjustments(report_id, id);
+
+-- A plan split into several parts (see plan_parts.py). ``spec`` is the validated
+-- plan as JSON (parts, user steps, each part's brief copied under MM_HOME), so an
+-- edit to the source file after `mm plan add` changes nothing. ``status`` is
+-- proposed (on the deck), approved, saved (for later), abandoned or superseded.
+CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    spec TEXT NOT NULL,
+    run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+    decision_id INTEGER REFERENCES decisions(id) ON DELETE SET NULL,
+    supersedes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    approved_at TEXT
+);
+
+-- One part of an approved plan: waiting, ready (its needs are met but its start
+-- was refused or has not run yet), starting (claimed by one dispatcher),
+-- dispatched (linked to its task) or done (its task merged). ``last_error`` is
+-- what the last refused start said.
+CREATE TABLE IF NOT EXISTS plan_parts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    part TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting',
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    last_error TEXT,
+    claimed_at TEXT,
+    started_at TEXT,
+    done_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (plan_id, part)
+);
+
+-- A step only the user can do: waiting (not asked yet), asked (its card is on
+-- the deck), done, or refused (the user said they cannot).
+CREATE TABLE IF NOT EXISTS plan_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    step TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting',
+    card_key TEXT,
+    asked_at TEXT,
+    done_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (plan_id, step)
+);
 """
 
 

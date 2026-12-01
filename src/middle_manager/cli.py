@@ -480,39 +480,51 @@ def _dispatch_trust(args: argparse.Namespace, instructions: str, provider: str):
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
+    return run_dispatch(args)[0]
+
+
+def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, dict | None]:
+    """``mm dispatch`` with its output going to ``out``/``err``; returns (exit code, response).
+
+    The plan's parts start through here too (see :mod:`middle_manager.plan_parts`), so a
+    part gets exactly the checks, routing and stacking a hand-run dispatch gets.
+    """
     from middle_manager import brief_lint, health, preflight
     from middle_manager.config import default_worker_provider
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
 
+    out = out or sys.stdout
+    err = err or sys.stderr
+
     try:
         health.require_dispatch_capacity(args.repo)
     except health.DispatchHealthError as exc:
-        print(f"dispatch refused: {exc}", file=sys.stderr)
-        return 1
+        print(f"dispatch refused: {exc}", file=err)
+        return 1, None
 
     # Preflight first: refuse before any task state exists, and say why plainly.
     if args.accept_preflight and not (args.reason or "").strip():
         print(
             "dispatch: --accept-preflight needs --reason saying why the check is waved through",
-            file=sys.stderr,
+            file=err,
         )
-        return 2
+        return 2, None
     if args.brief and args.instructions:
-        print("dispatch: pass --brief <file> or --instructions, not both", file=sys.stderr)
-        return 1
+        print("dispatch: pass --brief <file> or --instructions, not both", file=err)
+        return 1, None
     if not args.title and not args.brief:
         print(
             "dispatch: name the objective with --title, or pass --brief <file> and let the "
             "brief's first Markdown heading name it",
-            file=sys.stderr,
+            file=err,
         )
-        return 1
+        return 1, None
     try:
         instructions = preflight.read_brief(args.brief) if args.brief else (args.instructions or "")
         preflight.check_disk()
     except preflight.PreflightError as exc:
-        print(f"dispatch refused: {exc}", file=sys.stderr)
-        return 1
+        print(f"dispatch refused: {exc}", file=err)
+        return 1, None
     # An omitted --provider means "whatever this instance runs workers as", never
     # the stub provider: defaulting to `fake` sent a real task to a fake worker on
     # 2026-09-04, which pushed a stub branch to a live GitHub remote (issue #49).
@@ -547,15 +559,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if findings:
             # Wrong premises and self-contradicting scope cost 25 and 13 reflections
             # in cycle 4 (issue #59); say so before the worker is out the door.
-            print(f"brief lint: {len(findings)} finding(s) in {args.brief}", file=sys.stderr)
-            print(brief_lint.render(findings, args.brief), file=sys.stderr)
+            print(f"brief lint: {len(findings)} finding(s) in {args.brief}", file=err)
+            print(brief_lint.render(findings, args.brief), file=err)
             if args.strict:
                 print(
                     "dispatch refused: --strict and the brief lint found problems; fix the "
                     "brief (see `mm brief lint`) or dispatch without --strict",
-                    file=sys.stderr,
+                    file=err,
                 )
-                return 1
+                return 1, None
 
     title = args.title
     if not title:
@@ -564,10 +576,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             print(
                 f"dispatch: {args.brief} has no Markdown heading to take the objective from — "
                 "open the brief with a '# ...' heading, or pass --title",
-                file=sys.stderr,
+                file=err,
             )
-            return 1
-        print(f'objective taken from the brief\'s first heading: "{title}"')
+            return 1, None
+        print(f'objective taken from the brief\'s first heading: "{title}"', file=out)
 
     if provider == "fake":
         from middle_manager import repos
@@ -577,7 +589,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             print(
                 f"warning: --provider fake on {args.repo}, whose origin is {origin} — the fake "
                 "worker writes a stub and refuses to push to a remote that is not a local path; "
-                "pass --provider claude or --provider codex for real work"
+                "pass --provider claude or --provider codex for real work",
+                file=out,
             )
 
     # The remote, starting commit and gate a worker is about to be handed (issue
@@ -587,11 +600,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         trust = _dispatch_trust(args, instructions, provider)
     except preflight.PreflightError as exc:
         hint = f" (override: --accept-preflight {exc.check} --reason ...)" if exc.check else ""
-        print(f"dispatch refused: {exc}{hint}", file=sys.stderr)
-        return 1
+        print(f"dispatch refused: {exc}{hint}", file=err)
+        return 1, None
     for check, text in trust.overridden.items():
         if text:
-            print(f"preflight {check} accepted ({args.reason}): {text}")
+            print(f"preflight {check} accepted ({args.reason}): {text}", file=out)
 
     client = SupervisorClient()
     try:
@@ -614,40 +627,45 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             preflight_reason=args.reason,
         )
     except SupervisorUnavailable as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
+        print(str(exc), file=err)
+        return 1, None
     if not resp.get("ok"):
-        print(f"dispatch failed: {resp.get('error')}", file=sys.stderr)
-        return 1
-    print(f"dispatched task {resp['task_id']} in run {resp['run_id']} (branch {resp['branch']})")
+        print(f"dispatch failed: {resp.get('error')}", file=err)
+        return 1, None
+    print(
+        f"dispatched task {resp['task_id']} in run {resp['run_id']} (branch {resp['branch']})",
+        file=out,
+    )
     if resp.get("prior_attempt"):
         print(
             f"prior attempt: task {resp['prior_attempt']} carried this objective before; the "
-            "worker's environment block says how it ended"
+            "worker's environment block says how it ended",
+            file=out,
         )
     if resp.get("routing"):
         r = resp["routing"]
-        print(f"routing: {r['tier']} ({r['model']}/{r['reasoning']}) — {r['rule']}")
+        print(f"routing: {r['tier']} ({r['model']}/{r['reasoning']}) — {r['rule']}", file=out)
     for advisory in ("migration_advisory", "overlap_advisory"):
         if resp.get(advisory):
-            print(resp[advisory])
+            print(resp[advisory], file=out)
     if resp.get("sparse_advisory"):
-        print(f"WARNING: {resp['sparse_advisory']}")
+        print(f"WARNING: {resp['sparse_advisory']}", file=out)
     if resp.get("compose_project"):
         port = f" on port {resp['db_port']}" if resp.get("db_port") else ""
         print(
             f"environment: compose project {resp['compose_project']}{port}; receipts go "
-            f"under {resp.get('evidence_path')}"
+            f"under {resp.get('evidence_path')}",
+            file=out,
         )
     elif resp.get("evidence_path"):
-        print(f"environment: receipts go under {resp['evidence_path']}")
+        print(f"environment: receipts go under {resp['evidence_path']}", file=out)
     if instructions.strip():
         # Archived whether the instructions came from a file or the command line:
         # this is the copy `mm deliver` quotes when it writes the pull request body,
         # and the only durable record of the packet a worker actually received.
         archived = preflight.archive_brief(args.repo, int(resp["task_id"]), instructions)
-        print(f"brief archived at {archived}")
-    return 0
+        print(f"brief archived at {archived}", file=out)
+    return 0, resp
 
 
 def _cmd_worktree(args: argparse.Namespace) -> int:
@@ -1711,24 +1729,6 @@ def _cmd_assessment(args: argparse.Namespace) -> int:
         print(f"assessment failed: {exc}", file=sys.stderr)
         return 1
     return 2
-
-
-def _cmd_plan(args: argparse.Namespace) -> int:
-    from middle_manager.crossrepo import DependencyError, rollout_plan
-
-    try:
-        plan = rollout_plan(args.run_id)
-    except DependencyError as exc:
-        print(f"plan error: {exc}", file=sys.stderr)
-        return 1
-    if plan.missing:
-        for task, dep in plan.missing:
-            print(f"task {task} depends on {dep}, which is not in this run", file=sys.stderr)
-    if plan.cycles:
-        for cycle in plan.cycles:
-            print(f"dependency cycle among tasks: {cycle}", file=sys.stderr)
-    print("rollout order: " + " -> ".join(str(t) for t in plan.order))
-    return 0 if plan.ok else 1
 
 
 def _cmd_decision(args: argparse.Namespace) -> int:
@@ -2920,9 +2920,9 @@ def build_parser() -> argparse.ArgumentParser:
     aalign.add_argument("--notes", default=None)
     assessment.set_defaults(func=_cmd_assessment)
 
-    plan = sub.add_parser("plan", help="compute cross-repo rollout order for a run")
-    plan.add_argument("run_id", type=int)
-    plan.set_defaults(func=_cmd_plan)
+    from middle_manager import plan_cli
+
+    plan_cli.add_parser(sub)
 
     decision = sub.add_parser("decision", help="inspect and manage durable decisions")
     dsub = decision.add_subparsers(dest="decision_cmd", required=True)
@@ -2975,9 +2975,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _normalize_argv(argv: list[str]) -> list[str]:
-    """Keep ``mm task <id>`` working now that ``task`` has subcommands."""
+    """Keep ``mm task <id>`` and ``mm plan <run_id>`` working now that both have subcommands."""
     if len(argv) >= 2 and argv[0] == "task" and argv[1].isdigit():
         return [argv[0], "show", *argv[1:]]
+    if len(argv) >= 2 and argv[0] == "plan" and argv[1].isdigit():
+        return [argv[0], "rollout", *argv[1:]]
     return argv
 
 

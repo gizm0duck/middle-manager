@@ -41,6 +41,10 @@ logic:
   ``tone`` (the label lozenge's style), ``lozenges(card) -> list[str]`` (extra
   plain-text lozenges after the label) and ``css`` (rules its body needs, included
   in the page once).
+- ``ANSWER_HOOKS`` (add with :func:`register_answer_hook`): called as
+  ``hook(conn, card, outcome)`` after every answer is recorded, for a source whose
+  answer has to change state (approving a plan records its chain). A hook returns
+  extra lines for the next step, or nothing; it must not raise.
 
 The merge card (``merge:<task_id>``, in :mod:`middle_manager.merge_card`) is a
 kind and a source registered from outside this file, the way a later kind should be.
@@ -199,6 +203,7 @@ class CardSource:
 
 KINDS: dict[str, CardKind] = {}
 SOURCES: list[CardSource] = []
+ANSWER_HOOKS: list[Callable[[sqlite3.Connection, Card, Outcome], list[str] | None]] = []
 
 
 def register_kind(kind: CardKind) -> CardKind:
@@ -209,6 +214,13 @@ def register_kind(kind: CardKind) -> CardKind:
 def register_source(source: CardSource) -> CardSource:
     SOURCES[:] = [s for s in SOURCES if s.name != source.name] + [source]
     return source
+
+
+def register_answer_hook(
+    hook: Callable[[sqlite3.Connection, Card, Outcome], list[str] | None],
+) -> None:
+    if hook not in ANSWER_HOOKS:
+        ANSWER_HOOKS.append(hook)
 
 
 def kind_of(card: Card) -> CardKind:
@@ -763,9 +775,14 @@ def answer(
         conn.commit()
     else:
         _write_overlay(conn, card, status=status, outcome=outcome)
-    return card, outcome, kind_of(card).next_step(card, outcome)
+    next_step = kind_of(card).next_step(card, outcome)
+    for hook in ANSWER_HOOKS:
+        extra = hook(conn, card, outcome)
+        if extra:
+            next_step = " ".join([next_step, *extra])
+    return card, outcome, next_step
 
 
-# The merge card registers its own kind and source; imported last so it can use
-# everything above.
-from middle_manager import merge_card  # noqa: E402,F401
+# The merge card and the plan card register their own kinds and sources; imported
+# last so they can use everything above.
+from middle_manager import merge_card, plan_parts  # noqa: E402,F401,I001

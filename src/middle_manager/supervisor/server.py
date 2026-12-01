@@ -63,6 +63,8 @@ class SupervisorServer:
         self._lock_fd: int | None = None
         self._last_assessment_tick = 0.0
         self._last_health_tick = 0.0
+        self._last_plan_tick = 0.0
+        self._plan_thread: threading.Thread | None = None
         self._quiet_flagged: set[int] = set()
         self._plan_flagged: set[int] = set()
 
@@ -149,6 +151,7 @@ class SupervisorServer:
         while not self._stop.is_set():
             self._tick_assessments()
             self._tick_health()
+            self._tick_plans()
             try:
                 conn, _ = self._sock.accept()
             except TimeoutError:
@@ -195,6 +198,34 @@ class SupervisorServer:
             self.supervisor.retry_deferred_continuations()
         except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
             return
+
+    def _tick_plans(self) -> None:
+        """Start the parts of approved plans whose needs are met (see plan_parts.py).
+
+        A part starts through ``mm dispatch``'s own path, which talks to this very
+        server, so the work runs on its own thread: the accept loop must keep
+        serving while it waits.
+        """
+        now = time.monotonic()
+        if now - self._last_plan_tick < 60:
+            return
+        if self._plan_thread is not None and self._plan_thread.is_alive():
+            return
+        self._last_plan_tick = now
+
+        def work() -> None:
+            try:
+                from middle_manager import plan_parts
+                from middle_manager.state import init_db
+
+                conn = init_db()
+                if conn.execute("SELECT 1 FROM plans WHERE status = 'approved' LIMIT 1").fetchone():
+                    plan_parts.advance(conn)
+            except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
+                return
+
+        self._plan_thread = threading.Thread(target=work, daemon=True)
+        self._plan_thread.start()
 
     def _handle(self, conn: socket.socket) -> None:
         with conn, conn.makefile("r") as rf:
