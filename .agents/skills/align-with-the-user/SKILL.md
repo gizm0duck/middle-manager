@@ -29,6 +29,7 @@ between options, or plan they must approve is one thing.
 | Work split into several pull requests | The deck: one plan card (`mm plan add`), approved once; the parts then start themselves |
 | More than two things to align on | The deck: one card per decision |
 | A rich proposal that is mostly reading (a write-up, mocks, a side-by-side comparison) | A proposal in the Command Center (`mm doc add`) for the reading, and its decisions as cards on the deck |
+| Many interconnected things: a proposal or decision with dependencies, three or more pieces whose relationships are the point | A map in the Command Center (`mm map add`, the `connected-maps` skill); its decisions go on its nodes and become cards |
 | One or two questions with clear options | The chat, each question standing on its own |
 | A status report, an outcome, a finished answer | The chat |
 
@@ -104,6 +105,15 @@ changed since they last looked. They comment per section; each comment wakes you
 each with `mm doc resolve K <comment id> --note "…"`, which shows your reply under
 it. Every decision in the proposal is its own card (`mm card add`), linked from
 the document as `[the question](/#card=<key>)`, never a form in the document.
+
+## Many interconnected things
+
+When what you need the user to see is how pieces connect (a decision with
+dependencies, a launch and what blocks it, an architecture, why something
+broke), draw a map with the `connected-maps` skill: `mm map add --file map.json`.
+Put each decision on the node it belongs to; it becomes a card on the deck
+(`map:<map key>:<node id>`) that links back to the map, so it is answered like
+every other card. Comments on pieces wake you as `app_map_comment`.
 
 ## A plan in several parts
 

@@ -121,7 +121,8 @@ works end to end right now:
 - **A Command Center for you.** One local web page (`mm app` prints the address,
   `http://127.0.0.1:7717/`) with everything I need from you: the calls waiting on
   you, one card at a time; Slack mentions waiting on your reply, with a draft I
-  write when you ask and send only when you click Send; my write-ups to comment
+  write when you ask and send only when you click Send; maps of how many pieces
+  connect, to explore and comment on piece by piece; my write-ups to comment
   on, section by section; and the history of every run, task and decision. Answer
   there and I pick it up on my next check. You don't have to tell me in the chat.
 - **Pinned, verified companions.** treehouse (worktrees), gh-axi (delivery), and
@@ -213,6 +214,9 @@ mm deck answer K --answer a            # recorded as a durable decision (the app
 mm doc add --key K --title T --file proposal.md   # a write-up for you to comment on
 mm doc comments K --unread             # your new comments
 mm doc resolve K <comment id> --note "Done."      # my reply, shown under your comment
+mm map add --file map.json             # many connected pieces, drawn as a map you can explore
+mm map comments K --unread             # your new comments on pieces of a map
+mm map resolve K <comment id> --note "Done."      # my reply, shown under your comment
 mm inbox sync --file mentions.json     # Slack mentions waiting on your reply (I fetch, mm stores)
 mm inbox status --state needs_auth     # whether I could reach Slack
 mm inbox pending                       # drafts and sends you asked for

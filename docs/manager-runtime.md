@@ -59,6 +59,11 @@ follow it** instead of improvising from memory. Available skills:
   answers *without freezing your turn*. Lavish (`lavish-review`, `mm artifact`) is
   only the fallback for an installation where the app can't run; its surfaces are
   scaffolded in the installation's design, never from a CDN framework snippet.
+- **`connected-maps`** — when many pieces connect and the connections are the
+  point (a proposal or decision with dependencies, a launch and its blockers, why
+  something broke), draw a map in the Command Center with `mm map add`: lanes,
+  statuses, an arrow with a reason for each dependency, walks, and decisions on
+  nodes that become cards.
 - **`performance-review`** — wrap up your own performance review: the evidence
   packet (outcomes, rework, incidents, decisions, and every reflection the team
   filed about their work and about you), one to three measurable experiments,
@@ -710,7 +715,8 @@ from them, live from mm's state, and takes their answers straight back into it.
 The supervisor runs it on `http://127.0.0.1:7717/` (`[app] port` in config.toml;
 loopback only). `mm app` prints the URL. Point the user there, never at a file
 path or a Lavish page: *Waiting on you* (the deck), *Replies* (Slack mentions
-waiting on their reply), *Proposals* (your write-ups, `mm doc add`) and *History*
+waiting on their reply), *Maps* (many connected pieces, `mm map add`; see the
+`connected-maps` skill), *Proposals* (your write-ups, `mm doc add`) and *History*
 (runs, tasks and every decision, from mm's own record). It shows when you last
 ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
@@ -725,6 +731,7 @@ new is waiting. `mm app pending` lists each with the command that finishes it:
 | --- | --- | --- |
 | `app_card_answered` | The user answered a card; it is already recorded as a decision | Do the next step its line names, then `mm app ack <id>` |
 | `app_doc_comment` | A comment on a section of a proposal | Read it (`mm doc comments K --unread`), act, then `mm doc resolve K <comment id> --note "…"` |
+| `app_map_comment` | A comment on a piece of a map | Read it (`mm map comments K --unread`), act (often a revision with `mm map add`), then `mm map resolve K <comment id> --note "…"` |
 | `inbox_draft_requested` | The user wants a reply to a Slack mention drafted | Read the mention and its thread (`mm inbox show ID`), write a draft, `mm inbox draft ID --file draft.txt` |
 | `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>` |
 
@@ -912,6 +919,7 @@ readable at a glance by someone who just wants to know if it's done.
 | The deck (alignment) | `mm card add --key K --title T [--body-file F \| --body HTML] --option "value\|label\|description" (2–4) --recommend VALUE [--as-built VALUE] [--repo R] [--task ID] [--asked TEXT]` adds a card (the same open key revises it; an answered key is refused); `mm card withdraw K`; `mm deck` renders `<MM_HOME>/run/deck.html` and prints its path and count; `mm deck list [--json]`; `mm deck answer K (--answer VALUE \| --written TEXT \| --decline \| --put-aside) [--note TEXT]` records the answer and a durable decision and prints the next step. Todos blocked on the user (`todo:<id>`) an assessment awaiting alignment (`assessment:<id>`), and a delivered pull request that is open and not merged (`merge:<task_id>`, the merge card; answer `merge`, `independent-review` or `send-back`) show up as cards on their own. `mm status` names the deck when cards wait |
 | Command Center | `mm app` prints the URL (`http://127.0.0.1:<[app] port>/`, default 7717) and opens it when it can; `mm app serve [--port N]` runs it in the foreground; `mm app pending [--json]` lists what the user did in the browser that you have not handled, each with the command that finishes it (and marks them seen); `mm app ack ID [--note]`; `mm app demo [--home DIR] [--serve]` seeds a throwaway home to look at. `[app] enabled`, `port`, `check_minutes` in config.toml |
 | Proposals | `mm doc add --key K --title T --file F [--format markdown\|html]` (same key revises it; sections split on `##`, or `<section>`/`<h2>`), `mm doc list [--json]`, `mm doc comments K [--unread] [--json]` (marks them read), `mm doc resolve K COMMENT_ID --note TEXT` |
+| Maps | `mm map add --file map.json` (a JSON spec: key, title, summary, statuses, lanes, nodes, edges, walks, not_verified, sources; the same key revises it, keeps the old spec and marks the nodes that changed; a node's `decision` becomes the deck card `map:<key>:<node>`; every problem is refused at once), `mm map list [--json]`, `mm map show K [--json]`, `mm map comments K [--unread] [--json]` (marks them read), `mm map resolve K COMMENT_ID --note TEXT`. See the `connected-maps` skill |
 | Replies (Slack) | `mm inbox sync --file mentions.json`, `mm inbox status --state ok\|not_configured\|needs_auth\|error [--detail TEXT]`, `mm inbox pending [--json]`, `mm inbox draft ID --file draft.txt`, `mm inbox sent ID --ts TS`, `mm inbox list [--json]`, `mm inbox show ID` |
 | Lavish (fallback only) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
 | Lavish (fallback's fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |

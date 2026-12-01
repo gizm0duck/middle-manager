@@ -4,7 +4,7 @@ description: >-
   How Middle Manager shows the user what it needs from them and collects their
   answers without freezing the conversation: the Command Center, the local web app
   the supervisor runs, with the deck of decisions (`mm card add`) and proposals to
-  comment on (`mm doc add`). Use for every alignment the `align-with-the-user`
+  comment on (`mm doc add`) and maps of many connected pieces (`mm map add`). Use for every alignment the `align-with-the-user`
   skill sends here (a plan for review, or more than two things to align on), and
   whenever you want to show the user something richer than prose and get comments
   back. Lavish (the bundled `lavish-review` script) is only the fallback for an
@@ -33,6 +33,7 @@ in the house design. You don't author its pages; you author cards and proposals:
 mm card add --key K --title "…" --body-file body.html \
   --option "value|label|what it means" --option "…" --recommend value   # per decision
 mm doc add --key K --title "…" --file proposal.md                       # a write-up to read
+mm map add --file map.json                  # many connected pieces (the connected-maps skill)
 mm app                      # the URL to give the user
 # ... end your turn; the user answers and comments in the browser ...
 mm app pending              # what they did, each with the command that finishes it
@@ -47,6 +48,11 @@ is a durable decision at once, and it raises an event (`app_card_answered`) that
 wakes you through `mm wait`, `mm watch` and the session hooks. *Proposals* holds
 your write-ups section by section with a comment box on each; a comment raises
 `app_doc_comment`. Link a decision from a proposal as `[the question](/#card=K)`.
+When many interconnected things are the point (a proposal or decision with
+dependencies, three or more pieces whose relationships matter), use a map instead
+of prose: *Maps* draws them in lanes with the reason on every arrow, the
+`connected-maps` skill says how to author one, its decision nodes become cards,
+and a comment on a piece raises `app_map_comment`.
 `mm deck list` is still the one answer to "what do you need from me".
 
 The app shows when you last checked in (any `mm status`, `mm wait`, `mm deck`,
