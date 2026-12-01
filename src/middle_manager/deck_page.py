@@ -53,14 +53,17 @@ def stylesheet() -> str:
 
 _DECK_CSS = """
 .deck-stack > * + * { margin-top: var(--ads-space-200); }
-.deck-pile { position: relative; isolation: isolate; padding-bottom: var(--ads-space-150); }
+/* The cards behind peek out above the shown one, like a stack seen from the front. */
+.deck-pile { position: relative; isolation: isolate; }
+.deck-pile[data-many] { padding-top: var(--ads-space-150); }
 .deck-pile[data-many]::before, .deck-pile[data-many]::after {
   content: ""; position: absolute; z-index: -1; height: 24px;
   border-radius: var(--ads-radius-large); background: var(--ads-surface-raised);
   box-shadow: var(--ads-shadow-raised);
 }
-.deck-pile[data-many]::before { left: 12px; right: 12px; bottom: 6px; }
-.deck-pile[data-many]::after { left: 24px; right: 24px; bottom: 0; opacity: 0.7; }
+/* ::after paints over ::before, so it is the nearer (wider, lower) card. */
+.deck-pile[data-many]::before { left: 24px; right: 24px; top: 0; opacity: 0.7; }
+.deck-pile[data-many]::after { left: 12px; right: 12px; top: 6px; }
 .deck-card { min-width: 0; }
 .deck-card[hidden] { display: none; }
 .deck-asked { border-left: 3px solid var(--ads-border-discovery);

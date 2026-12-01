@@ -303,7 +303,10 @@ def add_card(
                 (r["name"] for r in store.list_repos(conn) if r["id"] == task["repo_id"]), None
             )
     if repo is not None and store.get_repo(conn, repo) is None:
-        raise CardError(f"repo {repo!r} is not registered")
+        raise CardError(
+            f"repo {repo!r} is not registered; register it with `mm repo add <path-or-url>`, "
+            "or leave out --repo"
+        )
 
     now = _now()
     opts = json.dumps([o.to_dict() for o in options])

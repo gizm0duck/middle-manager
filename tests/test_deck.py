@@ -275,3 +275,29 @@ def test_page_inlines_the_installation_style(mm_home) -> None:
     (mm_home / "review-surfaces" / "style.css").write_text(":root { --deck-test: 1; }")
     page = deck_page.render([])
     assert "--ads-color-text" in page and "--deck-test: 1" in page
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+def test_an_unregistered_repo_says_how_to_register_it_or_to_leave_it_out(mm_home) -> None:
+    conn = init_db()
+    with pytest.raises(deck.CardError) as caught:
+        deck.add_card(
+            conn,
+            key="k",
+            title="Which?",
+            options=[deck.parse_option("a|A"), deck.parse_option("b|B")],
+            recommend="a",
+            repo="not-here",
+        )
+    message = str(caught.value)
+    assert "`mm repo add <path-or-url>`" in message and "leave out --repo" in message
+
+
+def test_the_cards_behind_peek_out_above_the_shown_card() -> None:
+    css = deck_page._DECK_CSS
+    pile = re.findall(r"^\.deck-pile\[data-many\]::(before|after) \{([^}]*)\}", css, re.M)
+    assert sorted(side for side, _ in pile) == ["after", "before"]
+    assert pile and all("top:" in rule and "bottom" not in rule for _, rule in pile)
+    assert ".deck-pile[data-many] { padding-top:" in css
