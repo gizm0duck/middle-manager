@@ -211,7 +211,7 @@ mm lease release <task_id>             # hand a stuck worktree slot back
 mm app                                 # the Command Center's address (the supervisor runs it)
 mm app serve                           # or run it in the foreground
 mm app pending                         # what you did in the browser that I still owe you
-mm app ack <id>                        # done with one of those
+mm app ack <id> --note "…"             # done with one of those, and what I did
 mm app demo --serve                    # a throwaway home full of sample state, to look around
 mm card add --key K --title "Cap saved searches?" --option "a|A" --option "b|B" --recommend a
 mm deck list                           # every call waiting on you, one card each (merges too)

@@ -84,7 +84,7 @@ not https) and lists every problem at once. Fix them all and run it again.
    `app_map_comment`, which wakes you; `mm app pending` lists it with the command
    that finishes it. Read new ones with `mm map comments <key> --unread`.
 3. A decision answered on the deck arrives as `app_card_answered`, like every
-   card: do its next step, then `mm app ack <id>`.
+   card: do its next step, then `mm app ack <id> --note "<what you did>"`.
 4. Revise the map with `mm map add` on the same key: the old spec is kept, and
    the pieces that changed since the user last looked carry a "changed" marker.
    An open decision card is updated in place; an answered one is never asked

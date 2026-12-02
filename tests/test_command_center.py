@@ -216,7 +216,7 @@ def test_answering_in_the_browser_uses_deck_answer_runs_hooks_and_wakes_the_mana
     assert json.loads(event["payload"])["card"] == "limit"
     assert "app_card_answered" in store.ACTIONABLE_KINDS
     (req,) = wake.pending(conn)
-    assert req["ack"] == f"mm app ack {req['id']}"
+    assert req["ack"].startswith(f"mm app ack {req['id']} --note ")
     assert "next:" in req["summary"]
     # The answered card is gone; answering again is refused, not recorded twice.
     assert "Cap saved searches?" not in _get(app, "/").body
@@ -290,6 +290,20 @@ def test_app_pending_lists_requests_with_their_command_and_ack_handles_them(conn
     assert cli.main(["app", "pending", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert [r["kind"] for r in rows] == ["inbox_draft_requested"]
+
+
+def test_an_ack_keeps_the_managers_note_and_counts_as_seen(conn, capsys) -> None:
+    _card(conn)
+    from middle_manager.command_center import pages
+
+    *_, request_id = pages.answer_card(conn, "limit", action="answer", value="fifty")
+    (req,) = wake.pending(conn)
+    assert '--note "' in req["ack"], "the ack line asks for a note"
+    note = "Revised the units plan: enablement stays per site"
+    assert cli.main(["app", "ack", str(request_id), "--note", f"  {note} "]) == 0
+    assert f"the user sees: {note}" in capsys.readouterr().out
+    row = conn.execute("SELECT * FROM app_requests WHERE id = ?", (request_id,)).fetchone()
+    assert row["handled_note"] == note and row["seen_at"] and row["handled_at"]
 
 
 def test_browser_requests_reach_the_hooks_and_the_heartbeat(conn, monkeypatch) -> None:

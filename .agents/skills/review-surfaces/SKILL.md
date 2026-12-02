@@ -37,7 +37,7 @@ mm map add --file map.json                  # many connected pieces (the connect
 mm app                      # the URL to give the user
 # ... end your turn; the user answers and comments in the browser ...
 mm app pending              # what they did, each with the command that finishes it
-mm app ack ID               # after doing an answered card's next step
+mm app ack ID --note "…"    # after an answered card's next step: what you did, for the user
 mm doc resolve K ID --note "…"   # your reply to a comment, shown under it
 ```
 

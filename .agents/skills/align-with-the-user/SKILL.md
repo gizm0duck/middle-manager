@@ -86,8 +86,9 @@ never have to ask them to paste anything back.
 3. Their answer arrives as an `app_card_answered` event: `mm wait`, `mm watch`
    and the session hooks surface it. Run `mm app pending`: each answered card is
    already recorded (its decision is durable, so the same question is never asked
-   twice) and its line says what to do next. Do it, then `mm app ack <id>`, and
-   report what you did. Don't ask again in the chat what is already on the deck.
+   twice) and its line says what to do next. Do it, then `mm app ack <id> --note
+   "<what you did>"` (the user reads that note beside their answer), and report
+   what you did. Don't ask again in the chat what is already on the deck.
    When the user answers in the chat instead, record it yourself with `mm deck
    answer <key> (--answer VALUE | --written TEXT | --decline | --put-aside)
    [--note TEXT]`.

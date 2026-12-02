@@ -60,7 +60,7 @@ def answer_card(
         kind=wake.CARD_ANSWERED,
         subject=f"Card “{card.title}”: {said}",
         summary=f"next: {next_step}",
-        ack="mm app ack {id}",
+        ack='mm app ack {id} --note "<what you did, in plain words>"',
         payload={
             "card": card.key,
             "action": action,

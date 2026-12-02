@@ -23,7 +23,11 @@ def add_parsers(sub) -> None:
     pend.add_argument("--json", action="store_true")
     ack = asub.add_parser("ack", help="mark a browser request handled")
     ack.add_argument("id", type=int)
-    ack.add_argument("--note", default=None)
+    ack.add_argument(
+        "--note",
+        default=None,
+        help="what you did, in plain words; the user reads it beside their answer",
+    )
     demo = asub.add_parser("demo", help="seed a throwaway home with sample state to look at")
     demo.add_argument("--home", type=Path, default=None, help="default: a new temp directory")
     demo.add_argument("--serve", action="store_true", help="then serve it in the foreground")
@@ -172,6 +176,14 @@ def _cmd_app(args: argparse.Namespace) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         print(f"handled #{row['id']}: {row['subject']}")
+        note = (args.note or "").strip()
+        if note:
+            print(f"the user sees: {note}")
+        elif row["kind"] == wake.CARD_ANSWERED:
+            print(
+                "no --note: the user's Answered view says you handled it but not what you did; "
+                'next time add --note "<what you did>"'
+            )
         return 0
     policy = app_policy()
     url = server.url(policy.port)

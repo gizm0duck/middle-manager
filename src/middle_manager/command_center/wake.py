@@ -12,7 +12,8 @@ while something the manager has not seen yet is waiting.
 Each request carries the exact ``mm`` command that handles it. Most are handled
 by the command that finishes the work (``mm inbox draft``, ``mm inbox sent``,
 ``mm doc resolve``, ``mm map resolve``, ``mm routine continue`` or ``finish``); a
-card answer is handled with ``mm app ack`` once its next step is done.
+card answer is handled with ``mm app ack ID --note`` once its next step is done; the
+note (what the manager did) shows beside the answer in the Answered view.
 
 "Manager last checked in" is the last time any manager-side command ran (see
 ``CHECKIN_COMMANDS``). The app shows it so a stopped session never looks like an
@@ -238,15 +239,21 @@ def mark_seen(conn: sqlite3.Connection, ids: list[int]) -> None:
 
 
 def handle(conn: sqlite3.Connection, request_id: int, note: str | None = None) -> sqlite3.Row:
-    """Mark one request handled. Refuses an unknown or already-handled one."""
+    """Mark one request handled, keeping ``note`` (what the manager did) for the user to read.
+
+    Refuses an unknown or already-handled one. A request handled is also seen.
+    """
     row = conn.execute("SELECT * FROM app_requests WHERE id = ?", (request_id,)).fetchone()
     if row is None:
         raise LookupError(f"no browser request {request_id} (see `mm app pending`)")
     if row["handled_at"] is not None:
         raise LookupError(f"browser request {request_id} was already handled")
+    note = (note or "").strip() or None
+    at = now_iso()
     conn.execute(
-        "UPDATE app_requests SET handled_at = ?, handled_note = ? WHERE id = ?",
-        (now_iso(), note, request_id),
+        "UPDATE app_requests SET handled_at = ?, handled_note = ?, "
+        "seen_at = COALESCE(seen_at, ?) WHERE id = ?",
+        (at, note, at, request_id),
     )
     conn.commit()
     return row
