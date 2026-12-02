@@ -70,6 +70,13 @@ follow it** instead of improvising from memory. Available skills:
   read-only, no app chrome, in-app links as plain text, comments off unless
   `--with-comments`. Read the file as a stranger would before it goes anywhere,
   and confirm with the user before publishing it to any outside service.
+- **`status-update`** — when the user asks for a status update, a brief before a
+  meeting, a weekly overview or where things stand across several workstreams,
+  write it in the one format the skill fixes (a takeaway title, an unlabeled
+  summary with the ask in bold, one talking point per workstream with evidence
+  links and an expand for the specifics, the ask, the decision, what is not
+  verified, sources) and store it as a document with `mm doc add --kind document`.
+  Confirm anything you say has not happened at the system of record first.
 - **`routines`** — when the user asks for the same kind of thing about three
   times, offer once to make it a routine (`mm routine suggest`) and respect "Never
   for this"; build it so scripts do everything but the judgment, keep incremental
@@ -732,7 +739,8 @@ waiting on their reply), *Maps* (many connected pieces, `mm map add`; see the
 own view of its latest run, a Run button, and every past run; see the `routines`
 skill), *Proposals* (your write-ups that ask for the user's review, `mm doc add`),
 *Documents* (briefs and overviews to read with no review asked, such as a meeting
-brief, a status overview or a research summary: `mm doc add --kind document`) and *History*
+brief, a status overview or a research summary: `mm doc add --kind document`; a
+status update follows the `status-update` skill) and *History*
 (runs, tasks and every decision, from mm's own record). It shows when you last
 ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed

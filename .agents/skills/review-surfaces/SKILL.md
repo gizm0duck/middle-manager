@@ -62,6 +62,7 @@ take comments exactly like proposals, and a comment raises the same
 under the wrong area sends the user to the right one. A document may be a full
 HTML page (`<!doctype html>` with its own `<head><style>`): its stylesheet is
 carried into every section, its scripts are dropped, and `<details>` expands work.
+A status update has its own format and process: follow the `status-update` skill.
 When many interconnected things are the point (a proposal or decision with
 dependencies, three or more pieces whose relationships matter), use a map instead
 of prose: *Maps* draws them in lanes with the reason on every arrow, the
