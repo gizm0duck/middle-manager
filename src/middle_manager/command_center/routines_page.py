@@ -28,6 +28,12 @@ is narrow on purpose:
 - A routine with a judgment step runs only its scripts, then raises
   ``app_routine_run``; the manager does the judgment and calls
   ``mm routine continue`` or ``finish``. The browser never starts a model.
+
+Pause and Resume, for a routine with a schedule, are ``POST`` requests through
+the same checks. They name a routine and nothing else, and only write its
+``state/mm-schedule.json``; they never run anything or edit ``routine.json``.
+Schedules run only while a manager session's heartbeat calls ``mm routine due``,
+so the pages say so when no heartbeat has asked recently.
 """
 
 from __future__ import annotations
@@ -103,6 +109,10 @@ ROUTINE_CSS = (
 .rt-history td:first-child, .rt-history td:nth-child(4) { white-space: nowrap; }
 .rt-history td:last-child { min-width: 16em; }
 .rt-missing { color: var(--ads-color-text-subtlest); font-style: italic; }
+.rt-schedule { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+  font-size: 13px; color: var(--ads-color-text-subtle); }
+.rt-schedule strong { color: var(--ads-color-text); }
+.rt-listed > .rt-schedule { padding: 4px var(--ads-space-200) var(--ads-space-150); }
 .rt-skill h2 { font-size: 18px; margin: var(--ads-space-300) 0 var(--ads-space-100); }
 .rt-skill h3 { font-size: 15px; margin: var(--ads-space-200) 0 var(--ads-space-100); }
 @media (max-width: 720px) {
@@ -149,6 +159,102 @@ def _usage(row: sqlite3.Row) -> str:
     if row["model"]:
         parts.append(row["model"])
     return " · ".join(parts) or "–"
+
+
+def _started(started_by: str | None) -> str:
+    """How a run started, for the history: a "scheduled" or a "manual" lozenge."""
+    kind = "scheduled" if started_by == "schedule" else "manual"
+    tone = " ads-lozenge--discovery" if kind == "scheduled" else ""
+    return (
+        f'<span class="ads-lozenge{tone}" data-started="{kind}">'
+        f"{esc(routines.started_words(started_by))}</span>"
+    )
+
+
+# --------------------------------------------------------------------------- schedules
+
+
+def _schedule_line(req: Request, routine: routines.Routine, *, show_last: bool = True) -> str:
+    """The schedule in plain words, its next and last run, and a Pause or Resume button."""
+    schedule = routine.manifest.get("schedule")
+    if not schedule:
+        return ""
+    status = routines.due_status(req.conn, routine, req.now)
+    tz = routines.schedule_zone(schedule)
+    state = (
+        '<span class="ads-lozenge ads-lozenge--moved" data-schedule-state="paused">paused</span>'
+        if status["paused"]
+        else '<span class="ads-lozenge ads-lozenge--success" data-schedule-state="active">'
+        "active</span>"
+    )
+    last = f"<span>{esc(routines.last_run_words(status, tz, req.now))}</span>" if show_last else ""
+    action, label = ("resume", "Resume") if status["paused"] else ("pause", "Pause")
+    button = (
+        f'<button type="button" class="ads-btn ads-btn--subtle" data-schedule-action="{action}" '
+        f'data-name="{esc(routine.name)}">{label}</button>'
+    )
+    return (
+        f'<div class="rt-schedule" data-schedule="{esc(routine.name)}">'
+        f"<strong>{esc(status['schedule'])}</strong>{state}"
+        f"<span>{esc(routines.schedule_words(status, tz, req.now))}</span>{last}{button}</div>"
+    )
+
+
+def _heartbeat_note(req: Request, active: list[routines.Routine]) -> str:
+    """Say so when a schedule is active but no session has asked what is due lately."""
+    if not active:
+        return ""
+    shortest = min(r.manifest["schedule"]["seconds"] for r in active)
+    if routines.heartbeat_recent(shortest, req.now):
+        return ""
+    last = routines.last_heartbeat()
+    since = (
+        f"The last check was {time_tag(last.isoformat(), req.now)}."
+        if last
+        else "No session has checked yet."
+    )
+    return (
+        '<div class="ads-message ads-message--warning" role="status" data-heartbeat="stale">'
+        '<div class="ads-message__body"><p class="ads-message__title">Schedules are not running '
+        "right now</p><p>Scheduled routines run only while a manager session is open: its "
+        "heartbeat calls <code>mm routine due --start</code>, and nothing has called it "
+        f"recently. {since} Open a manager session and they pick up where they left off.</p>"
+        "</div></div>"
+    )
+
+
+_SCHEDULE_SCRIPT = r"""
+(function () {
+  Array.prototype.forEach.call(document.querySelectorAll('[data-schedule-action]'), function (b) {
+    b.addEventListener('click', function (e) {
+      e.preventDefault(); e.stopPropagation();
+      var action = b.dataset.scheduleAction;
+      b.disabled = true;
+      mm.post('/api/routines/' + encodeURIComponent(b.dataset.name) + '/' + action, {})
+        .then(function (r) {
+          if (!r.ok) { mm.flash(r.error || 'That did not work.', 'error'); b.disabled = false;
+            return; }
+          mm.flash(action === 'pause' ? 'Paused: it runs only when you start it, until you resume.'
+                                      : 'Resumed: it runs on its schedule again.', 'success');
+          location.reload();
+        });
+    });
+  });
+})();
+"""
+
+
+def _api_schedule(req: Request) -> Response:
+    try:
+        routine = routines.load(req.match.group("name"))
+    except routines.RoutineError as exc:
+        return json_response({"ok": False, "error": str(exc)}, 404)
+    paused = req.match.group("action") == "pause"
+    try:
+        changed = routines.set_paused(routine, paused, by="app")
+    except routines.RoutineError as exc:
+        return json_response({"ok": False, "error": str(exc)}, 400)
+    return json_response({"ok": True, "paused": paused, "changed": changed})
 
 
 # --------------------------------------------------------------------------- trend
@@ -503,7 +609,8 @@ def _costs(rows: list[sqlite3.Row]) -> list[float]:
 
 def _routines_page(req: Request) -> Response:
     found = routines.list_routines()
-    items = []
+    items: list[str] = []
+    active: list[routines.Routine] = []
     for name, routine, problem in found:
         if routine is None:
             items.append(
@@ -527,21 +634,26 @@ def _routines_page(req: Request) -> Response:
             facts.append(f"expected {seconds_text(expected)}")
         if rows:
             last = rows[0]
-            last_html = (
-                f"Last run {_status(last['status'])} {time_tag(last['started_at'], req.now)}"
+            last_html = f"Last run {_status(last['status'])}" + (
+                ""
+                if routine.manifest.get("schedule")
+                else " " + time_tag(last["started_at"], req.now)
             )
         else:
             last_html = '<span class="ads-subtlest">Never run</span>'
         trends = trend_svg(durations, label="duration") + trend_svg(
             _costs(rows), label="cost", unit="cost"
         )
+        if routine.manifest.get("schedule") and not routines.schedule_state(routine)["paused"]:
+            active.append(routine)
         items.append(
-            f'<li><a class="cc-item rt-routine" href="/routines/{quote(name)}">'
+            f'<li class="rt-listed"><a class="cc-item rt-routine" href="/routines/{quote(name)}">'
             f"<div><div><strong>{esc(routine.title)}</strong></div>"
             f'<div class="cc-preview">{esc(routine.manifest["goal"])}</div>'
             f'<div class="cc-item__meta">{last_html}</div>'
             f'<div class="rt-facts">{"".join(f"<span>{esc(x)}</span>" for x in facts)}</div></div>'
-            f'<div class="rt-routine__trends">{trends}</div></a></li>'
+            f'<div class="rt-routine__trends">{trends}</div></a>'
+            f"{_schedule_line(req, routine)}</li>"
         )
     if items:
         listing = f'<ul class="cc-list" aria-label="Routines">{"".join(items)}</ul>'
@@ -554,9 +666,17 @@ every run.</p></section>"""
 <header class="ads-header"><h1>Routines</h1>
 <p class="ads-lede">Work you ask for again and again, made repeatable. Run one, see its latest
 result in a view made for it, and look back at every run. A climbing red line means a routine
-is getting slower: ask the manager to make it cheaper.</p>
-</header>{listing}"""
-    response = page(req, active="routines", title="Routines", body=body, css=ROUTINE_CSS)
+is getting slower: ask the manager to make it cheaper. A routine with a schedule runs on its
+own while a manager session is open; pause it here.</p>
+</header>{_heartbeat_note(req, active)}{listing}"""
+    response = page(
+        req,
+        active="routines",
+        title="Routines",
+        body=body,
+        css=ROUTINE_CSS,
+        script=_SCHEDULE_SCRIPT,
+    )
     routines.mark_viewed(req.conn)
     return response
 
@@ -687,7 +807,7 @@ def _history(req: Request, name: str, rows: list[sqlite3.Row]) -> str:
         href = f"/routines/{quote(name)}/runs/{quote(r['run_id'])}"
         trs.append(
             f'<tr><td><a href="{esc(href)}">{time_tag(r["started_at"], req.now)}</a></td>'
-            f"<td>{esc(r['started_by'])}</td><td>{_status(r['status'])}</td>"
+            f"<td>{_started(r['started_by'])}</td><td>{_status(r['status'])}</td>"
             f"<td>{esc(seconds_text(r['duration_s']))}</td><td>{esc(_usage(r))}</td>"
             f"<td>{esc(r['summary'] or r['error'] or _waiting_words(r))}</td></tr>"
         )
@@ -707,7 +827,7 @@ def _load(req: Request) -> routines.Routine | Response:
 
 def _page_with_view(req: Request, title: str, body: str, has_map: bool) -> Response:
     css = ROUTINE_CSS + (maps_page.MAP_CSS if has_map else "")
-    script = _RUN_SCRIPT + (maps_page._MAP_SCRIPT if has_map else "")
+    script = _RUN_SCRIPT + _SCHEDULE_SCRIPT + (maps_page._MAP_SCRIPT if has_map else "")
     return page(req, active="routines", title=title, body=body, css=css, script=script)
 
 
@@ -762,6 +882,14 @@ def _routine_page(req: Request) -> Response:
             '<section class="ads-section"><h2>Latest result</h2>'
             '<p class="ads-muted">No run has finished yet.</p></section>'
         )
+    schedule_html = ""
+    if routine.manifest.get("schedule"):
+        paused = routines.schedule_state(routine)["paused"]
+        schedule_html = (
+            '<section class="ads-section"><h2>Schedule</h2>'
+            f"{'' if paused else _heartbeat_note(req, [routine])}"
+            f"{_schedule_line(req, routine)}</section>"
+        )
     body = f"""
 <nav class="ads-breadcrumbs"><a href="/routines">Routines</a></nav>
 <header class="ads-header"><h1>{esc(routine.title)}</h1>
@@ -769,6 +897,7 @@ def _routine_page(req: Request) -> Response:
 <div class="ads-row">{"".join(tags)}<a href="/routines/{quote(routine.name)}/skill">How it works
 (its skill)</a></div></header>
 {"".join(notices)}
+{schedule_html}
 {_inputs_form(routine, busy is not None)}
 {latest_html}
 <section class="ads-section"><h2>History</h2>{_history(req, routine.name, rows)}</section>"""
@@ -857,9 +986,7 @@ def _run_page(req: Request) -> Response:
 <header class="ads-header"><h1>{esc(routine.title)}: run of {
         time_tag(row["started_at"], req.now)
     }</h1>
-<div class="ads-row">{_status(row["status"])}<span class="ads-lozenge">started by {
-        esc(row["started_by"])
-    }</span>
+<div class="ads-row">{_status(row["status"])}{_started(row["started_by"])}
 <span class="ads-lozenge">{esc(seconds_text(row["duration_s"]))}</span>
 {usage}</div>
 <p class="ads-lede">{esc(row["summary"] or "")}</p></header>
@@ -969,3 +1096,4 @@ register_route("GET", f"/routines/{_NAME}/skill", _skill_page)
 register_route("GET", f"/routines/{_NAME}/runs/{_RUN}", _run_page)
 register_route("POST", f"/api/routines/{_NAME}/run", _api_run)
 register_route("GET", f"/api/routines/{_NAME}/runs/{_RUN}", _api_status)
+register_route("POST", f"/api/routines/{_NAME}/(?P<action>pause|resume)", _api_schedule)

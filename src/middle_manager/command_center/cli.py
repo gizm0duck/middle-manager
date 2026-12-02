@@ -148,6 +148,19 @@ def add_parsers(sub) -> None:
     rsug.add_argument("--title", required=True)
     rsug.add_argument("--why", required=True, help="what the user keeps asking for")
     rsug.add_argument("--draft", type=Path, required=True, help="a draft routine.json")
+    rdue = rsub.add_parser(
+        "due",
+        help="the scheduled routines due now (the session heartbeat calls this with --start)",
+    )
+    rdue.add_argument(
+        "--start",
+        action="store_true",
+        help="start each due run like `mm routine run`, marked as scheduled",
+    )
+    rdue.add_argument("--json", action="store_true")
+    for verb, what in (("pause", "stop"), ("resume", "restart")):
+        rp = rsub.add_parser(verb, help=f"{what} a routine's schedule (routine.json is untouched)")
+        rp.add_argument("name")
     rt.set_defaults(func=_cmd_routine)
 
     ibx = sub.add_parser("inbox", help="Slack mentions waiting on the user's reply")
@@ -534,7 +547,94 @@ def _run_dict(row) -> dict:
     out = {k: row[k] for k in row.keys() if k not in ("steps", "inputs")}  # noqa: SIM118
     out["steps"] = routines.steps_of(row)
     out["inputs"] = json.loads(row["inputs"] or "{}")
+    out["trigger"] = "scheduled" if row["started_by"] == "schedule" else "manual"
     return out
+
+
+def _schedule_text(conn, routine) -> str | None:
+    """One routine's schedule in plain words with its next run, or None without one."""
+    from middle_manager.command_center import routines
+
+    schedule = routine.manifest.get("schedule")
+    if not schedule:
+        return None
+    status = routines.due_status(conn, routine)
+    tz = routines.schedule_zone(schedule)
+    return f"{status['schedule']}. {routines.schedule_words(status, tz)}."
+
+
+def _schedule_dict(conn, routine) -> dict | None:
+    from middle_manager.command_center import routines
+
+    if not routine.manifest.get("schedule"):
+        return None
+    status = routines.due_status(conn, routine)
+    tz = routines.schedule_zone(routine.manifest["schedule"])
+    return {
+        "words": status["schedule"],
+        "state": routines.schedule_words(status, tz),
+        "paused": status["paused"],
+        "due": status["due"],
+        "next_at": status["next_at"],
+        "every": routine.manifest["schedule"]["every"],
+        "between": routine.manifest["schedule"]["between"],
+        "inputs": routine.manifest["schedule"]["inputs"],
+    }
+
+
+def _cmd_due(conn, args: argparse.Namespace, base: str) -> int:
+    from middle_manager.command_center import routines
+
+    routines.record_heartbeat()
+    if not args.start:
+        due = routines.due_now(conn)
+        if args.json:
+            print(json.dumps({"due": due}, indent=2))
+            return 0
+        if not due:
+            print("nothing is due")
+        for d in due:
+            print(f"{d['name']}: due now ({d['schedule']}). {_last_words(d)}")
+        return 0
+    results = routines.start_due(conn)
+    if args.json:
+        out = []
+        for item in results:
+            entry = {k: v for k, v in item.items() if k != "row"}
+            row = item.get("row")
+            if row is not None:
+                entry["run"] = _run_dict(row)
+                if row["status"] == "waiting":
+                    entry["judgment"] = routines.judgment_brief(routines.load(row["routine"]), row)
+            out.append(entry)
+        print(json.dumps({"started": out}, indent=2))
+        return 0
+    if not results:
+        print("nothing is due")
+    for item in results:
+        print(f"{item['name']} ({item['schedule']}):")
+        if "error" in item:
+            print(f"  could not start: {item['error']}")
+            continue
+        row = item["row"]
+        if row["status"] == "waiting":
+            brief = routines.judgment_brief(routines.load(row["routine"]), row)
+            print("  " + routines.describe_wait(brief).replace("\n", "\n  "))
+        elif row["status"] == "succeeded":
+            print(f"  run {row['run_id']} succeeded: {row['summary']}")
+        else:
+            print(f"  run {row['run_id']} {row['status']}: {row['error'] or row['summary']}")
+            print(f"  logs: {Path(row['run_dir']) / 'logs'}")
+        print(f"  show the user: {base}/routines/{row['routine']}")
+    return 0
+
+
+def _last_words(status: dict) -> str:
+    from middle_manager.command_center import routines
+
+    routine = routines.load(status["name"])
+    tz = routines.schedule_zone(routine.manifest.get("schedule"))
+    return routines.last_run_words(status, tz) + "."
 
 
 def _print_run(row, routine, as_json: bool) -> None:
@@ -579,6 +679,7 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                             "title": routine.title if routine else None,
                             "problem": problem,
                             "last_run": _run_dict(last[0]) if last else None,
+                            "schedule": _schedule_dict(conn, routine) if routine else None,
                         }
                     )
                 print(json.dumps(out, indent=2))
@@ -594,6 +695,22 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                     f"last run {last[0]['status']} {last[0]['started_at']}" if last else "never run"
                 )
                 print(f"{name}: {routine.title} ({tail})")
+                words = _schedule_text(conn, routine)
+                if words:
+                    print(f"  {words}")
+            return 0
+        if cmd == "due":
+            return _cmd_due(conn, args, base)
+        if cmd in ("pause", "resume"):
+            routine = routines.load(args.name)
+            paused = cmd == "pause"
+            changed = routines.set_paused(routine, paused, by="cli")
+            state = "paused" if paused else "active"
+            print(
+                f"{routine.name} {'is now' if changed else 'was already'} {state}. "
+                f"{_schedule_text(conn, routine)}"
+            )
+            print(f"show the user: {base}/routines/{routine.name}")
             return 0
         if cmd == "new":
             routine = routines.scaffold(args.name, args.title, args.goal)
@@ -616,6 +733,7 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                             "manifest": routine.manifest,
                             "url": f"{base}/routines/{routine.name}",
                             "runs": [_run_dict(r) for r in rows],
+                            "schedule": _schedule_dict(conn, routine),
                         },
                         indent=2,
                     )
@@ -626,6 +744,8 @@ def _cmd_routine(args: argparse.Namespace) -> int:
             print(f"  {m['goal']}")
             eff = m["efficiency"]
             print(f"  expected {eff['expected_seconds']} s; judgment tier {eff['model_tier']}")
+            words = _schedule_text(conn, routine)
+            print(f"  schedule: {words}" if words else "  schedule: none, it runs when started")
             for i in m["inputs"]:
                 default = "" if i["default"] is None else f" = {i['default']!r}"
                 print(f"  input {i['name']} ({i['type']}){default}")

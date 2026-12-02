@@ -282,6 +282,10 @@ def _manifest_triage() -> dict:
             ]
         },
         "efficiency": {"expected_seconds": 90, "model_tier": "small"},
+        "schedule": {
+            "every": "1d",
+            "between": {"start": "07:00", "end": "10:00", "tz": "America/Los_Angeles"},
+        },
     }
 
 
@@ -472,7 +476,7 @@ def seed(conn: sqlite3.Connection) -> dict[str, str]:
 
     routine = routines.load("morning-pr-triage")
     for days_ago, seconds, tokens, cost in ((2, 78.0, 4100, 0.0049), (1, 84.0, 5200, 0.0061)):
-        row = routines.start_run(conn, routine, {}, started_by="cli")
+        row = routines.start_run(conn, routine, {}, started_by="schedule")
         row = routines.advance(conn, row["run_id"])
         run_dir = Path(row["run_dir"])
         result = _triage(json.loads((run_dir / "collect.json").read_text()))

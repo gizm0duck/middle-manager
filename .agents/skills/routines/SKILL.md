@@ -7,8 +7,10 @@ description: >-
   history of every run. Use when the same kind of request or check has come up
   about three times (offer it once with `mm routine suggest`), when the user asks
   to "make this a routine", "run it every time", or "automate this check", when
-  running one (`mm routine run`, `continue`, `finish`), when an `app_routine_run`
-  event arrives, and when a routine's trend shows it getting slower or dearer.
+  running one (`mm routine run`, `continue`, `finish`), when recurring work should
+  run on a schedule (`mm routine due --start` from the heartbeat, `mm routine
+  pause`), when an `app_routine_run` event arrives, and when a routine's trend
+  shows it getting slower or dearer.
 user-invocable: true
 ---
 
@@ -76,7 +78,7 @@ Detecting repetition is your judgment. mm gives you only the mechanics.
 | `routine.json` | The manifest (below). Validated like a map spec: every problem at once, unknown fields refused |
 | `SKILL.md` | The goal, what the scripts do, what only the model decides, what a good result looks like |
 | `scripts/` | The mechanical steps |
-| `state/` | What one run leaves for the next |
+| `state/` | What one run leaves for the next; mm keeps a schedule's paused or active state in `state/mm-schedule.json` |
 | `runs/<run_id>/` | `inputs.json`, each step's `<step>.json`, `logs/<step>.stdout.txt` and `.stderr.txt`, judgment files, `output.json`, `summary.txt` |
 | `view.html` (optional) | A fully custom view, shown in a frame that runs no script; `{{ path }}` placeholders are filled with escaped values |
 
@@ -148,6 +150,67 @@ a `SKILL.md` template and a default view to start from.
 - `mm routine list`, `mm routine show NAME`, and `mm routine runs NAME [--json]`
   show what exists and how its runs went. Point the user at
   `http://127.0.0.1:<port>/routines/<name>` for the view and the history.
+
+## Running on a schedule
+
+Routines used to run only when someone started them. Now a routine can also run
+on a schedule. Recurring work belongs in a scheduled routine, not in a timer
+inside your harness session: the user can't see a private timer, pause it or
+look back at what it did. A scheduled routine shows its schedule, its next and
+last run and a Pause button in the app, and every scheduled run lands in its
+history like any other run.
+
+**When to give a routine a schedule:** when the user wants something checked on
+a cadence ("watch that channel every 10 minutes", "an hourly check-in during the
+workday", "every morning before standup"). Leave it unscheduled when it only
+makes sense on request. Add to `routine.json`:
+
+```json
+"schedule": {
+  "every": "10m",
+  "between": {"start": "07:00", "end": "22:00", "tz": "America/Los_Angeles"},
+  "inputs": {"limit": 5}
+}
+```
+
+- `every` is an interval: minutes, hours or days (`10m`, `1h`, `1d`), at least
+  `1m`.
+- `between` (optional) is a daily window on the user's clock, in an IANA
+  timezone. Always give the user's own timezone: the harness may run with a TZ
+  that isn't theirs, so the process's local time is never used. The start counts
+  and the end doesn't. A window like 22:00 to 06:00 runs overnight.
+- `inputs` (optional) are the values a scheduled run uses. Every required input
+  needs one here.
+
+A routine is **due** when it isn't paused, its window is open, its interval has
+passed since the last run started (scheduled or by hand), and no run is running
+or waiting on you.
+
+**The heartbeat pattern.** There is no daemon. One harness timer drives every
+schedule: on each heartbeat tick, run
+
+```bash
+mm routine due --start
+```
+
+It starts each due routine exactly like `mm routine run`, marks the run as
+scheduled, and prints what you must do next for any run that stopped at a
+judgment step (the same read, decide, write, `continue` or `finish` as a manual
+run). `mm routine due` without `--start` only lists what is due; `--json` is for
+machines. Never arm one timer per routine. Each call is recorded, so when nothing
+has called it lately the app tells the user that schedules aren't running.
+Schedules only run while a manager session is open.
+
+**The user pauses from the app.** Each scheduled routine has Pause and Resume
+buttons on the Routines page and its own page. `mm routine pause NAME` and
+`mm routine resume NAME` do the same. Pausing writes only
+`state/mm-schedule.json` in the routine folder and never edits `routine.json`, so
+don't write that file from a script. Respect a pause: don't start a paused
+routine on its schedule. Run it by hand only when the user asks.
+
+**Describe schedules in plain words.** Tell the user "every 10 minutes, 7am to
+10pm Pacific", never `10m` or cron syntax. The app and `mm routine show`,
+`list` and `due` already do.
 
 ## What the browser can and can't run
 

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
+from datetime import UTC
+from datetime import datetime as dt
+from datetime import timedelta as td
 from pathlib import Path
 
 import pytest
@@ -664,5 +668,268 @@ def test_the_routines_skill_is_laid_out_like_the_others() -> None:
     assert text.startswith("---\nname: routines\n") and "description:" in text
     link = root / ".claude" / "skills" / "routines"
     assert link.is_symlink() and str(link.readlink()) == "../../.agents/skills/routines"
-    for phrase in ("mm routine suggest", "never", "cheapest", "mm routine finish"):
+    for phrase in (
+        "mm routine suggest",
+        "never",
+        "cheapest",
+        "mm routine finish",
+        "mm routine due --start",
+        "mm routine pause",
+    ):
         assert phrase in text
+
+
+# --------------------------------------------------------------------------- schedules
+
+WINDOW = {"start": "07:00", "end": "22:00", "tz": "America/Los_Angeles"}
+
+
+def _scheduled(**schedule) -> routines.Routine:
+    return _make(_manifest(schedule=schedule or {"every": "10m"}))
+
+
+def _ran(conn, at, *, status="succeeded", by="cli", name="check") -> None:
+    stamp = at.isoformat(timespec="seconds")
+    conn.execute(
+        "INSERT INTO routine_runs (routine, run_id, started_by, started_at, updated_at, status, "
+        "steps, current_step, inputs, run_dir) VALUES (?, ?, ?, ?, ?, ?, '[]', 0, '{}', '/x')",
+        (name, at.strftime("%Y%m%d-%H%M%S") + "-abcd", by, stamp, stamp, status),
+    )
+    conn.commit()
+
+
+def test_a_good_schedule_is_kept_and_written_back(mm_home) -> None:
+    given = {"every": "1h", "between": WINDOW, "inputs": {"who": "ops"}}
+    m = routines.validate(_manifest(schedule=given))
+    assert m["schedule"] == {**given, "seconds": 3600}
+    assert routines.to_spec(m)["schedule"] == given
+    assert routines.validate(_manifest())["schedule"] is None
+    assert "schedule" not in routines.to_spec(routines.validate(_manifest()))
+    assert routines.validate(_manifest(schedule={"every": "1m"}))["schedule"]["seconds"] == 60
+
+
+def test_a_bad_schedule_lists_every_problem_at_once(mm_home) -> None:
+    text = _refused(
+        _manifest(
+            schedule={
+                "every": "30s",
+                "cron": "*/10 * * * *",
+                "between": {"start": "7am", "end": "25:00", "tz": "Mars/Olympus", "x": 1},
+                "inputs": {"who": "a\nb", "nope": 1},
+            }
+        )
+    )
+    for phrase in (
+        "schedule has unknown field(s) cron",
+        "shorter than the minimum of 1m",
+        "schedule.between has unknown field(s) x",
+        "schedule.between.start '7am'",
+        "schedule.between.end '25:00'",
+        "'Mars/Olympus' is not an IANA timezone",
+        "schedule.inputs: 'nope' is not an input",
+        "schedule.inputs: who cannot hold control characters",
+    ):
+        assert phrase in text, phrase
+    assert "must be an interval like 10m" in _refused(_manifest(schedule={"every": "often"}))
+    assert "schedule.every is required" in _refused(_manifest(schedule={}))
+    assert "the window would be empty" in _refused(
+        _manifest(schedule={"every": "1h", "between": {**WINDOW, "end": "07:00"}})
+    )
+    assert "schedule.between.tz is required" in _refused(
+        _manifest(schedule={"every": "1h", "between": {"start": "07:00", "end": "09:00"}})
+    )
+    need = _manifest(inputs=[{"name": "repo", "type": "string"}], schedule={"every": "1h"})
+    assert "schedule.inputs: repo is required" in _refused(need)
+
+
+def test_due_needs_the_interval_since_the_last_run_of_any_kind(conn) -> None:
+    routine = _scheduled(every="10m")
+    now = dt(2026, 6, 1, 12, 0, tzinfo=UTC)
+    assert routines.due_status(conn, routine, now)["due"], "never run is due at once"
+    _ran(conn, now - td(minutes=5), by="app")
+    status = routines.due_status(conn, routine, now)
+    assert not status["due"] and status["next_at"] == "2026-06-01T12:05:00+00:00"
+    assert routines.due_status(conn, routine, now + td(minutes=4, seconds=59))["due"], (
+        "a heartbeat a few seconds early still counts"
+    )
+    assert not routines.due_status(conn, routine, now + td(minutes=3, seconds=59))["due"]
+
+
+def test_a_run_in_progress_holds_the_next_one_back(conn) -> None:
+    routine = _scheduled(every="1m")
+    now = dt(2026, 6, 1, 12, 0, tzinfo=UTC)
+    for status in ("running", "waiting"):
+        conn.execute("DELETE FROM routine_runs")
+        _ran(conn, now - td(hours=1), status=status)
+        s = routines.due_status(conn, routine, now)
+        assert not s["due"] and s["in_progress"]["status"] == status
+        assert routines.schedule_words(s, None, now) == "Next after the run in progress"
+
+
+def test_the_window_is_on_its_own_clock_with_edges(conn, monkeypatch) -> None:
+    monkeypatch.setenv("TZ", "Asia/Tokyo")  # the process's own clock must not matter
+    routine = _scheduled(every="10m", between=WINDOW)
+    # 07:00 Pacific in June is 14:00 UTC; 22:00 Pacific is 05:00 UTC the next day.
+    opens = dt(2026, 6, 1, 14, 0, tzinfo=UTC)
+    assert routines.due_status(conn, routine, opens)["due"], "the start counts"
+    assert not routines.due_status(conn, routine, opens - td(minutes=1))["due"]
+    closes = dt(2026, 6, 2, 5, 0, tzinfo=UTC)
+    assert routines.due_status(conn, routine, closes - td(minutes=1))["due"]
+    late = routines.due_status(conn, routine, closes)
+    assert not late["due"] and late["reason"] == "outside its window", "the end doesn't"
+    assert late["next_at"] == "2026-06-02T14:00:00+00:00"
+    # In January Pacific is UTC-8, so the same window opens an hour later in UTC.
+    assert not routines.due_status(conn, routine, dt(2026, 1, 5, 14, 30, tzinfo=UTC))["due"]
+    assert routines.due_status(conn, routine, dt(2026, 1, 5, 15, 0, tzinfo=UTC))["due"]
+
+
+def test_an_overnight_window_wraps_past_midnight() -> None:
+    night = {"start": "22:00", "end": "06:00", "tz": "UTC"}
+    assert routines.in_window(night, dt(2026, 6, 1, 23, 0, tzinfo=UTC))
+    assert routines.in_window(night, dt(2026, 6, 1, 5, 59, tzinfo=UTC))
+    assert not routines.in_window(night, dt(2026, 6, 1, 6, 0, tzinfo=UTC))
+    noon = dt(2026, 6, 1, 12, 0, tzinfo=UTC)
+    assert routines.next_open(night, noon) == dt(2026, 6, 1, 22, 0, tzinfo=UTC)
+
+
+def test_a_paused_routine_is_never_due_and_pausing_leaves_the_manifest(conn) -> None:
+    routine = _scheduled(every="10m")
+    before = (routine.folder / "routine.json").read_text()
+    assert routines.set_paused(routine, True) and not routines.set_paused(routine, True)
+    s = routines.due_status(conn, routine)
+    assert s["paused"] and not s["due"] and s["next_at"] is None
+    assert routines.schedule_words(s, None).startswith("Paused since ")
+    assert (routine.folder / "routine.json").read_text() == before
+    assert (routine.state_dir / routines.SCHEDULE_STATE).is_file()
+    assert routines.set_paused(routine, False)
+    assert routines.due_status(conn, routine)["due"]
+    plain = _make(_manifest(name="plain"))
+    with pytest.raises(routines.RoutineError, match="no schedule"):
+        routines.set_paused(plain, True)
+
+
+def test_due_cli_lists_starts_and_records_the_heartbeat(conn, capsys) -> None:
+    _scheduled(every="10m", inputs={"who": "ops"})
+    _make(_manifest(name="plain"))
+    assert routines.last_heartbeat() is None
+    assert cli.main(["routine", "due"]) == 0
+    out = capsys.readouterr().out
+    assert "check: due now (Every 10 minutes)" in out and "plain" not in out
+    assert routines.last_heartbeat() is not None
+    assert cli.main(["routine", "due", "--json"]) == 0
+    assert [d["name"] for d in json.loads(capsys.readouterr().out)["due"]] == ["check"]
+    assert cli.main(["routine", "due", "--start"]) == 0
+    assert "succeeded" in capsys.readouterr().out
+    (row,) = routines.runs_of(conn, "check")
+    assert row["started_by"] == "schedule" and json.loads(row["inputs"]) == {"who": "ops"}
+    assert cli.main(["routine", "due", "--start"]) == 0
+    assert "nothing is due" in capsys.readouterr().out, "the interval has not passed"
+    assert len(routines.runs_of(conn, "check")) == 1
+    assert cli.main(["routine", "runs", "check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["trigger"] == "scheduled"
+
+
+def test_due_start_prints_the_judgment_the_manager_owes(conn, capsys) -> None:
+    routine = _judgment_routine()
+    spec = json.loads((routine.folder / "routine.json").read_text())
+    spec["schedule"] = {"every": "1h"}
+    (routine.folder / "routine.json").write_text(json.dumps(spec))
+    assert cli.main(["routine", "due", "--start"]) == 0
+    out = capsys.readouterr().out
+    assert "waits on you at the judgment step" in out and "mm routine finish" in out
+    assert cli.main(["routine", "due", "--start", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"started": []}, "a waiting run holds it back"
+
+
+def test_pause_and_resume_from_the_cli(conn, capsys) -> None:
+    _scheduled(every="1h", between=WINDOW)
+    assert cli.main(["routine", "pause", "check"]) == 0
+    assert "check is now paused" in capsys.readouterr().out
+    assert cli.main(["routine", "pause", "check"]) == 0
+    assert "was already paused" in capsys.readouterr().out
+    assert cli.main(["routine", "show", "check"]) == 0
+    assert "schedule: Every hour, 7am to 10pm Pacific. Paused since" in capsys.readouterr().out
+    assert cli.main(["routine", "resume", "check"]) == 0
+    assert "check is now active" in capsys.readouterr().out
+    _make(_manifest(name="plain"))
+    assert cli.main(["routine", "pause", "plain"]) == 1
+    assert "no schedule" in capsys.readouterr().err
+
+
+def test_the_schedule_reads_as_plain_words(mm_home) -> None:
+    def words(**s):
+        return routines.describe_schedule(routines.validate(_manifest(schedule=s))["schedule"])
+
+    assert words(every="10m") == "Every 10 minutes"
+    assert words(every="1m") == "Every minute"
+    assert words(every="60m") == "Every hour"
+    assert words(every="2h") == "Every 2 hours"
+    assert words(every="1d") == "Every day"
+    assert words(every="10m", between=WINDOW) == "Every 10 minutes, 7am to 10pm Pacific"
+    berlin = {"start": "00:00", "end": "12:30", "tz": "Europe/Berlin"}
+    assert words(every="1h", between=berlin) == "Every hour, midnight to 12:30pm Berlin time"
+    now = dt(2026, 6, 1, 18, 13, tzinfo=UTC)  # 11:13am Pacific
+    pacific = "America/Los_Angeles"
+    at = dt(2026, 6, 1, 18, 27, tzinfo=UTC)
+    assert routines.moment_words(at, pacific, now) == "11:27am Pacific, in 14 minutes"
+    earlier = now - td(hours=3)
+    assert routines.moment_words(earlier, pacific, now) == "8:13am Pacific, 3 hours ago"
+
+
+def test_the_app_shows_the_schedule_and_pauses_it(app, conn) -> None:
+    _scheduled(every="10m", between=WINDOW)
+    page_ = _get(app, "/routines/check").body
+    assert "<h2>Schedule</h2>" in page_ and "Every 10 minutes, 7am to 10pm Pacific" in page_
+    assert 'data-schedule-state="active"' in page_ and 'data-schedule-action="pause"' in page_
+    assert 'data-heartbeat="stale"' in page_ and "mm routine due --start" in page_
+    listing = _get(app, "/routines").body
+    assert "Every 10 minutes, 7am to 10pm Pacific" in listing
+    assert 'data-heartbeat="stale"' in listing
+    assert _post(app, "/api/routines/check/pause", {}, token=None).status == 403
+    assert _post(app, "/api/routines/check/pause", {}, origin="http://evil.test").status == 403
+    assert not routines.schedule_state(routines.load("check"))["paused"]
+    r = _post(app, "/api/routines/check/pause", {})
+    assert r.status == 200 and json.loads(r.body) == {"ok": True, "paused": True, "changed": True}
+    page_ = _get(app, "/routines/check").body
+    assert 'data-schedule-state="paused"' in page_ and 'data-schedule-action="resume"' in page_
+    assert "Paused since" in page_ and 'data-heartbeat="stale"' not in page_
+    assert json.loads(_post(app, "/api/routines/check/resume", {}).body)["paused"] is False
+    routines.record_heartbeat()
+    assert 'data-heartbeat="stale"' not in _get(app, "/routines/check").body
+    _make(_manifest(name="plain"))
+    assert _post(app, "/api/routines/plain/pause", {}).status == 400
+    assert _post(app, "/api/routines/nothing/pause", {}).status == 404
+    assert _post(app, "/api/routines/check/delete", {}).status == 404
+
+
+def test_the_history_marks_scheduled_and_manual_runs(app, conn) -> None:
+    routine = _scheduled(every="10m")
+    routines.advance(conn, routines.start_run(conn, routine, started_by="schedule")["run_id"])
+    routines.advance(conn, routines.start_run(conn, routine, started_by="app")["run_id"])
+    page_ = _get(app, "/routines/check").body
+    assert 'data-started="scheduled">scheduled<' in page_
+    assert 'data-started="manual">manual, from the app<' in page_
+    run = routines.runs_of(conn, "check")[-1]["run_id"]
+    assert 'data-started="scheduled"' in _get(app, f"/routines/check/runs/{run}").body
+
+
+CRON_OR_RAW = re.compile(r"\*/\d|(^|\s)\*(\s|$)|\b\d+[smhd]\b")
+
+
+def test_no_cron_or_raw_interval_ever_renders(app, conn, capsys) -> None:
+    _make(_manifest(schedule={"every": "10m", "between": WINDOW, "inputs": {"who": "ops"}}))
+    _make(_manifest(name="hourly", schedule={"every": "1h"}))
+    texts = [_get(app, p).body for p in ("/routines", "/routines/check", "/routines/hourly")]
+    for argv in (["routine", "list"], ["routine", "show", "check"], ["routine", "due"]):
+        assert cli.main(argv) == 0
+        texts.append(capsys.readouterr().out)
+    routines.set_paused(routines.load("hourly"), True)
+    texts.append(_get(app, "/routines").body)
+    assert cli.main(["routine", "due", "--start"]) == 0
+    texts.append(capsys.readouterr().out)
+    texts.append(_get(app, "/routines/check").body)
+    for text in texts:
+        visible = re.sub(r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", text, flags=re.S)
+        found = CRON_OR_RAW.search(visible)
+        assert found is None, f"cron-like or raw schedule text {found.group(0)!r} rendered"
+        assert '"every"' not in visible

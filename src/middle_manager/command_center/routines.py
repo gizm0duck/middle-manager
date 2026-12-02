@@ -17,8 +17,8 @@ ignore is bypassed, so a routine never leaves the installation. The folder holds
 
 The manifest
 ------------
-``name``, ``title``, ``goal``, ``inputs``, ``steps``, ``outputs``, ``view`` and
-``efficiency``:
+``name``, ``title``, ``goal``, ``inputs``, ``steps``, ``outputs``, ``view``,
+``efficiency`` and, optionally, ``schedule``:
 
 - an input: ``name``, ``type`` (one of :data:`INPUT_TYPES`), and optionally
   ``default``, ``choices`` (for ``choice``), ``label`` and ``help``. An input
@@ -36,6 +36,10 @@ The manifest
   :func:`validate_view`).
 - ``efficiency``: ``expected_seconds`` and ``model_tier``, the cheapest tier of
   :data:`MODEL_TIERS` that may do the judgment steps.
+- ``schedule`` (optional): ``every`` (an interval like ``10m``, ``1h`` or ``1d``, at
+  least a minute), ``between`` (a daily window ``{"start": "07:00", "end": "22:00",
+  "tz": "America/Los_Angeles"}`` in an IANA timezone, never the process's own
+  clock) and ``inputs`` (the values a scheduled run uses). See :func:`due_status`.
 
 Running
 -------
@@ -59,6 +63,18 @@ prints what to read and where to write, and a run started from the app raises
 closes a run whose last step is the judgment. Output is the run's ``output.json``
 if a step wrote it, else the last step's output; ``summary.txt`` (or the
 output's ``summary``) is the run's one-line summary.
+
+Schedules
+---------
+A routine with a ``schedule`` runs when the manager session's heartbeat calls
+``mm routine due --start``: there is no daemon, so schedules run only while a
+session is open. A routine is due when it is not paused, the window (if any) is
+open now, its interval has passed since the last run of any kind started, and no
+run is in progress. A scheduled run is an ordinary run, recorded with
+``started_by = "schedule"``. Whether it is paused lives in
+``state/mm-schedule.json`` (:data:`SCHEDULE_STATE`), never in the manifest, so
+pausing never edits the routine; when the heartbeat last asked lives in
+``<MM_HOME>/routines/heartbeat.json``, so the app can say when nothing is asking.
 
 Offering a routine
 ------------------
@@ -86,9 +102,11 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from middle_manager import decisions, deck
 from middle_manager.command_center import maps, wake
@@ -101,7 +119,8 @@ MODEL_TIERS = ("small", "medium", "large")
 SECTION_TYPES = ("stats", "table", "list", "timeline", "text", "map", "compare")
 TONES = maps.TONES
 STATUSES = ("running", "waiting", "succeeded", "failed")
-STARTERS = ("cli", "app")
+#: Who starts a run: by hand from the command line or the app, or the schedule.
+STARTERS = ("cli", "app", "schedule")
 
 #: Interpreters a step may name first; ``python`` is the one running mm.
 INTERPRETERS = {
@@ -135,12 +154,14 @@ MAX_VIEW_HTML = 200_000
 NOT_NOW_DAYS = 14
 LIMITS = {"title": 80, "goal": 400, "label": 60, "help": 200, "prompt": 2000, "section_title": 80}
 
-_TOP = {"name", "title", "goal", "inputs", "steps", "outputs", "view", "efficiency"}
+_TOP = {"name", "title", "goal", "inputs", "steps", "outputs", "view", "efficiency", "schedule"}
 _FIELDS = {
     "input": {"name", "type", "default", "choices", "label", "help"},
     "script": {"id", "type", "run", "timeout"},
     "judgment": {"id", "type", "prompt", "input", "output"},
     "efficiency": {"expected_seconds", "model_tier"},
+    "schedule": {"every", "between", "inputs"},
+    "between": {"start", "end", "tz"},
     "view": {"sections"},
     "stats": {"type", "title", "items"},
     "stat": {"label", "path", "tone", "unit"},
@@ -508,6 +529,100 @@ def _section(c: _Checker, item: Any, n: int, roots: set[str] | None) -> dict[str
     return out
 
 
+EVERY = re.compile(r"^\s*(\d{1,6})\s*([smhd])\s*$")
+CLOCK = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_UNIT_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+#: The shortest and longest interval a schedule may have.
+MIN_EVERY = 60
+MAX_EVERY = 30 * 86400
+
+
+def parse_every(value: Any) -> int:
+    """An interval like ``10m``, ``1h`` or ``1d`` in seconds; raise :class:`RoutineError`."""
+    m = EVERY.match(value) if isinstance(value, str) else None
+    if m is None:
+        raise RoutineError(
+            f"schedule.every {value!r} must be an interval like 10m, 1h or 1d "
+            "(minutes, hours or days)"
+        )
+    seconds = int(m.group(1)) * _UNIT_SECONDS[m.group(2)]
+    if seconds < MIN_EVERY:
+        raise RoutineError(f"schedule.every {value!r} is shorter than the minimum of 1m")
+    if seconds > MAX_EVERY:
+        raise RoutineError(f"schedule.every {value!r} is longer than the maximum of 30d")
+    return seconds
+
+
+def _zone(name: Any) -> ZoneInfo | None:
+    if not isinstance(name, str) or not name.strip() or name != name.strip():
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _between(c: _Checker, value: Any) -> dict[str, str] | None:
+    if value is None:
+        return None
+    b = c.obj(value, "between", "schedule.between")
+    if b is None:
+        return None
+    out = {}
+    for end in ("start", "end"):
+        raw = b.get(end)
+        if raw is None:
+            c.fail(f'schedule.between.{end} is required, a 24-hour time like "07:00"')
+        else:
+            out[end] = c.match(raw, f"schedule.between.{end}", CLOCK, 'a 24-hour time like "07:00"')
+    tz = b.get("tz")
+    if tz is None:
+        c.fail(
+            'schedule.between.tz is required, an IANA timezone like "America/Los_Angeles": '
+            "the window is the user's clock, not the machine's"
+        )
+    elif _zone(tz) is None:
+        c.fail(f'schedule.between.tz {tz!r} is not an IANA timezone like "Europe/Berlin"')
+    out["tz"] = tz if isinstance(tz, str) else ""
+    if out.get("start") and out.get("start") == out.get("end"):
+        c.fail("schedule.between.start and end are the same time; the window would be empty")
+    return out
+
+
+def _schedule(c: _Checker, value: Any, inputs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    s = c.obj(value, "schedule", "schedule")
+    if s is None:
+        return None
+    seconds = 0
+    if s.get("every") is None:
+        c.fail("schedule.every is required, an interval like 10m, 1h or 1d")
+    else:
+        try:
+            seconds = parse_every(s["every"])
+        except RoutineError as exc:
+            c.problems.extend(exc.problems)
+    between = _between(c, s.get("between"))
+    given = s.get("inputs")
+    values: dict[str, Any] = {}
+    if given is not None and not isinstance(given, dict):
+        c.fail("schedule.inputs must map input names to the values a scheduled run uses")
+        given = {}
+    try:
+        full = coerce_inputs({"inputs": inputs}, given or {})
+        values = {k: full[k] for k in (given or {}) if k in full}
+    except RoutineError as exc:
+        c.problems.extend(f"schedule.inputs: {p}" for p in exc.problems)
+    every = s.get("every")
+    return {
+        "every": "".join(every.split()) if isinstance(every, str) else "",
+        "seconds": seconds,
+        "between": between,
+        "inputs": values,
+    }
+
+
 def validate_view(view: Any, outputs: dict[str, str] | None = None) -> dict[str, Any]:
     """Check a view spec and return it normalized; raise :class:`RoutineError` with every problem.
 
@@ -566,6 +681,7 @@ def validate(spec: Any, folder: Path | None = None) -> dict[str, Any]:
         "view": _view(c, spec.get("view"), set(outputs)),
         "efficiency": _efficiency(c, spec.get("efficiency")),
     }
+    out["schedule"] = _schedule(c, spec.get("schedule"), out["inputs"])
     if folder is not None:
         if name and folder.name != name:
             c.fail(f"the folder is {folder.name!r} but the routine is named {name!r}")
@@ -608,7 +724,7 @@ def to_spec(manifest: dict[str, Any]) -> dict[str, Any]:
             if i.get(k) not in (None, ""):
                 entry[k] = i[k]
         inputs.append(entry)
-    return {
+    out = {
         "name": manifest["name"],
         "title": manifest["title"],
         "goal": manifest["goal"],
@@ -618,6 +734,14 @@ def to_spec(manifest: dict[str, Any]) -> dict[str, Any]:
         "view": _strip_view(manifest["view"]),
         "efficiency": manifest["efficiency"],
     }
+    schedule = manifest.get("schedule")
+    if schedule:
+        out["schedule"] = {"every": schedule["every"]}
+        if schedule["between"]:
+            out["schedule"]["between"] = dict(schedule["between"])
+        if schedule["inputs"]:
+            out["schedule"]["inputs"] = dict(schedule["inputs"])
+    return out
 
 
 def _strip_view(view: dict[str, Any]) -> dict[str, Any]:
@@ -1506,6 +1630,373 @@ def wait_for_background(timeout: float = 30) -> None:
     """Join the browser's running routines (tests and a clean shutdown)."""
     for thread in list(_THREADS):
         thread.join(timeout)
+
+
+# --------------------------------------------------------------------------- schedules
+
+#: Where a routine's paused or active state lives, inside its ``state/`` folder.
+SCHEDULE_STATE = "mm-schedule.json"
+#: Where the last ``mm routine due`` call is recorded, in the routines folder.
+HEARTBEAT_FILE = "heartbeat.json"
+#: A heartbeat older than this (or twice the interval, if longer, up to the cap) is "not recent".
+HEARTBEAT_GRACE = timedelta(minutes=15)
+HEARTBEAT_GRACE_CAP = timedelta(hours=2)
+#: A run counts as due this much early, so a heartbeat a few seconds early doesn't skip a beat.
+MAX_SLACK_SECONDS = 120
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def schedule_state(routine: Routine) -> dict[str, Any]:
+    """``{"paused": bool, "changed_at": iso | None}`` from the routine's state folder."""
+    data = _read_json(routine.state_dir / SCHEDULE_STATE)
+    return {"paused": data.get("paused") is True, "changed_at": data.get("changed_at")}
+
+
+def set_paused(routine: Routine, paused: bool, *, by: str = "cli") -> bool:
+    """Pause or resume a routine's schedule. Returns whether anything changed.
+
+    Only the state file changes; ``routine.json`` is never touched.
+    """
+    if not routine.manifest.get("schedule"):
+        raise RoutineError(
+            f"{routine.name} has no schedule to pause or resume; add one to its routine.json"
+        )
+    if schedule_state(routine)["paused"] == paused:
+        return False
+    _write_json(
+        routine.state_dir / SCHEDULE_STATE,
+        {"paused": paused, "changed_at": now_iso(), "changed_by": by},
+    )
+    return True
+
+
+def _heartbeat_path() -> Path:
+    return routines_dir() / HEARTBEAT_FILE
+
+
+def record_heartbeat(now: datetime | None = None) -> None:
+    """Note that a session's heartbeat just asked what is due."""
+    at = (now or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="seconds")
+    _write_json(_heartbeat_path(), {"last_due_at": at})
+
+
+def last_heartbeat() -> datetime | None:
+    return wake.parse_time(_read_json(_heartbeat_path()).get("last_due_at"))
+
+
+def heartbeat_grace(seconds: int) -> timedelta:
+    """How long without a heartbeat before a schedule of this interval says nothing is asking."""
+    return min(max(HEARTBEAT_GRACE, timedelta(seconds=2 * seconds)), HEARTBEAT_GRACE_CAP)
+
+
+def heartbeat_recent(seconds: int, now: datetime | None = None) -> bool:
+    last = last_heartbeat()
+    now = now or datetime.now(UTC)
+    return last is not None and now - last <= heartbeat_grace(seconds)
+
+
+def _clock(text: str) -> dtime:
+    hours, minutes = text.split(":")
+    return dtime(int(hours), int(minutes))
+
+
+def in_window(between: dict[str, str] | None, at: datetime) -> bool:
+    """Is ``at`` inside the daily window, on the window's own clock? Start counts, end doesn't.
+
+    A window whose end is before its start runs overnight (22:00 to 06:00).
+    """
+    if not between:
+        return True
+    local = at.astimezone(ZoneInfo(between["tz"])).time().replace(tzinfo=None)
+    start, end = _clock(between["start"]), _clock(between["end"])
+    if start < end:
+        return start <= local < end
+    return local >= start or local < end
+
+
+def next_open(between: dict[str, str] | None, at: datetime) -> datetime:
+    """The earliest moment at or after ``at`` inside the window, in UTC."""
+    if not between or in_window(between, at):
+        return at
+    tz = ZoneInfo(between["tz"])
+    local = at.astimezone(tz)
+    start = _clock(between["start"])
+    day: date = local.date()
+    candidate = datetime.combine(day, start, tzinfo=tz)
+    if candidate <= local:
+        candidate = datetime.combine(day + timedelta(days=1), start, tzinfo=tz)
+    return candidate.astimezone(UTC)
+
+
+def _slack(seconds: int) -> timedelta:
+    return timedelta(seconds=min(seconds / 10, MAX_SLACK_SECONDS))
+
+
+def due_status(
+    conn: sqlite3.Connection, routine: Routine, now: datetime | None = None
+) -> dict[str, Any]:
+    """Where a routine's schedule stands: whether it is due now, and when it is next.
+
+    Due means: it has a schedule, is not paused, no run is running or waiting on
+    the manager, its window (if any) is open now, and its interval has passed
+    since the last run started, scheduled or by hand (a tenth of the interval
+    early, at most :data:`MAX_SLACK_SECONDS`, so a heartbeat on the same interval
+    doesn't skip every other beat). ``next_at`` is when it will next be due (None
+    while paused or a run is in progress).
+    """
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    schedule = routine.manifest.get("schedule")
+    last = runs_of(conn, routine.name, 1)
+    last_row = last[0] if last else None
+    out: dict[str, Any] = {
+        "name": routine.name,
+        "title": routine.title,
+        "scheduled": bool(schedule),
+        "schedule": describe_schedule(schedule) if schedule else None,
+        "paused": False,
+        "paused_since": None,
+        "due": False,
+        "reason": "no schedule; it runs only when started",
+        "next_at": None,
+        "in_progress": None,
+        "last_run": None,
+    }
+    if last_row is not None:
+        out["last_run"] = {
+            "run_id": last_row["run_id"],
+            "started_at": last_row["started_at"],
+            "status": last_row["status"],
+            "started_by": last_row["started_by"],
+        }
+    if not schedule:
+        return out
+    state = schedule_state(routine)
+    paused = state["paused"]
+    out["paused"] = paused
+    out["paused_since"] = state["changed_at"] if paused else None
+    busy = conn.execute(
+        "SELECT run_id, status FROM routine_runs WHERE routine = ? AND status IN "
+        "('running', 'waiting') ORDER BY started_at DESC LIMIT 1",
+        (routine.name,),
+    ).fetchone()
+    if busy is not None:
+        out["in_progress"] = {"run_id": busy["run_id"], "status": busy["status"]}
+    every = timedelta(seconds=schedule["seconds"])
+    started = wake.parse_time(last_row["started_at"]) if last_row is not None else None
+    ready = started is None or now >= started + every - _slack(schedule["seconds"])
+    target = now if ready or started is None else started + every
+    target = next_open(schedule["between"], target)
+    open_now = in_window(schedule["between"], now)
+    if paused:
+        out["reason"] = "paused"
+    elif busy is not None:
+        doing = "waiting on the manager" if busy["status"] == "waiting" else "running"
+        out["reason"] = f"a run is {doing} ({busy['run_id']})"
+    elif ready and open_now:
+        out.update(due=True, reason="due now", next_at=now.isoformat(timespec="seconds"))
+    elif ready:
+        out.update(reason="outside its window", next_at=target.isoformat(timespec="seconds"))
+    else:
+        out.update(reason="not yet", next_at=target.isoformat(timespec="seconds"))
+    return out
+
+
+def scheduled() -> list[Routine]:
+    """Every routine that loads and has a schedule."""
+    return [r for _, r, _ in list_routines() if r is not None and r.manifest.get("schedule")]
+
+
+def due_now(conn: sqlite3.Connection, now: datetime | None = None) -> list[dict[str, Any]]:
+    """The status of every scheduled routine that is due now."""
+    out = []
+    for routine in scheduled():
+        _abandon_stale(conn, routine)
+        status = due_status(conn, routine, now)
+        if status["due"]:
+            out.append(status)
+    return out
+
+
+def start_due(conn: sqlite3.Connection, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Start each due routine exactly like ``mm routine run``, marked as scheduled.
+
+    Returns, per routine, its due status plus ``row`` (the run after its scripts:
+    finished, failed, or waiting at a judgment step) or ``error`` (it could not
+    start).
+    """
+    results = []
+    for status in due_now(conn, now):
+        item = dict(status)
+        try:
+            routine = load(status["name"])
+            given = routine.manifest["schedule"]["inputs"]
+            row = start_run(conn, routine, given, started_by="schedule")
+            item["row"] = advance(conn, row["run_id"])
+        except RoutineError as exc:
+            item["error"] = str(exc)
+        except Exception as exc:  # noqa: BLE001 - one broken routine never stops the others
+            item["error"] = f"the run broke: {exc}"
+        results.append(item)
+    return results
+
+
+# --------------------------------------------------------------------------- plain words
+
+_ZONE_WORDS = {
+    "America/Los_Angeles": "Pacific",
+    "America/Vancouver": "Pacific",
+    "America/Denver": "Mountain",
+    "America/Edmonton": "Mountain",
+    "America/Phoenix": "Arizona",
+    "America/Chicago": "Central",
+    "America/New_York": "Eastern",
+    "America/Toronto": "Eastern",
+    "Pacific/Honolulu": "Hawaii",
+    "America/Anchorage": "Alaska",
+    "UTC": "UTC",
+    "Etc/UTC": "UTC",
+    "GMT": "UTC",
+}
+
+
+def zone_words(tz: str) -> str:
+    """``America/Los_Angeles`` as "Pacific", ``Europe/Berlin`` as "Berlin time"."""
+    if tz in _ZONE_WORDS:
+        return _ZONE_WORDS[tz]
+    return tz.rsplit("/", 1)[-1].replace("_", " ") + " time"
+
+
+def every_words(seconds: int) -> str:
+    """600 as "every 10 minutes", 3600 as "every hour", 86400 as "every day"."""
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds % size == 0:
+            n = seconds // size
+            return f"every {unit}" if n == 1 else f"every {n} {unit}s"
+    return f"every {seconds} seconds"
+
+
+def time_words(hour: int, minute: int) -> str:
+    """A clock time as "7am", "10:30pm", "noon" or "midnight"."""
+    if (hour, minute) == (0, 0):
+        return "midnight"
+    if (hour, minute) == (12, 0):
+        return "noon"
+    suffix = "am" if hour < 12 else "pm"
+    h = hour % 12 or 12
+    return f"{h}{suffix}" if minute == 0 else f"{h}:{minute:02d}{suffix}"
+
+
+def clock_words(text: str) -> str:
+    """``07:00`` as "7am", ``22:30`` as "10:30pm"."""
+    at = _clock(text)
+    return time_words(at.hour, at.minute)
+
+
+def describe_schedule(schedule: dict[str, Any]) -> str:
+    """A schedule in plain words: "Every 10 minutes, 7am to 10pm Pacific".
+
+    Never the manifest's own syntax (``10m``): that stays machine-friendly on disk.
+    """
+    words = every_words(schedule["seconds"])
+    b = schedule.get("between")
+    if b:
+        words += f", {clock_words(b['start'])} to {clock_words(b['end'])} {zone_words(b['tz'])}"
+    return words[0].upper() + words[1:]
+
+
+def schedule_zone(schedule: dict[str, Any] | None) -> str | None:
+    """The timezone a schedule's times are shown in (its window's), or None for UTC."""
+    if schedule and schedule.get("between"):
+        return schedule["between"]["tz"]
+    return None
+
+
+def relative_words(at: datetime, now: datetime | None = None) -> str:
+    """ "in 14 minutes", "3 hours ago", "in under a minute", "just now"."""
+    now = now or datetime.now(UTC)
+    seconds = int((at - now).total_seconds())
+    future, span = seconds > 0, abs(seconds)
+    if span < 60:
+        return "in under a minute" if future else "just now"
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if span >= size:
+            n = span // size
+            text = f"{n} {unit}{'s' if n != 1 else ''}"
+            return f"in {text}" if future else f"{text} ago"
+    return "just now"  # pragma: no cover - the loop always returns
+
+
+def moment_words(at: datetime, tz: str | None, now: datetime | None = None) -> str:
+    """A moment on the schedule's clock with a hint: "11:27am Pacific, in 14 minutes"."""
+    return f"{at_words(at, tz, now)}, {relative_words(at, now)}"
+
+
+def schedule_words(status: dict[str, Any], tz: str | None, now: datetime | None = None) -> str:
+    """Where a schedule stands, in one plain sentence fragment, from :func:`due_status`.
+
+    "Paused since 10:05am Pacific", "Due now", "Next at 11:27am Pacific, in 14
+    minutes", "Next after the run in progress".
+    """
+    now = now or datetime.now(UTC)
+    if status["paused"]:
+        since = wake.parse_time(status.get("paused_since"))
+        return f"Paused since {at_words(since, tz, now)}" if since else "Paused"
+    if status["in_progress"] is not None:
+        return "Next after the run in progress"
+    if status["due"]:
+        return "Due now"
+    at = wake.parse_time(status["next_at"])
+    if at is None:
+        return "Next run unknown"
+    tail = " (when its window opens)" if status["reason"] == "outside its window" else ""
+    return f"Next at {moment_words(at, tz, now)}{tail}"
+
+
+def last_run_words(status: dict[str, Any], tz: str | None, now: datetime | None = None) -> str:
+    """ "Last run at 10:05am Pacific, 12 minutes ago (scheduled)", or "Never run yet"."""
+    last = status.get("last_run")
+    at = wake.parse_time(last["started_at"]) if last else None
+    if at is None:
+        return "Never run yet"
+    return f"Last run at {moment_words(at, tz, now)} ({started_words(last['started_by'])})"
+
+
+def at_words(at: datetime, tz: str | None, now: datetime | None = None) -> str:
+    """A moment on the schedule's own clock: "3:10pm Pacific", "tomorrow 7am Pacific"."""
+    now = now or datetime.now(UTC)
+    zone = ZoneInfo(tz) if tz else UTC
+    local, today = at.astimezone(zone), now.astimezone(zone).date()
+    clock = time_words(local.hour, local.minute)
+    if local.date() == today:
+        day = ""
+    elif local.date() == today + timedelta(days=1):
+        day = "tomorrow "
+    else:
+        day = f"{local.strftime('%a %b')} {local.day} "
+    return f"{day}{clock} {zone_words(tz) if tz else 'UTC'}"
+
+
+def started_words(started_by: str | None) -> str:
+    """How a run started, for the history: "scheduled", or "manual" and from where."""
+    return {
+        "schedule": "scheduled",
+        "app": "manual, from the app",
+        "cli": "manual, from the command line",
+    }.get(started_by or "", started_by or "manual")
 
 
 # --------------------------------------------------------------------------- the badge

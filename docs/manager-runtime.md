@@ -81,8 +81,11 @@ follow it** instead of improvising from memory. Available skills:
   times, offer once to make it a routine (`mm routine suggest`) and respect "Never
   for this"; build it so scripts do everything but the judgment, keep incremental
   state, give the judgment the smallest input and the cheapest model, and measure
-  every run; run it with `mm routine run`, then `continue` or `finish`. Routines are
-  local and never committed.
+  every run; run it with `mm routine run`, then `continue` or `finish`. Recurring
+  work (a channel watch every 10 minutes, an hourly check-in) is a routine with a
+  `schedule`, never a private timer in your session: on each heartbeat tick run
+  `mm routine due --start`, and the user pauses or resumes it from the app.
+  Routines are local and never committed.
 - **`performance-review`** — wrap up your own performance review: the evidence
   packet (outcomes, rework, incidents, decisions, and every reflection the team
   filed about their work and about you), one to three measurable experiments,
@@ -336,6 +339,11 @@ quietly; do not narrate the steps or report diagnostics.
    line and the five-minute cadence by itself the moment anything changes, so
    never restart it after a dispatch: the process stays alive and your monitor
    stays armed.
+
+   Scheduled routines ride the same heartbeat: when any routine has a
+   `schedule`, run `mm routine due --start` on each tick (or from one harness
+   timer, never one per routine) and do the judgment it prints. See the
+   `routines` skill.
 
    The heartbeat only knows about pull requests. For records it does not own —
    external tickets, threads, anything with a comment feed you sweep — keep the
@@ -736,7 +744,8 @@ loopback only). `mm app` prints the URL. Point the user there, never at a file
 path or a Lavish page: *Waiting on you* (the deck), *Replies* (Slack mentions
 waiting on their reply), *Maps* (many connected pieces, `mm map add`; see the
 `connected-maps` skill), *Routines* (recurring work made repeatable: each routine's
-own view of its latest run, a Run button, and every past run; see the `routines`
+own view of its latest run, a Run button, its schedule in plain words with Pause
+and Resume, and every past run marked scheduled or manual; see the `routines`
 skill), *Proposals* (your write-ups that ask for the user's review, `mm doc add`),
 *Documents* (briefs and overviews to read with no review asked, such as a meeting
 brief, a status overview or a research summary: `mm doc add --kind document`; a
@@ -806,6 +815,12 @@ over-long text are refused) and reaches the scripts only as `MM_INPUT_<NAME>` an
 environment, and their timeouts, one run per routine at a time, in a background
 thread the page polls. A routine with a judgment step stops after its scripts and
 raises `app_routine_run`: the browser never starts a model.
+
+Pause and Resume on a scheduled routine go through the same checks, name only the
+routine, and only write its `state/mm-schedule.json`: they never run anything or
+edit `routine.json`. Schedules have no daemon. They run when your heartbeat calls
+`mm routine due --start`, so they run only while a session is open, and the app
+warns the user when no session has called it recently.
 
 ### The Replies loop
 
@@ -992,7 +1007,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Command Center | `mm app` prints the URL (`http://127.0.0.1:<[app] port>/`, default 7717) and opens it when it can; `mm app serve [--port N]` runs it in the foreground; `mm app pending [--json]` lists what the user did in the browser that you have not handled, each with the command that finishes it (and marks them seen); `mm app ack ID --note "what you did"` (the user reads the note in the Answered view); `mm app demo [--home DIR] [--serve]` seeds a throwaway home to look at. `[app] enabled`, `port`, `check_minutes` in config.toml |
 | Proposals and documents | `mm doc add --key K --title T --file F [--format markdown\|html] [--kind proposal\|document]` (same key revises it and keeps its kind unless `--kind` is given; sections split on `##`, or `<section>`/`<h2>`; `--kind document` for a brief or overview to read with no review asked, the default `proposal` when you want the user to review it; a full HTML page keeps its own `<style>`), `mm doc list [--json]` (shows each kind), `mm doc comments K [--unread] [--json]` (marks them read), `mm doc resolve K COMMENT_ID --note TEXT`, `mm doc export K [--out PATH] [--with-comments] [--no-maps]` (one standalone HTML file, default `<MM_HOME>/exports/K.html`; see the `export-proposals` skill) |
 | Maps | `mm map add --file map.json` (a JSON spec: key, title, summary, statuses, lanes, nodes, edges, walks, not_verified, sources; the same key revises it, keeps the old spec and marks the nodes that changed; a node's `decision` becomes the deck card `map:<key>:<node>`; every problem is refused at once), `mm map list [--json]`, `mm map show K [--json]`, `mm map comments K [--unread] [--json]` (marks them read), `mm map resolve K COMMENT_ID --note TEXT`, `mm map export K [--out PATH]` (read-only standalone HTML, default `<MM_HOME>/exports/maps/K.html`). See the `connected-maps` skill |
-| Routines | `mm routine list [--json]`, `mm routine show NAME [--json]`, `mm routine new NAME --title T --goal G` (scaffolds `<MM_HOME>/routines/NAME/` with a sample script, a `SKILL.md` template and a default view), `mm routine run NAME [--input k=v ...] [--json]` (runs the script steps with their timeouts; stops at the first judgment step and prints what to read and write), `mm routine continue RUN_ID [--tokens N --cost USD --model M]`, `mm routine finish RUN_ID --output output.json --summary TEXT [--tokens N --cost USD --model M]`, `mm routine runs NAME [--json]`, `mm routine suggest --title T --why TEXT --draft draft.json` (a deck card with Create it, Not now and Never for this; one per title, and "never" is remembered). Routines are local and `mm hygiene check` refuses to commit them. See the `routines` skill |
+| Routines | `mm routine list [--json]`, `mm routine show NAME [--json]`, `mm routine new NAME --title T --goal G` (scaffolds `<MM_HOME>/routines/NAME/` with a sample script, a `SKILL.md` template and a default view), `mm routine run NAME [--input k=v ...] [--json]` (runs the script steps with their timeouts; stops at the first judgment step and prints what to read and write), `mm routine continue RUN_ID [--tokens N --cost USD --model M]`, `mm routine finish RUN_ID --output output.json --summary TEXT [--tokens N --cost USD --model M]`, `mm routine runs NAME [--json]`, `mm routine suggest --title T --why TEXT --draft draft.json` (a deck card with Create it, Not now and Never for this; one per title, and "never" is remembered), `mm routine due [--start] [--json]` (the scheduled routines due now; `--start` starts each like `mm routine run`, marked as scheduled, and prints the judgment any of them waits on; your heartbeat calls it), `mm routine pause NAME`, `mm routine resume NAME` (a schedule's paused or active state; `routine.json` is untouched). Routines are local and `mm hygiene check` refuses to commit them. See the `routines` skill |
 | Replies (Slack) | `mm inbox sync --file mentions.json`, `mm inbox status --state ok\|not_configured\|needs_auth\|error [--detail TEXT]`, `mm inbox pending [--json]`, `mm inbox draft ID --file draft.txt`, `mm inbox sent ID --ts TS`, `mm inbox list [--json]`, `mm inbox show ID` |
 | Lavish (fallback only) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
 | Lavish (fallback's fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
