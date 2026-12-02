@@ -72,7 +72,17 @@ def test_a_request_for_another_host_is_refused(app) -> None:
         response = _get(app, "/", host=host)
         assert response.status == 421, host
         assert "Waiting on you" not in response.body
-    assert _get(app, "/", host="localhost:7717").status == 200
+    assert _get(app, "/", host="127.0.0.1:7717").status == 200
+
+
+def test_localhost_is_redirected_to_the_loopback_address_so_drafts_share_one_store(app) -> None:
+    for path in ("/", "/answered?q=a%20b", "/api/changes"):
+        response = _get(app, path, host="localhost:7717")
+        assert response.status == 308, path
+        assert response.headers["Location"] == f"http://127.0.0.1:7717{path}"
+        assert "Waiting on you" not in response.body
+    # A POST from an old localhost tab is not redirected: it is checked and handled.
+    assert _post(app, "/api/deck/answer", {"key": "x"}, host="localhost:7717").status == 409
 
 
 def test_a_post_without_the_token_or_from_another_origin_changes_nothing(app, conn) -> None:

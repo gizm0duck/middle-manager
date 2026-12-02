@@ -142,6 +142,18 @@ class App:
         refused = self.refuse(method, headers, raw_path)
         if refused is not None:
             return json_response({"ok": False, "error": refused[1]}, refused[0])
+        if method == "GET" and headers.get("Host", "") == f"localhost:{self.port}":
+            # One address, so one browser storage: the deck's drafts live in
+            # localStorage, which is per origin, and localhost would keep its own.
+            # A POST is not redirected (a redirect would drop its body); an old
+            # localhost tab can still send, and its next load moves it over.
+            target = raw_path if raw_path.startswith("/") else "/"
+            return Response(
+                status=308,
+                body="",
+                content_type="text/plain; charset=utf-8",
+                headers={"Location": f"http://{HOST}:{self.port}{target}"},
+            )
         parts = urlsplit(raw_path)
         query = dict(parse_qsl(parts.query))
         form: dict[str, str] = {}
