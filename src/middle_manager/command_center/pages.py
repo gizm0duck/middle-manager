@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import contextlib
 import json
-import re
 import sqlite3
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from middle_manager import deck, deck_page, merge_card
 from middle_manager.command_center import (
+    annotate,
     answered,
     changes,
     deck_drafts,
@@ -467,13 +467,10 @@ register_route("POST", f"/api/replies/{_ITEM}/send", _reply_send)
 
 # --------------------------------------------------------------------------- Proposals, Documents
 
-_LINK = re.compile(r"\[([^\]\n]{1,200})\]\((/[^)\s]*|https://[^)\s]+)\)")
-
 
 def markdown_html(text: str) -> str:
     """A Markdown section as safe HTML: escaped, with links to the app or to https pages."""
-    out = merge_card.text_html(text)
-    return _LINK.sub(r'<a href="\2" rel="noreferrer">\1</a>', out)
+    return docs.markdown_html(text)
 
 
 def _frame(body: str, styles: str = "") -> str:
@@ -533,8 +530,8 @@ _AREA_TEXT = {
     docs.DOCUMENT: (
         "Documents",
         "Briefs and overviews from the manager for you to read: meeting briefs, status "
-        "overviews, research summaries. Nothing here waits on your review; comment on any "
-        "section and the manager replies under your comment.",
+        "overviews, research summaries. Nothing here waits on your review; click any part of "
+        "one to comment on it, and the manager replies there.",
         "No documents yet",
         "When the manager writes a brief or an overview for you to read, it shows up here.",
     ),
@@ -558,10 +555,10 @@ def _doc_list_page(req: Request, kind: str) -> Response:
             if row["viewed_revision"] == 0:
                 tags.append('<span class="ads-lozenge ads-lozenge--new">New</span>')
             elif changed:
-                tags.append(
-                    '<span class="ads-lozenge ads-lozenge--moved">'
-                    f"{_plural(changed, 'section')} changed</span>"
+                what = (
+                    "Changed" if kind == docs.DOCUMENT else f"{_plural(changed, 'section')} changed"
                 )
+                tags.append(f'<span class="ads-lozenge ads-lozenge--moved">{what}</span>')
             if open_comments:
                 tags.append(
                     f'<span class="ads-lozenge">{_plural(open_comments, "open comment")}</span>'
@@ -622,6 +619,20 @@ def _doc_page(req: Request, kind: str) -> Response:
             content_type="text/plain; charset=utf-8",
             headers={"Location": f"/{docs.area(row['kind'])}/{quote(key)}{suffix}"},
         )
+    if kind == docs.DOCUMENT:
+        body = annotate.document_body(
+            req.conn, row, area=area, area_title=_AREA_TEXT[kind][0], now=req.now
+        )
+        response = page(
+            req,
+            active=area,
+            title=row["title"],
+            body=body,
+            css=annotate.CSS,
+            script=annotate.SCRIPT,
+        )
+        docs.mark_viewed(req.conn, key)
+        return response
     changed = docs.changed_since_viewed(row)
     styles = docs.styles_of(row)
     comments: dict[str, list[sqlite3.Row]] = {}
@@ -679,10 +690,15 @@ def _document_page(req: Request) -> Response:
 
 
 def _doc_comment(req: Request) -> Response:
-    """A comment on a section of a proposal or a document; either path takes either kind."""
+    """A comment on a proposal's section or a part of a document; either path takes either."""
     try:
         comment_id = docs.add_comment(
-            req.conn, req.match.group("key"), req.form.get("section", ""), req.form.get("body", "")
+            req.conn,
+            req.match.group("key"),
+            req.form.get("section", ""),
+            req.form.get("body", ""),
+            anchor=req.form.get("anchor"),
+            quote=req.form.get("quote"),
         )
     except docs.DocError as exc:
         return json_response({"ok": False, "error": str(exc)}, 409)

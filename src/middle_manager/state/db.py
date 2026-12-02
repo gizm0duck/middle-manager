@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -463,7 +463,12 @@ CREATE TABLE IF NOT EXISTS docs (
 CREATE TABLE IF NOT EXISTS doc_comments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    -- A proposal's section slug; 'page' for a comment on a document.
     section TEXT NOT NULL,
+    -- On a document: the data-mm-anchor of the element commented on, and the
+    -- text the user picked there (or the start of that element's text).
+    anchor TEXT,
+    quote TEXT,
     body TEXT NOT NULL,
     revision INTEGER NOT NULL,
     created_at TEXT NOT NULL,
@@ -699,6 +704,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "styles" not in doc_cols:
         # A full HTML page's own stylesheet, carried into each section's frame.
         conn.execute("ALTER TABLE docs ADD COLUMN styles TEXT")
+    comment_cols = _column_names(conn, "doc_comments")
+    for col in ("anchor", "quote"):
+        # A comment on a document is an annotation on one element of the page, not
+        # on a section. Comments made before have neither and keep their section.
+        if col not in comment_cols:
+            conn.execute(f"ALTER TABLE doc_comments ADD COLUMN {col} TEXT")
     decision_cols = _column_names(conn, "decisions")
     for col in ("context", "invalidated_at"):
         if col not in decision_cols:

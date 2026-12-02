@@ -297,6 +297,19 @@ def _demo(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- mm doc
 
 
+def _print_earlier(conn, row) -> None:
+    """Say which comments on a revised document no longer have their part on the page."""
+    from middle_manager.command_center import docs
+
+    anchors = docs.page_of(row)[1]
+    gone = [c for c in docs.comments(conn, row["key"]) if docs.place(c, anchors) is None]
+    if gone:
+        print(
+            f"{len(gone)} comment(s) are on an earlier version now: "
+            + ", ".join(f"#{c['id']} on {docs.where(c)}" for c in gone)
+        )
+
+
 def _cmd_doc(args: argparse.Namespace) -> int:
     from middle_manager.command_center import docs, server
     from middle_manager.config import app_policy
@@ -311,9 +324,17 @@ def _cmd_doc(args: argparse.Namespace) -> int:
                 conn, key=args.key, title=args.title, text=text, fmt=fmt, kind=args.kind
             )
             verb = "added" if row["revision"] == 1 else f"revised (revision {row['revision']})"
-            print(f"{docs.noun_of(row)} {row['key']} {verb}: {len(docs.sections(row))} section(s)")
-            if row["revision"] > 1:
-                print("changed: " + (", ".join(changed) if changed else "nothing"))
+            if row["kind"] == docs.DOCUMENT:
+                parts = len(docs.page_of(row)[1])
+                print(f"document {row['key']} {verb}: one page, {parts} part(s) to comment on")
+                if row["revision"] > 1:
+                    print("changed: " + ("the page" if changed else "nothing"))
+                    _print_earlier(conn, row)
+            else:
+                count = len(docs.sections(row))
+                print(f"proposal {row['key']} {verb}: {count} section(s)")
+                if row["revision"] > 1:
+                    print("changed: " + (", ".join(changed) if changed else "nothing"))
             area = docs.area(row["kind"])
             print(f"show the user: {server.url(app_policy().port)}{area}/{row['key']}")
             return 0
@@ -361,7 +382,7 @@ def _cmd_doc(args: argparse.Namespace) -> int:
             for r in rows:
                 state = f"resolved: {r['resolution']}" if r["resolved_at"] else "open"
                 print(
-                    f"#{r['id']} on {r['section']} (r{r['revision']}, {r['created_at']}) [{state}]"
+                    f"#{r['id']} on {docs.where(r)} (r{r['revision']}, {r['created_at']}) [{state}]"
                 )
                 print(f"    {r['body']}")
             return 0
@@ -378,7 +399,13 @@ def _cmd_doc(args: argparse.Namespace) -> int:
             return 0
         if args.doc_cmd == "resolve":
             docs.resolve(conn, args.key, args.comment_id, args.note)
-            print(f"comment #{args.comment_id} on {args.key} resolved; the reply shows under it")
+            comment = conn.execute(
+                "SELECT * FROM doc_comments WHERE id = ?", (args.comment_id,)
+            ).fetchone()
+            print(
+                f"comment #{args.comment_id} on {docs.where(comment)} in {args.key} resolved; "
+                "the user sees your reply with it"
+            )
             return 0
     except (docs.DocError, OSError, UnicodeDecodeError) as exc:
         print(str(exc), file=sys.stderr)

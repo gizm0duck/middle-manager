@@ -5,6 +5,10 @@ file that opens from disk with no server and no network: the house stylesheet (a
 installation's override) inlined, the content, and nothing of the app around it: no
 title bar, nav, badges, notification poller, token, forms or comment boxes.
 
+A proposal is its sections, each a card with its heading. A document is its one
+page in one frame, as it was written: none of the app's annotation UI (no markers,
+pins or comment boxes), and the anchors mm stamped on it are taken out.
+
 What changes on the way out:
 
 - A link to a map that exists (``/maps/K``) becomes a link to a read-only copy of
@@ -487,6 +491,8 @@ def export_doc(
     row = docs.get(conn, key)  # DocError if there is none
     now = now or datetime.now(UTC)
     links = _Links(conn, "embed" if embed_maps else "table")
+    if row["kind"] == docs.DOCUMENT:
+        return _export_page(conn, row, links, comments=comments, embed_maps=embed_maps, now=now)
     said: dict[str, list[sqlite3.Row]] = {}
     if comments:
         for c in docs.comments(conn, key):
@@ -523,6 +529,80 @@ def export_doc(
         f'<div class="ads-stack">{"".join(blocks)}</div>{_decisions(links)}'
     )
     return _document(row["title"], body, script=_PAGE_SCRIPT)
+
+
+def _page_frame(body: str, styles: str) -> str:
+    """A document's whole page in one frame that runs no scripts, as the app shows it."""
+    house = (
+        f"<style>{deck_page.stylesheet()}\nbody{{margin:0;padding:var(--ads-space-300)}}</style>"
+        if not styles
+        else ""
+    )
+    own = f"<style>{styles}</style>" if styles else ""
+    doc = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        f"{house}{own}</head><body>{body}</body></html>"
+    )
+    return (
+        '<iframe class="ex-frame ex-page" sandbox="allow-same-origin allow-popups '
+        'allow-popups-to-escape-sandbox" title="Document" '
+        f'srcdoc="{esc(doc)}" data-autosize></iframe>'
+    )
+
+
+def _page_comments(rows: list[sqlite3.Row]) -> str:
+    """A document's comments, each with the quote it was made on, after the page."""
+    items = []
+    for c in rows:
+        reply = (
+            '<div class="cc-comment__reply"><strong>Manager’s reply:</strong> '
+            f"{esc(c['resolution'])}</div>"
+            if c["resolved_at"]
+            else '<div class="ads-subtlest ads-small">No reply yet</div>'
+        )
+        quote = f'<blockquote class="cc-quote">{esc(c["quote"] or c["section"])}</blockquote>'
+        items.append(
+            f'<li class="cc-comment">{quote}<div><strong>Comment</strong> '
+            f'<span class="ads-subtlest ads-small">{esc(_stamp(c["created_at"]))}</span></div>'
+            f"<div>{esc(c['body'])}</div>{reply}</li>"
+        )
+    return (
+        '<section class="ads-section ex-comments"><h2>Comments</h2>'
+        f'<ul class="cc-list ads-stack">{"".join(items)}</ul></section>'
+    )
+
+
+def _export_page(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    links: _Links,
+    *,
+    comments: bool,
+    embed_maps: bool,
+    now: datetime,
+) -> str:
+    """A document as it reads in the app, without the app: the page, then what it links to."""
+    body, _anchors = docs.page_of(row)
+    content = _page_frame(links.anchors(docs.strip_anchors(body), framed=True), docs.styles_of(row))
+    render_map = _map_frame if embed_maps else _map_table
+    embeds = "".join(render_map(conn, links.map_row(k), links) for k in list(links.maps_seen))
+    said = docs.comments(conn, row["key"]) if comments else []
+    meta = (
+        f"Revision {int(row['revision'])} · last changed {_stamp(row['updated_at'])} · "
+        f"{_exported_line(now)}"
+    )
+    page = (
+        f"{content}{embeds}{_decisions(links)}"
+        f"{_page_comments(said) if said else ''}"
+        f'<footer class="ex-meta ex-page-meta">{esc(meta)}</footer>'
+    )
+    css = (
+        "main.ads-page:has(.ex-page) { max-width: 1240px; padding-top: 0; }\n"
+        ".cc-quote { border-left: 3px solid var(--ads-border-bold); margin: 0 0 6px;"
+        " padding-left: var(--ads-space-150); }\n"
+        ".ex-page-meta { margin-top: var(--ads-space-200); }"
+    )
+    return _document(row["title"], page, css=css, script=_PAGE_SCRIPT)
 
 
 def export_map(conn: sqlite3.Connection, key: str, *, now: datetime | None = None) -> str:

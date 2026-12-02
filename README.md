@@ -124,8 +124,9 @@ works end to end right now:
   write when you ask and send only when you click Send; maps of how many pieces
   connect, to explore and comment on piece by piece; routines, the things you ask
   for again and again made repeatable, each with a view of its latest run, a Run
-  button and every past run; my write-ups to comment
-  on, section by section; and the history of every run, task and decision. Answer
+  button and every past run; my proposals to comment
+  on, section by section, and briefs to read as one page, commenting on any part you
+  click; and the history of every run, task and decision. Answer
   there and I pick it up on my next check. You don't have to tell me in the chat.
   Click through the cards in any order: each answer stays a draft in your browser,
   shared by every tab, until you submit the finished ones (after a quick review of

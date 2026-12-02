@@ -56,13 +56,18 @@ your write-ups section by section with a comment box on each; a comment raises
 Proposal or document: a *proposal* (the default) asks for the user's review: a
 plan, a design, a recommendation they should push back on. A *document*
 (`--kind document`) is something to read with no review asked: a meeting brief, a
-status overview, a research summary. Documents live under *Documents*, read and
-take comments exactly like proposals, and a comment raises the same
-`app_doc_comment`. Revising a key without `--kind` keeps the kind it has; a URL
-under the wrong area sends the user to the right one. A document may be a full
-HTML page (`<!doctype html>` with its own `<head><style>`): its stylesheet is
-carried into every section, its scripts are dropped, and `<details>` expands work.
-A status update has its own format and process: follow the `status-update` skill.
+status overview, a research summary. Documents live under *Documents*, and each
+is shown as one whole page, exactly as you wrote it: no sections, no comment
+boxes. The user comments by clicking a part of the page (a paragraph, a list item,
+a table row, a tile) or selecting text; the comment carries a quote of that text,
+and raises the same `app_doc_comment`. `mm doc comments K` shows the quote; a
+comment whose part you rewrote in a later revision is listed as on an earlier
+version, so keep unchanged text unchanged when you revise. Revising a key without
+`--kind` keeps the kind it has; a URL under the wrong area sends the user to the
+right one. A document may be a full HTML page (`<!doctype html>` with its own
+`<head><style>`): its stylesheet is kept, its scripts are dropped, and `<details>`
+expands work. A status update has its own format and process: follow the
+`status-update` skill.
 When many interconnected things are the point (a proposal or decision with
 dependencies, three or more pieces whose relationships matter), use a map instead
 of prose: *Maps* draws them in lanes with the reason on every arrow, the

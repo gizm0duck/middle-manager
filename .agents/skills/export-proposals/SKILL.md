@@ -41,6 +41,10 @@ mm map export KEY [--out PATH]
 
 - The file goes to `<MM_HOME>/exports/KEY.html` (maps: `exports/maps/KEY.html`),
   and the command prints the path. `--out` writes it somewhere else.
+- A document (`--kind document`) comes out as its one page, as it reads in the
+  app, with none of the app's annotation markers; its maps and decisions follow
+  the page, and its comments (with `--with-comments`) are listed after it, each
+  with the text it was on.
 - A link in the proposal to a map that exists becomes a link to a read-only copy of
   that map, embedded after the section that first mentions it: the same explorer
   (hover, panel, filters, walks, the table) without the comment box. `--no-maps`
