@@ -331,3 +331,11 @@ def test_the_commands_write_to_the_default_path_or_out(conn, mm_home, tmp_path, 
     assert cli.main(["map", "export", "nothing"]) == 1
     assert "no map 'nothing'" in capsys.readouterr().err
 
+
+def test_the_export_skill_is_general_and_names_the_commands() -> None:
+    skill = (ROOT / ".agents" / "skills" / "export-proposals" / "SKILL.md").read_text()
+    assert skill.startswith("---\nname: export-proposals\n")
+    for text in ("mm doc export", "mm map export", "--with-comments", "--no-maps", "confirm"):
+        assert text in skill
+    link = ROOT / ".claude" / "skills" / "export-proposals"
+    assert link.is_symlink() and (link / "SKILL.md").is_file()

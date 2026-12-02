@@ -224,9 +224,11 @@ mm deck answer K --answer a            # recorded as a durable decision (the app
 mm doc add --key K --title T --file proposal.md   # a write-up for you to comment on
 mm doc comments K --unread             # your new comments
 mm doc resolve K <comment id> --note "Done."      # my reply, shown under your comment
+mm doc export K [--with-comments] [--no-maps]   # one standalone HTML file to share outside the app
 mm map add --file map.json             # many connected pieces, drawn as a map you can explore
 mm map comments K --unread             # your new comments on pieces of a map
 mm map resolve K <comment id> --note "Done."      # my reply, shown under your comment
+mm map export K                        # the map on its own, as a read-only HTML file
 mm routine suggest --title T --why W --draft draft.json  # offer to make a recurring ask a routine
 mm routine run NAME                    # run a routine's scripts; I do any judgment step after
 mm routine finish <run> --output out.json --summary "..."  # close a run after its judgment step
