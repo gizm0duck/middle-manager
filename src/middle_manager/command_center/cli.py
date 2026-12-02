@@ -51,6 +51,23 @@ def add_parsers(sub) -> None:
     dres.add_argument("key")
     dres.add_argument("comment_id", type=int)
     dres.add_argument("--note", required=True)
+    dexp = dsub.add_parser(
+        "export", help="write the proposal as one standalone HTML file to share outside the app"
+    )
+    dexp.add_argument("key")
+    dexp.add_argument(
+        "--out", type=Path, default=None, help="default: <MM_HOME>/exports/<key>.html"
+    )
+    dexp.add_argument(
+        "--with-comments",
+        action="store_true",
+        help="include each section's comments and replies (off by default: often internal)",
+    )
+    dexp.add_argument(
+        "--no-maps",
+        action="store_true",
+        help="show linked maps as a table of their pieces instead of the interactive map",
+    )
     doc.set_defaults(func=_cmd_doc)
 
     mp = sub.add_parser("map", help="maps of many connected pieces for the user to explore")
@@ -70,6 +87,13 @@ def add_parsers(sub) -> None:
     mres.add_argument("key")
     mres.add_argument("comment_id", type=int)
     mres.add_argument("--note", required=True)
+    mexp = msub.add_parser(
+        "export", help="write the map as one standalone, read-only HTML file to share"
+    )
+    mexp.add_argument("key")
+    mexp.add_argument(
+        "--out", type=Path, default=None, help="default: <MM_HOME>/exports/maps/<key>.html"
+    )
     mp.set_defaults(func=_cmd_map)
 
     rt = sub.add_parser(
@@ -314,6 +338,16 @@ def _cmd_doc(args: argparse.Namespace) -> int:
                 )
                 print(f"    {r['body']}")
             return 0
+        if args.doc_cmd == "export":
+            from middle_manager.command_center import export
+
+            text = export.export_doc(
+                conn, args.key, comments=args.with_comments, embed_maps=not args.no_maps
+            )
+            path = export.write(args.out or export.default_path(args.key), text)
+            print(f"proposal {args.key} exported: {path.resolve()}")
+            print("read it before you share it: it opens offline, without the app")
+            return 0
         if args.doc_cmd == "resolve":
             docs.resolve(conn, args.key, args.comment_id, args.note)
             print(f"comment #{args.comment_id} on {args.key} resolved; the reply shows under it")
@@ -457,6 +491,14 @@ def _cmd_map(args: argparse.Namespace) -> int:
                 print(f"#{r['id']} on {r['node']} (r{r['revision']}, {r['created_at']}) [{state}]")
                 print(f"    {r['body']}")
                 print(f"    {base}{maps.node_url(row['key'], r['node'])}")
+            return 0
+        if args.map_cmd == "export":
+            from middle_manager.command_center import export
+
+            text = export.export_map(conn, args.key)
+            path = export.write(args.out or export.default_path(args.key, kind="map"), text)
+            print(f"map {args.key} exported: {path.resolve()}")
+            print("read it before you share it: it opens offline, without the app")
             return 0
         if args.map_cmd == "resolve":
             maps.resolve(conn, args.key, args.comment_id, args.note)

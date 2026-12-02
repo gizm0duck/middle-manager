@@ -426,7 +426,10 @@ _MAP_SCRIPT = r"""
         o.description ? h('div', { cls: 'ads-subtlest ads-small', text: o.description }) : null]);
     })));
     var c = n.card;
-    if (c && (c.status === 'open' || c.status === 'put_aside')) {
+    if (data.static && c && (c.status === 'open' || c.status === 'put_aside')) {
+      kids.push(h('p', { text: c.status === 'open' ? 'Not answered yet.' :
+        'Put aside; not answered yet.' }));
+    } else if (c && (c.status === 'open' || c.status === 'put_aside')) {
       var a = h('a', { href: '/#card=' + encodeURIComponent(c.key),
         text: c.status === 'open' ? 'Answer it in Waiting on you' :
           'Put aside; open it in Waiting on you' });
@@ -452,7 +455,7 @@ _MAP_SCRIPT = r"""
       var text = area.value.trim();
       if (!text) { st.textContent = 'Write a comment first.'; return; }
       btn.disabled = true; st.textContent = 'Sending…';
-      mm.post('/api/maps/' + encodeURIComponent(data.key) + '/comment', { node: n.id, body: text })
+      mm.post(data.commentUrl, { node: n.id, body: text })
         .then(function (r) {
           if (!r.ok) {
             st.textContent = r.error || 'That did not go through.';
@@ -492,6 +495,10 @@ _MAP_SCRIPT = r"""
       kids.push(h('h4', { text: 'Links' }));
       kids.push(h('ul', {}, links.map(function (l) {
         var ext = l.url.charAt(0) !== '/';
+        if (data.static && !ext) {
+          return h('li', {}, [l.label,
+            h('span', { cls: 'ads-subtlest', text: ' (in Middle Manager)' })]);
+        }
         var a = h('a', { href: l.url, text: l.label });
         if (ext) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
         return h('li', {}, [a]);
@@ -534,16 +541,18 @@ _MAP_SCRIPT = r"""
   function select(id, fromHash) {
     if (!byId[id]) return;
     selected = id; renderPanel(id); stage.classList.add('mp-open');
-    if (!fromHash) history.replaceState(null, '', '#node=' + encodeURIComponent(id));
+    if (!fromHash) setHash('#node=' + encodeURIComponent(id));
     paint(); fitOpen(); reveal(id);
   }
   function closePanel(refocus) {
     var was = selected;
     selected = null; stage.classList.remove('mp-open'); panel.textContent = '';
-    history.replaceState(null, '', location.pathname + location.search);
+    setHash(location.pathname + location.search);
     paint(); fitOpen();
     if (refocus && was && nodeEls[was]) nodeEls[was].focus();
   }
+  // A copy opened from disk, or framed in an exported proposal, may refuse a new URL.
+  function setHash(url) { try { history.replaceState(null, '', url); } catch (e) {} }
   function fromHash() {
     var m = /(?:^#|&)node=([^&]+)/.exec(location.hash || '');
     if (!m) return;
@@ -767,7 +776,14 @@ comment. Decisions on a map are cards in Waiting on you.</p>
     return page(req, active="maps", title="Maps", body=body, css=MAP_CSS)
 
 
-def _table(spec: dict[str, Any], changed: set[str], cards: dict[str, sqlite3.Row]) -> str:
+def _table(
+    spec: dict[str, Any],
+    changed: set[str],
+    cards: dict[str, sqlite3.Row],
+    *,
+    static: bool = False,
+) -> str:
+    """The map as a table. ``static`` (an exported copy) names a decision's state, no link."""
     status = {s["id"]: s for s in spec["statuses"]}
     lanes = {lane["id"]: lane for lane in spec["lanes"]}
     titles = {n["id"]: n["title"] for n in spec["nodes"]}
@@ -790,6 +806,8 @@ def _table(spec: dict[str, Any], changed: set[str], cards: dict[str, sqlite3.Row
             href = f"/#card={quote(maps.card_key(spec['key'], n['id']), safe='')}"
             state = (
                 f'<a href="{esc(href)}">answer it</a>'
+                if card is not None and card["status"] == "open" and not static
+                else "not answered yet"
                 if card is not None and card["status"] == "open"
                 else esc(card["status"] if card is not None else "not on the deck")
             )
@@ -868,6 +886,8 @@ def map_data(
         "edges": spec["edges"],
         "walks": spec["walks"],
         "comments": comments,
+        # Where the comment box posts; an exported or routine copy has none.
+        "commentUrl": f"/api/maps/{quote(spec['key'])}/comment" if comments else None,
     }
 
 
@@ -932,7 +952,7 @@ Filter by status, owner or words, or run a walk.</p>
   <div class="mp-tip" id="mp-tip" role="tooltip"></div>
 </div>
 {_LEGEND}
-{_table(spec, changed, cards)}
+{_table(spec, changed, cards, static=bool(data.get("static")))}
 </section>
 <script type="application/json" id="mp-data">{_json_script(data)}</script>"""
 
