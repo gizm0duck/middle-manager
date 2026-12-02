@@ -735,5 +735,7 @@ def test_demo_seeds_every_section(tmp_path, monkeypatch, capsys) -> None:
         and "plan:sharing" in keys
         and any(k.startswith("merge:") for k in keys)
     )
-    assert inbox.open_count(conn) == 2 and len(docs.list_docs(conn)) == 1
+    assert inbox.open_count(conn) == 2 and len(docs.list_docs(conn)) == 2
+    (brief,) = docs.list_docs(conn, "document")
+    assert len(docs.comments(conn, brief["key"])) == 2
     assert cli.main(["app", "demo", "--home", str(home)]) == 1  # never over a used home

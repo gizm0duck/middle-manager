@@ -73,6 +73,24 @@ The one call this needs from you is on the deck:
 [should shared searches be visible to the whole workspace?](/#card=share-scope)
 """
 
+#: The manager-brief skill's template: a made-up brief, shown as a document.
+BRIEF_TEMPLATE = (
+    Path(__file__).resolve().parents[3] / ".agents/skills/manager-brief/assets/template.html"
+)
+#: A stand-in when the skills are not next to the code.
+BRIEF_FALLBACK = """<h1>Search latency is back on track</h1>
+<p>Two workstreams on schedule, one needs a second engineer.</p>
+<ul><li>Search latency: 180 ms at p95, down from 420.</li>
+<li>Billing migration: 2 of 5 invoice types moved.</li></ul>
+"""
+
+
+def _brief_text() -> tuple[str, str]:
+    try:
+        return BRIEF_TEMPLATE.read_text(encoding="utf-8"), "html"
+    except OSError:
+        return BRIEF_FALLBACK, "html"
+
 
 _EX = "https://example.test/acme"
 
@@ -489,6 +507,23 @@ def seed(home: Path) -> dict[str, object]:
     docs.add_comment(
         conn, "search-next", "what-i-propose-next", "Can the weekly email be opt-in per search?"
     )
+    # A brief to read, with two comments on parts of it: one answered, one waiting.
+    text, fmt = _brief_text()
+    brief, _ = docs.add(
+        conn, key="weekly-brief", title="Weekly brief", text=text, fmt=fmt, kind=docs.DOCUMENT
+    )
+    anchors = docs.page_of(brief)[1]
+    for said, quote, reply in (
+        ("Is four weeks with two people, or one?", "4 weeks", "Two people: four weeks."),
+        ("Can we ask the queue owners this week instead?", "Nobody owns it yet", None),
+    ):
+        holding = [a for a, t in anchors.items() if quote in t] or list(anchors)
+        anchor = min(holding, key=lambda a: len(anchors[a]))
+        comment = docs.add_comment(
+            conn, "weekly-brief", docs.PAGE, said, anchor=anchor, quote=quote
+        )
+        if reply:
+            docs.resolve(conn, "weekly-brief", comment, reply)
     # A map, opened once and then revised, so its changed pieces show.
     spec = launch_map()
     first_spec = json.loads(json.dumps(spec))
@@ -511,5 +546,6 @@ def seed(home: Path) -> dict[str, object]:
         "task": task_id,
         "plan": "sharing",
         "map": "sharing-launch",
+        "document": "weekly-brief",
         "mentions": [first, second],
     }
