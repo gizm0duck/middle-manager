@@ -358,7 +358,50 @@ def _run_events(conn: sqlite3.Connection, floor: str) -> list[Event]:
     return out
 
 
+def _handled_events(conn: sqlite3.Connection, floor: str) -> list[Event]:
+    """An answer the manager acked (``mm app ack``): the Answered view shows what it did."""
+    out = []
+    rows = conn.execute(
+        "SELECT id, payload, handled_at, handled_note FROM app_requests "
+        "WHERE kind = ? AND handled_at >= ?",
+        (wake.CARD_ANSWERED, floor),
+    ).fetchall()
+    for r in rows:
+        at = second(r["handled_at"])
+        if at is None:
+            continue
+        try:
+            key = str(json.loads(r["payload"] or "{}").get("card") or "")
+        except ValueError:
+            key = ""
+        card = conn.execute("SELECT title FROM cards WHERE key = ?", (key,)).fetchone()
+        title = f"Answer handled: {_clip(card['title'] if card else key, 60)}"
+        if r["handled_note"]:
+            title += f" — {_clip(r['handled_note'], 80)}"
+        out.append(
+            Event(
+                key=f"handled:{r['id']}",
+                kind="handled",
+                title=title,
+                link="/answered#answered-" + quote(key, safe=":/") if key else "/answered",
+                at=at,
+                ref=f"handled:{r['id']}",
+            )
+        )
+    return out
+
+
 register_source(Source("cards", _card_latest, _card_events))
+register_source(
+    Source(
+        "handled",
+        lambda c: _max(
+            c,
+            "SELECT MAX(handled_at) FROM app_requests WHERE kind = '" + wake.CARD_ANSWERED + "'",
+        ),
+        _handled_events,
+    )
+)
 register_source(
     Source(
         "mentions",

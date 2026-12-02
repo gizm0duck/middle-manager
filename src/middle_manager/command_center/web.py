@@ -344,9 +344,11 @@ mm.remember = function (ref) {
   try { sessionStorage.setItem('mm-mine', JSON.stringify(refs.slice(-__MAX_MINE__))); }
   catch (e) {}
 };
-mm.flash = function (text, tone) {
-  try { sessionStorage.setItem('mm-flash', JSON.stringify({ text: text, tone: tone })); }
-  catch (e) {}
+// A toast for the next page load; ``link`` ({href, label}) adds a link to a page in the app.
+mm.flash = function (text, tone, link) {
+  try {
+    sessionStorage.setItem('mm-flash', JSON.stringify({ text: text, tone: tone, link: link }));
+  } catch (e) {}
 };
 (function () {
   var raw = null;
@@ -358,7 +360,17 @@ mm.flash = function (text, tone) {
   if (!box) return;
   box.hidden = false;
   box.className = 'ads-message cc-flash ads-message--' + (f.tone || 'success');
-  box.querySelector('.ads-message__body').textContent = f.text;
+  var body = box.querySelector('.ads-message__body');
+  body.textContent = f.text;
+  if (f.link && typeof f.link.href === 'string' && f.link.href.charAt(0) === '/' &&
+      f.link.href.charAt(1) !== '/') {
+    var a = document.createElement('a');
+    a.href = f.link.href;
+    a.textContent = f.link.label || 'Open';
+    a.className = 'cc-flash__link';
+    body.appendChild(document.createTextNode(' '));
+    body.appendChild(a);
+  }
 })();
 """.replace("__MAX_MINE__", str(changes.MAX_MINE))
 
@@ -398,7 +410,7 @@ _NOTIFY_SCRIPT = r"""
   var NOUNS = {
     card: ['card', 'cards'], mention: ['mention', 'mentions'], draft: ['draft', 'drafts'],
     proposal: ['proposal', 'proposals'], map: ['map', 'maps'], reply: ['reply', 'replies'],
-    routine: ['routine run', 'routine runs']
+    routine: ['routine run', 'routine runs'], handled: ['answer handled', 'answers handled']
   };
   function noun(kind, n) {
     var w = NOUNS[kind] || ['item', 'items'];
@@ -420,7 +432,7 @@ _NOTIFY_SCRIPT = r"""
       var li = document.createElement('li');
       var tag = document.createElement('span');
       tag.className = 'ads-lozenge';
-      tag.textContent = (NOUNS[it.kind] || ['item'])[0];
+      tag.textContent = it.kind === 'handled' ? 'handled' : (NOUNS[it.kind] || ['item'])[0];
       var a = document.createElement(it.link && it.link.charAt(0) === '/' ? 'a' : 'span');
       if (a.tagName === 'A') a.href = it.link;
       a.textContent = it.title;

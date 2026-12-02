@@ -17,7 +17,16 @@ from test_command_center import TOKEN, Headers, _card, _get, _post
 from test_maps import _spec
 from test_routines import _make
 
-PAGES = ("/", "/replies", "/proposals", "/history", "/history/decisions", "/maps", "/routines")
+PAGES = (
+    "/",
+    "/answered",
+    "/replies",
+    "/proposals",
+    "/history",
+    "/history/decisions",
+    "/maps",
+    "/routines",
+)
 
 
 @pytest.fixture

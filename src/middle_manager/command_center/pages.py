@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 from middle_manager import deck, deck_page, merge_card
-from middle_manager.command_center import changes, docs, history, inbox, wake
+from middle_manager.command_center import answered, changes, docs, history, inbox, wake
 from middle_manager.command_center.web import (
     NavItem,
     Request,
@@ -116,14 +116,16 @@ _DECK_SCRIPT = r"""
           setBusy(f, false);
           return;
         }
-        mm.flash('Sent: ' + f.dataset.title + ' — ' + said + '. The manager will pick it up.');
+        var key = encodeURIComponent(f.dataset.key).replace(/%3A/g, ':').replace(/%2F/g, '/');
+        mm.flash('Sent: ' + f.dataset.title + ' — ' + said + '. The manager will pick it up.',
+                 'success', { href: '__ANSWERED__' + key, label: 'See what you answered' });
         location.hash = '';
         location.reload();
       });
     });
   });
 })();
-""".replace("__WRITTEN__", deck_page.WRITTEN)
+""".replace("__WRITTEN__", deck_page.WRITTEN).replace("__ANSWERED__", answered.anchor_href(""))
 
 _DECK_FOOTER = """
   <footer class="ads-subtlest ads-small">
@@ -142,14 +144,17 @@ def _deck_page(req: Request) -> Response:
   <div class="ads-row"><span class="ads-lozenge ads-lozenge--inprogress">{esc(count)}</span></div>
   <h1>Waiting on you</h1>
   <p class="ads-lede">Every call that waits on you, one card at a time. Pick an answer and send
-  it; the manager picks it up on its next check.</p>
-</header>{deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER)}"""
+  it.</p>
+  {answered.pickup_line(req)}
+</header>{answered.deck_tabs(req.conn, "waiting")}{
+        deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER)
+    }"""
     return page(
         req,
         active="deck",
         title="Waiting on you",
         body=body,
-        css=deck_page.css(),
+        css=deck_page.css() + answered.ANSWERED_CSS,
         script=deck_page.PAGER_SCRIPT + _DECK_SCRIPT,
     )
 
