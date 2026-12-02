@@ -454,7 +454,7 @@ def test_doc_cli_add_list_and_revise(mm_home, tmp_path, capsys) -> None:
     out = capsys.readouterr().out
     assert "revision 2" in out and "changed: Where we are" in out
     assert cli.main(["doc", "list"]) == 0
-    assert "next r2 (not opened yet" in capsys.readouterr().out
+    assert "next [proposal] r2 (not opened yet" in capsys.readouterr().out
 
 
 def test_the_proposals_page_has_an_empty_state(app) -> None:

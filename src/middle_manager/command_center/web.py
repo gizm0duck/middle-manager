@@ -7,7 +7,8 @@ A later section touches neither this file's logic nor the other pages:
 - :func:`register_nav` adds a :class:`NavItem` to the title bar: a ``key`` (the
   page passes it as ``active``), the ``label``, the ``path`` it links to, an
   ``order`` (Waiting on you is 10, Maps 15, Replies 20, Routines 25, Proposals 30,
-  History 40; leave gaps), and optionally ``badge(conn) -> int`` for a count shown beside it.
+  Documents 35, History 40; leave gaps), and optionally ``badge(conn) -> int`` for a
+  count shown beside it.
 - :func:`register_route` maps a method and a path regex to a handler,
   ``handler(req: Request) -> Response``. Use :func:`page` to wrap a body in the
   frame (title bar, house stylesheet, theme) and :func:`json_response` for a small
@@ -410,7 +411,8 @@ _NOTIFY_SCRIPT = r"""
   var offline = document.querySelector('[data-offline]');
   var NOUNS = {
     card: ['card', 'cards'], mention: ['mention', 'mentions'], draft: ['draft', 'drafts'],
-    proposal: ['proposal', 'proposals'], map: ['map', 'maps'], reply: ['reply', 'replies'],
+    proposal: ['proposal', 'proposals'], document: ['document', 'documents'],
+    map: ['map', 'maps'], reply: ['reply', 'replies'],
     routine: ['routine run', 'routine runs'], handled: ['answer handled', 'answers handled']
   };
   function noun(kind, n) {

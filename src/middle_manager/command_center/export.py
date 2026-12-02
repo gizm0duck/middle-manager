@@ -1,9 +1,9 @@
-"""Standalone HTML copies of a proposal or a map, to share outside the Command Center.
+"""Standalone HTML copies of a proposal, a document or a map, to share outside the app.
 
-``mm doc export KEY`` and ``mm map export KEY`` write one file that opens from disk
-with no server and no network: the house stylesheet (and the installation's
-override) inlined, the content, and nothing of the app around it: no title bar, nav,
-badges, notification poller, token, forms or comment boxes.
+``mm doc export KEY`` (a proposal or a document) and ``mm map export KEY`` write one
+file that opens from disk with no server and no network: the house stylesheet (and the
+installation's override) inlined, the content, and nothing of the app around it: no
+title bar, nav, badges, notification poller, token, forms or comment boxes.
 
 What changes on the way out:
 
@@ -93,15 +93,10 @@ main.ads-page:has(.mp-stage), main.ads-page:has(.ex-map-frame) { max-width: 1400
 
 #: Sizes each frame to its content: HTML sections are read directly (same origin, no
 #: scripts in them); a map frame reports its own height, since it has no access here.
-_PAGE_SCRIPT = r"""
-(function () {
-  var docs = Array.prototype.slice.call(document.querySelectorAll('iframe[data-autosize]'));
-  function size(f) {
-    try { f.style.height = (f.contentDocument.documentElement.scrollHeight + 4) + 'px'; }
-    catch (e) {}
-  }
-  docs.forEach(function (f) { f.addEventListener('load', function () { size(f); }); size(f); });
-  window.addEventListener('resize', function () { docs.forEach(size); });
+_PAGE_SCRIPT = (
+    "(function () {"
+    + docs.FRAME_AUTOSIZE
+    + r"""
   var mapFrames = Array.prototype.slice.call(document.querySelectorAll('iframe[data-map-frame]'));
   window.addEventListener('message', function (e) {
     var h = e.data && e.data.mmExportHeight;
@@ -114,6 +109,7 @@ _PAGE_SCRIPT = r"""
   });
 })();
 """
+)
 
 #: Inside a map frame: tell the page how tall the map is whenever that changes.
 _REPORT_HEIGHT = r"""
@@ -273,13 +269,17 @@ def _anchor(key: str) -> str:
 # --------------------------------------------------------------------------- pieces
 
 
-def _html_frame(body: str) -> str:
-    """Manager-authored HTML in a frame that runs no scripts and cannot touch this page."""
+def _html_frame(body: str, styles: str = "") -> str:
+    """Manager-authored HTML in a frame that runs no scripts and cannot touch this page.
+
+    ``styles`` is the source page's own CSS, for a document written as a full page.
+    """
+    own = f"<style>{styles}</style>" if styles else ""
     doc = (
         '<!doctype html><html><head><meta charset="utf-8">'
         f"<style>{deck_page.stylesheet()}\n{EXPORT_CSS}\n"
-        "body{margin:0;background:transparent}</style>"
-        f'</head><body><div class="cc-section-body">{body}</div></body></html>'
+        "body{margin:0;background:transparent}\nbody>.cc-section-body{display:flow-root}</style>"
+        f'{own}</head><body><div class="cc-section-body">{body}</div></body></html>'
     )
     return (
         '<iframe class="ex-frame" sandbox="allow-same-origin allow-popups '
@@ -483,7 +483,7 @@ def export_doc(
     embed_maps: bool = True,
     now: datetime | None = None,
 ) -> str:
-    """The proposal ``key`` as one self-contained HTML page."""
+    """The proposal or document ``key`` as one self-contained HTML page."""
     row = docs.get(conn, key)  # DocError if there is none
     now = now or datetime.now(UTC)
     links = _Links(conn, "embed" if embed_maps else "table")
@@ -501,7 +501,7 @@ def export_doc(
         if row["format"] == "markdown":
             content = links.markdown(s["body"])
         else:
-            content = _html_frame(links.anchors(s["body"], framed=True))
+            content = _html_frame(links.anchors(s["body"], framed=True), docs.styles_of(row))
         embeds = ""
         for map_key in links.maps_seen[before:]:
             if map_key not in placed:

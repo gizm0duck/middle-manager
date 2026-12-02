@@ -271,23 +271,28 @@ def _draft_events(conn: sqlite3.Connection, floor: str) -> list[Event]:
 def _revision_events(table: str, kind: str, path: str, noun: str):
     def events(conn: sqlite3.Connection, floor: str) -> list[Event]:
         out = []
+        # A docs row is a proposal or a document, and says so in its own column.
+        cols = "key, title, revision, updated_at" + (", kind" if table == "docs" else "")
         rows = conn.execute(
-            f"SELECT key, title, revision, updated_at FROM {table} WHERE updated_at >= ?",
+            f"SELECT {cols} FROM {table} WHERE updated_at >= ?",
             (floor,),
         ).fetchall()
         for r in rows:
             at = second(r["updated_at"])
             if at is None:
                 continue
-            verb = f"New {noun}" if int(r["revision"]) <= 1 else f"{noun.capitalize()} revised"
+            k, p, n = kind, path, noun
+            if table == "docs" and r["kind"] == "document":
+                k, p, n = "document", "documents", "document"
+            verb = f"New {n}" if int(r["revision"]) <= 1 else f"{n.capitalize()} revised"
             out.append(
                 Event(
-                    key=f"{kind}:{r['key']}:{r['revision']}",
-                    kind=kind,
+                    key=f"{k}:{r['key']}:{r['revision']}",
+                    kind=k,
                     title=f"{verb}: {_clip(r['title'])}",
-                    link=f"/{path}/" + quote(r["key"], safe=""),
+                    link=f"/{p}/" + quote(r["key"], safe=""),
                     at=at,
-                    ref=f"{kind}:{r['key']}",
+                    ref=f"{k}:{r['key']}",
                 )
             )
         return out

@@ -49,7 +49,8 @@ KINDS = (
 #: What the manager does about each kind, in the words ``mm app pending`` prints.
 REACTIONS = {
     CARD_ANSWERED: "the user answered a card in the browser: do its next step, then ack it",
-    DOC_COMMENT: "the user commented on a proposal: read it, act, and reply with doc resolve",
+    DOC_COMMENT: "the user commented on a proposal or a document: read it, act, and reply "
+    "with doc resolve",
     MAP_COMMENT: "the user commented on a piece of a map: read it, act, reply with map resolve",
     ROUTINE_RUN: "the user ran a routine whose scripts are done: do its judgment step, then "
     "routine continue or finish",

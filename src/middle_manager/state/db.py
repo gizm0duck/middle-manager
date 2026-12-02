@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -439,16 +439,20 @@ CREATE TABLE IF NOT EXISTS app_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_app_requests_open ON app_requests(handled_at, id);
 
--- A proposal the manager wrote for the user to read and comment on (`mm doc
--- add`). ``sections`` is a JSON list of {slug, heading, html, hash,
--- changed_revision}; ``viewed_revision`` is the revision the user last opened,
--- so a revision marks the sections that changed since.
+-- A write-up the manager made for the user to read and comment on (`mm doc
+-- add`): a proposal (asks for a review) or a document (a brief to read).
+-- ``sections`` is a JSON list of {slug, heading, html, hash, changed_revision};
+-- ``styles`` the source page's own <style> blocks, for a full HTML page;
+-- ``viewed_revision`` is the revision the user last opened, so a revision marks
+-- the sections that changed since.
 CREATE TABLE IF NOT EXISTS docs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     key TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'proposal',
     format TEXT NOT NULL,
     sections TEXT NOT NULL,
+    styles TEXT,
     revision INTEGER NOT NULL DEFAULT 1,
     viewed_revision INTEGER NOT NULL DEFAULT 0,
     viewed_at TEXT,
@@ -687,6 +691,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # When a resume carried a changes-requested review's findings to the worker
         # (issue #102); unset means the worker has not been told yet.
         conn.execute("ALTER TABLE reviews ADD COLUMN delivered_at TEXT")
+    doc_cols = _column_names(conn, "docs")
+    if "kind" not in doc_cols:
+        # Proposals ask for a review; documents are briefs to read. Every write-up
+        # stored before the two were told apart was a proposal.
+        conn.execute("ALTER TABLE docs ADD COLUMN kind TEXT NOT NULL DEFAULT 'proposal'")
+    if "styles" not in doc_cols:
+        # A full HTML page's own stylesheet, carried into each section's frame.
+        conn.execute("ALTER TABLE docs ADD COLUMN styles TEXT")
     decision_cols = _column_names(conn, "decisions")
     for col in ("context", "invalidated_at"):
         if col not in decision_cols:

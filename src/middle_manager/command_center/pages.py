@@ -12,7 +12,7 @@ import json
 import re
 import sqlite3
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from middle_manager import deck, deck_page, merge_card
 from middle_manager.command_center import (
@@ -465,7 +465,7 @@ register_route("POST", f"/api/replies/{_ITEM}/draft", _reply_draft)
 register_route("POST", f"/api/replies/{_ITEM}/send", _reply_send)
 
 
-# --------------------------------------------------------------------------- Proposals
+# --------------------------------------------------------------------------- Proposals, Documents
 
 _LINK = re.compile(r"\[([^\]\n]{1,200})\]\((/[^)\s]*|https://[^)\s]+)\)")
 
@@ -476,12 +476,18 @@ def markdown_html(text: str) -> str:
     return _LINK.sub(r'<a href="\2" rel="noreferrer">\1</a>', out)
 
 
-def _frame(body: str) -> str:
-    """Manager-authored HTML in a sandboxed frame: no scripts, links open in the app."""
+def _frame(body: str, styles: str = "") -> str:
+    """Manager-authored HTML in a sandboxed frame: no scripts, links open in the app.
+
+    ``styles`` is the source page's own CSS (a full HTML page's ``<style>`` blocks),
+    placed after the house stylesheet so the page looks the way it was written.
+    """
+    own = f"<style>{styles}</style>" if styles else ""
     doc = (
         '<!doctype html><html><head><meta charset="utf-8"><base target="_top">'
-        f"<style>{deck_page.stylesheet()}\nbody{{margin:0;background:transparent}}</style>"
-        f'</head><body><div class="cc-section-body">{body}</div></body></html>'
+        f"<style>{deck_page.stylesheet()}\nbody{{margin:0;background:transparent}}"
+        "\nbody>.cc-section-body{display:flow-root}</style>"
+        f'{own}</head><body><div class="cc-section-body">{body}</div></body></html>'
     )
     return (
         '<iframe class="cc-doc-frame" sandbox="allow-same-origin '
@@ -490,19 +496,10 @@ def _frame(body: str) -> str:
     )
 
 
-_DOC_SCRIPT = r"""
-(function () {
-  function size(f) {
-    try { f.style.height = (f.contentDocument.documentElement.scrollHeight + 4) + 'px'; }
-    catch (e) {}
-  }
-  Array.prototype.forEach.call(document.querySelectorAll('iframe[data-autosize]'), function (f) {
-    f.addEventListener('load', function () { size(f); });
-    size(f);
-  });
-  window.addEventListener('resize', function () {
-    Array.prototype.forEach.call(document.querySelectorAll('iframe[data-autosize]'), size);
-  });
+_DOC_SCRIPT = (
+    "(function () {"
+    + docs.FRAME_AUTOSIZE
+    + r"""
   Array.prototype.forEach.call(document.querySelectorAll('[data-comment-form]'), function (f) {
     var status = f.querySelector('.ads-form__status');
     f.addEventListener('submit', function (e) {
@@ -521,10 +518,37 @@ _DOC_SCRIPT = r"""
   });
 })();
 """
+)
+
+#: What each area says about itself: its heading, lede, and empty state.
+_AREA_TEXT = {
+    docs.PROPOSAL: (
+        "Proposals",
+        "Write-ups from the manager that ask for your review, section by section. Comment on "
+        "any section; the manager reads it and replies under your comment. Decisions are cards "
+        "in Waiting on you.",
+        "No proposals yet",
+        "When the manager writes something up for you to review and comment on, it shows up here.",
+    ),
+    docs.DOCUMENT: (
+        "Documents",
+        "Briefs and overviews from the manager for you to read: meeting briefs, status "
+        "overviews, research summaries. Nothing here waits on your review; comment on any "
+        "section and the manager replies under your comment.",
+        "No documents yet",
+        "When the manager writes a brief or an overview for you to read, it shows up here.",
+    ),
+}
 
 
-def _proposals_page(req: Request) -> Response:
-    rows = docs.list_docs(req.conn)
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'s' if n != 1 else ''}"
+
+
+def _doc_list_page(req: Request, kind: str) -> Response:
+    heading, lede, empty, empty_text = _AREA_TEXT[kind]
+    area = docs.area(kind)
+    rows = docs.list_docs(req.conn, kind)
     if rows:
         lis = []
         for row in rows:
@@ -535,31 +559,37 @@ def _proposals_page(req: Request) -> Response:
                 tags.append('<span class="ads-lozenge ads-lozenge--new">New</span>')
             elif changed:
                 tags.append(
-                    f'<span class="ads-lozenge ads-lozenge--moved">{changed} section'
-                    f"{'s' if changed != 1 else ''} changed</span>"
+                    '<span class="ads-lozenge ads-lozenge--moved">'
+                    f"{_plural(changed, 'section')} changed</span>"
                 )
             if open_comments:
                 tags.append(
-                    f'<span class="ads-lozenge">{open_comments} open comment'
-                    f"{'s' if open_comments != 1 else ''}</span>"
+                    f'<span class="ads-lozenge">{_plural(open_comments, "open comment")}</span>'
                 )
             lis.append(
-                f'<li><a class="cc-item" href="/proposals/{quote(row["key"])}">'
+                f'<li><a class="cc-item" href="/{area}/{quote(row["key"])}">'
                 f"<div><strong>{esc(row['title'])}</strong> {''.join(tags)}</div>"
                 f'<div class="cc-item__meta">revision {int(row["revision"])} · updated '
                 f"{time_tag(row['updated_at'], req.now)}</div></a></li>"
             )
         listing = f'<ul class="cc-list">{"".join(lis)}</ul>'
     else:
-        listing = """<section class="ads-empty"><h2>No proposals yet</h2>
-<p>When the manager writes something up for you to read and comment on, it shows up here.</p>
+        listing = f"""<section class="ads-empty"><h2>{esc(empty)}</h2>
+<p>{esc(empty_text)}</p>
 </section>"""
     body = f"""
-<header class="ads-header"><h1>Proposals</h1>
-<p class="ads-lede">Write-ups from the manager, section by section. Comment on any section; the
-manager reads it and replies under your comment. Decisions are cards in Waiting on you.</p>
+<header class="ads-header"><h1>{esc(heading)}</h1>
+<p class="ads-lede">{esc(lede)}</p>
 </header>{listing}"""
-    return page(req, active="proposals", title="Proposals", body=body)
+    return page(req, active=area, title=heading, body=body)
+
+
+def _proposals_page(req: Request) -> Response:
+    return _doc_list_page(req, docs.PROPOSAL)
+
+
+def _documents_page(req: Request) -> Response:
+    return _doc_list_page(req, docs.DOCUMENT)
 
 
 def _comment_html(c: sqlite3.Row, req: Request) -> str:
@@ -576,13 +606,24 @@ def _comment_html(c: sqlite3.Row, req: Request) -> str:
     )
 
 
-def _proposal_page(req: Request) -> Response:
+def _doc_page(req: Request, kind: str) -> Response:
+    """One write-up. A key asked for under the other area is sent to the right one."""
     key = req.match.group("key")
+    area = docs.area(kind)
     try:
         row = docs.get(req.conn, key)
     except docs.DocError:
-        return _not_found(req, "proposals", "There is no proposal by that name.")
+        return _not_found(req, area, f"There is no {docs.noun(kind)} by that name.")
+    if row["kind"] != kind:
+        suffix = f"?{urlencode(req.query)}" if req.query else ""
+        return Response(
+            status=303,
+            body="",
+            content_type="text/plain; charset=utf-8",
+            headers={"Location": f"/{docs.area(row['kind'])}/{quote(key)}{suffix}"},
+        )
     changed = docs.changed_since_viewed(row)
+    styles = docs.styles_of(row)
     comments: dict[str, list[sqlite3.Row]] = {}
     for c in docs.comments(req.conn, key):
         comments.setdefault(c["section"], []).append(c)
@@ -594,7 +635,9 @@ def _proposal_page(req: Request) -> Response:
             if slug in changed
             else ""
         )
-        content = markdown_html(s["body"]) if row["format"] == "markdown" else _frame(s["body"])
+        content = (
+            markdown_html(s["body"]) if row["format"] == "markdown" else _frame(s["body"], styles)
+        )
         said = "".join(_comment_html(c, req) for c in comments.get(slug, []))
         said_html = f'<ul class="cc-list ads-stack">{said}</ul>' if said else ""
         blocks.append(
@@ -603,31 +646,40 @@ def _proposal_page(req: Request) -> Response:
             f'<div class="cc-section-body">{content}</div>'
             f"{said_html}"
             f'<form class="ads-form" data-comment-form data-section="{esc(slug)}" '
-            f'data-url="/api/proposals/{quote(key)}/comment">'
+            f'data-url="/api/{area}/{quote(key)}/comment">'
             f'<label class="ads-label" for="c-{esc(slug)}">Comment on this section</label>'
             f'<textarea class="ads-textarea" id="c-{esc(slug)}" rows="2"></textarea>'
             '<div class="ads-form__actions"><button type="submit" class="ads-btn">Comment'
             '</button></div><p class="ads-form__status" role="status"></p></form></section>'
         )
     revised = (
-        f'<span class="ads-lozenge ads-lozenge--moved">{len(changed)} section'
-        f"{'s' if len(changed) != 1 else ''} changed since you last looked</span>"
+        f'<span class="ads-lozenge ads-lozenge--moved">{_plural(len(changed), "section")} '
+        "changed since you last looked</span>"
         if changed
         else ""
     )
     body = f"""
-<nav class="ads-breadcrumbs"><a href="/proposals">Proposals</a></nav>
+<nav class="ads-breadcrumbs"><a href="/{area}">{esc(_AREA_TEXT[kind][0])}</a></nav>
 <header class="ads-header"><h1>{esc(row["title"])}</h1>
 <div class="ads-row"><span class="ads-lozenge">revision {int(row["revision"])}</span>
 <span class="ads-lozenge">updated {time_tag(row["updated_at"], req.now)}</span>{revised}</div>
 </header>
 <div class="ads-stack">{"".join(blocks)}</div>"""
-    response = page(req, active="proposals", title=row["title"], body=body, script=_DOC_SCRIPT)
+    response = page(req, active=area, title=row["title"], body=body, script=_DOC_SCRIPT)
     docs.mark_viewed(req.conn, key)
     return response
 
 
-def _proposal_comment(req: Request) -> Response:
+def _proposal_page(req: Request) -> Response:
+    return _doc_page(req, docs.PROPOSAL)
+
+
+def _document_page(req: Request) -> Response:
+    return _doc_page(req, docs.DOCUMENT)
+
+
+def _doc_comment(req: Request) -> Response:
+    """A comment on a section of a proposal or a document; either path takes either kind."""
     try:
         comment_id = docs.add_comment(
             req.conn, req.match.group("key"), req.form.get("section", ""), req.form.get("body", "")
@@ -639,9 +691,13 @@ def _proposal_comment(req: Request) -> Response:
 
 _KEY = r"(?P<key>[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
 register_nav(NavItem("proposals", "Proposals", "/proposals", 30))
+register_nav(NavItem("documents", "Documents", "/documents", 35))
 register_route("GET", "/proposals", _proposals_page)
 register_route("GET", f"/proposals/{_KEY}", _proposal_page)
-register_route("POST", f"/api/proposals/{_KEY}/comment", _proposal_comment)
+register_route("GET", "/documents", _documents_page)
+register_route("GET", f"/documents/{_KEY}", _document_page)
+register_route("POST", f"/api/proposals/{_KEY}/comment", _doc_comment)
+register_route("POST", f"/api/documents/{_KEY}/comment", _doc_comment)
 
 
 # --------------------------------------------------------------------------- History

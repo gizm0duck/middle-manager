@@ -32,7 +32,8 @@ in the house design. You don't author its pages; you author cards and proposals:
 ```bash
 mm card add --key K --title "…" --body-file body.html \
   --option "value|label|what it means" --option "…" --recommend value   # per decision
-mm doc add --key K --title "…" --file proposal.md                       # a write-up to read
+mm doc add --key K --title "…" --file proposal.md                       # a write-up to review
+mm doc add --key K --title "…" --file brief.html --kind document         # a brief to read
 mm map add --file map.json                  # many connected pieces (the connected-maps skill)
 mm app                      # the URL to give the user
 # ... end your turn; the user answers and comments in the browser ...
@@ -51,6 +52,16 @@ raises an event (`app_card_answered`) per card that
 wakes you through `mm wait`, `mm watch` and the session hooks. *Proposals* holds
 your write-ups section by section with a comment box on each; a comment raises
 `app_doc_comment`. Link a decision from a proposal as `[the question](/#card=K)`.
+
+Proposal or document: a *proposal* (the default) asks for the user's review: a
+plan, a design, a recommendation they should push back on. A *document*
+(`--kind document`) is something to read with no review asked: a meeting brief, a
+status overview, a research summary. Documents live under *Documents*, read and
+take comments exactly like proposals, and a comment raises the same
+`app_doc_comment`. Revising a key without `--kind` keeps the kind it has; a URL
+under the wrong area sends the user to the right one. A document may be a full
+HTML page (`<!doctype html>` with its own `<head><style>`): its stylesheet is
+carried into every section, its scripts are dropped, and `<details>` expands work.
 When many interconnected things are the point (a proposal or decision with
 dependencies, three or more pieces whose relationships matter), use a map instead
 of prose: *Maps* draws them in lanes with the reason on every arrow, the

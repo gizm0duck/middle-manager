@@ -34,16 +34,25 @@ def add_parsers(sub) -> None:
     demo.add_argument("--port", type=int, default=None)
     app.set_defaults(func=_cmd_app)
 
-    doc = sub.add_parser("doc", help="proposals for the user to read and comment on")
+    doc = sub.add_parser(
+        "doc", help="proposals (for review) and documents (briefs to read) the user comments on"
+    )
     dsub = doc.add_subparsers(dest="doc_cmd", required=True)
-    dadd = dsub.add_parser("add", help="add a proposal, or revise it (same key)")
+    dadd = dsub.add_parser("add", help="add a proposal or a document, or revise it (same key)")
     dadd.add_argument("--key", required=True)
     dadd.add_argument("--title", required=True)
     dadd.add_argument("--file", type=Path, required=True, help="Markdown or HTML")
     dadd.add_argument("--format", choices=["markdown", "html"], default=None)
-    dlist = dsub.add_parser("list", help="every proposal, newest first")
+    dadd.add_argument(
+        "--kind",
+        choices=["proposal", "document"],
+        default=None,
+        help="proposal: asks for the user's review; document: a brief or overview to read, "
+        "no review asked (default: proposal; a revision keeps the kind it has)",
+    )
+    dlist = dsub.add_parser("list", help="every proposal and document, newest first")
     dlist.add_argument("--json", action="store_true")
-    dcom = dsub.add_parser("comments", help="the user's comments on a proposal")
+    dcom = dsub.add_parser("comments", help="the user's comments on a proposal or document")
     dcom.add_argument("key")
     dcom.add_argument("--unread", action="store_true", help="only new ones (marks them read)")
     dcom.add_argument("--json", action="store_true")
@@ -52,7 +61,8 @@ def add_parsers(sub) -> None:
     dres.add_argument("comment_id", type=int)
     dres.add_argument("--note", required=True)
     dexp = dsub.add_parser(
-        "export", help="write the proposal as one standalone HTML file to share outside the app"
+        "export",
+        help="write a proposal or document as one standalone HTML file to share outside the app",
     )
     dexp.add_argument("key")
     dexp.add_argument(
@@ -284,12 +294,15 @@ def _cmd_doc(args: argparse.Namespace) -> int:
         if args.doc_cmd == "add":
             text = args.file.read_text(encoding="utf-8")
             fmt = args.format or docs.detect_format(args.file, text)
-            row, changed = docs.add(conn, key=args.key, title=args.title, text=text, fmt=fmt)
+            row, changed = docs.add(
+                conn, key=args.key, title=args.title, text=text, fmt=fmt, kind=args.kind
+            )
             verb = "added" if row["revision"] == 1 else f"revised (revision {row['revision']})"
-            print(f"proposal {row['key']} {verb}: {len(docs.sections(row))} section(s)")
+            print(f"{docs.noun_of(row)} {row['key']} {verb}: {len(docs.sections(row))} section(s)")
             if row["revision"] > 1:
                 print("changed: " + (", ".join(changed) if changed else "nothing"))
-            print(f"show the user: {server.url(app_policy().port)}proposals/{row['key']}")
+            area = docs.area(row["kind"])
+            print(f"show the user: {server.url(app_policy().port)}{area}/{row['key']}")
             return 0
         if args.doc_cmd == "list":
             rows = docs.list_docs(conn)
@@ -300,6 +313,7 @@ def _cmd_doc(args: argparse.Namespace) -> int:
                             {
                                 "key": r["key"],
                                 "title": r["title"],
+                                "kind": r["kind"],
                                 "revision": r["revision"],
                                 "viewed_revision": r["viewed_revision"],
                                 "open_comments": docs.unresolved_count(conn, r["id"]),
@@ -312,7 +326,7 @@ def _cmd_doc(args: argparse.Namespace) -> int:
                 )
                 return 0
             if not rows:
-                print("no proposals")
+                print("no proposals or documents")
             for r in rows:
                 seen = (
                     "not opened yet"
@@ -320,7 +334,7 @@ def _cmd_doc(args: argparse.Namespace) -> int:
                     else f"read r{r['viewed_revision']}"
                 )
                 print(
-                    f"{r['key']} r{r['revision']} ({seen}, "
+                    f"{r['key']} [{r['kind']}] r{r['revision']} ({seen}, "
                     f"{docs.unresolved_count(conn, r['id'])} open comment(s)): {r['title']}"
                 )
             return 0
@@ -345,7 +359,8 @@ def _cmd_doc(args: argparse.Namespace) -> int:
                 conn, args.key, comments=args.with_comments, embed_maps=not args.no_maps
             )
             path = export.write(args.out or export.default_path(args.key), text)
-            print(f"proposal {args.key} exported: {path.resolve()}")
+            noun = docs.noun_of(docs.get(conn, args.key))
+            print(f"{noun} {args.key} exported: {path.resolve()}")
             print("read it before you share it: it opens offline, without the app")
             return 0
         if args.doc_cmd == "resolve":
