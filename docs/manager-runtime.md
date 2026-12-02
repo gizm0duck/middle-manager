@@ -77,6 +77,13 @@ follow it** instead of improvising from memory. Available skills:
   links and an expand for the specifics, the ask, the decision, what is not
   verified, sources) and store it as a document with `mm doc add --kind document`.
   Confirm anything you say has not happened at the system of record first.
+- **`manager-brief`** — when that status update is for a conversation with a
+  manager or stakeholder, or a weekly status for leadership, lay it out from the
+  skill's dashboard template: a takeaway title, "What I need from you" beside "My
+  concern", one status tile per workstream with a chip from a fixed set and an
+  expand with the evidence, a decision bar, a staffing table, and a collapsed "Not
+  verified, and sources". The `status-update` skill still owns the research and
+  the fact-checking.
 - **`routines`** — when the user asks for the same kind of thing about three
   times, offer once to make it a routine (`mm routine suggest`) and respect "Never
   for this"; build it so scripts do everything but the judgment, keep incremental
@@ -750,7 +757,8 @@ skill), *Proposals* (your write-ups that ask for the user's review, `mm doc add`
 *Documents* (briefs and overviews to read with no review asked, such as a meeting
 brief, a status overview or a research summary: `mm doc add --kind document`,
 shown as one page the user comments on by clicking any part; a status update
-follows the `status-update` skill) and *History*
+follows the `status-update` skill, and one for a manager or stakeholder the
+`manager-brief` layout) and *History*
 (runs, tasks and every decision, from mm's own record). It shows when you last
 ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed

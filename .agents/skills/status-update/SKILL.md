@@ -11,9 +11,11 @@ description: >-
   writing rules, and the process: research workstreams in parallel, confirm any
   "has not happened" at the system of record, check pull request and ticket states
   at the source, render and look before handing it over, and revise in place when
-  the user corrects a fact. Use when the user asks for a status update, a brief
-  before a meeting, a weekly summary, "catch me up on X, Y and Z", or "what do I
-  tell my manager".
+  the user corrects a fact. An update meant for a conversation with a manager or
+  stakeholder uses the `manager-brief` skill's dashboard layout; this skill still
+  owns its research and fact-checking. Use when the user asks for a status update,
+  a brief before a meeting, a weekly summary, "catch me up on X, Y and Z", or
+  "what do I tell my manager".
 ---
 
 # Status updates
@@ -29,11 +31,19 @@ Store it with `mm doc add --kind document` (the `review-surfaces` skill owns the
 Command Center mechanics). If a decision in it needs the user's answer, that
 decision is a card on the deck, linked from the document.
 
+**Meant for a manager or stakeholder?** When the update is a brief for a
+conversation with a manager or stakeholder, or a weekly status for leadership, lay
+it out with the `manager-brief` skill (its template has the asks, the concern, one
+tile per workstream and the decision bar). This skill still owns everything about
+getting the facts right: the writing rules and the process below apply to it in
+full. The format below is for every other update, such as a catch-up for the user
+themself.
+
 ## The format
 
-One HTML file. Use `<h2>` for each top-level part below so the Command Center
-splits it into sections the user can comment on; it may be a full page with its
-own `<style>` (the stylesheet is kept, scripts are dropped).
+One HTML file; it may be a full page with its own `<style>` (the stylesheet is
+kept, scripts are dropped). The Command Center shows it as one page, and the user
+comments by clicking any part of it.
 
 1. **Title: the takeaway as a sentence.** "Search rollout is on track; the billing
    migration needs a second engineer", not "Weekly status".
@@ -118,5 +128,8 @@ cleanup from the 15th.</strong></p>
    expand a `<details>`, check that every link works and that it fits one read.
 6. **When the user corrects a fact,** fix the document under the same key (a new
    revision; the app marks what changed) and tell them in one line what changed.
+   Leave the rest of the text exactly as it was: a comment stays on a part whose
+   text did not change, and one on a rewritten part is listed as on an earlier
+   version.
 7. **Share outside the app** only when asked: `mm doc export K`, then follow the
    `export-proposals` skill to check the file before it goes anywhere.

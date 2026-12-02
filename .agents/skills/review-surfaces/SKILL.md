@@ -67,7 +67,8 @@ version, so keep unchanged text unchanged when you revise. Revising a key withou
 right one. A document may be a full HTML page (`<!doctype html>` with its own
 `<head><style>`): its stylesheet is kept, its scripts are dropped, and `<details>`
 expands work. A status update has its own format and process: follow the
-`status-update` skill.
+`status-update` skill, and the `manager-brief` skill for the layout of one meant
+for a manager or stakeholder.
 When many interconnected things are the point (a proposal or decision with
 dependencies, three or more pieces whose relationships matter), use a map instead
 of prose: *Maps* draws them in lanes with the reason on every arrow, the
