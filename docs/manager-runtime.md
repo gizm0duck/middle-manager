@@ -758,6 +758,14 @@ new is waiting. `mm app pending` lists each with the command that finishes it:
 | `inbox_draft_requested` | The user wants a reply to a Slack mention drafted | Read the mention and its thread (`mm inbox show ID`), write a draft, `mm inbox draft ID --file draft.txt` |
 | `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>` |
 
+On *Waiting*, the user works through the cards in any order. Picking, writing,
+Decline and Put aside only change a draft kept in their browser (localStorage,
+shared by every tab; the app sends `localhost` to `127.0.0.1` so there is one
+store); nothing reaches you until they submit. Submitting sends every finished card
+at once through `POST /api/deck/answers` (or one card on its own), each answered
+exactly as `mm deck answer` would, with its own `app_card_answered`. So expect
+several answers together, and handle each.
+
 **Always ack an answered card with a note.** The deck has an *Answered* tab
 beside *Waiting*: every card the user answered, declined or put aside, with what
 they picked (or wrote), their note, where the card came from, and its pickup:

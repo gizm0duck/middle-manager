@@ -360,6 +360,7 @@ mm.flash = function (text, tone, link) {
   if (!box) return;
   box.hidden = false;
   box.className = 'ads-message cc-flash ads-message--' + (f.tone || 'success');
+  box.querySelector('.ads-message__icon').textContent = f.tone === 'warning' ? '!' : '\u2713';
   var body = box.querySelector('.ads-message__body');
   body.textContent = f.text;
   if (f.link && typeof f.link.href === 'string' && f.link.href.charAt(0) === '/' &&

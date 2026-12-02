@@ -127,6 +127,9 @@ works end to end right now:
   button and every past run; my write-ups to comment
   on, section by section; and the history of every run, task and decision. Answer
   there and I pick it up on my next check. You don't have to tell me in the chat.
+  Click through the cards in any order: each answer stays a draft in your browser,
+  shared by every tab, until you submit the finished ones (after a quick review of
+  what will be sent) or send one card on its own.
   The Answered tab beside the deck shows every answer you gave, your note, and
   whether I've seen it yet or handled it, with what I did.
   An open page tells you when something new arrives since you loaded it (a banner,

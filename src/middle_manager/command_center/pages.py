@@ -15,7 +15,15 @@ from typing import Any
 from urllib.parse import quote
 
 from middle_manager import deck, deck_page, merge_card
-from middle_manager.command_center import answered, changes, docs, history, inbox, wake
+from middle_manager.command_center import (
+    answered,
+    changes,
+    deck_drafts,
+    docs,
+    history,
+    inbox,
+    wake,
+)
 from middle_manager.command_center.web import (
     NavItem,
     Request,
@@ -78,59 +86,10 @@ def answer_card(
     return card, outcome, next_step, request_id
 
 
-_DECK_SCRIPT = r"""
-(function () {
-  function setBusy(f, on) {
-    Array.prototype.forEach.call(f.querySelectorAll('button'), function (b) { b.disabled = on; });
-  }
-  var cards = Array.prototype.slice.call(document.querySelectorAll('.deck-card'));
-  var m = /card=([^&]+)/.exec(location.hash || '');
-  if (m) {
-    var want = decodeURIComponent(m[1]);
-    var at = cards.findIndex(function (c) { return c.dataset.key === want; });
-    if (at > 0) for (var i = 0; i < at; i++) document.querySelector('[data-deck-next]').click();
-  }
-  Array.prototype.forEach.call(document.querySelectorAll('.deck-form'), function (f) {
-    var status = f.querySelector('.ads-form__status');
-    f.addEventListener('submit', function (e) {
-      e.preventDefault();
-      var action = (e.submitter && e.submitter.value) || 'answer';
-      var fd = new FormData(f);
-      var data = { key: f.dataset.key, note: String(fd.get('note') || '').trim() };
-      var said;
-      if (action === 'answer') {
-        var picked = f.querySelector('input[name="choice"]:checked');
-        if (!picked) { status.textContent = 'Pick an option first.'; return; }
-        if (picked.value === '__WRITTEN__') {
-          data.written = String(fd.get('written') || '').trim();
-          if (!data.written) { status.textContent = 'Write your answer in the box first.'; return; }
-          action = 'written'; said = '“' + data.written + '”';
-        } else { data.value = picked.value; said = '“' + picked.dataset.label + '”'; }
-      } else { said = action === 'decline' ? 'declined' : 'put aside'; }
-      data.action = action;
-      setBusy(f, true);
-      status.textContent = 'Sending…';
-      mm.post('/api/deck/answer', data).then(function (r) {
-        if (!r.ok) {
-          status.textContent = r.error || 'That did not go through.';
-          setBusy(f, false);
-          return;
-        }
-        var key = encodeURIComponent(f.dataset.key).replace(/%3A/g, ':').replace(/%2F/g, '/');
-        mm.flash('Sent: ' + f.dataset.title + ' — ' + said + '. The manager will pick it up.',
-                 'success', { href: '__ANSWERED__' + key, label: 'See what you answered' });
-        location.hash = '';
-        location.reload();
-      });
-    });
-  });
-})();
-""".replace("__WRITTEN__", deck_page.WRITTEN).replace("__ANSWERED__", answered.anchor_href(""))
-
 _DECK_FOOTER = """
   <footer class="ads-subtlest ads-small">
     <kbd>[</kbd> and <kbd>]</kbd> move between cards; <kbd>1</kbd>&ndash;<kbd>9</kbd> pick an
-    option. Each answer goes straight to the manager.
+    option. Nothing is sent until you submit: your answers stay drafts in this browser.
   </footer>"""
 
 
@@ -143,11 +102,11 @@ def _deck_page(req: Request) -> Response:
 <header class="ads-header">
   <div class="ads-row"><span class="ads-lozenge ads-lozenge--inprogress">{esc(count)}</span></div>
   <h1>Waiting on you</h1>
-  <p class="ads-lede">Every call that waits on you, one card at a time. Pick an answer and send
-  it.</p>
+  <p class="ads-lede">Every call that waits on you, one card at a time. Work through them in any
+  order; each answer stays a draft until you submit it.</p>
   {answered.pickup_line(req)}
 </header>{answered.deck_tabs(req.conn, "waiting")}{
-        deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER)
+        deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER, app=True)
     }"""
     return page(
         req,
@@ -155,7 +114,8 @@ def _deck_page(req: Request) -> Response:
         title="Waiting on you",
         body=body,
         css=deck_page.css() + answered.ANSWERED_CSS,
-        script=deck_page.PAGER_SCRIPT + _DECK_SCRIPT,
+        script=deck_page.PAGER_SCRIPT
+        + deck_drafts.deck_script(answered.anchor_href(""), answered.PATH),
     )
 
 
@@ -180,6 +140,62 @@ def _deck_answer(req: Request) -> Response:
     )
 
 
+def _deck_answers(req: Request) -> Response:
+    """Send several finished drafts at once; each is answered on its own, like one answer.
+
+    ``answers`` is a JSON list of ``{key, action, value, written, note}``. The reply
+    says, per card, whether it went through, so a failed one stays a draft.
+    """
+    try:
+        items = json.loads(req.form.get("answers", ""))
+    except ValueError:
+        return json_response({"ok": False, "error": "answers must be a JSON list"}, 400)
+    if not isinstance(items, list) or not items:
+        return json_response({"ok": False, "error": "answers must be a JSON list"}, 400)
+    if len(items) > deck_drafts.MAX_BATCH:
+        return json_response(
+            {"ok": False, "error": f"at most {deck_drafts.MAX_BATCH} answers at once"}, 400
+        )
+    results = []
+    for item in items:
+        if not isinstance(item, dict):
+            results.append({"key": "", "ok": False, "error": "not an answer"})
+            continue
+        key = str(item.get("key") or "")
+        action = str(item.get("action") or "")
+        if action not in deck.ACTIONS:
+            results.append({"key": key, "ok": False, "error": "unknown action"})
+            continue
+
+        try:
+            card, outcome, _next, request_id = answer_card(
+                req.conn,
+                key,
+                action=action,
+                value=_text(item, "value"),
+                written=_text(item, "written"),
+                note=_text(item, "note"),
+            )
+        except deck.CardError as exc:
+            results.append({"key": key, "ok": False, "error": str(exc)})
+            continue
+        results.append(
+            {
+                "key": card.key,
+                "ok": True,
+                "decision_id": outcome.decision_id,
+                "request": request_id,
+            }
+        )
+    ok = all(r["ok"] for r in results)
+    return json_response({"ok": ok, "results": results})
+
+
+def _text(item: dict[str, Any], name: str) -> str | None:
+    value = item.get(name)
+    return None if value is None else str(value)
+
+
 def _waiting(conn: sqlite3.Connection) -> int:
     return deck.waiting_count(conn)
 
@@ -187,6 +203,7 @@ def _waiting(conn: sqlite3.Connection) -> int:
 register_nav(NavItem("deck", "Waiting on you", "/", 10, _waiting))
 register_route("GET", "/", _deck_page)
 register_route("POST", "/api/deck/answer", _deck_answer)
+register_route("POST", "/api/deck/answers", _deck_answers)
 
 
 # --------------------------------------------------------------------------- Replies

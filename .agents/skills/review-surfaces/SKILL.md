@@ -43,8 +43,11 @@ mm doc resolve K ID --note "…"   # your reply to a comment, shown under it
 
 *Waiting on you* is the deck: every call waiting on the user, one card at a time
 (your cards, todos blocked on them, plans, merges, a performance review awaiting
-alignment). An answer there goes through the same path as `mm deck answer`, so it
-is a durable decision at once, and it raises an event (`app_card_answered`) that
+alignment). The user works through the cards in any order, and each answer stays a
+draft in their browser until they submit it (all finished ones at once, or one
+card on its own), so answers can arrive in a batch. A submitted answer goes through
+the same path as `mm deck answer`, so it is a durable decision at once, and it
+raises an event (`app_card_answered`) per card that
 wakes you through `mm wait`, `mm watch` and the session hooks. *Proposals* holds
 your write-ups section by section with a comment box on each; a comment raises
 `app_doc_comment`. Link a decision from a proposal as `[the question](/#card=K)`.

@@ -8,7 +8,15 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from middle_manager import cli, deck
-from middle_manager.command_center import answered, changes, maps, pages, server, wake, web
+from middle_manager.command_center import (
+    answered,
+    changes,
+    deck_drafts,
+    maps,
+    server,
+    wake,
+    web,
+)
 from middle_manager.state import init_db, store
 from test_changes import _page_cursor, _poll
 from test_command_center import HOSTILE, TOKEN, _card, _get, _post
@@ -184,8 +192,9 @@ def test_the_pickup_line_says_when_answers_are_read(app, conn) -> None:
 
 
 def test_the_toast_after_answering_links_to_the_answer() -> None:
-    assert "See what you answered" in pages._DECK_SCRIPT
-    assert f"'{answered.anchor_href('')}' + key" in pages._DECK_SCRIPT
+    script = deck_drafts.deck_script(answered.anchor_href(""), answered.PATH)
+    assert "See what you answered" in script
+    assert "'/answered#answered-' +" in script
     assert answered.anchor_href("map:a:b") == "/answered#answered-map:a:b"
     # The frame renders the link only to a page in this app, as text it builds itself.
     assert "f.link.href.charAt(0) === '/'" in web._FRAME_SCRIPT
