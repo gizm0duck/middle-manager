@@ -387,3 +387,48 @@ def test_a_child_of_a_merged_parent_keeps_its_recorded_base(server, source_repo)
 
     stacks.sync_worktree_with_remote(child_id)
     assert _task(child_id)["base_sha"] == recorded
+
+
+# --------------------------------------------------------------------------- #
+# Two tasks that each merged a newer main than the worktree's remote ref records
+# --------------------------------------------------------------------------- #
+
+
+def test_a_newer_main_both_tasks_merged_is_not_carried_work(server, source_repo) -> None:
+    """Against a stale `<remote>/main`, main's new commits read as each task's own work.
+
+    Two workers each merged the current main into their branch, while the ref the
+    carry check compared against still pointed at an older main. Delivery refused the
+    first branch as carrying the second's commits, though it carried none of them.
+    """
+    added = repos.add_repo(source_repo)
+    first_id = _in_progress_task(added.name, "first")
+    second_id = _in_progress_task(added.name, "second")
+    first, second = _task(first_id), _task(second_id)
+    _commit(first["worktree_path"], "first.txt", "first work")
+    _commit(second["worktree_path"], "second.txt", "second work")
+    stale_main = _git(first["worktree_path"], "rev-parse", "origin/main")
+
+    _commit(source_repo, "upstream.txt", "main moved on")
+    for task in (first, second):
+        _git(task["worktree_path"], "fetch", "-q", "origin", "main")
+        _git(
+            task["worktree_path"],
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "merge",
+            "-q",
+            "--no-edit",
+            "FETCH_HEAD",
+        )
+    # The worktrees share their clone's refs; point the remote ref back at the old main.
+    _git(first["worktree_path"], "update-ref", "refs/remotes/origin/main", stale_main)
+
+    conn = init_db()
+    head = _git(first["worktree_path"], "rev-parse", "HEAD")
+    assert (
+        delivery.composition_tasks(conn, _task(first_id), remote="origin", base="main", head=head)
+        == []
+    )

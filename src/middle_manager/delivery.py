@@ -144,12 +144,12 @@ def _stack_parent_head(worktree: str, sibling, *, remote: str, delivering: int) 
 
 
 def _own_commits(
-    worktree: str, sibling, *, head: str, remote: str, default_branch: str, delivering: int
+    worktree: str, sibling, *, head: str, remote: str, main_tip: str | None, delivering: int
 ) -> set[str]:
     """The commits ``sibling`` wrote itself: none that main or its stack parent already holds."""
     excluded = [sibling["base_sha"]]
     for ref in (
-        _resolved_ref(worktree, f"{remote}/{default_branch}"),
+        main_tip,
         _stack_parent_head(worktree, sibling, remote=remote, delivering=delivering),
     ):
         if ref:
@@ -166,13 +166,18 @@ def composition_tasks(conn, task, *, remote: str, base: str | None, head: str) -
     worktree = task["worktree_path"]
     if not worktree:
         return []
-    default_branch = "main"
-    if task["repo_id"]:
-        repo = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
-        if repo is not None:
-            default_branch = repo["default_branch"] or "main"
+    default_branch = repos.recorded_default_branch(conn, task["repo_id"])
+    # The default branch as the remote has it now, not as this worktree last saw it.
+    # Two tasks that each merged a newer main than `<remote>/<default>` records both
+    # hold that main's commits; against the stale ref they read as each other's work,
+    # and delivery refused a branch that carried nothing of its sibling's.
+    main_tip, _why = repos.fetch_branch(worktree, remote, default_branch)
+    main_tip = main_tip or _resolved_ref(worktree, f"{remote}/{default_branch}")
     base_name = base or default_branch
-    base_sha = _resolved_ref(worktree, f"{remote}/{base_name}", base_name, task["base_sha"])
+    if base_name == default_branch and main_tip:
+        base_sha = main_tip
+    else:
+        base_sha = _resolved_ref(worktree, f"{remote}/{base_name}", base_name, task["base_sha"])
     if not base_sha:
         return []
     # A shallow root is the clone's own boundary, not anyone's work, and its patch
@@ -214,7 +219,7 @@ def composition_tasks(conn, task, *, remote: str, base: str | None, head: str) -
             sibling,
             head=sibling_head,
             remote=remote,
-            default_branch=default_branch,
+            main_tip=main_tip,
             delivering=int(task["id"]),
         )
         own_commits -= roots
