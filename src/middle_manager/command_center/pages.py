@@ -907,7 +907,7 @@ def _ping(req: Request) -> Response:
     return json_response({"ok": True, "app": "middle-manager-command-center"})
 
 
-register_route("GET", "/api/ping", _ping)
+register_route("GET", "/api/ping", _ping, public=True)
 
 
 def _changes(req: Request) -> Response:
@@ -937,7 +937,7 @@ def _changes(req: Request) -> Response:
     )
 
 
-register_route("GET", "/api/changes", _changes, private=True)
+register_route("GET", "/api/changes", _changes)
 
 
 # --------------------------------------------------------------------------- later sections

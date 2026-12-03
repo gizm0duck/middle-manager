@@ -54,7 +54,8 @@ def app(conn):
 
 
 def _get(app, path):
-    return app.handle("GET", path, Headers(Host="127.0.0.1:7717"), b"")
+    headers = Headers(Host="127.0.0.1:7717", Cookie=f"{server.COOKIE}={TOKEN}")
+    return app.handle("GET", path, headers, b"")
 
 
 def _post(app, path, data):

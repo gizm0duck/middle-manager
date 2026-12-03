@@ -25,6 +25,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import secrets
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -72,6 +73,8 @@ class Request:
     #: The changes cursor for the moment this page was rendered (see ``changes.py``);
     #: the server takes it before the handler runs, so nothing written meanwhile is lost.
     cursor: str | None = None
+    #: The one value this response's own scripts carry; no other script runs.
+    nonce: str = field(default_factory=lambda: secrets.token_urlsafe(16))
 
 
 @dataclass
@@ -80,6 +83,8 @@ class Response:
     body: str = ""
     content_type: str = "text/html; charset=utf-8"
     headers: dict[str, str] = field(default_factory=dict)
+    #: Set by the server from the request, for the content security policy.
+    nonce: str | None = None
 
 
 @dataclass(frozen=True)
@@ -96,8 +101,8 @@ class Route:
     method: str
     pattern: re.Pattern[str]
     handler: Callable[[Request], Response]
-    #: A ``GET`` that returns private data: the server also requires the session cookie.
-    private: bool = False
+    #: A ``GET`` anyone on this machine may make; every other one needs the session cookie.
+    public: bool = False
 
 
 NAV: list[NavItem] = []
@@ -114,11 +119,11 @@ def register_route(
     pattern: str,
     handler: Callable[[Request], Response],
     *,
-    private: bool = False,
+    public: bool = False,
 ) -> None:
     compiled = re.compile(f"^{pattern}$")
     ROUTES[:] = [r for r in ROUTES if not (r.method == method and r.pattern == compiled)]
-    ROUTES.append(Route(method, compiled, handler, private))
+    ROUTES.append(Route(method, compiled, handler, public))
 
 
 def find_route(method: str, path: str) -> tuple[Route | None, re.Match[str] | None, bool]:
@@ -715,9 +720,9 @@ def page(
   <span class="ads-message__icon" aria-hidden="true">&#10003;</span>
   <div class="ads-message__body"></div>
 </div>
-<script>{_FRAME_SCRIPT}</script>
-<script>{_NOTIFY_SCRIPT}</script>
-<script>{script}</script>
+<script nonce="{esc(req.nonce)}">{_FRAME_SCRIPT}</script>
+<script nonce="{esc(req.nonce)}">{_NOTIFY_SCRIPT}</script>
+<script nonce="{esc(req.nonce)}">{script}</script>
 </body>
 </html>
 """

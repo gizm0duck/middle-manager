@@ -90,14 +90,15 @@ def test_the_feed_needs_the_loopback_host_and_the_session_cookie(app) -> None:
     assert _changes(app, host="evil.test:7717").status == 421
     assert _changes(app, host="127.0.0.1:9999").status == 421
     route, _, _ = web.find_route("GET", "/api/changes")
-    assert route is not None and route.private
+    assert route is not None and not route.public
 
 
-def test_the_content_security_policy_is_unchanged() -> None:
-    # Polling uses fetch to this server (connect-src 'self') and inline script, which the
-    # policy already allowed; desktop notifications need no source at all.
-    assert server.CSP == (
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+def test_the_content_security_policy_allows_only_the_pages_own_scripts() -> None:
+    # Polling uses fetch to this server (connect-src 'self') and the page's own inline
+    # scripts, which carry the nonce; desktop notifications need no source at all.
+    assert "script-src 'none';" in server.csp(None)
+    assert server.csp("n1") == (
+        "default-src 'none'; script-src 'nonce-n1'; style-src 'unsafe-inline'; "
         "img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-src 'self'; "
         "base-uri 'self'; frame-ancestors 'none'"
     )

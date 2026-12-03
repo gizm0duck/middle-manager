@@ -17,6 +17,7 @@ def add_parsers(sub) -> None:
     asub = app.add_subparsers(dest="app_cmd")
     serve = asub.add_parser("serve", help="run the Command Center in the foreground")
     serve.add_argument("--port", type=int, default=None, help="default: [app] port in config")
+    asub.add_parser("link", help="print a one-time link that signs a browser in")
     pend = asub.add_parser(
         "pending", help="what the user asked for in the browser that the manager has not handled"
     )
@@ -191,10 +192,16 @@ def add_parsers(sub) -> None:
 
 
 def _cmd_app(args: argparse.Namespace) -> int:
-    from middle_manager.command_center import server, wake
+    from middle_manager import worker_process
+    from middle_manager.command_center import server, signin, wake
     from middle_manager.config import app_policy
     from middle_manager.state import init_db
 
+    if args.app_cmd in (None, "serve", "link"):
+        refused = worker_process.refusal("opening the Command Center")
+        if refused:
+            print(refused, file=sys.stderr)
+            return 1
     if args.app_cmd == "serve":
         return _serve(args.port)
     if args.app_cmd == "demo":
@@ -244,17 +251,25 @@ def _cmd_app(args: argparse.Namespace) -> int:
             "or `mm app serve` in the foreground"
         )
         return 0
+    if args.app_cmd == "link":
+        print(f"sign in (works once, for {signin.LIFETIME_SECONDS // 60} minutes):")
+        print(signin.link(url))
+        return 0
+    opened = False
     try:
         import webbrowser
 
-        webbrowser.open(url)
+        # The browser gets the one-time link; the printed address holds no secret.
+        opened = webbrowser.open(signin.link(url))
     except Exception:  # noqa: BLE001 - opening a browser is a courtesy; the URL is printed
         pass
+    if not opened:
+        print("no browser opened here: `mm app link` prints a one-time sign-in link")
     return 0
 
 
 def _serve(port: int | None) -> int:
-    from middle_manager.command_center import server
+    from middle_manager.command_center import server, signin
 
     app = server.from_config(**({"port": port} if port is not None else {}))
     try:
@@ -263,6 +278,7 @@ def _serve(port: int | None) -> int:
         print(f"cannot listen on {server.HOST}:{app.port}: {exc}", file=sys.stderr)
         return 1
     print(f"Command Center at {server.url(app.port)} (Ctrl-C to stop)", flush=True)
+    print(f"sign in: {signin.link(server.url(app.port))}", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -5,16 +5,19 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import stat
+import webbrowser
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import pytest
 
-from middle_manager import board, cli, deck, hooks, watch
-from middle_manager.command_center import docs, history, inbox, server, wake
+from middle_manager import board, cli, deck, deck_page, hooks, watch, worker_process
+from middle_manager.command_center import docs, history, inbox, server, signin, wake
 from middle_manager.config import AppPolicy
 from middle_manager.state import init_db, store
+from middle_manager.supervisor.runner import worker_env
 
 HOSTILE = '<script>alert("x")</script><img src=x onerror=alert(1)>'
 TOKEN = "t" * 43
@@ -38,8 +41,11 @@ def app(conn):
     return server.App(port=7717, token=TOKEN, supervisor_up=lambda: True)
 
 
-def _get(app, path, host="127.0.0.1:7717"):
-    return app.handle("GET", path, Headers(Host=host), b"")
+def _get(app, path, host="127.0.0.1:7717", cookie=TOKEN):
+    headers = Headers(Host=host)
+    if cookie is not None:
+        headers["Cookie"] = f"{server.COOKIE}={cookie}"
+    return app.handle("GET", path, headers, b"")
 
 
 def _post(app, path, data, *, token=TOKEN, cookie=TOKEN, origin="http://127.0.0.1:7717", host=None):
@@ -123,19 +129,37 @@ def test_the_token_is_owner_only_and_stable(mm_home) -> None:
     assert server.load_token() == first
 
 
-def test_the_real_server_binds_loopback_and_sets_a_strict_cookie(conn) -> None:
+def test_the_real_server_binds_loopback_and_shows_pages_only_after_sign_in(conn) -> None:
     app = server.App(port=0, token=TOKEN, supervisor_up=lambda: False)
     httpd, _thread = server.start_background(app)
     try:
         host, port = httpd.server_address
         assert host == "127.0.0.1" and port == app.port
         c = http.client.HTTPConnection(host, port, timeout=5)
-        c.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+        me = {"Host": f"127.0.0.1:{port}"}
+        c.request("GET", "/", headers=me)
+        r = c.getresponse()
+        assert r.status == 401 and r.getheader("Set-Cookie") is None
+        assert TOKEN not in r.read().decode()
+        c.request("GET", urlsplit(signin.link(server.url(port))).path + "?code=wrong", headers=me)
+        r = c.getresponse()
+        assert r.status == 401 and r.getheader("Set-Cookie") is None
+        r.read()
+        c.request("GET", signin.link(server.url(port))[len(server.url(port)) - 1 :], headers=me)
+        r = c.getresponse()
+        r.read()
+        cookie = r.getheader("Set-Cookie")
+        assert r.status == 303 and r.getheader("Location") == "/"
+        assert f"{server.COOKIE}={TOKEN}" in cookie
+        assert "SameSite=Strict" in cookie and "HttpOnly" in cookie
+        c.request("GET", "/", headers={**me, "Cookie": cookie.split(";")[0]})
         r = c.getresponse()
         body = r.read().decode()
         assert r.status == 200
-        cookie = r.getheader("Set-Cookie")
-        assert f"{server.COOKIE}={TOKEN}" in cookie and "SameSite=Strict" in cookie
+        policy = r.getheader("Content-Security-Policy")
+        nonce = re.search(r"script-src 'nonce-([^']+)'", policy).group(1)
+        assert "script-src 'unsafe-inline'" not in policy
+        assert body.count(f'<script nonce="{nonce}">') == body.count("<script") == 3
         assert r.getheader("X-Frame-Options") == "DENY"
         assert "frame-ancestors 'none'" in r.getheader("Content-Security-Policy")
         assert "Supervisor not running" in body
@@ -145,6 +169,95 @@ def test_the_real_server_binds_loopback_and_sets_a_strict_cookie(conn) -> None:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_every_page_and_read_needs_a_signed_in_browser(app, conn) -> None:
+    _card(conn)
+    paths = ["/", "/answered", "/replies", "/proposals", "/documents", "/maps", "/routines"]
+    for path in [*paths, "/history", "/history/decisions", "/nowhere"]:
+        for cookie in (None, "wrong", "é"):
+            response = _get(app, path, cookie=cookie)
+            assert response.status == 401, (path, cookie)
+            assert TOKEN not in response.body and "Cap saved searches?" not in response.body
+            assert "Set-Cookie" not in response.headers
+    for path in ("/api/changes", "/api/replies/m1", "/api/routines/r/runs/20260101-000000-abcd"):
+        assert _get(app, path, cookie=None).status == 403, path
+    ping = _get(app, "/api/ping", cookie=None)
+    assert ping.status == 200 and TOKEN not in ping.body
+
+
+def test_a_sign_in_code_works_once_and_expires(app, mm_home) -> None:
+    code = signin.issue()
+    stored = list((mm_home / "command-center" / "logins").iterdir())
+    assert [stat.S_IMODE(f.stat().st_mode) for f in stored] == [0o600]
+    assert code not in stored[0].name, "only a hash is kept"
+    first = _get(app, f"/login?code={code}", cookie=None)
+    assert first.status == 303 and TOKEN in first.headers["Set-Cookie"]
+    again = _get(app, f"/login?code={code}", cookie=None)
+    assert again.status == 401 and "already used or has expired" in again.body
+    late = signin.issue()
+    old = datetime.now().timestamp() - signin.LIFETIME_SECONDS - 5
+    for f in (mm_home / "command-center" / "logins").iterdir():
+        os.utime(f, (old, old))
+    assert _get(app, f"/login?code={late}", cookie=None).status == 401
+    for bad in ("", "../token", "a/b", "x" * 500):
+        assert _get(app, f"/login?code={bad}", cookie=None).status == 401, bad
+
+
+def test_the_sign_in_page_links_only_to_this_server(app) -> None:
+    assert 'href="/maps/launch?a=1"' in _get(app, "/maps/launch?a=1", cookie=None).body
+    for path in ("//evil.test/", "/\\evil.test/"):
+        body = _get(app, path, cookie=None).body
+        assert "evil.test" not in body and 'href="/"' in body, path
+    assert '"><script>' not in _get(app, '/"><script>alert(1)</script>', cookie=None).body
+
+
+def test_mm_app_opens_a_one_time_link_and_prints_no_secret(app, conn, monkeypatch, capsys) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(server, "is_running", lambda port: True)
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    assert cli.main(["app"]) == 0
+    out = capsys.readouterr().out
+    assert out.strip() == server.url(7717)
+    assert _get(app, opened[0][len(server.url(7717)) - 1 :], cookie=None).status == 303
+    assert cli.main(["app", "link"]) == 0
+    link = capsys.readouterr().out.strip().splitlines()[-1]
+    assert _get(app, link[len(server.url(7717)) - 1 :], cookie=None).status == 303
+
+
+def test_a_worker_can_not_sign_in_or_answer_for_the_user(app, conn, monkeypatch, capsys) -> None:
+    _card(conn)
+    monkeypatch.setenv(worker_process.ENV, "1")
+    monkeypatch.setattr(webbrowser, "open", lambda url: pytest.fail("opened a browser"))
+    for argv in (
+        ["app"],
+        ["app", "link"],
+        ["app", "serve"],
+        ["deck", "answer", "limit", "--answer", "fifty"],
+    ):
+        assert cli.main(argv) == 1, argv
+        assert "never acts as the user" in capsys.readouterr().err
+    assert deck.find(conn, "limit") is not None
+    assert not (signin._folder()).exists()
+
+
+def test_the_runner_marks_every_worker_process(mm_home) -> None:
+    assert worker_env({}, task_values={worker_process.ENV: ""})[worker_process.ENV] == "1"
+
+
+def test_a_card_body_can_not_run_anything_in_the_page(app, conn) -> None:
+    deck.add_card(
+        conn,
+        key="hostile",
+        title="Pick one",
+        body=f"<p>Kept <strong>words</strong></p>{HOSTILE}</div></form><input name=value>",
+        options=[deck.Option("a", "A"), deck.Option("b", "B")],
+        recommend="a",
+    )
+    for body in (_get(app, "/").body, deck_page.render(deck.open_cards(conn))):
+        assert "<p>Kept <strong>words</strong></p>" in body
+        assert HOSTILE not in body and "alert(" not in body
+        assert "onerror" not in body and "<input name=value>" not in body
 
 
 # --------------------------------------------------------------------------- the title bar

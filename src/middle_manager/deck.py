@@ -35,8 +35,9 @@ logic:
   source sets ``Card.stamp`` so an answer hides the card until the item changes.
 - ``KINDS`` (add with :func:`register_kind`): a :class:`CardKind` has the
   lozenge ``label``, ``body_html(card) -> str`` (the card body as HTML; anything
-  not authored by the manager must be escaped here), ``next_step(card, outcome)
-  -> str`` (the line ``mm deck answer`` prints: what the manager does next),
+  not written in code must be escaped here, or cleaned with ``safe_html.clean``),
+  ``next_step(card, outcome) -> str`` (the line ``mm deck answer`` prints: what the
+  manager does next),
   ``authorable`` (whether ``mm card add --kind`` may create it), and optionally
   ``tone`` (the label lozenge's style), ``lozenges(card) -> list[str]`` (extra
   plain-text lozenges after the label) and ``css`` (rules its body needs, included
@@ -65,7 +66,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from middle_manager import decisions
+from middle_manager import decisions, safe_html
 from middle_manager.state import store
 
 STATUSES = ("open", "answered", "put_aside", "declined", "withdrawn")
@@ -490,7 +491,8 @@ def _note_tail(outcome: Outcome) -> str:
 
 
 def _decision_body(card: Card) -> str:
-    return card.body  # trusted: authored by the manager
+    # Authored by the manager, but often quoting tickets and workers: formatting only.
+    return safe_html.clean(card.body)
 
 
 def _decision_next(card: Card, outcome: Outcome) -> str:

@@ -80,8 +80,9 @@ never have to ask them to paste anything back.
    a small table inside `.ads-table-wrap`). `mm card withdraw <key>` takes a card
    off when the question goes away. The app shows the change on the next load.
 2. Tell the user in one line that it is waiting for them, with the app's URL
-   (`mm app` prints it, `http://127.0.0.1:7717/` by default; a single card is
-   `<url>#card=<key>`). Never point them at a Lavish page or a file path. End
+   (`mm app` prints it and opens their browser signed in, `http://127.0.0.1:7717/`
+   by default; a single card is `<url>#card=<key>`). A card's body keeps formatting
+   and drops scripts, styles, forms and ids. Never point them at a Lavish page or a file path. End
    your turn; never hold it open for the answer.
 3. Their answer arrives as an `app_card_answered` event: `mm wait`, `mm watch`
    and the session hooks surface it. Run `mm app pending`: each answered card is

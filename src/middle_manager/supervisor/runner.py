@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from middle_manager import worker_process
 from middle_manager.providers.base import ProviderAdapter, TaskSpec, WorkerResult
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import autocommit
@@ -104,6 +105,8 @@ def worker_env(
     env["MM_HOME"] = str(home)
     env["UV_CACHE_DIR"] = str(cache)
     env.update(task_values or {})
+    # Last, so no task value can clear it: a worker never acts as the user.
+    env[worker_process.ENV] = "1"
     for cache_key in ("UV_CACHE_DIR", "RUFF_CACHE_DIR", "MYPY_CACHE_DIR"):
         configured = env.get(cache_key)
         if configured:

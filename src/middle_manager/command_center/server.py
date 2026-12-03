@@ -7,17 +7,18 @@ passes these checks before a page or an action runs:
   ``localhost:<port>``. A DNS-rebinding page arrives with its own host name and is
   refused, so it can never read a response.
 - **State changes are POST only**, and each one carries the installation's secret
-  token twice: in the ``mm_cc`` cookie (``SameSite=Strict``, set by any page) and
+  token twice: in the ``mm_cc`` cookie (``SameSite=Strict``, set at sign-in) and
   echoed in the ``X-MM-Token`` header or a ``token`` form field. Both must match
   the token stored at ``<MM_HOME>/command-center/token`` (mode 0600). Another site
   can make the browser send the cookie only without ``SameSite``, and can never
   read the token to echo it.
 - **Origin.** A POST must carry an ``Origin`` of this server's own address.
-- **Private reads.** A ``GET`` route registered ``private=True`` (``/api/changes``)
-  also requires the cookie, so a page on another site can't read what arrived even
-  through a request that slipped past the Host check.
+- **Signed-in reads.** Every ``GET`` requires the cookie too, except routes registered
+  ``public=True`` (``/api/ping``) and ``/login``. Only ``/login`` sets the cookie, for
+  a one-time code that ``mm app`` issued (see ``signin.py``), so a program that can
+  reach the port but not ``MM_HOME`` gets neither a page nor the token.
 - Every response forbids framing and sets a content security policy that allows
-  no outside source at all.
+  no outside source at all, and runs only scripts carrying that response's nonce.
 
 The server binds ``127.0.0.1`` only. The supervisor starts it on the configured
 port (``[app] port`` in config.toml); ``mm app serve`` runs it in the foreground.
@@ -26,8 +27,10 @@ port (``[app] port`` in config.toml); ``mm app serve`` runs it in the foreground
 from __future__ import annotations
 
 import hmac
+import html
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -37,7 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from middle_manager.command_center import changes
+from middle_manager.command_center import changes, signin
 from middle_manager.command_center import pages as _pages  # noqa: F401 - registers routes
 from middle_manager.command_center.web import Request, Response, find_route, json_response
 from middle_manager.paths import mm_home
@@ -47,11 +50,43 @@ COOKIE = "mm_cc"
 TOKEN_HEADER = "X-MM-Token"
 MAX_BODY = 256 * 1024
 
-CSP = (
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-src 'self'; "
-    "base-uri 'self'; frame-ancestors 'none'"
-)
+#: How long a signed-in browser stays signed in.
+COOKIE_SECONDS = 30 * 24 * 60 * 60
+
+
+def csp(nonce: str | None) -> str:
+    """The content security policy: no outside source, and no script without ``nonce``."""
+    scripts = f"'nonce-{nonce}'" if nonce else "'none'"
+    return (
+        f"default-src 'none'; script-src {scripts}; style-src 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-src 'self'; "
+        "base-uri 'self'; frame-ancestors 'none'"
+    )
+
+
+def same(a: str, b: str) -> bool:
+    """Compare secrets in constant time, whatever characters were sent."""
+    return hmac.compare_digest(a.encode("utf-8", "replace"), b.encode("utf-8", "replace"))
+
+
+def _signed_out(raw_path: str) -> Response:
+    """What a browser without the cookie sees.
+
+    The link reloads the page it asked for: a strict cookie is left out when another
+    site's link led here, and sent when this page's own link does.
+    """
+    path = raw_path if re.match(r"^/(?![/\\])", raw_path) else "/"
+    return Response(
+        status=401,
+        body=(
+            '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Sign in</title>'
+            "</head><body><h1>Sign in to the Command Center</h1>"
+            "<p>Run <code>mm app</code> in a terminal, or ask your manager to open it. "
+            "It opens this browser with a link that works once.</p>"
+            f'<p>Already signed in? <a href="{html.escape(path)}">Open this page</a>.</p>'
+            "</body></html>"
+        ),
+    )
 
 
 def token_path() -> Path:
@@ -136,7 +171,25 @@ class App:
         except Exception:  # noqa: BLE001 - a malformed cookie is simply no cookie
             return False
         sent = cookie.get(COOKIE)
-        return sent is not None and hmac.compare_digest(sent.value, self.token)
+        return sent is not None and same(sent.value, self.token)
+
+    def sign_in(self, code: str) -> Response:
+        """Trade a one-time code from ``mm app`` for the session cookie."""
+        if not signin.spend(code):
+            response = _signed_out("/")
+            response.body = response.body.replace(
+                "<p>Run", "<p>That link was already used or has expired.</p><p>Run", 1
+            )
+            return response
+        cookie = (
+            f"{COOKIE}={self.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={COOKIE_SECONDS}"
+        )
+        return Response(
+            status=303,
+            body="",
+            content_type="text/plain; charset=utf-8",
+            headers={"Location": "/", "Set-Cookie": cookie},
+        )
 
     def handle(self, method: str, raw_path: str, headers, body: bytes) -> Response:
         refused = self.refuse(method, headers, raw_path)
@@ -171,15 +224,19 @@ class App:
             else:
                 form = dict(parse_qsl(text, keep_blank_values=True))
             echoed = headers.get(TOKEN_HEADER) or form.pop("token", "")
-            if not hmac.compare_digest(str(echoed), self.token):
+            if not same(str(echoed), self.token):
                 return json_response({"ok": False, "error": "missing or wrong token"}, 403)
+        if method == "GET" and parts.path == signin.PATH:
+            return self.sign_in(query.get("code", ""))
         route, match, other = find_route(method, parts.path)
+        if method == "GET" and not (route and route.public) and not self.cookie_ok(headers):
+            if parts.path.startswith("/api/"):
+                return json_response({"ok": False, "error": "missing or wrong token"}, 403)
+            return _signed_out(raw_path)
         if route is None:
             if other:
                 return json_response({"ok": False, "error": "method not allowed"}, 405)
             return json_response({"ok": False, "error": "not found"}, 404)
-        if route.private and not self.cookie_ok(headers):
-            return json_response({"ok": False, "error": "missing or wrong token"}, 403)
         conn = self.connect()
         try:
             # A page's changes cursor is taken before its handler reads anything, so
@@ -199,7 +256,9 @@ class App:
                 supervisor_up=self.supervisor_up,
                 cursor=cursor,
             )
-            return route.handler(req)
+            response = route.handler(req)
+            response.nonce = req.nonce
+            return response
         finally:
             conn.close()
 
@@ -221,11 +280,7 @@ def _handler_class(app: App) -> type[BaseHTTPRequestHandler]:
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Security-Policy", CSP)
-            if response.content_type.startswith("text/html") and response.status < 400:
-                self.send_header(
-                    "Set-Cookie", f"{COOKIE}={app.token}; Path=/; HttpOnly; SameSite=Strict"
-                )
+            self.send_header("Content-Security-Policy", csp(response.nonce))
             for k, v in response.headers.items():
                 self.send_header(k, v)
             self.end_headers()

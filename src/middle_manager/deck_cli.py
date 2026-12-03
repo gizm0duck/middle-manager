@@ -120,7 +120,7 @@ def _cmd_card(args: argparse.Namespace) -> int:
 def _cmd_deck(args: argparse.Namespace) -> int:
     import json
 
-    from middle_manager import deck
+    from middle_manager import deck, worker_process
     from middle_manager.state import init_db
 
     conn = init_db()
@@ -152,6 +152,10 @@ def _cmd_deck(args: argparse.Namespace) -> int:
             print(f"{c.key} [{deck.kind_of(c).label}] {c.title}{tail}")
         return 0
     if args.deck_cmd == "answer":
+        refused = worker_process.refusal("answering a card")
+        if refused:
+            print(refused, file=sys.stderr)
+            return 1
         if args.answer is not None:
             action, kw = "answer", {"value": args.answer}
         elif args.written is not None:

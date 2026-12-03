@@ -214,7 +214,8 @@ mm deliver <task_id> --merged <sha>    # PR merged on GitHub by hand: record it,
 mm task close <task_id> --reason "superseded"   # end it, free the worktree slot
 mm task set-status <task_id> in_progress --note "status was stale"
 mm lease release <task_id>             # hand a stuck worktree slot back
-mm app                                 # the Command Center's address (the supervisor runs it)
+mm app                                 # open the Command Center, signed in (the supervisor runs it)
+mm app link                            # a one-time sign-in link, when no browser opens by itself
 mm app serve                           # or run it in the foreground
 mm app pending                         # what you did in the browser that I still owe you
 mm app ack <id> --note "…"             # done with one of those, and what I did
