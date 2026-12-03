@@ -23,6 +23,7 @@ from middle_manager.command_center import (
     history,
     home,
     inbox,
+    shell,
     wake,
 )
 from middle_manager.command_center.web import (
@@ -381,6 +382,28 @@ def _thread_html(row: sqlite3.Row, users: dict[str, str], req: Request) -> str:
     )
 
 
+def _replies_rail(req: Request, current: str) -> shell.Side:
+    """Everyone who is waiting, beside the one being answered."""
+    items = []
+    for row in inbox.open_items(req.conn):
+        at = inbox.message_time(row["ts"])
+        facts = [
+            f"#{row['channel_name']}" if row["channel_name"] else "Direct message",
+            wake.ago((req.now - at).total_seconds()) if at else "",
+            _PHASE_WORDS.get(inbox.phase(row), ""),
+        ]
+        items.append(
+            (
+                f"/replies/{quote(row['id'])}",
+                row["sender"] or "Someone",
+                ", ".join(f for f in facts if f),
+                row["id"] == current,
+            )
+        )
+    note = "" if items else "No one else is waiting."
+    return shell.Side("Waiting on a reply", shell.rail("Waiting on a reply", items, note))
+
+
 def _reply_page(req: Request) -> Response:
     item_id = req.match.group("id") if req.match else ""
     try:
@@ -447,7 +470,14 @@ def _reply_page(req: Request) -> Response:
     <p class="ads-form__status" role="status" data-reply-status></p></section>
 </article>
 {_thread_html(row, users, req)}"""
-    return page(req, active="replies", title="Reply", body=body, script=_REPLY_SCRIPT)
+    return page(
+        req,
+        active="replies",
+        title="Reply",
+        body=body,
+        script=_REPLY_SCRIPT,
+        left=_replies_rail(req, row["id"]),
+    )
 
 
 def _reply_json(req: Request) -> Response:
@@ -621,6 +651,21 @@ def _comment_html(c: sqlite3.Row, req: Request) -> str:
     )
 
 
+def _doc_rail(req: Request, kind: str, key: str) -> shell.Side:
+    """Every write-up in this area, beside the one being read."""
+    heading = _AREA_TEXT[kind][0]
+    items = []
+    for row in docs.list_docs(req.conn, kind):
+        new = row["viewed_revision"] == 0 or docs.changed_since_viewed(row)
+        at = wake.parse_time(row["updated_at"])
+        ago = wake.ago((req.now - at).total_seconds()) if at else ""
+        fact = ", ".join(f for f in ("New" if new else "", f"updated {ago}" if ago else "") if f)
+        items.append(
+            (f"/{docs.area(kind)}/{quote(row['key'])}", row["title"], fact, row["key"] == key)
+        )
+    return shell.Side(heading, shell.rail(heading, items))
+
+
 def _doc_page(req: Request, kind: str) -> Response:
     """One write-up. A key asked for under the other area is sent to the right one."""
     key = req.match.group("key")
@@ -648,6 +693,7 @@ def _doc_page(req: Request, kind: str) -> Response:
             body=body,
             css=annotate.CSS,
             script=annotate.SCRIPT,
+            left=_doc_rail(req, kind, key),
         )
         docs.mark_viewed(req.conn, key)
         return response
@@ -696,9 +742,33 @@ def _doc_page(req: Request, kind: str) -> Response:
 <span class="ads-lozenge">updated {time_tag(row["updated_at"], req.now)}</span>{revised}</div>
 </header>
 <div class="ads-stack">{"".join(blocks)}</div>"""
-    response = page(req, active=area, title=row["title"], body=body, script=_DOC_SCRIPT)
+    toc = shell.Side(
+        "Sections", shell.rail("Sections", ()) + _toc(docs.sections(row), changed), slim=True
+    )
+    response = page(
+        req,
+        active=area,
+        title=row["title"],
+        body=body,
+        script=_DOC_SCRIPT,
+        left=_doc_rail(req, kind, key),
+        right=toc,
+    )
     docs.mark_viewed(req.conn, key)
     return response
+
+
+def _toc(sections: list[dict[str, Any]], changed: set[str]) -> str:
+    """Links to a proposal's sections, saying which ones changed."""
+    return (
+        '<ul class="cc-toc">'
+        + "".join(
+            f'<li><a href="#{esc(s["slug"])}">{esc(s["heading"])}</a>'
+            f"{' <span>changed</span>' if s['slug'] in changed else ''}</li>"
+            for s in sections
+        )
+        + "</ul>"
+    )
 
 
 def _proposal_page(req: Request) -> Response:

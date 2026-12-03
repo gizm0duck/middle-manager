@@ -159,7 +159,7 @@ def test_the_real_server_binds_loopback_and_shows_pages_only_after_sign_in(conn)
         policy = r.getheader("Content-Security-Policy")
         nonce = re.search(r"script-src 'nonce-([^']+)'", policy).group(1)
         assert "script-src 'unsafe-inline'" not in policy
-        assert body.count(f'<script nonce="{nonce}">') == body.count("<script") == 3
+        assert body.count(f'<script nonce="{nonce}">') == body.count("<script") == 4
         assert r.getheader("X-Frame-Options") == "DENY"
         assert "frame-ancestors 'none'" in r.getheader("Content-Security-Policy")
         assert "Supervisor not running" in body

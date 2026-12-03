@@ -244,7 +244,8 @@ def test_a_document_is_one_page_with_no_sections_or_comment_forms(app, conn) -> 
     (frame,) = _frames(body)
     # The Markdown headings are the document's own, not cards the app added.
     assert "<h2 data-mm-anchor=" in frame and ">Where things stand</h2>" in frame
-    assert body.count("<h2") == 0  # no heading of the app's own in the flow
+    page = body[body.index("<main") : body.index("</main>")]
+    assert page.count("<h2") == 0  # no heading of the app's own in the flow
     assert "data-annot-drawer hidden" in body and "Comments (0)" in body
     assert 'sandbox="allow-same-origin allow-top-navigation-by-user-activation"' in body
     assert "allow-scripts" not in body
