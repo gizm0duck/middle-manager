@@ -122,13 +122,15 @@ every other card. Comments on pieces wake you as `app_map_comment`.
 ## A plan in several parts
 
 When the work splits into several pull requests, the user approves the chain once,
-on a plan card, instead of a card per part. Write the plan file (parts with their
-briefs and what each waits for; the steps only the user can do) and run `mm plan
+on a plan card, instead of a card per part. Write the plan file (parts and what each
+waits for, with a full brief for the first; the steps only the user can do) and run `mm plan
 add --key K --title T --file plan.json`; the runtime contract's "Work in several
 parts" has the format. The card puts the user's own steps at the top and says, for
-every part, when it starts. Default to stacked and parallel: a part with
-`stack_on` starts as soon as the part below has a branch. Ask for `merged` only
-when the later part truly cannot start before. Once approved, every part starts by
+every part, when it starts. Each part is a building block: a part
+with `stack_on` starts once the part below has passed review, and its brief can be
+written then, with what that block taught. Ask for `started` only for work that truly
+doesn't depend on how the part below turns out. If the outline itself changes, put the
+new plan on the deck with `--supersedes`, so the user approves it again. Once approved, every part starts by
 itself when its turn comes, and each user step comes back as its own card at the
 moment it is needed. Don't put the parts on the deck one at a time as well.
 

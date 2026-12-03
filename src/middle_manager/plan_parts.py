@@ -11,15 +11,18 @@ starts each part whose needs are met, through the same dispatch path a hand-run
 
 The file
 --------
-``parts``: each ``{id, title, goal, repo, brief, review?, needs?, stack_on?}``.
+``parts``: each ``{id, title, goal, repo, brief?, review?, needs?, stack_on?}``.
 ``brief`` is a path (relative to the plan file) to a brief that passes
 ``mm brief lint``; it is copied under ``<MM_HOME>/plans/<key>/`` so later edits
-to the source change nothing. ``review`` is ``normal`` (default) or ``careful``.
-``needs`` lists ``{part, when}`` (``when`` is ``started``, ``plan_approved`` or
-``merged``) and ``{step}``. ``stack_on`` names the part whose branch this one
-builds on, in the same repository; with no explicit need on that part it means
-``started``: the part starts as soon as the one below has a branch, and the two
-run in parallel. Waiting for a merge is never implied; it is asked for.
+to the source change nothing. A part that waits on another may leave its brief out:
+the plan outlines it, and :func:`set_brief` (``mm plan brief``) gives it one when its
+turn comes, so what the block below taught can go into it. ``review`` is ``normal``
+(default) or ``careful``. ``needs`` lists ``{part, when}`` (``when`` is ``started``,
+``plan_approved``, ``reviewed`` or ``merged``) and ``{step}``. ``stack_on`` names the
+part whose branch this one builds on, in the same repository; with no explicit need on
+that part it means ``reviewed``: the part starts once the one below has passed review,
+because each pull request is a building block and the next one builds on it. Starting
+alongside it (``started``) and waiting for a merge are both asked for, never implied.
 
 ``user_steps``: each ``{id, title, why, after?}``. A step is put to the user as an
 ordinary deck card once the plan is approved, or once part ``after``'s plan is
@@ -29,10 +32,13 @@ Readiness
 ---------
 - ``started``: the part's task exists and has a branch.
 - ``plan_approved``: the part's task has an approved plan review (``mm review plan``).
+- ``reviewed``: the part's worker has finished and its latest review approved it (or it
+  has merged). Findings, or a worker back at work on it, hold the next part again.
 - ``merged``: the part's task has a merge on record.
 - ``{step}``: the step is done.
 
-A part whose needs are met is claimed (one dispatcher wins), dispatched with
+A part whose needs are met but that has no brief yet waits for one, and says so once.
+Otherwise it is claimed (one dispatcher wins), dispatched with
 ``--strict`` so a brief that has started failing the lint is refused rather than
 sent, and ``--stack-on`` the part below's task when stacked. A refused start
 (an empty stack parent, no capacity) leaves the part ready, with the refusal
@@ -62,7 +68,7 @@ from middle_manager.state import store
 
 PREFIX = "plan:"
 STEP_PREFIX = "plan-step:"
-WHENS = ("started", "plan_approved", "merged")
+WHENS = ("started", "plan_approved", "reviewed", "merged")
 REVIEWS = ("normal", "careful")
 PLAN_STATUSES = ("proposed", "approved", "saved", "abandoned", "superseded")
 PART_STATES = ("waiting", "ready", "starting", "dispatched", "done")
@@ -115,10 +121,10 @@ class Part:
     stack_on: str | None = None
 
     def part_needs(self) -> list[Need]:
-        """The part needs, with the ``started`` a stack implies when none is written."""
+        """The part needs, with the ``reviewed`` a stack implies when none is written."""
         out = [n for n in self.needs if n.part is not None]
         if self.stack_on and not any(n.part == self.stack_on for n in out):
-            out.insert(0, Need(part=self.stack_on, when="started", implied=True))
+            out.insert(0, Need(part=self.stack_on, when="reviewed", implied=True))
         return out
 
     def step_needs(self) -> list[str]:
@@ -252,6 +258,19 @@ def _node_name(node: str) -> str:
     return f"{kind} {ident}"
 
 
+def _brief_problem(path: Path, name: str) -> str | None:
+    """What is wrong with a part's brief, or None when it can be used."""
+    if not path.is_file():
+        return f"brief {name} does not exist (looked for {path})"
+    findings = brief_lint.lint_brief(path.read_text(encoding="utf-8"))
+    if not findings:
+        return None
+    return (
+        f"brief {name} fails the brief lint ({len(findings)} finding(s)); fix it and add it "
+        "again:\n" + "\n".join(f"    {f.render(name)}" for f in findings)
+    )
+
+
 def parse(
     raw: Any,
     *,
@@ -322,19 +341,17 @@ def parse(
                 f"{where}: repo {repo!r} is not registered; register it with "
                 "`mm repo add <path-or-url>` or name a registered one"
             )
-        brief = _text(rp, "brief", where, errors)
+        # A later part may be an outline: its brief comes when its turn does.
+        later = bool(rp.get("stack_on")) or any(
+            isinstance(n, dict) and "part" in n for n in rp.get("needs") or []
+        )
+        outline = later and not str(rp.get("brief") or "").strip()
+        brief = "" if outline else _text(rp, "brief", where, errors)
         brief_path = (base_dir / brief).expanduser().resolve() if brief else None
         if brief_path is not None:
-            if not brief_path.is_file():
-                errors.append(f"{where}: brief {brief} does not exist (looked for {brief_path})")
-            else:
-                findings = brief_lint.lint_brief(brief_path.read_text(encoding="utf-8"))
-                if findings:
-                    errors.append(
-                        f"{where}: brief {brief} fails the brief lint ({len(findings)} "
-                        "finding(s)); fix it and add the plan again:\n"
-                        + "\n".join(f"    {f.render(brief)}" for f in findings)
-                    )
+            wrong = _brief_problem(brief_path, brief)
+            if wrong:
+                errors.append(f"{where}: {wrong}")
         needs: list[Need] = []
         raw_needs = rp.get("needs") or []
         if not isinstance(raw_needs, list):
@@ -348,7 +365,7 @@ def parse(
                 if when not in WHENS:
                     errors.append(
                         f"{where}: a need on part {rn['part']!r} needs 'when' of started, "
-                        f"plan_approved or merged, got {when!r}"
+                        f"plan_approved, reviewed or merged, got {when!r}"
                     )
                 needs.append(Need(part=str(rn["part"]), when=when))
             else:
@@ -480,6 +497,8 @@ def _need_phrase(part: Part, need: Need) -> str:
         return f"as soon as part {need.part} has started"
     if need.when == "plan_approved":
         return f"after part {need.part}'s plan is approved"
+    if need.when == "reviewed":
+        return f"after part {need.part} passes review"
     return f"after part {need.part} merges"
 
 
@@ -496,6 +515,8 @@ def starts_when(plan: Plan, part: Part) -> str:
     steps = [_lcfirst(plan.step(s).title.rstrip(".")) for s in part.step_needs()]
     if steps:
         sentence += f" Also waits for you to {_join(steps)}."
+    if not part.brief:
+        sentence += " Outlined for now; its full brief is written when its turn comes."
     return sentence
 
 
@@ -520,6 +541,8 @@ def edge_label(part: Part, need: Need) -> str:
         return "stacked, starts with it" if stacked else "starts with it"
     if need.when == "plan_approved":
         return "stacked, after its plan is approved" if stacked else "after its plan is approved"
+    if need.when == "reviewed":
+        return "stacked, after review" if stacked else "after it passes review"
     return "stacked, after it merges" if stacked else "after it merges"
 
 
@@ -864,6 +887,8 @@ def add_plan(
     home = mm_home() / "plans" / key
     home.mkdir(parents=True, exist_ok=True)
     for part in plan.parts:
+        if not part.brief:
+            continue
         target = home / f"{part.id}.md"
         shutil.copyfile(part.brief, target)
         part.brief = str(target)
@@ -883,6 +908,37 @@ def add_plan(
         )
     conn.commit()
     return plan, existing is not None
+
+
+def set_brief(conn: sqlite3.Connection, key: str, part_id: str, file: Path) -> Plan:
+    """Give an outlined part its brief, or replace it, any time before the part starts."""
+    row, plan = load(conn, key)
+    if row["status"] not in ("proposed", "saved", "approved"):
+        raise PlanError(f"plan {key} is {row['status']}; its parts take no more briefs")
+    if part_id not in {p.id for p in plan.parts}:
+        raise PlanError(
+            f"plan {key} has no part {part_id!r} (parts: {', '.join(p.id for p in plan.parts)})"
+        )
+    prow = _parts(conn, int(row["id"])).get(part_id)
+    if prow is not None and prow["state"] not in ("waiting", "ready"):
+        raise PlanError(f"part {part_id} of plan {key} has already started; steer its worker")
+    path = file.expanduser().resolve()
+    wrong = _brief_problem(path, str(file))
+    if wrong:
+        raise PlanError(f"part {part_id}: {wrong}")
+    home = mm_home() / "plans" / key
+    home.mkdir(parents=True, exist_ok=True)
+    target = home / f"{part_id}.md"
+    if path != target.resolve():
+        shutil.copyfile(path, target)
+    plan.part(part_id).brief = str(target)
+    # The outline the user approved is unchanged, so the plan is not put to them again.
+    conn.execute("UPDATE plans SET spec = ? WHERE id = ?", (json.dumps(plan.to_spec()), row["id"]))
+    conn.commit()
+    if prow is not None:
+        _set_part(conn, prow["id"], last_error=None)
+    store.append_event(conn, kind="plan_part_briefed", payload={"plan": key, "part": part_id})
+    return plan
 
 
 def _plan_cards(conn: sqlite3.Connection) -> list[deck.Card]:
@@ -994,6 +1050,25 @@ def _plan_approved(conn: sqlite3.Connection, task_id: int) -> bool:
     )
 
 
+def _reviewed(conn: sqlite3.Connection, task: sqlite3.Row) -> bool:
+    """Has this task's finished work passed review? Not while its worker is back on it."""
+    if task["merged_sha"]:
+        return True
+    if task["status"] not in ("worker_done", "delivered"):
+        return False
+    row = conn.execute(
+        "SELECT verdict FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task["id"],)
+    ).fetchone()
+    return row is not None and row["verdict"] == "approved"
+
+
+def needs_brief_text(plan: Plan, part: Part) -> str:
+    return (
+        f"part {part.id} can start once it has its brief: write it with what the block below "
+        f"taught you, then `mm plan brief {plan.key} {part.id} --file <brief>`"
+    )
+
+
 def _task(conn: sqlite3.Connection, row: sqlite3.Row | None) -> sqlite3.Row | None:
     if row is None or row["task_id"] is None:
         return None
@@ -1030,6 +1105,10 @@ def need_met(
         if _plan_approved(conn, int(task["id"])):
             return None
         return f"waits for {label}'s plan to be approved (task {task['id']}, {task['status']})"
+    if need.when == "reviewed":
+        if _reviewed(conn, task):
+            return None
+        return f"waits for {label} to pass review (task {task['id']}, {task['status']})"
     if task["merged_sha"]:
         return None
     return f"waits for {label} to merge (task {task['id']}, {task['status']})"
@@ -1173,6 +1252,18 @@ def advance(
             if prow is None or prow["state"] in ("dispatched", "done"):
                 continue
             if waiting_on(conn, plan, part, parts, steps):
+                continue
+            if not part.brief:
+                text = needs_brief_text(plan, part)
+                if prow["last_error"] != text:
+                    _set_part(conn, prow["id"], state="ready", last_error=text)
+                    store.append_event(
+                        conn,
+                        kind="plan_part_needs_brief",
+                        payload={"plan": plan.key, "part": part.id},
+                        run_id=run_id,
+                    )
+                    said.append(f"plan {plan.key}: {text}")
                 continue
             if not _claim(conn, prow, now):
                 continue
@@ -1327,6 +1418,8 @@ def describe(conn: sqlite3.Connection, key: str) -> str:
             reasons = waiting_on(conn, plan, part, parts, steps)
             if reasons:
                 lines.append(f"{head}: waiting; it " + "; it ".join(reasons) + ".")
+            elif not part.brief:
+                lines.append(f"{head}: {needs_brief_text(plan, part)}.")
             elif prow["last_error"]:
                 first = prow["last_error"].splitlines()[0]
                 lines.append(

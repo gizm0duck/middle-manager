@@ -661,8 +661,9 @@ that see one slice with no context.
   review state, and whether that base still matches the layer below, which is the
   question that decides whether the cascade has run. Any layer's id renders the
   whole stack; a run id renders every task in the run.
-- **Never wait for a merge to start the next layer, and never start it from
-  `main`.** A stack keeps moving while review and merging happen at the user's
+- **Start the next layer once the one below has passed review, without waiting for its
+  merge, and never start it from `main`.** What the review finds can change the next
+  layer. A stack keeps moving while review and merging happen at the user's
   pace. The brief gives the worker the exact starting commit (`git fetch origin
   <branch>` then `git reset --hard origin/<branch>`) — see the `brief-a-worker`
   skill.
@@ -757,26 +758,32 @@ part when its turn comes.
 
 - **Write it as a plan file** (JSON): `parts`, each with `id`, `title`, `goal`,
   `repo`, `brief` (a path, relative to the plan file, to a brief that passes
-  `mm brief lint`), optional `review: normal|careful`, optional `needs` and
-  optional `stack_on`; and `user_steps`, the things only the user can do (add a
+  `mm brief lint`; a part that waits on another may leave it out), optional
+  `review: normal|careful`, optional `needs` and optional `stack_on`; and `user_steps`, the things only the user can do (add a
   secret, buy a seat, sign in somewhere), each with `id`, `title`, `why` and
   optional `after: <part id>`. A need is `{"part": "A", "when":
-  "started"|"plan_approved"|"merged"}` or `{"step": "creds"}`.
-- **Stacked and parallel is the default.** `"stack_on": "A"` builds the part on
-  A's branch and, unless a need on A says otherwise, starts it as soon as A has a
-  branch, while A is still being worked on and reviewed. Waiting for A's plan to
-  be approved (`plan_approved`), or for A to merge (`merged`), is asked for
-  explicitly, only when the later part really cannot start before. A `stack_on`
-  stays in one repository; across repositories use `{"part": ..., "when":
-  "merged"}`.
+  "started"|"plan_approved"|"reviewed"|"merged"}` or `{"step": "creds"}`.
+- **One reviewed block at a time is the default.** `"stack_on": "A"` builds the part on
+  A's branch and, unless a need on A says otherwise, starts it once A has passed
+  review: its worker finished and the latest review approved it. It doesn't wait for
+  A to merge. Findings on A, or its worker going back to it, hold the next part.
+  Starting alongside A (`started`) is asked for explicitly, only when how A turns out
+  can't change the later part; so is waiting for A to merge (`merged`). Unrelated work
+  still runs in parallel. A `stack_on` stays in one repository; across repositories
+  use `{"part": ..., "when": "merged"}`.
+- **Outline every block; write the next one's brief.** A part that waits on another can
+  leave `brief` out. The card says it is outlined for now. When its turn comes the
+  heartbeat says so once, and you write its brief with what the block below taught:
+  `mm plan brief K <part> --file <brief>`. That doesn't put the plan to the user
+  again. A change to the outline does: add the new plan with `--supersedes K`.
 - **`mm plan add --key K --title T --file plan.json`** validates it and puts the
   `plan:K` card on the deck. It refuses duplicate ids, a need that points at
   nothing, a loop (including one through a user step), a stack across
   repositories and a brief that fails the lint, each with what to fix. The briefs
   are copied under `<MM_HOME>/plans/K/`, so edit the source and add the plan again
   (same key) to revise it while it waits. The card pulls the user's steps to the
-  top, draws the start order, and says for each part when it starts ("Starts as
-  soon as part A has a branch; built on part A.", "Starts after part B merges.").
+  top, draws the start order, and says for each part when it starts ("Starts after
+  part A passes review; built on part A.", "Starts after part B merges.").
 - **Approving it records the chain** (decision, parts, steps) and starts every
   part that can start now. From then on the heartbeat (`mm watch`, and the
   supervisor every minute) starts each part whose needs are met, through the same
@@ -1119,7 +1126,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Replies (Slack) | `mm inbox sync --file mentions.json`, `mm inbox status --state ok\|not_configured\|needs_auth\|error [--detail TEXT]`, `mm inbox pending [--json]`, `mm inbox draft ID --file draft.txt`, `mm inbox sent ID --ts TS`, `mm inbox list [--json]`, `mm inbox show ID` |
 | Lavish (fallback only) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
 | Lavish (fallback's fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
-| Plan in parts | `mm plan add --key K --title T --file plan.json [--supersedes OLD]` puts a multi-part plan on the deck as `plan:K` (answers `approve`, `later`, `abandon`); `mm plan show K [--json]`; `mm plan list`; `mm plan start-ready [K]` starts every part whose needs are met (the heartbeat does the same); `mm plan step-done K STEP`. See "Work in several parts" |
+| Plan in parts | `mm plan add --key K --title T --file plan.json [--supersedes OLD]` puts a multi-part plan on the deck as `plan:K` (answers `approve`, `later`, `abandon`); `mm plan show K [--json]`; `mm plan list`; `mm plan brief K PART --file brief.md` gives an outlined part its brief before it starts; `mm plan start-ready [K]` starts every part whose needs are met (the heartbeat does the same); `mm plan step-done K STEP`. See "Work in several parts" |
 | Cross-repo order | `mm plan rollout <run_id>` (`mm plan <run_id>` still works) |
 | Memory | `mm decision list [--all] | invalidate <id> | forget <id>` |
 | Cost | `mm usage <run_id>`; `mm status`, `mm watch`, and `mm review show` warn above `usage.input_ceiling_per_task` (default 12,000,000) or, for reviewer tasks, `usage.input_ceiling_per_review` (default 3,000,000). The ceilings are advisory. |

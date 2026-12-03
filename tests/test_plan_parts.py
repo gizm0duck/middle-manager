@@ -63,7 +63,7 @@ def _part(tmp_path: Path, pid: str, **extra) -> dict:
 
 
 def _sample(tmp_path: Path) -> dict:
-    """Two stacked parts in parallel, one waiting on a merge and a step only the user can do."""
+    """Two stacked parts, one waiting on a merge and a step only the user can do."""
     return {
         "summary": "Three pull requests.",
         "parts": [
@@ -137,6 +137,17 @@ def _approve_plan_review(conn, task_id: int) -> None:
     conn.commit()
 
 
+def _pass_review(conn, task_id: int, verdict: str = "approved") -> None:
+    """The worker finished and the manager reviewed what it made."""
+    store.set_task_status(conn, task_id, "worker_done")
+    conn.execute(
+        "INSERT INTO reviews (task_id, base_sha, head_sha, verdict, created_at) "
+        "VALUES (?, 'b', 'h', ?, ?)",
+        (task_id, verdict, datetime.now(UTC).isoformat()),
+    )
+    conn.commit()
+
+
 def _part_row(conn, part: str, key: str = "saved-searches"):
     return conn.execute(
         "SELECT pp.* FROM plan_parts pp JOIN plans p ON p.id = pp.plan_id "
@@ -194,8 +205,8 @@ def test_needs_that_point_at_nothing_are_refused_naming_what_exists(conn, tmp_pa
 
 def test_a_need_with_an_unknown_condition_is_refused(conn, tmp_path):
     raw = _sample(tmp_path)
-    raw["parts"][2]["needs"] = [{"part": "A", "when": "reviewed"}]
-    assert "needs 'when' of started, plan_approved or merged, got 'reviewed'" in _refusal(
+    raw["parts"][2]["needs"] = [{"part": "A", "when": "someday"}]
+    assert "needs 'when' of started, plan_approved, reviewed or merged, got 'someday'" in _refusal(
         conn, tmp_path, raw
     )
 
@@ -273,7 +284,7 @@ def test_the_strip_says_when_each_part_starts_in_plain_words(tmp_path):
     plan = _plan(tmp_path, raw)
     words = {p.id: plan_parts.starts_when(plan, p) for p in plan.parts}
     assert words["A"] == "Starts when you approve this plan."
-    assert words["B"] == "Starts as soon as part A has a branch; built on part A."
+    assert words["B"] == "Starts after part A passes review; built on part A."
     assert words["C"] == (
         "Starts after part A merges. Also waits for you to add the staging credential."
     )
@@ -305,7 +316,7 @@ def test_the_diagram_has_a_titled_node_per_part_and_labeled_edges_in_both_layout
             assert f'data-part="{pid}"' in svg
         assert 'data-step="creds"' in svg
         assert svg.count("<title>") == 4 + 3  # four nodes, three edges
-        assert 'data-from="A" data-to="B"' in svg and "stacked, starts with it" in svg
+        assert 'data-from="A" data-to="B"' in svg and "stacked, after review" in svg
         assert 'data-from="A" data-to="C"' in svg and "after it merges" in svg
         assert 'class="plan-flow__edge plan-flow__edge--step" data-from="step:creds"' in svg
     body = plan_parts.plan_body(plan)
@@ -365,16 +376,21 @@ def test_approving_records_the_chain_and_starts_the_first_parts(conn, tmp_path, 
         r["part"]: r["state"]
         for r in conn.execute("SELECT part, state FROM plan_parts WHERE plan_id = ?", (row["id"],))
     }
-    # A starts on approval; B, stacked on it, starts as soon as A has a branch.
-    assert states == {"A": "dispatched", "B": "dispatched", "C": "waiting"}
+    # A starts on approval; B, stacked on it, waits until A has passed review.
+    assert states == {"A": "dispatched", "B": "waiting", "C": "waiting"}
     steps = conn.execute("SELECT step, state FROM plan_steps WHERE plan_id = ?", (row["id"],))
     assert [tuple(s) for s in steps] == [("creds", "waiting")]
-    a, b = _part_row(conn, "A")["task_id"], _part_row(conn, "B")["task_id"]
+    a = _part_row(conn, "A")["task_id"]
+    assert fake.calls == [("A", None, None)]
+    assert "started part A" in next_step and "started part B" not in next_step
+    _pass_review(conn, a)
+    assert any("started part B" in s for s in plan_parts.advance(conn))
+    row = conn.execute("SELECT * FROM plans WHERE key = 'saved-searches'").fetchone()
+    b = _part_row(conn, "B")["task_id"]
     assert fake.calls == [("A", None, None), ("B", a, row["run_id"])]
     assert store.get_task(conn, b)["stacked_on_task"] == a
     assert store.dependencies_of(conn, b) == [a]
     assert row["run_id"] == store.get_task(conn, a)["run_id"]
-    assert "started part A" in next_step and "started part B" in next_step
     assert [e["part"] for e in _events(conn, "plan_part_started")] == ["A", "B"]
     assert deck.find(conn, "plan:saved-searches") is None
 
@@ -411,7 +427,7 @@ def test_each_condition_holds_a_part_until_it_is_met(conn, tmp_path, fake):
     raw["parts"].append(_part(tmp_path, "D", needs=[{"part": "A", "when": "plan_approved"}]))
     _add(conn, tmp_path, raw)
     deck.answer(conn, "plan:saved-searches", action="answer", value="approve")
-    assert {c[0] for c in fake.calls} == {"A", "B"}
+    assert {c[0] for c in fake.calls} == {"A"}
     a = _part_row(conn, "A")["task_id"]
 
     # plan_approved: D waits for A's plan review; the step is asked at the same moment.
@@ -441,6 +457,80 @@ def test_each_condition_holds_a_part_until_it_is_met(conn, tmp_path, fake):
     assert [c for c in fake.calls if c[0] == "C"][0][1] is None  # not stacked
 
 
+def test_a_block_waits_until_the_one_below_passes_review(conn, tmp_path, fake):
+    _add(conn, tmp_path, _sample(tmp_path))
+    deck.answer(conn, "plan:saved-searches", action="answer", value="approve")
+    a = _part_row(conn, "A")["task_id"]
+    for held in ("in_progress", "worker_done"):
+        store.set_task_status(conn, a, held)
+        assert plan_parts.advance(conn) == [], f"{held} is not a passed review"
+    assert "waits for part A to pass review" in plan_parts.describe(conn, "saved-searches")
+    _pass_review(conn, a, "changes_requested")
+    assert plan_parts.advance(conn) == [], "findings hold the next block"
+    _pass_review(conn, a)
+    store.set_task_status(conn, a, "in_progress")
+    assert plan_parts.advance(conn) == [], "its worker is back on it"
+    store.set_task_status(conn, a, "delivered")
+    assert any("started part B" in s for s in plan_parts.advance(conn)), "no merge is needed"
+
+
+def test_a_merge_counts_as_a_passed_review(conn, tmp_path, fake):
+    _add(conn, tmp_path, _sample(tmp_path))
+    deck.answer(conn, "plan:saved-searches", action="answer", value="approve")
+    store.update_task_fields(conn, _part_row(conn, "A")["task_id"], merged_sha="abc1234")
+    assert any("started part B" in s for s in plan_parts.advance(conn))
+
+
+def test_starting_alongside_the_part_below_is_still_possible_when_asked_for(conn, tmp_path, fake):
+    raw = _sample(tmp_path)
+    raw["parts"][1]["needs"] = [{"part": "A", "when": "started"}]
+    _add(conn, tmp_path, raw)
+    deck.answer(conn, "plan:saved-searches", action="answer", value="approve")
+    assert [c[0] for c in fake.calls] == ["A", "B"]
+
+
+def test_a_later_block_can_be_an_outline_until_its_turn(conn, tmp_path, fake, capsys):
+    raw = _sample(tmp_path)
+    del raw["parts"][1]["brief"]
+    plan, _ = _add(conn, tmp_path, raw)
+    assert "Outlined for now; its full brief is written when its turn comes." in (
+        plan_parts.plan_body(plan)
+    )
+    deck.answer(conn, "plan:saved-searches", action="answer", value="approve")
+    assert plan_parts.advance(conn) == [], "nothing is asked for before its turn"
+    _pass_review(conn, _part_row(conn, "A")["task_id"])
+    said = plan_parts.advance(conn)
+    assert len(said) == 1 and "mm plan brief saved-searches B --file" in said[0]
+    assert plan_parts.advance(conn) == [] and len(_events(conn, "plan_part_needs_brief")) == 1
+    assert "part B can start once it has its brief" in plan_parts.describe(conn, "saved-searches")
+    thin = tmp_path / _brief(tmp_path, "thin", "# Thin\n\nJust do it.\n")
+    assert cli.main(["plan", "brief", "saved-searches", "B", "--file", str(thin)]) == 1
+    assert "fails the brief lint" in capsys.readouterr().err
+    good = tmp_path / _brief(tmp_path, "written-later")
+    assert cli.main(["plan", "brief", "saved-searches", "B", "--file", str(good)]) == 0
+    assert "started part B" in capsys.readouterr().out
+    assert [c[0] for c in fake.calls] == ["A", "B"]
+    assert deck.find(conn, "plan:saved-searches") is None, "the approved outline is unchanged"
+    with pytest.raises(plan_parts.PlanError, match="already started"):
+        plan_parts.set_brief(conn, "saved-searches", "B", good)
+
+
+def test_the_first_block_always_needs_its_brief(conn, tmp_path):
+    raw = _sample(tmp_path)
+    del raw["parts"][0]["brief"]
+    assert "part A needs a non-empty 'brief'" in _refusal(conn, tmp_path, raw)
+
+
+def test_a_brief_is_refused_for_a_part_or_plan_that_cannot_take_one(conn, tmp_path, fake):
+    _add(conn, tmp_path, _sample(tmp_path))
+    good = tmp_path / _brief(tmp_path, "good")
+    with pytest.raises(plan_parts.PlanError, match="has no part 'Z'"):
+        plan_parts.set_brief(conn, "saved-searches", "Z", good)
+    deck.answer(conn, "plan:saved-searches", action="answer", value="abandon")
+    with pytest.raises(plan_parts.PlanError, match="take no more briefs"):
+        plan_parts.set_brief(conn, "saved-searches", "B", good)
+
+
 def test_a_step_the_user_cannot_do_keeps_its_parts_waiting(conn, tmp_path, fake):
     _add(conn, tmp_path, _sample(tmp_path))
     deck.answer(conn, "plan:saved-searches", action="answer", value="approve")
@@ -462,7 +552,9 @@ def test_a_step_the_user_cannot_do_keeps_its_parts_waiting(conn, tmp_path, fake)
 def test_a_refused_start_leaves_the_part_ready_and_is_logged_once(conn, tmp_path, monkeypatch):
     dispatcher = FakeDispatch(refuse={"B"})
     monkeypatch.setattr(plan_parts, "dispatch_part", dispatcher)
-    _add(conn, tmp_path, _sample(tmp_path))
+    raw = _sample(tmp_path)
+    raw["parts"][1]["needs"] = [{"part": "A", "when": "started"}]
+    _add(conn, tmp_path, raw)
     _c, _o, next_step = deck.answer(conn, "plan:saved-searches", action="answer", value="approve")
     assert "part B is ready but its start was refused" in next_step
     row = _part_row(conn, "B")
@@ -554,9 +646,12 @@ def test_the_tick_dispatches_through_mm_dispatch_stacked_on_the_part_below(
         part["repo"] = added.name
     _add(conn, tmp_path, raw)
     plan_parts.approve(conn, "saved-searches")
+    watch.tick(conn)
+    assert [s["title"] for s in sent] == ["Part A title"]
+    a_task = _part_row(conn, "A")["task_id"]
+    _pass_review(conn, a_task)
     snapshot = watch.tick(conn)
     assert [s["title"] for s in sent] == ["Part A title", "Part B title"]
-    a_task = _part_row(conn, "A")["task_id"]
     assert sent[0]["stack_on"] is None and sent[1]["stack_on"] == a_task
     assert sent[1]["run_id"] == store.get_task(conn, a_task)["run_id"]
     assert sent[0]["brief_path"].endswith("plans/saved-searches/A.md")
@@ -606,8 +701,7 @@ def test_mm_plan_show_says_where_each_part_stands(conn, tmp_path, fake, capsys):
     out = capsys.readouterr().out
     assert "plan ss: Add saved searches (on the deck, waiting for your approval)" in out
     assert (
-        "part B “Part B title” (web-app, normal review): Starts as soon as part A has a branch"
-        in out
+        "part B “Part B title” (web-app, normal review): Starts after part A passes review" in out
     )
     deck.answer(conn, "plan:ss", action="answer", value="approve")
     assert cli.main(["plan", "show", "ss"]) == 0
@@ -627,7 +721,7 @@ def test_mm_plan_show_says_where_each_part_stands(conn, tmp_path, fake, capsys):
     assert "asked; it is on the deck as plan-step:ss:creds" in out
     assert cli.main(["plan", "show", "ss", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert [p["state"] for p in data["parts"]] == ["dispatched", "dispatched", "waiting"]
+    assert [p["state"] for p in data["parts"]] == ["dispatched", "waiting", "waiting"]
 
 
 def test_mm_plan_add_prints_the_refusal_and_exits_nonzero(conn, tmp_path, capsys):
@@ -656,6 +750,7 @@ def test_the_supervisor_heartbeat_starts_ready_parts_off_its_accept_loop(conn, t
     srv._tick_plans()
     assert srv._plan_thread is not None
     srv._plan_thread.join(timeout=10)
-    assert [c[0] for c in fake.calls] == ["A", "B"]
+    assert [c[0] for c in fake.calls] == ["A"]
+    _pass_review(conn, _part_row(conn, "A")["task_id"])
     srv._tick_plans()  # within the minute: no second pass
-    assert [c[0] for c in fake.calls] == ["A", "B"]
+    assert [c[0] for c in fake.calls] == ["A"]
