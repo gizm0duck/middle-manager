@@ -212,6 +212,38 @@ routine on its schedule. Run it by hand only when the user asks.
 10pm Pacific", never `10m` or cron syntax. The app and `mm routine show`,
 `list` and `due` already do.
 
+## Routines that watch conversations
+
+Some routines watch a chat channel or a pull request and act on what people say.
+Reading the conversation the wrong way makes them miss messages or answer
+themselves.
+
+- **Read a channel the user owns directly, from a watermark.** Search indexes lag
+  behind new messages, private ones especially, so a search for "anything new"
+  can come back empty while the message sits in the channel. Read the channel's
+  history since the last message you handled, and keep that message's id or
+  timestamp in the routine's state as the watermark.
+- **Read a reply thread you started by its thread id**, not by searching for its
+  text. The thread is where the answers to your question arrive.
+- **Never treat your own messages as commands.** Anything signed by the manager,
+  or posted by the account the routine posts as, is skipped, even when it reads
+  like a request. Otherwise the routine acts on its own reply.
+
+**Watching a pull request until it is done.** A routine that looks after an open
+pull request:
+
+1. Reads each new review comment and weighs it against the code before changing
+   anything: is it right, is it in scope, does the code already do it. A comment
+   that is right gets fixed by a worker; one that is wrong gets a plain reply
+   that says why.
+2. Puts an ambiguous comment on the deck as a card (`mm card add`) rather than
+   guessing what the reviewer meant.
+3. Keeps the linked ticket's status in step with the pull request (in review,
+   merged, verified) until the change is merged and verified.
+4. Slows its schedule once the pull request merges (from minutes to hours) while
+   it waits for verification, and pauses itself (`mm routine pause NAME`) when
+   there is nothing left to watch.
+
 ## What the browser can and can't run
 
 The Run button runs only the steps in a manifest already on disk. The request
