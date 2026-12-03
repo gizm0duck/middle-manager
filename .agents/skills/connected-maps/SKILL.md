@@ -62,8 +62,9 @@ Write the spec as JSON (the full field list is in
   with `evidence` pointing at where you checked it. Titles must fit their box (26
   characters, subtitles 34); `mm map add` refuses longer ones.
 - **Decisions go on nodes**, as `decision: {question, options, recommend}`. Each
-  becomes a card on the deck (`map:<map key>:<node id>`), answered the same way as
-  every other card, and the card links back to the map with that node selected.
+  becomes a card on the deck (`map:<map key>:<node id>`). The user answers it on the
+  deck or in the map's side panel, with the same result, and the card links back to
+  the map with that node selected.
   Don't add a separate `mm card add` for the same question.
 - Links are `https://` or a path in the app. Name sources in `sources` and put
   what you could not check in `not_verified`.
