@@ -6,7 +6,7 @@ A later section touches neither this file's logic nor the other pages:
 
 - :func:`register_nav` adds a :class:`NavItem` to the title bar: a ``key`` (the
   page passes it as ``active``), the ``label``, the ``path`` it links to, an
-  ``order`` (Waiting on you is 10, Maps 15, Replies 20, Routines 25, Proposals 30,
+  ``order`` (Your desk is 10, The plan (maps) 15, Replies 20, Routines 25, Proposals 30,
   Documents 35, History 40; leave gaps), and optionally ``badge(conn) -> int`` for a
   count shown beside it.
 - :func:`register_route` maps a method and a path regex to a handler,
@@ -37,13 +37,17 @@ from middle_manager.command_center import changes, wake
 
 esc = html.escape
 
+#: The accent, the one color the brand uses: the wordmark's second word, the active nav
+#: item's underline, badges, and the favicon.
+ACCENT = "#E4502B"
+
 LOGO_SVG = (
-    '<svg viewBox="0 0 48 48" aria-label="Middle Manager logo: a stack of three cards with a '
-    'check mark"><rect x="12" y="4" width="28" height="20" rx="4" fill="#1d3b6e" '
-    'stroke="#4c9aff" stroke-opacity=".5"/><rect x="8" y="10" width="30" height="22" rx="4" '
-    'fill="#24508f" stroke="#4c9aff" stroke-opacity=".7"/><rect x="4" y="17" width="32" '
-    'height="25" rx="5" fill="#4c9aff"/><path d="M12 30l5 5 10-11" fill="none" '
-    'stroke="#0b1220" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    '<svg viewBox="0 0 48 48" aria-label="Middle Manager logo: the letters MM, the second '
+    'in the accent color"><rect width="48" height="48" rx="10" fill="#16171A"/>'
+    '<path d="M9 34V14l7 10 7-10v20" fill="none" stroke="#FFFFFF" stroke-width="4" '
+    'stroke-linecap="round" stroke-linejoin="round"/>'
+    f'<path d="M25 34V14l7 10 7-10v20" fill="none" stroke="{ACCENT}" stroke-width="4" '
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>'
 )
 _FAVICON_SVG = LOGO_SVG.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ', 1)
 FAVICON = "data:image/svg+xml," + quote(_FAVICON_SVG, safe="")
@@ -138,31 +142,64 @@ def json_response(data: Any, status: int = 200) -> Response:
 
 
 APP_CSS = """
+:root { --mm-accent: #E4502B; --mm-accent-ink: #ffffff; --mm-go: #1F7A47; --mm-warn: #A06A00;
+  --mm-stop: #C9372C; --mm-term: #101413; --mm-term-line: #1F2723; --mm-term-ink: #DDE6E1;
+  --mm-term-green: #62D68E; --mm-term-amber: #F2C25B; --mm-term-red: #FF8F73; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --mm-accent: #F0643F; --mm-go: #4BCE97;
+    --mm-warn: #E2B203; --mm-stop: #F87168; --mm-term: #0B0E0D; --mm-term-line: #1C2420; }
+}
+:root[data-theme="dark"] { --mm-accent: #F0643F; --mm-go: #4BCE97; --mm-warn: #E2B203;
+  --mm-stop: #F87168; --mm-term: #0B0E0D; --mm-term-line: #1C2420; }
+/* Orange is the only accent: the house design's brand blue becomes ink for primary
+   buttons and the accent for links, selection and focus. */
+:root { --ads-bg-brand-bold: #16171A; --ads-bg-brand-bold-hovered: #34363B;
+  --ads-bg-brand-bold-pressed: #000000; --ads-color-text-brand: #B93A1C;
+  --ads-color-link: #B93A1C; --ads-color-link-pressed: #8F2C14; --ads-border-brand: #E4502B;
+  --ads-border-focused: #E4502B; --ads-bg-selected: #FCEAE4; --ads-bg-selected-hovered: #F8D5CA; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --ads-bg-brand-bold: #ECECEA;
+    --ads-bg-brand-bold-hovered: #D4D4D1; --ads-bg-brand-bold-pressed: #BDBDB9;
+    --ads-color-text-brand: #F58A6B; --ads-color-link: #F58A6B; --ads-color-link-pressed: #F0643F;
+    --ads-border-brand: #F0643F; --ads-border-focused: #F0643F; --ads-bg-selected: #3A1F17;
+    --ads-bg-selected-hovered: #4A271C; }
+}
+:root[data-theme="dark"] { --ads-bg-brand-bold: #ECECEA; --ads-bg-brand-bold-hovered: #D4D4D1;
+  --ads-bg-brand-bold-pressed: #BDBDB9; --ads-color-text-brand: #F58A6B;
+  --ads-color-link: #F58A6B; --ads-color-link-pressed: #F0643F; --ads-border-brand: #F0643F;
+  --ads-border-focused: #F0643F; --ads-bg-selected: #3A1F17; --ads-bg-selected-hovered: #4A271C; }
 body { margin: 0; }
 [hidden] { display: none !important; }
-.cc-bar { background: #0b1220; color: #dfe1e6; border-bottom: 1px solid #1d2a44; }
-.cc-bar__inner { max-width: 1120px; margin: 0 auto; padding: 10px var(--ads-space-300);
-  display: flex; align-items: center; gap: var(--ads-space-300); flex-wrap: wrap; }
-.cc-brand { display: flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; }
-.cc-brand svg { width: 34px; height: 34px; flex: none; }
-.cc-brand__name { font-weight: 650; font-size: 15px; line-height: 18px; color: #fff; }
-.cc-brand__sub { font-size: 10px; letter-spacing: .16em; line-height: 12px; color: #8c9bab;
-  font-weight: 600; }
+.cc-bar { background: var(--ads-surface); color: var(--ads-color-text);
+  border-bottom: 1px solid var(--ads-border); }
+.cc-bar__inner { max-width: 1240px; margin: 0 auto; padding: 10px var(--ads-space-300);
+  display: flex; align-items: center; gap: var(--ads-space-250, 20px); flex-wrap: wrap; }
+.cc-brand { display: flex; align-items: center; gap: 12px; color: inherit; text-decoration: none; }
+.cc-mark { font-weight: 900; font-size: 17px; line-height: .92; letter-spacing: -.01em; }
+.cc-mark > span { display: block; }
+.cc-mark__second { color: var(--mm-accent); }
+.cc-tagline { font-size: 12px; line-height: 1.3; color: var(--ads-color-text-subtle);
+  border-left: 1px solid var(--ads-border-bold); padding-left: 12px; }
 .cc-nav { display: flex; gap: 2px; flex-wrap: wrap; }
-.cc-nav a { color: #b6c2cf; text-decoration: none; padding: 6px 10px; border-radius: 6px;
-  font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
-.cc-nav a:hover { background: #1d2a44; color: #fff; }
-.cc-nav a[aria-current="page"] { background: #1d3b6e; color: #fff; }
-.cc-badge { min-width: 18px; padding: 0 6px; border-radius: 999px; background: #4c9aff;
-  color: #0b1220; font-size: 11px; line-height: 18px; font-weight: 700; text-align: center; }
-.cc-status { margin-left: auto; text-align: right; font-size: 12px; line-height: 16px; }
+.cc-nav a { color: var(--ads-color-text-subtle); text-decoration: none; padding: 6px 10px;
+  font-weight: 600; font-size: 13.5px; display: inline-flex; align-items: center; gap: 6px;
+  white-space: nowrap; border-radius: 6px; }
+.cc-nav a:hover { color: var(--ads-color-text); background: var(--ads-surface-hovered); }
+.cc-nav a[aria-current="page"] { color: var(--ads-color-text); border-radius: 0;
+  box-shadow: inset 0 -2px 0 var(--mm-accent); }
+.cc-badge { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--mm-accent);
+  color: var(--mm-accent-ink); font-size: 11px; line-height: 18px; font-weight: 700;
+  text-align: center; }
+.cc-status { margin-left: auto; text-align: right; font-size: 12px; line-height: 16px;
+  color: var(--ads-color-text-subtle); }
 .cc-status__line { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
-.cc-dot { width: 8px; height: 8px; border-radius: 50%; background: #22a06b; flex: none; }
-.cc-dot--off { background: #e2483d; }
-.cc-dot--stale { background: #f5cd47; }
-.cc-checkin { color: #8c9bab; }
-.cc-checkin--stale { color: #f5cd47; }
-.cc-checkin__help { color: #f5cd47; max-width: 340px; margin-left: auto; }
+.cc-health { font-size: 13px; color: var(--ads-color-text); font-weight: 600; }
+.cc-status__detail { color: var(--ads-color-text-subtlest); font-size: 11.5px; }
+.cc-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mm-go); flex: none; }
+.cc-dot--amber { background: var(--mm-warn); }
+.cc-dot--red { background: var(--mm-stop); }
+.cc-checkin--stale { color: var(--mm-warn); }
+.cc-checkin__help { color: var(--mm-warn); max-width: 250px; margin-left: auto; }
 .cc-flash { position: fixed; right: var(--ads-space-300); bottom: var(--ads-space-300);
   z-index: 5; max-width: 440px; box-shadow: var(--ads-shadow-overlay); }
 .cc-mention { color: var(--ads-color-text-brand); font-weight: 600; }
@@ -198,12 +235,14 @@ body { margin: 0; }
 .cc-doc-frame { width: 100%; border: 0; min-height: 80px; display: block; }
 .cc-section-body { overflow-wrap: anywhere; }
 .cc-section-body > * + * { margin-top: var(--ads-space-100); }
-.cc-offline { color: #f5cd47; }
+.cc-offline { color: var(--mm-warn); }
 .cc-menu { position: relative; }
-.cc-menu > summary { list-style: none; cursor: pointer; color: #b6c2cf; padding: 4px 10px;
+.cc-menu > summary { list-style: none; cursor: pointer; color: var(--ads-color-text-subtle);
+  padding: 4px 10px;
   border-radius: 6px; font-size: 18px; line-height: 22px; }
 .cc-menu > summary::-webkit-details-marker { display: none; }
-.cc-menu > summary:hover, .cc-menu[open] > summary { background: #1d2a44; color: #fff; }
+.cc-menu > summary:hover, .cc-menu[open] > summary { background: var(--ads-surface-hovered);
+  color: var(--ads-color-text); }
 .cc-menu__panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 6; width: 280px;
   background: var(--ads-surface-raised); color: var(--ads-color-text);
   border-radius: var(--ads-radius-medium); box-shadow: var(--ads-shadow-overlay);
@@ -259,6 +298,26 @@ def nav_counts(conn: sqlite3.Connection) -> dict[str, int]:
     return counts
 
 
+#: The one line of voice in the title bar.
+TAGLINE = ("You bring the work.", "I run it to done.")
+
+_HEALTH_DOT = {"green": "", "amber": " cc-dot--amber", "red": " cc-dot--red"}
+
+
+def health(supervisor_up: bool, manager_stale: bool) -> str:
+    """The title bar's one-word status, from the two facts it already shows.
+
+    Red: the supervisor is not running, so no worker can start or finish. Amber: it
+    runs, but the manager has not checked in lately (or ever), so answers wait.
+    Green: both are fine.
+    """
+    if not supervisor_up:
+        return "red"
+    if manager_stale:
+        return "amber"
+    return "green"
+
+
 def title_bar(req: Request, active: str) -> str:
     links = []
     counts = nav_counts(req.conn)
@@ -287,20 +346,23 @@ def title_bar(req: Request, active: str) -> str:
             '<div class="cc-checkin__help">Open Claude Code or Codex in the Middle Manager '
             "folder so it can pick up your answers.</div>"
         )
+    level = health(up, seen.stale)
     stale = " cc-checkin--stale" if seen.stale else ""
-    dot = "" if up else " cc-dot--off"
-    checkin_dot = " cc-dot--stale" if seen.stale else ""
     return f"""<header class="cc-bar"><div class="cc-bar__inner">
-  <a class="cc-brand" href="/">{LOGO_SVG}<span><span class="cc-brand__name">Middle Manager</span>
-    <br><span class="cc-brand__sub">COMMAND CENTER</span></span></a>
+  <a class="cc-brand" href="/" aria-label="Middle Manager, home">
+    <span class="cc-mark" aria-hidden="true"><span>MIDDLE</span><span
+      class="cc-mark__second">MANAGER</span></span>
+    <span class="cc-tagline">{TAGLINE[0]}<br>{TAGLINE[1]}</span></a>
   <nav class="cc-nav" aria-label="Sections">{"".join(links)}</nav>
   <div class="cc-status" role="status">
-    <div class="cc-status__line"><span class="cc-dot{dot}"></span>{esc(supervisor)}</div>
-    <div class="cc-status__line cc-checkin{stale}"><span class="cc-dot{checkin_dot}"></span>{
+    <div class="cc-status__line cc-health" data-health="{level}"><span
+      class="cc-dot{_HEALTH_DOT[level]}"></span>Status: {level}</div>
+    <div class="cc-status__line cc-status__detail">{esc(supervisor)}</div>
+    <div class="cc-status__line cc-status__detail cc-checkin{stale}">{
         esc(checkin, quote=False)
     }</div>
     {help_line}
-    <div class="cc-status__line cc-offline" data-offline hidden><span class="cc-dot cc-dot--stale">
+    <div class="cc-status__line cc-offline" data-offline hidden><span class="cc-dot cc-dot--amber">
       </span>Can't reach mm, retrying</div>
   </div>
   <details class="cc-menu">

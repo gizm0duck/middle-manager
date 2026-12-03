@@ -156,17 +156,44 @@ def test_the_title_bar_counts_open_cards_and_unanswered_mentions(app, conn) -> N
     board.add("Pick a launch date", blocked_on="user", conn=conn)
     inbox.sync(conn, [{"id": "m1", "text": "hi", "ts": "1"}, {"id": "m2", "text": "yo", "ts": "2"}])
     body = _get(app, "/").body
-    assert 'Waiting on you <span class="cc-badge" aria-label="3 open">3</span>' in body
+    assert 'Your desk <span class="cc-badge" aria-label="3 open">3</span>' in body
     assert 'Replies <span class="cc-badge" aria-label="2 open">2</span>' in body
     assert "Supervisor running · 0 workers" in body
-    for label in ("Maps", "Routines", "Proposals", "History"):
+    for label in ("The plan", "Routines", "Documents", "Proposals", "History"):
         assert f">{label}</a>" in body
-    assert "Middle Manager" in body and "COMMAND CENTER" in body
+    nav = body.split('<nav class="cc-nav"', 1)[1].split("</nav>", 1)[0]
+    assert "Waiting on you" not in nav and ">Maps<" not in nav
+    assert 'aria-label="Middle Manager, home"' in body
+    assert "<span>MIDDLE</span>" in body and 'class="cc-mark__second">MANAGER</span>' in body
+    assert "You bring the work.<br>I run it to done." in body
     assert 'rel="icon" href="data:image/svg+xml,' in body
+
+
+def test_the_nav_marks_the_current_section_with_the_accent(app, conn) -> None:
+    body = _get(app, "/history").body
+    assert 'href="/history" data-nav="history" aria-current="page"' in body
+    assert 'data-nav="deck" aria-current' not in body
+    assert "--mm-accent: #E4502B" in body, "the accent is a token in the app stylesheet"
+    assert 'a[aria-current="page"]' in body and "inset 0 -2px 0 var(--mm-accent)" in body
+
+
+def test_the_status_light_follows_the_supervisor_and_the_manager(conn) -> None:
+    def status(up: bool) -> str:
+        app = server.App(port=7717, token=TOKEN, supervisor_up=lambda: up)
+        body = _get(app, "/").body
+        return body.split('data-health="', 1)[1].split('"', 1)[0]
+
+    assert status(False) == "red", "no supervisor, so nothing moves"
+    assert status(True) == "amber", "the manager has never checked in"
+    wake.touch_manager(conn)
+    assert status(True) == "green"
+    app = server.App(port=7717, token=TOKEN, supervisor_up=lambda: True)
+    assert "Status: green" in _get(app, "/").body
 
 
 def test_a_stale_manager_shows_amber_with_what_to_do(app, conn) -> None:
     body = _get(app, "/").body
+    assert "Status: amber" in body
     assert "Manager hasn't checked in yet" in body
     assert "Open Claude Code or Codex in the Middle Manager folder" in body
     wake.touch_manager(conn)
@@ -268,7 +295,89 @@ def test_the_deck_page_shows_every_kind_and_escapes_todos(app, conn, tmp_path) -
 
 def test_the_deck_page_has_an_empty_state(app) -> None:
     body = _get(app, "/").body
-    assert "Nothing waits on you" in body
+    assert "Nothing on your desk.</strong> I've got it." in body
+    assert "Your desk · 0 waiting on you" in body
+
+
+# --------------------------------------------------------------------------- home
+
+
+def _task_at(conn, title: str, status: str, *, phase: str | None = None, **fields) -> int:
+    from middle_manager import progress
+
+    run_id = store.create_run(conn, title)
+    repo_id = store.get_repo(conn, "web-app")["id"]
+    task_id = store.add_task(conn, run_id=run_id, title=title, repo_id=repo_id)
+    if phase:
+        progress.record(task_id, phase=phase, note=f"{phase} note", conn=conn)
+    store.set_task_status(conn, task_id, status)
+    if fields:
+        store.update_task_fields(conn, task_id, **fields)
+    return task_id
+
+
+def test_home_puts_each_task_in_its_plan_lane(app, conn) -> None:
+    from middle_manager.command_center import home
+
+    ids = {
+        "queued": _task_at(conn, "Queued", "requested"),
+        "planning": _task_at(conn, "Planning", "in_progress", phase="plan"),
+        "building": _task_at(conn, "Building", "in_progress", phase="implement"),
+        "stopped": _task_at(conn, "Stopped", "worker_stopped", phase="test"),
+        "review": _task_at(conn, "Ready", "worker_done", phase="done"),
+        "pr": _task_at(conn, "In review", "delivered", phase="done"),
+        "merged": _task_at(conn, "Merged", "delivered", merged_sha="b" * 40),
+        "closed": _task_at(conn, "Closed", "closed"),
+    }
+    task = store.get_task(conn, ids["pr"])
+    store.append_event(
+        conn,
+        kind="delivered",
+        payload={"pr_url": "https://forge.example.com/acmecorp/web-app/pull/3"},
+        run_id=task["run_id"],
+        task_id=ids["pr"],
+    )
+    lanes = {k: {i.task_id for i in v} for k, v in home.plan_lanes(conn).items()}
+    assert lanes == {
+        "Intake": {ids["queued"]},
+        "Plan": {ids["planning"]},
+        "Execute": {ids["building"], ids["stopped"]},
+        "Verify": {ids["review"], ids["pr"]},
+        "Ship": {ids["merged"]},
+    }
+
+    body = _get(app, "/").body
+    plan, desk, ops = (
+        body.index(s) for s in ('id="cc-plan-title"', 'id="cc-desk-title"', 'id="cc-ops-title"')
+    )
+    assert plan < desk < ops, "the plan on top, the desk below it, Live operations beside"
+    for lane in home.LANES:
+        assert f'data-lane="{lane.lower()}"' in body
+    assert "Live operations" in body
+    assert f'href="/history/task/{ids["stopped"]}"' in body and "worker stopped" in body
+    assert "Closed" not in body.split('id="cc-plan-title"', 1)[1].split("cc-desk-title", 1)[0]
+
+
+def test_live_operations_lists_workers_and_each_routines_latest_run(app, conn) -> None:
+    live = _task_at(conn, "Live one", "in_progress", phase="implement")
+    now = datetime.now(UTC).isoformat()
+    for run_id, status in (("r1", "failed"), ("r2", "succeeded")):
+        conn.execute(
+            "INSERT INTO routine_runs (routine, run_id, started_at, updated_at, status, run_dir) "
+            "VALUES ('channel-watch', ?, ?, ?, ?, '/r')",
+            (run_id, now, now, status),
+        )
+    conn.commit()
+    body = _get(app, "/").body
+    ops = body.split('id="cc-ops-title"', 1)[1]
+    assert f"task {live} · implementer" in ops and "in progress" in ops
+    assert ops.count(">channel-watch<") == 1, "one row per routine"
+    assert "succeeded" in ops and "cc-ops__state--ok" in ops
+
+
+def test_live_operations_says_so_when_nothing_runs(app) -> None:
+    body = _get(app, "/").body
+    assert "No workers yet." in body and "No routines have run yet." in body
 
 
 def test_mm_deck_still_writes_the_static_fallback(app, conn) -> None:

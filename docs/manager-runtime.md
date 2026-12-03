@@ -764,8 +764,10 @@ The Command Center is a local web app that shows the user everything you need
 from them, live from mm's state, and takes their answers straight back into it.
 The supervisor runs it on `http://127.0.0.1:7717/` (`[app] port` in config.toml;
 loopback only). `mm app` prints the URL. Point the user there, never at a file
-path or a Lavish page: *Waiting on you* (the deck), *Replies* (Slack mentions
-waiting on their reply), *Maps* (many connected pieces, `mm map add`; see the
+path or a Lavish page: *Your desk* (the deck, on the home page under the plan
+lanes, beside Live operations), *Replies* (Slack mentions
+waiting on their reply), *The plan* (maps of many connected pieces, `mm map add`,
+at `/maps`; see the
 `connected-maps` skill), *Routines* (recurring work made repeatable: each routine's
 own view of its latest run, a Run button, its schedule in plain words with Pause
 and Resume, and every past run marked scheduled or manual; see the `routines`
@@ -778,7 +780,17 @@ follows the `status-update` skill, and one for a manager or stakeholder the
 (runs, tasks and every decision, from mm's own record). It shows when you last
 ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
-check intervals, so keep checking in.
+check intervals, so keep checking in. The title bar's *Status* light comes from the
+same two facts: red when the supervisor is not running, amber when you are stale,
+green otherwise.
+
+The home page puts every task that is not over in one of five plan lanes, from its
+status and newest progress note: *Intake* (requested), *Plan* (in progress, no note
+yet or a plan note), *Execute* (implementing, testing, or stopped, blocked, failed
+or needing recovery), *Verify* (wrapping up, ready for your review, or delivered with
+a pull request still open) and *Ship* (merged, or delivered without a pull request;
+the latest few). Your desk sits below the lanes, and *Live operations* beside them
+lists the workers and each routine's latest run.
 
 Every page notices what arrives after it was loaded. It asks `GET /api/changes`
 every 15 seconds while its tab is visible (loopback Host and the session cookie

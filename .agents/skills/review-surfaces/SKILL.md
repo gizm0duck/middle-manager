@@ -42,7 +42,7 @@ mm app ack ID --note "…"    # after an answered card's next step: what you did
 mm doc resolve K ID --note "…"   # your reply to a comment, shown under it
 ```
 
-*Waiting on you* is the deck: every call waiting on the user, one card at a time
+*Your desk* is the deck, on the home page: every call waiting on the user, one card at a time
 (your cards, todos blocked on them, plans, merges, a performance review awaiting
 alignment). The user works through the cards in any order, and each answer stays a
 draft in their browser until they submit it (all finished ones at once, or one
@@ -71,7 +71,7 @@ expands work. A status update has its own format and process: follow the
 for a manager or stakeholder.
 When many interconnected things are the point (a proposal or decision with
 dependencies, three or more pieces whose relationships matter), use a map instead
-of prose: *Maps* draws them in lanes with the reason on every arrow, the
+of prose: *The plan* (the maps section, `/maps`) draws them in lanes with the reason on every arrow, the
 `connected-maps` skill says how to author one, its decision nodes become cards,
 and a comment on a piece raises `app_map_comment`.
 `mm deck list` is still the one answer to "what do you need from me".

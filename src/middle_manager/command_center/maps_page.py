@@ -1,4 +1,4 @@
-"""The Maps section: every map, and one map you can explore.
+"""The maps section, "The plan" in the nav: every map, and one map you can explore.
 
 A map page reads top to bottom: the takeaway, the summary (answer first), the
 interactive map, the same pieces as a table, what was not verified, and the
@@ -431,8 +431,8 @@ _MAP_SCRIPT = r"""
         'Put aside; not answered yet.' }));
     } else if (c && (c.status === 'open' || c.status === 'put_aside')) {
       var a = h('a', { href: '/#card=' + encodeURIComponent(c.key),
-        text: c.status === 'open' ? 'Answer it in Waiting on you' :
-          'Put aside; open it in Waiting on you' });
+        text: c.status === 'open' ? 'Answer it on your desk' :
+          'Put aside; open it on your desk' });
       kids.push(h('p', {}, [a]));
     } else if (c && c.status === 'answered') {
       kids.push(h('p', { text: 'You answered: ' + c.said }));
@@ -768,12 +768,12 @@ def _maps_page(req: Request) -> Response:
 <p>When the manager needs to show you how many pieces connect (a proposal with dependencies,
 what blocks a launch, why something broke), it draws a map here.</p></section>"""
     body = f"""
-<header class="ads-header"><h1>Maps</h1>
+<header class="ads-header"><h1>The plan</h1>
 <p class="ads-lede">How the pieces connect, drawn by the manager. Hover a box to see what it
 touches, click it for the details, and comment on any piece; the manager replies under your
-comment. Decisions on a map are cards in Waiting on you.</p>
+comment. Decisions on a map are cards on your desk.</p>
 </header>{listing}"""
-    return page(req, active="maps", title="Maps", body=body, css=MAP_CSS)
+    return page(req, active="maps", title="The plan", body=body, css=MAP_CSS)
 
 
 def _table(
@@ -1021,7 +1021,7 @@ def _map_page(req: Request) -> Response:
         else ""
     )
     body = f"""
-<nav class="ads-breadcrumbs"><a href="/maps">Maps</a></nav>
+<nav class="ads-breadcrumbs"><a href="/maps">The plan</a></nav>
 <header class="ads-header"><h1>{esc(spec["title"])}</h1>
 <div class="ads-row">{"".join(tags)}</div></header>
 {removed_html}
@@ -1047,7 +1047,7 @@ def _map_comment(req: Request) -> Response:
 
 
 _KEY = r"(?P<key>[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
-register_nav(NavItem("maps", "Maps", "/maps", 15, maps.attention_count))
+register_nav(NavItem("maps", "The plan", "/maps", 15, maps.attention_count))
 register_route("GET", "/maps", _maps_page)
 register_route("GET", f"/maps/{_KEY}", _map_page)
 register_route("POST", f"/api/maps/{_KEY}/comment", _map_comment)

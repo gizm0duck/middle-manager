@@ -1,4 +1,4 @@
-"""The Answered view of Waiting on you: what the user said, and what the manager did with it.
+"""The Answered view of Your desk: what the user said, and what the manager did with it.
 
 Every card the user answered, declined or put aside, newest first, with the option
 they picked (its label), their own words or note, when they answered, where the
@@ -309,13 +309,13 @@ def pickup_line(req: Request) -> str:
 
 
 def deck_tabs(conn: sqlite3.Connection, active: str) -> str:
-    """ "Waiting (N) | Answered (M)" above both views of Waiting on you."""
+    """ "Waiting (N) | Answered (M)" above both views of Your desk."""
     tabs = [
         ("waiting", "/", f"Waiting ({deck.waiting_count(conn)})"),
         ("answered", PATH, f"Answered ({answered_count(conn)})"),
     ]
     return (
-        '<nav class="ads-row cc-deck-tabs" aria-label="Waiting on you views">'
+        '<nav class="ads-row cc-deck-tabs" aria-label="Your desk views">'
         + "".join(
             f'<a class="ads-btn ads-btn--sm ads-btn--{"primary" if k == active else "subtle"}"'
             f' href="{href}" data-tab="{k}"{" aria-current=page" if k == active else ""}>'
@@ -399,7 +399,7 @@ manager did with it.</p></section>"""
     body = f"""
 <header class="ads-header">
   <div class="ads-row"><span class="ads-lozenge">{esc(count)}</span></div>
-  <h1>Waiting on you</h1>
+  <h1>Your desk</h1>
   <p class="ads-lede">What you said on each card, newest first, and whether the manager has
   picked it up.</p>
   {pickup_line(req)}

@@ -36,7 +36,7 @@ between options, or plan they must approve is one thing.
 Don't split a larger set across several chat turns to stay under the line. When
 the count is borderline, use the deck.
 
-The deck is the Command Center's *Waiting on you* page: the local web app the
+The deck is the Command Center's *Your desk*, on its home page: the local web app the
 supervisor runs, rendered live from mm state, holding every call that waits on the
 user, one card at a time: your cards, todos blocked on them, plans, merges, a
 performance review awaiting alignment. The user always answers in the same place.

@@ -438,7 +438,7 @@ def test_the_map_page_has_every_part_in_order(app, conn) -> None:
 def test_the_nav_badge_counts_maps_with_news_or_decisions(app, conn) -> None:
     def badge() -> str | None:
         m = re.search(
-            r'href="/maps"[^>]*>Maps(?: <span class="cc-badge"[^>]*>(\d+)</span>)?',
+            r'href="/maps"[^>]*>The plan(?: <span class="cc-badge"[^>]*>(\d+)</span>)?',
             _get(app, "/history").body,
         )
         return m.group(1) if m else "missing"
@@ -456,7 +456,7 @@ def test_the_nav_badge_counts_maps_with_news_or_decisions(app, conn) -> None:
     deck.answer(conn, "map:launch:rollout", action="answer", value="ramp")
     assert badge() is None
     nav = _get(app, "/").body
-    assert nav.index(">Waiting on you") < nav.index(">Maps") < nav.index(">Replies")
+    assert nav.index(">Your desk") < nav.index(">The plan") < nav.index(">Replies")
 
 
 def test_the_demo_has_a_map_with_a_decision_and_two_walks(tmp_path, monkeypatch) -> None:

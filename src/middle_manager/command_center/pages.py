@@ -1,4 +1,4 @@
-"""The Command Center's four sections: Waiting on you, Replies, Proposals and History.
+"""The Command Center's four sections: Your desk (home), Replies, Proposals and History.
 
 Each section registers its nav entry and its routes with :mod:`web`; a later
 section (Maps, Routines) does the same from its own module, imported at the end
@@ -21,6 +21,7 @@ from middle_manager.command_center import (
     deck_drafts,
     docs,
     history,
+    home,
     inbox,
     wake,
 )
@@ -38,7 +39,7 @@ from middle_manager.command_center.web import (
     when,
 )
 
-# --------------------------------------------------------------------------- Waiting on you
+# --------------------------------------------------------------------------- Your desk
 
 
 def answer_card(
@@ -93,27 +94,44 @@ _DECK_FOOTER = """
   </footer>"""
 
 
+#: The desk's empty state, in the manager's voice.
+_DESK_EMPTY = """
+  <section class="ads-empty cc-desk-empty" aria-label="Cards">
+    <p><strong>Nothing on your desk.</strong> I've got it.</p>
+  </section>"""
+
+
 def _deck_page(req: Request) -> Response:
+    """Home: the plan lanes, then the user's desk (the deck), beside Live operations."""
     cards = deck.open_cards(req.conn)
     waiting = sum(1 for c in cards if c.status == "open")
     aside = len(cards) - waiting
     count = f"{waiting} waiting on you" + (f", {aside} put aside" if aside else "")
-    body = f"""
-<header class="ads-header">
-  <div class="ads-row"><span class="ads-lozenge ads-lozenge--inprogress">{esc(count)}</span></div>
-  <h1>Waiting on you</h1>
-  <p class="ads-lede">Every call that waits on you, one card at a time. Work through them in any
-  order; each answer stays a draft until you submit it.</p>
-  {answered.pickup_line(req)}
-</header>{answered.deck_tabs(req.conn, "waiting")}{
+    stack = (
         deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER, app=True)
-    }"""
+        if cards
+        else _DESK_EMPTY
+    )
+    body = f"""
+<div class="cc-home">
+  <div class="cc-home__main">
+    {home.lanes_html(req.conn)}
+    <section class="cc-desk" aria-labelledby="cc-desk-title">
+      <h1 class="cc-home-h cc-desk__title" id="cc-desk-title">Your desk · {esc(count)}</h1>
+      <p class="ads-subtle ads-small">Every call that waits on you, one card at a time. Work
+      through them in any order; each answer stays a draft until you submit it.</p>
+      {answered.pickup_line(req)}
+      {answered.deck_tabs(req.conn, "waiting")}{stack}
+    </section>
+  </div>
+  <aside class="cc-home__side">{home.live_operations_html(req.conn, req.now)}</aside>
+</div>"""
     return page(
         req,
         active="deck",
-        title="Waiting on you",
+        title="Your desk",
         body=body,
-        css=deck_page.css() + answered.ANSWERED_CSS,
+        css=deck_page.css() + answered.ANSWERED_CSS + home.HOME_CSS,
         script=deck_page.PAGER_SCRIPT
         + deck_drafts.deck_script(answered.anchor_href(""), answered.PATH),
     )
@@ -200,7 +218,7 @@ def _waiting(conn: sqlite3.Connection) -> int:
     return deck.waiting_count(conn)
 
 
-register_nav(NavItem("deck", "Waiting on you", "/", 10, _waiting))
+register_nav(NavItem("deck", "Your desk", "/", 10, _waiting))
 register_route("GET", "/", _deck_page)
 register_route("POST", "/api/deck/answer", _deck_answer)
 register_route("POST", "/api/deck/answers", _deck_answers)
@@ -523,7 +541,7 @@ _AREA_TEXT = {
         "Proposals",
         "Write-ups from the manager that ask for your review, section by section. Comment on "
         "any section; the manager reads it and replies under your comment. Decisions are cards "
-        "in Waiting on you.",
+        "on your desk.",
         "No proposals yet",
         "When the manager writes something up for you to review and comment on, it shows up here.",
     ),
