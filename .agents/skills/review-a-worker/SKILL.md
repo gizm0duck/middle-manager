@@ -55,6 +55,15 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
 - `mm review show <id>` prints the latest report above the diffstat. The diff you
   review is the one at the exact head the worker named; if the head moved, start
   over.
+- **Check that the worker read the versions the task named.** When the task names
+  a commit, branch or tag (a pull request's source and destination, a commit
+  pinned in its description), the report must show that exact ref was read: the
+  SHA it fetched, not "main" or "the latest". A finding made against a nearby
+  version, however carefully caveated, is not a finding about the named one. If
+  the worker could not fetch the ref, it should have reported it as blocked with
+  the exact ref. Fetch it in the base clone (`git -C <base clone> fetch <remote>
+  <sha>`) or register the repository, have the check run again, and only then post
+  anything from it.
 
 ## 2. One consolidated rubric, then one verdict
 

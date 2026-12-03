@@ -108,6 +108,16 @@ brief and the packet the worker receives after a steer.
   package release and its API, a route, an envelope field — is stated with its source
   (file and line in a local clone, or the release tag) or explicitly marked `unknown`.
   Four tasks lost time to unstated external facts (237, 241, 242, 243).
+- **Exact versions, never a nearby one.** Every commit, branch or tag the task
+  names is the version the worker reads: a pull request's source and destination
+  branches (which may be a stack, not the default branch), a commit pinned in a
+  pull request description, a release tag. The brief names each one as a full ref
+  and says: if you cannot fetch it, stop and report it as blocked with that exact
+  ref. Never read the default branch or a nearby commit instead and caveat the
+  result; a review of the wrong version reads as a review of the right one. When a
+  worker reports a ref it can't fetch, fetch it yourself in the base clone
+  (`git -C <base clone> fetch <remote> <sha>`), or register the repository it
+  lives in, then have the check run again before anything it found is posted.
 - **Release and version-bump briefs.** The file list is the output of
   `git show --stat <previous release commit>`, pasted with that command, never
   transcribed; the previous release commit is the release commit, not the merge.
