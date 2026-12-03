@@ -14,8 +14,8 @@ worktree is given up: ``mm deliver --merged``, ``mm task close``, and
 ``mm worktree prune``.
 
 What gets recorded *automatically* is deliberately narrow. Teardown destroys
-volumes, and this machine runs shared stacks (``chat-with-agents``) and the
-user's own (``radar_phase6_7``) beside the per-task ones. A worker's progress note
+volumes, and this machine runs shared stacks (``shared-services``) and the
+user's own (``own_feature_stack``) beside the per-task ones. A worker's progress note
 is prose, so a name learned from one is accepted only when it is that task's own
 per-task name; any other stack a note happens to mention is dropped with an event
 saying so. A name the manager types with ``mm task env set`` is taken as given —
@@ -116,7 +116,7 @@ def note_project(task_id: int, note: str, *, conn: sqlite3.Connection | None = N
 
     A progress note is prose a worker wrote, and what it arms here is
     ``docker compose down -v`` — which destroys volumes. This machine runs shared
-    stacks (``chat-with-agents``) and the user's own (``radar_phase6_7``) beside
+    stacks (``shared-services``) and the user's own (``own_feature_stack``) beside
     the per-task ones, so a worker that merely *mentions* one must never arm its
     teardown. A name learned this way is therefore accepted only when it is the
     per-task name for **this** task: ``task_<id>``, or ``<prefix>_task_<id>``.

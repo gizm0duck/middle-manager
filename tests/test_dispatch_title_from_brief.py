@@ -63,7 +63,7 @@ def test_title_from_brief_is_none_when_there_is_no_heading() -> None:
 def test_dispatch_without_title_derives_it_from_the_brief(home, fake_supervisor, capsys) -> None:
     brief = home / "brief.md"
     brief.write_text("#  Rebuild   the review surface \n\nWhy: it is unreadable.\n")
-    rc = cli.main(["dispatch", "--repo", "papaya", "--brief", str(brief)])
+    rc = cli.main(["dispatch", "--repo", "storefront", "--brief", str(brief)])
     assert rc == 0
     assert fake_supervisor["title"] == "Rebuild the review surface"
     assert "Rebuild the review surface" in capsys.readouterr().out
@@ -72,7 +72,9 @@ def test_dispatch_without_title_derives_it_from_the_brief(home, fake_supervisor,
 def test_an_explicit_title_still_wins_over_the_brief(home, fake_supervisor) -> None:
     brief = home / "brief.md"
     brief.write_text("# Heading in the brief\n\nBody.\n")
-    rc = cli.main(["dispatch", "--repo", "papaya", "--brief", str(brief), "--title", "Typed by me"])
+    rc = cli.main(
+        ["dispatch", "--repo", "storefront", "--brief", str(brief), "--title", "Typed by me"]
+    )
     assert rc == 0
     assert fake_supervisor["title"] == "Typed by me"
 
@@ -85,7 +87,7 @@ def test_dispatch_with_neither_title_nor_brief_is_refused(home, monkeypatch, cap
     import middle_manager.supervisor.client as client_mod
 
     monkeypatch.setattr(client_mod, "SupervisorClient", Untouchable)
-    rc = cli.main(["dispatch", "--repo", "papaya", "--instructions", "go"])
+    rc = cli.main(["dispatch", "--repo", "storefront", "--instructions", "go"])
     assert rc == 1
     assert "--title" in capsys.readouterr().err
 
@@ -100,6 +102,6 @@ def test_a_brief_with_no_heading_and_no_title_is_refused(home, monkeypatch, caps
     monkeypatch.setattr(client_mod, "SupervisorClient", Untouchable)
     brief = home / "brief.md"
     brief.write_text("just prose, no heading at all\n")
-    rc = cli.main(["dispatch", "--repo", "papaya", "--brief", str(brief)])
+    rc = cli.main(["dispatch", "--repo", "storefront", "--brief", str(brief)])
     assert rc == 1
     assert "no Markdown heading" in capsys.readouterr().err

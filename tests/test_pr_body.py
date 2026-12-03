@@ -46,8 +46,8 @@ def task(home, tmp_path):
     conn = home
     repo_id = store.add_repo(
         conn,
-        name="papaya",
-        origin="git@example.com:acme/papaya.git",
+        name="storefront",
+        origin="git@example.com:acme/storefront.git",
         local_path=str(tmp_path / "clone"),
         default_branch="main",
         base_sha="a" * 40,
@@ -106,7 +106,7 @@ def test_named_section_quotes_the_body_verbatim_however_the_heading_is_written()
 def test_the_body_is_composed_from_the_brief_the_reports_and_the_approval(
     task, monkeypatch
 ) -> None:
-    preflight.archive_brief("papaya", task.id, BRIEF)
+    preflight.archive_brief("storefront", task.id, BRIEF)
     progress.record(task.id, phase="test", note="Full suite: 326 passed.", conn=task.conn)
     progress.record(task.id, phase="done", note=DONE_NOTE, conn=task.conn)
     monkeypatch.setattr(review, "head_sha", lambda _wt: "b" * 40)
@@ -148,7 +148,7 @@ def test_a_section_the_closing_report_missed_is_carried_from_an_earlier_report(
 def test_a_brief_whose_first_section_is_why_says_why_once(task) -> None:
     """A brief's "## Why" is the reason itself; under "## Intent" its bold lead adds nothing."""
     preflight.archive_brief(
-        "papaya",
+        "storefront",
         task.id,
         "# Rebuild the review surface\n\n## Why\n\nShane, 2026-09-04: every body was "
         "rewritten by hand.\n\n## In scope\n\nThe three fixes.\n",
@@ -162,7 +162,7 @@ def test_a_brief_whose_first_section_is_why_says_why_once(task) -> None:
 
 def test_a_brief_whose_first_section_has_another_name_keeps_its_bold_lead(task) -> None:
     preflight.archive_brief(
-        "papaya",
+        "storefront",
         task.id,
         "# Rebuild the review surface\n\n## Problem\n\nThe body said only that the "
         "delivery was automated.\n",
@@ -247,7 +247,7 @@ def _fake_gh(monkeypatch, calls: list[list[str]]) -> None:
 
 
 def test_deliver_opens_the_pull_request_with_the_composed_body(task, monkeypatch) -> None:
-    preflight.archive_brief("papaya", task.id, BRIEF)
+    preflight.archive_brief("storefront", task.id, BRIEF)
     progress.record(task.id, phase="done", note=DONE_NOTE, conn=task.conn)
     calls: list[list[str]] = []
     _fake_gh(monkeypatch, calls)
@@ -262,7 +262,7 @@ def test_deliver_opens_the_pull_request_with_the_composed_body(task, monkeypatch
 
 
 def test_a_body_file_and_a_title_override_everything(task, tmp_path, monkeypatch) -> None:
-    preflight.archive_brief("papaya", task.id, BRIEF)
+    preflight.archive_brief("storefront", task.id, BRIEF)
     calls: list[list[str]] = []
     _fake_gh(monkeypatch, calls)
     handwritten = tmp_path / "body.md"

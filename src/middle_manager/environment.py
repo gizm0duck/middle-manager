@@ -54,8 +54,8 @@ DEFAULT_FULL_SUITE_OWNER = "ci"
 DB_PORT_KEY = "db_port"
 #: The default variable name the recipe uses for that port. Compose files read it
 #: from the environment or the root ``.env``; Makefiles take it as a variable
-#: override. A repository whose Makefile spells it differently (papaya-backend
-#: reads ``PAPAYA_DB_PORT``) sets ``--db-port-variable``.
+#: override. A repository whose Makefile spells it differently (acme-backend
+#: reads ``APP_DB_PORT``) sets ``--db-port-variable``.
 DB_PORT_VARIABLE = "DB_PORT"
 #: The columns ``mm repo set`` owns for this block.
 REPO_COLUMNS = (

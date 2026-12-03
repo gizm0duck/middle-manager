@@ -435,7 +435,7 @@ def test_a_pool_directory_that_is_not_a_checkout_is_left_alone(repo):
 # Sitting in a pool root is not proof of ownership
 #
 # One treehouse home holds this instance's pools next to the user's own for the
-# same repositories — papaya-backend-monorepo-58a49b is ours, -e5cc8b is theirs —
+# same repositories — acme-backend-58a49b is ours, -e5cc8b is theirs —
 # and both match the same name glob. A clean, fully pushed personal worktree is
 # the most reclaimable-looking thing on the disk and the least ours to take.
 # --------------------------------------------------------------------------- #

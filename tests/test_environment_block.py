@@ -168,23 +168,23 @@ def test_the_block_for_a_repo_with_a_compose_stack_carries_the_override_recipe()
 
 def test_a_repo_can_name_the_variable_its_makefile_reads_the_port_from() -> None:
     text = environment.render(
-        _env(compose_stack="yes", db_port_base=55000, db_port_variable="PAPAYA_DB_PORT"),
+        _env(compose_stack="yes", db_port_base=55000, db_port_variable="APP_DB_PORT"),
         task_id=165,
         evidence_path="/wt/165/.mm-evidence",
         compose_project="task_165",
         db_port=55165,
     )
-    assert "host port **55165** (`PAPAYA_DB_PORT`)" in text
-    assert "`make <target> COMPOSE_PROJECT_NAME=task_165 PAPAYA_DB_PORT=55165`" in text
-    assert "`COMPOSE_PROJECT_NAME=task_165`, `PAPAYA_DB_PORT=55165`" in text
-    assert "DB_PORT=55165`" not in text.replace("PAPAYA_DB_PORT=55165`", "")
+    assert "host port **55165** (`APP_DB_PORT`)" in text
+    assert "`make <target> COMPOSE_PROJECT_NAME=task_165 APP_DB_PORT=55165`" in text
+    assert "`COMPOSE_PROJECT_NAME=task_165`, `APP_DB_PORT=55165`" in text
+    assert "DB_PORT=55165`" not in text.replace("APP_DB_PORT=55165`", "")
 
 
 def test_the_block_renders_one_exact_gate_with_urls_sandbox_and_source_ceiling(mm_home) -> None:
     env = _env(
         compose_stack="yes",
         db_port_base=55000,
-        db_port_variable="PAPAYA_DB_PORT",
+        db_port_variable="APP_DB_PORT",
         db_url_template="postgresql://localhost:{port}/{name}_{task_id}",
         test_db_url_template="postgresql://localhost:{port}/{name}_{task_id}_test",
         local_gate="make test",
@@ -481,7 +481,7 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
         db_port_base="54000",
         push_hook_runs_full_suite="yes",
         local_gate="make test-backend",
-        db_port_variable="PAPAYA_DB_PORT",
+        db_port_variable="APP_DB_PORT",
         db_url_template="postgresql://localhost:{port}/{name}_{task_id}",
         test_db_url_template="postgresql://localhost:{port}/{name}_{task_id}_test",
     )
@@ -501,7 +501,7 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
     prompt = ClaudeAdapter().worker_prompt(spec)
     assert prompt.index(RULES_HEADING) < prompt.index(environment.HEADING)
     assert prompt.index(environment.HEADING) < prompt.index("THE BRIEF BODY")
-    assert f"COMPOSE_PROJECT_NAME=task_{task_id} PAPAYA_DB_PORT={54000 + task_id}" in prompt
+    assert f"COMPOSE_PROJECT_NAME=task_{task_id} APP_DB_PORT={54000 + task_id}" in prompt
     assert f"{spec.worktree_path}/.mm-evidence/" in prompt
     assert "Local gate: `make test-backend`" in prompt
     assert f"pushes `{spec.branch}` on your behalf" in prompt
@@ -519,7 +519,7 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
         "MM_HOME": child["MM_HOME"],
         "MM_WORKER": "1",
         "COMPOSE_PROJECT_NAME": f"task_{task_id}",
-        "PAPAYA_DB_PORT": str(54000 + task_id),
+        "APP_DB_PORT": str(54000 + task_id),
         "DATABASE_URL": f"postgresql://localhost:{54000 + task_id}/{added.name}_{task_id}",
         "TEST_DATABASE_URL": (
             f"postgresql://localhost:{54000 + task_id}/{added.name}_{task_id}_test"
