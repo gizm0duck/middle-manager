@@ -115,9 +115,9 @@ works end to end right now:
   changes ship in a sane sequence.
 - **One approval for work in several parts.** When a change needs several pull
   requests, you approve the whole plan once on a single card that shows when each
-  part starts and pulls the steps only you can do to the top. Then I start each part
-  myself the moment it can start, stacked and in parallel unless you asked to wait
-  for a merge.
+  part starts and pulls the steps only you can do to the top. Each part is a building
+  block that works on its own. I start the next one once the one below passes review,
+  and I ask you again if the outline changes.
 - **A Command Center for you.** One local web page (`mm app` prints the address,
   `http://127.0.0.1:7717/`) with everything I need from you: the calls waiting on
   you, one card at a time; Slack mentions waiting on your reply, with a draft I

@@ -22,8 +22,9 @@ def add_parser(sub) -> None:
         "add",
         help="put a multi-part plan on the deck for the user's approval",
         description=(
-            "Validate a JSON plan of parts (each with a brief that passes `mm brief lint`) "
-            "and steps only the user can do, and put it on the deck as one plan card. "
+            "Validate a JSON plan of parts (each with a brief that passes `mm brief lint`, or "
+            "an outline when it waits on another part) and steps only the user can do, and "
+            "put it on the deck as one plan card. "
             "Adding a key that is still waiting revises it."
         ),
     )
@@ -44,6 +45,12 @@ def add_parser(sub) -> None:
         help="start every part whose needs are met now (the heartbeat does this too)",
     )
     pstart.add_argument("key", nargs="?", help="one plan (default: every approved plan)")
+    pbrief = psub.add_parser(
+        "brief", help="give an outlined part its brief, any time before it starts"
+    )
+    pbrief.add_argument("key")
+    pbrief.add_argument("part")
+    pbrief.add_argument("--file", required=True, type=Path, help="a brief that passes the lint")
     pdone = psub.add_parser("step-done", help="record that the user did a step only they can do")
     pdone.add_argument("key")
     pdone.add_argument("step")
@@ -109,6 +116,12 @@ def run(args: argparse.Namespace) -> int:
             print("\n".join(said) if said else "nothing new can start yet")
             if args.key:
                 print(plan_parts.describe(conn, args.key))
+            return 0
+        if args.plan_cmd == "brief":
+            plan_parts.set_brief(conn, args.key, args.part, args.file)
+            print(f"part {args.part} of plan {args.key} has its brief")
+            for line in plan_parts.advance(conn, args.key):
+                print(line)
             return 0
         if args.plan_cmd == "step-done":
             plan_parts.mark_step(conn, args.key, args.step, "done")
