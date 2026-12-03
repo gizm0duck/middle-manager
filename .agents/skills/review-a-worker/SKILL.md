@@ -88,6 +88,13 @@ and re-runs all gates each round.
   "Flagged, not done" with its effect on the outcome, and the decision is yours or
   the user's under the authority rules — not the worker's. This is one pass of the
   same rubric, not a separate cycle.
+- **One step**: the change meets the five conditions in the runtime contract's
+  ["Pull requests are steps"](../../../docs/manager-runtime.md#pull-requests-are-steps):
+  it answers one question, is useful on its own, is built on rather than redone by
+  the next step, can be judged in one sitting with tests that show the behavior,
+  and ships switched off if it is risky, with the way to turn it on in the PR. Its
+  description names the follow-up steps, and no plan file is committed. A change
+  that answers two questions is split into stacked layers, not delivered.
 - **Contract / data**: wire shapes exactly as frozen; no invented fields; no
   client-side recomputation of server-owned values.
 - **The target repository's own review rules**: before approving, read what the

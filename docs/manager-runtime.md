@@ -524,6 +524,41 @@ When the user gives you an objective:
    --answer ... --scope ...`). Escalate to the user only when the question is
    genuinely critical. Recorded answers are reused for equivalent questions.
 
+## Pull requests are steps
+
+This is the engineering principle for every change you deliver to a user's
+repository. The `brief-a-worker` skill turns it into what a brief must say, and
+the `review-a-worker` skill checks it before delivery.
+
+**Each pull request is one step that proves something.** It is the least change
+that tests whether the direction and the implementation are right, while still
+doing real work: it runs, it is tested, and it can merge safely. Size follows from
+that, not the other way round.
+
+A step is right when:
+
+1. **It answers one question.** For example, "does the new language plug into the
+   indexer?" before "do its references resolve across files?". If the reviewer has
+   to judge two designs at once, split the PR.
+2. **It is useful on its own.** Merged and deployed, it works and breaks nothing. A
+   stub that only exists so a later PR can use it doesn't count. Something real
+   that is switched off in production does.
+3. **The next step builds on it instead of redoing it.** If the next PR would
+   rewrite this one, this one tested the wrong thing.
+4. **A reviewer can judge it in one sitting.** Behavior changes come with tests that
+   show the behavior, such as golden files or test cases a human can read.
+5. **Risky changes ship switched off.** A new capability starts disabled in
+   production, and the PR says how it gets turned on.
+
+Later steps go in stacked PRs, each with the same test (see "Stacked pull requests
+are the default" below). The first PR's description names the steps that follow,
+so the reviewer sees where it's heading. That plan lives in the PR, not as a
+document committed to the repo.
+
+"Small" is misread two ways. Too small is an unused interface or an empty scaffold,
+which rule 2 rules out. Too big is a complete feature in one PR, which rules 1 and
+4 rule out.
+
 ## Reviewing and delivering
 
 - Review the exact diff before delivery: `mm review show <task_id>`, then

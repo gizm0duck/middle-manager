@@ -67,6 +67,25 @@ steer *says* ("Out of scope is amended: …"); it is never something a packet om
 See [`docs/brief-example.md`](../../../docs/brief-example.md) for a complete short
 brief and the packet the worker receives after a steer.
 
+## 0a. A brief that changes code briefs one step
+
+A pull request is one step that proves something (the runtime contract,
+["Pull requests are steps"](../../../docs/manager-runtime.md#pull-requests-are-steps)).
+Every brief that changes code says, under Goals or Intent:
+
+- **The one question this step answers.** A brief that asks the reviewer to judge
+  two designs is two briefs.
+- **How it is useful on its own**: merged and deployed, what works and what it
+  doesn't break. A stub that exists only for a later step doesn't qualify.
+- **How it ships switched off**, when it is risky: the flag or setting that keeps it
+  disabled in production, and how it gets turned on.
+- **The follow-up steps**, one line each, which the worker puts in the pull request
+  description. Never as a plan file committed to the repository.
+
+When the capability is too big for one step, brief the first step only. The later
+steps are stacked layers with briefs of their own, written once this one has
+answered its question.
+
 ## 1. The packet itself
 
 - **Durable file, never a shell substitution.** Write the brief under
