@@ -949,11 +949,13 @@ class Supervisor:
         process_env = (
             environment.task_process_env(conn, repo_row, task_id) if repo_row is not None else {}
         )
-        # No provider session means no worker ever held the brief: a dispatch that
-        # never got as far as starting one. This launch is the worker's first, so
-        # it gets what a dispatch would have handed it — the whole archived brief,
-        # the repo memory and the environment block — and not a continuation.
-        fresh = _fresh_start(conn, task, repo_row, message, ends_at) if not session_id else None
+        # No worker process ever ran for this task: a dispatch that never got as
+        # far as starting one. (A missing session row alone is not enough — an
+        # interrupted first turn has none yet.) This launch is the worker's first,
+        # so it gets what a dispatch would have handed it — the whole archived
+        # brief, the repo memory and the environment block — not a continuation.
+        never_ran = not session_id and not superseded and _no_runner_ever(conn, task_id)
+        fresh = _fresh_start(conn, task, repo_row, message, ends_at) if never_ran else None
         if fresh is not None:
             packet, scope_preserved = fresh["instructions"], True
         spec = TaskSpec(
@@ -1868,6 +1870,11 @@ def _self_contained(conn, task, message: str | None) -> tuple[str | None, bool]:
     if not scope:
         return message, False
     return f"{message}\n\n{scope}", True
+
+
+def _no_runner_ever(conn, task_id: int) -> bool:
+    row = conn.execute("SELECT 1 FROM runners WHERE task_id = ? LIMIT 1", (task_id,)).fetchone()
+    return row is None
 
 
 def _fresh_start(conn, task, repo_row, message: str | None, ends_at: str) -> dict | None:
