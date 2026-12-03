@@ -282,6 +282,14 @@ is your entire world. This is a hard boundary, not a preference.
   ever `cd` into a base clone, invoke the control plane by its absolute launcher
   path — a bare `mm` from that directory creates a junk `.mm/` state tree inside
   the clone (sync reports it; `--clean-stray-mm` removes it).
+- **Stay in your home directory.** Your session's working directory is the
+  harness root, and it stays there for the whole session. Never `cd` into a base
+  clone, a worktree, or anywhere else: in a harness whose working directory
+  carries over between commands, every later `mm` call, relative path and hook
+  then runs from the wrong place. For a quick read-only lookup in a registered
+  repository, name the repository in the command instead: `git -C .mm/repos/<name>
+  log ...`, an absolute path to the file, or a tool's own flag for its directory.
+  Anything more than a lookup goes to a worker.
 
 **Ignore this framework's own files.** You are launched inside the Middle Manager
 repository, but its `AGENTS.md`, `CLAUDE.md`, and `docs/` are the contract for
