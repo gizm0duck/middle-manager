@@ -81,6 +81,26 @@ and re-runs all gates each round.
   same rubric, not a separate cycle.
 - **Contract / data**: wire shapes exactly as frozen; no invented fields; no
   client-side recomputation of server-owned values.
+- **The target repository's own review rules**: before approving, read what the
+  repository publishes about review: its `AGENTS.md` and `CONTRIBUTING`, any
+  review checklists (an `.agents/review/` directory, critical-pattern lists), and
+  the docs for the subsystem the change touches. Hold the diff to each rule that
+  applies and name them in the review note. Tests and CI pass on code that breaks
+  a repository's documented rule. On 2026-11-19 an approved change tagged a string
+  value on an observability path the repository's own review rules listed as
+  critical, because the aggregator panics on non-numeric values. It passed every
+  test and then panicked in production on the first workspace that took the new
+  branch.
+- **External contracts the change relies on**: every claim about another system's
+  behavior (a message platform's routing field, a gateway's auth, a feature-flag
+  service's identity type) is cited to that system's source or documentation, or
+  proven by a probe that exercised it, before you approve. The brief's citation
+  rule covers what goes in; this covers what comes back. A claim nobody verified
+  goes in the pull request's Not verified section with the probe that would settle
+  it, and that probe runs before the first real use. On 2026-11-25 test messages
+  were accepted and then silently never delivered, because a template said to send
+  an identifier the platform rejects. The claim came from one chat message and was
+  never checked against the platform's code.
 - **Spec structure and signature devices**: compare the built thing to the named
   reference row by row (header sentence, coverage line, columns, action placement,
   side-by-side devices, timeline, sources) — with the screenshots open next to the
