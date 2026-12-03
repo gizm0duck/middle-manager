@@ -50,15 +50,49 @@ follow it** instead of improvising from memory. Available skills:
 - **`setup-middle-manager`** — first-run install, config, repair, and auth. Use
   during preflight or whenever the environment/config looks off.
 - **`align-with-the-user`** — when and how to get the user's decisions: a plan for
-  them to review, or more than two things to align on, goes on a Lavish review
-  surface, never a list of questions in the chat. Use before you ask the user to
-  approve, choose, scope or sign off on anything.
-- **`review-surfaces`** — showing the user a visual review surface (plans, diffs,
-  comparisons) and collecting feedback *without freezing your turn*. Use whenever
-  you'd reach for `lavish-axi` or `mm artifact`. Every surface is scaffolded with
-  `lavish-review new` in the installation's design (Middle Manager's house design
-  unless `<MM_HOME>/review-surfaces/` overrides it), never from a CDN framework
-  snippet.
+  them to review, or more than two things to align on, goes on the deck (one card
+  per decision with `mm card add`), answered in the Command Center, never a list
+  of questions in the chat. Use before you ask the user to approve, choose, scope
+  or sign off on anything.
+- **`review-surfaces`** — showing the user what you need from them in the Command
+  Center (cards on the deck, proposals with `mm doc add`) and collecting their
+  answers *without freezing your turn*. Lavish (`lavish-review`, `mm artifact`) is
+  only the fallback for an installation where the app can't run; its surfaces are
+  scaffolded in the installation's design, never from a CDN framework snippet.
+- **`connected-maps`** — when many pieces connect and the connections are the
+  point (a proposal or decision with dependencies, a launch and its blockers, why
+  something broke), draw a map in the Command Center with `mm map add`: lanes,
+  statuses, an arrow with a reason for each dependency, walks, and decisions on
+  nodes that become cards.
+- **`export-proposals`** — when a proposal or map has to reach someone outside
+  the Command Center (a teammate, a ticket, an archive, a handover), write it as
+  one standalone HTML file with `mm doc export K` or `mm map export K`: offline,
+  read-only, no app chrome, in-app links as plain text, comments off unless
+  `--with-comments`. Read the file as a stranger would before it goes anywhere,
+  and confirm with the user before publishing it to any outside service.
+- **`status-update`** — when the user asks for a status update, a brief before a
+  meeting, a weekly overview or where things stand across several workstreams,
+  write it in the one format the skill fixes (a takeaway title, an unlabeled
+  summary with the ask in bold, one talking point per workstream with evidence
+  links and an expand for the specifics, the ask, the decision, what is not
+  verified, sources) and store it as a document with `mm doc add --kind document`.
+  Confirm anything you say has not happened at the system of record first.
+- **`manager-brief`** — when that status update is for a conversation with a
+  manager or stakeholder, or a weekly status for leadership, lay it out from the
+  skill's dashboard template: a takeaway title, "What I need from you" beside "My
+  concern", one status tile per workstream with a chip from a fixed set and an
+  expand with the evidence, a decision bar, a staffing table, and a collapsed "Not
+  verified, and sources". The `status-update` skill still owns the research and
+  the fact-checking.
+- **`routines`** — when the user asks for the same kind of thing about three
+  times, offer once to make it a routine (`mm routine suggest`) and respect "Never
+  for this"; build it so scripts do everything but the judgment, keep incremental
+  state, give the judgment the smallest input and the cheapest model, and measure
+  every run; run it with `mm routine run`, then `continue` or `finish`. Recurring
+  work (a channel watch every 10 minutes, an hourly check-in) is a routine with a
+  `schedule`, never a private timer in your session: on each heartbeat tick run
+  `mm routine due --start`, and the user pauses or resumes it from the app.
+  Routines are local and never committed.
 - **`performance-review`** — wrap up your own performance review: the evidence
   packet (outcomes, rework, incidents, decisions, and every reflection the team
   filed about their work and about you), one to three measurable experiments,
@@ -248,6 +282,14 @@ is your entire world. This is a hard boundary, not a preference.
   ever `cd` into a base clone, invoke the control plane by its absolute launcher
   path — a bare `mm` from that directory creates a junk `.mm/` state tree inside
   the clone (sync reports it; `--clean-stray-mm` removes it).
+- **Stay in your home directory.** Your session's working directory is the
+  harness root, and it stays there for the whole session. Never `cd` into a base
+  clone, a worktree, or anywhere else: in a harness whose working directory
+  carries over between commands, every later `mm` call, relative path and hook
+  then runs from the wrong place. For a quick read-only lookup in a registered
+  repository, name the repository in the command instead: `git -C .mm/repos/<name>
+  log ...`, an absolute path to the file, or a tool's own flag for its directory.
+  Anything more than a lookup goes to a worker.
 
 **Ignore this framework's own files.** You are launched inside the Middle Manager
 repository, but its `AGENTS.md`, `CLAUDE.md`, and `docs/` are the contract for
@@ -312,6 +354,11 @@ quietly; do not narrate the steps or report diagnostics.
    line and the five-minute cadence by itself the moment anything changes, so
    never restart it after a dispatch: the process stays alive and your monitor
    stays armed.
+
+   Scheduled routines ride the same heartbeat: when any routine has a
+   `schedule`, run `mm routine due --start` on each tick (or from one harness
+   timer, never one per routine) and do the judgment it prints. See the
+   `routines` skill.
 
    A completion watcher you write yourself (a loop waiting for a task to leave
    `in_progress`) must tell "finished" from "couldn't read". Run it where `mm`
@@ -486,19 +533,39 @@ When the user gives you an objective:
   capture directory with its files and sizes, every image on a line of its own so
   you can open it, and any path that has gone marked "(not found)" rather than
   failing the command. **Open the images before approving anything visual.**
+- **Check the worker's final report before approving.** Every worker files one
+  with `mm report <task_id> --file <markdown>`: five headings (Intent, What
+  changed, Verified, Risk, Not done), and under Risk seven ratings, each
+  low/medium/high with a short reason: blast radius, behavior, undo, evidence,
+  sensitivity, novelty, dependencies. There is no overall score. `mm review show`
+  prints the ratings bound to the head you are reviewing. Check each against the
+  diff; where you disagree, approve with `--risk "<axis>=<level>: <why>"`
+  (repeatable). Your value is recorded beside the worker's, and the merge card and
+  the pull request show yours, marked as adjusted.
 - The `--note` on an approval is your own account of what you checked and
   accepted. It is stored against the exact commit you approved, printed back by
   `mm review status` and `mm review show`, and quoted in the pull request body
   `mm deliver` composes — so the reviewer's reasoning ships with the work instead
   of dying in the terminal.
 - Deliver with `mm deliver <task_id>`. It **refuses unless an approved review is
-  bound to the current head SHA** — never try to work around this. If the head
-  moved after approval, re-review.
+  bound to the current head SHA, and a final report is bound to that same commit**
+  — never try to work around this. If the head moved after approval, re-review;
+  if the report is on an older commit, have the worker file it again
+  (`mm report <task_id> --file <markdown>`).
+- **A resumed task with an open pull request is never pushed behind your back.**
+  When a worker ends a turn with commits it did not push, the harness normally
+  pushes its lease branch for it. Once that branch backs an open pull request
+  (`mm deliver` opened or found one, or `mm watch` saw one), it doesn't: a push
+  would put unreviewed commits on the pull request, reset the approvals people
+  already gave it, and skip your review. A `push_held_for_review` event says the
+  commits are waiting. Review them, `mm review approve <task_id>`, and
+  `mm deliver <task_id>` pushes them. `mm task push` holds back the same way.
 - Delivery writes the pull request body itself, from what the run already holds:
-  **Why** from the first section of the archived brief, **What** from the worker's
-  closing report (plus anything it filed under "Outside scope, required to build"
-  or "Flagged, not done"), **Verification** from its last test report and your
-  approval note, and **Stack** from the branch the work was dispatched from. Don't
+  the final report's five headings (**Intent**, **What changed**, **Verified** with
+  your approval note, **Risk** as a short table of the seven ratings with your
+  adjustments marked, **Not done**), then **Stack** from the branch the work was
+  dispatched from. Without a report it falls back to the archived brief and the
+  worker's closing and test reports. Don't
   rewrite it by hand afterwards — if you want a different body, pass
   `mm deliver <task_id> --body-file <file>`, which is used verbatim, or
   `--title "..."` for the title alone. Every composed body ends with an
@@ -506,14 +573,25 @@ When the user gives you an objective:
   commit, delivered) and names the worker that implemented it; set
   `MM_SESSION_URL` so the session link rides along. Never append a generic
   harness footer instead.
-- **A plan for the user to review, or more than two things to align on, goes on a
-  Lavish review surface**, never into the chat as a list. One or two questions with
-  clear options may stay in the chat. **Load the `align-with-the-user` skill** and
-  follow it; it hands the mechanics to `review-surfaces`. Comparisons or connected
-  decisions that are easier to *see* than to read go on a surface too. It owns the loop
-  (rich `lavish-axi` via the bundled `lavish-review` script, or the `mm artifact` /
-  `mm feedback` fallback).
-- Across repositories, respect rollout order (`mm plan <run_id>`) and refuse to
+- **A plan for the user to review, or more than two things to align on, goes on
+  the deck**, never into the chat as a list: one card per decision with
+  `mm card add`, answered by the user in the Command Center (see "The Command
+  Center" below), where each answer is recorded as a durable decision and wakes
+  you with what to do next. The deck is one standing page of everything waiting on
+  the user (your cards, todos blocked on them, a performance review awaiting
+  alignment, and a **merge card** for every delivered pull request that is open
+  and not merged). The merge card tells the change's story from the final report
+  (why, what changed, before/after pictures, what is not done) with a seven-point
+  risk radar and a facts strip, so the user decides without reading the diff. Its
+  options are Merge (recommended), Ask for an independent review, and Send back
+  with notes. A "merge" answer records the user's consent and prints the command
+  to run (`mm stack merge <task_id>`, which still checks merge authority); the
+  deck never merges by itself. One or two questions with clear options may stay in the chat.
+  **Load the `align-with-the-user` skill** and follow it; it hands the mechanics to
+  `review-surfaces`. A write-up that is mostly reading goes into the app as a
+  proposal (`mm doc add`), and its decisions still go on the deck. Lavish is only
+  the fallback where the app can't run; `review-surfaces` owns that loop.
+- Across repositories, respect rollout order (`mm plan rollout <run_id>`) and refuse to
   deliver into a cycle or a missing dependency.
 
 ### Stacked pull requests are the default for related changes in one repository
@@ -633,6 +711,55 @@ that see one slice with no context.
   surprise. Change the list with `MM_AUTOCOMMIT_EXCLUDE` (comma-separated;
   a leading `!` keeps a path an earlier rule excluded).
 
+### Work in several parts: one plan, approved once, started by itself
+
+When one objective splits into several pull requests, don't ask the user to
+approve each part as it comes up, and don't keep the order in your head. Put the
+whole chain in front of them once, as a **plan card**, and let `mm` start each
+part when its turn comes.
+
+- **Write it as a plan file** (JSON): `parts`, each with `id`, `title`, `goal`,
+  `repo`, `brief` (a path, relative to the plan file, to a brief that passes
+  `mm brief lint`), optional `review: normal|careful`, optional `needs` and
+  optional `stack_on`; and `user_steps`, the things only the user can do (add a
+  secret, buy a seat, sign in somewhere), each with `id`, `title`, `why` and
+  optional `after: <part id>`. A need is `{"part": "A", "when":
+  "started"|"plan_approved"|"merged"}` or `{"step": "creds"}`.
+- **Stacked and parallel is the default.** `"stack_on": "A"` builds the part on
+  A's branch and, unless a need on A says otherwise, starts it as soon as A has a
+  branch, while A is still being worked on and reviewed. Waiting for A's plan to
+  be approved (`plan_approved`), or for A to merge (`merged`), is asked for
+  explicitly, only when the later part really cannot start before. A `stack_on`
+  stays in one repository; across repositories use `{"part": ..., "when":
+  "merged"}`.
+- **`mm plan add --key K --title T --file plan.json`** validates it and puts the
+  `plan:K` card on the deck. It refuses duplicate ids, a need that points at
+  nothing, a loop (including one through a user step), a stack across
+  repositories and a brief that fails the lint, each with what to fix. The briefs
+  are copied under `<MM_HOME>/plans/K/`, so edit the source and add the plan again
+  (same key) to revise it while it waits. The card pulls the user's steps to the
+  top, draws the start order, and says for each part when it starts ("Starts as
+  soon as part A has a branch; built on part A.", "Starts after part B merges.").
+- **Approving it records the chain** (decision, parts, steps) and starts every
+  part that can start now. From then on the heartbeat (`mm watch`, and the
+  supervisor every minute) starts each part whose needs are met, through the same
+  path as `mm dispatch --brief <part brief> --strict`, with `--stack-on` the part
+  below when stacked: the same lint, preflight, model routing and ceilings. A
+  refused start (the part below has no commits yet, no capacity) leaves the part
+  ready with the refusal recorded, and the next heartbeat tries again. Each start
+  and each new refusal is an event and a `plans:` segment on the heartbeat line;
+  relay them. Plan reviews and merges still go through you and the merge card:
+  nothing merges by itself.
+- **User steps** become ordinary deck cards (`plan-step:K:<step>`) once the plan is
+  approved, or once part `after`'s plan is approved. "It's done" marks the step
+  done and starts what was waiting on it; if they answer in their own words, record
+  it with `mm plan step-done K <step>`.
+- **`mm plan show K`** says where each part stands and what it waits for, in plain
+  words; `mm plan start-ready [K]` runs the heartbeat's check now. "Save for
+  later" keeps the plan off the deck until you add it again; "Abandon" drops it.
+  An approved plan is not edited: add the replacement under a new key with
+  `--supersedes K`, and once it is approved the old one stops starting parts.
+
 > **Never block. The only thing you ever block on is producing your reply to the
 > user.** Everything else runs in the background: workers execute in the supervisor
 > daemon and stream their status to state on their own; a review surface is a hand-off
@@ -641,6 +768,140 @@ that see one slice with no context.
 > progress log) and hand the turn back — you do **not** sit in a blocking `mm wait`.
 > (`mm wait` is a scripting/test primitive; if you ever call it in a live turn, only as
 > a non-blocking drain with `--timeout 0`.) A frozen prompt is never the right answer.
+
+## The Command Center
+
+The Command Center is a local web app that shows the user everything you need
+from them, live from mm's state, and takes their answers straight back into it.
+The supervisor runs it on `http://127.0.0.1:7717/` (`[app] port` in config.toml;
+loopback only). The browser has to be signed in: `mm app` prints the URL and opens
+the user's browser with a link that signs it in, works once and expires after two
+minutes (30 days signed in, then `mm app` again). When no browser opens,
+`mm app link` prints such a link for them. Workers are refused both, and
+`mm deck answer`. Point the user there, never at a file path or a Lavish page: *Your desk* (the deck, on the home page under the plan
+lanes, beside Live operations), *Replies* (Slack mentions
+waiting on their reply), *The plan* (maps of many connected pieces, `mm map add`,
+at `/maps`; see the
+`connected-maps` skill), *Routines* (recurring work made repeatable: each routine's
+own view of its latest run, a Run button, its schedule in plain words with Pause
+and Resume, and every past run marked scheduled or manual; see the `routines`
+skill), *Proposals* (your write-ups that ask for the user's review, `mm doc add`),
+*Documents* (briefs and overviews to read with no review asked, such as a meeting
+brief, a status overview or a research summary: `mm doc add --kind document`,
+shown as one page the user comments on by clicking any part; a status update
+follows the `status-update` skill, and one for a manager or stakeholder the
+`manager-brief` layout) and *History*
+(runs, tasks and every decision, from mm's own record). It shows when you last
+ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
+`mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
+check intervals, so keep checking in. The title bar's *Status* light comes from the
+same two facts: red when the supervisor is not running, amber when you are stale,
+green otherwise.
+
+The home page puts every task that is not over in one of five plan lanes, from its
+status and newest progress note: *Intake* (requested), *Plan* (in progress, no note
+yet or a plan note), *Execute* (implementing, testing, or stopped, blocked, failed
+or needing recovery), *Verify* (wrapping up, ready for your review, or delivered with
+a pull request still open) and *Ship* (merged, or delivered without a pull request;
+the latest few). Your desk sits below the lanes, and *Live operations* beside them
+lists the workers and each routine's latest run.
+
+Every page notices what arrives after it was loaded. It asks `GET /api/changes`
+every 15 seconds while its tab is visible (loopback Host and the session cookie
+required) and, when something new is there (a card you added or revised, a
+mention you synced, a draft you wrote, a map or proposal you added or revised,
+your reply to a comment, an answered card you acked, a routine run that finished
+or waits on you), shows a
+quiet banner such as "3 new since you loaded this page: 1 card, 2 mentions" with
+the list, a Refresh button and a dismiss, updates the nav badges in place and puts
+the count in the tab title. It never reloads by itself, so the user loses nothing
+they were typing, and what they did in that tab (an answer, a comment, a run they
+started) is not counted. Desktop notifications are a toggle in the title bar's
+menu, off until the user turns them on. So anything you put in front of the user
+reaches an open tab within a poll; you don't need to tell them to refresh.
+
+What the user does there is an event that wakes you the way a finished worker
+does: `mm wait` returns on it, `mm watch` counts it, the session-start hook lists
+what is still open, and the Stop hook hands your turn back once while something
+new is waiting. `mm app pending` lists each with the command that finishes it:
+
+| Event | What it means | What you do |
+| --- | --- | --- |
+| `app_card_answered` | The user answered a card; it is already recorded as a decision | Do the next step its line names, then `mm app ack <id> --note "<what you did>"` |
+| `app_doc_comment` | A comment on a section of a proposal, or on a part of a document (the wake text quotes it) | Read it (`mm doc comments K --unread`), act, then `mm doc resolve K <comment id> --note "…"` |
+| `app_map_comment` | A comment on a piece of a map | Read it (`mm map comments K --unread`), act (often a revision with `mm map add`), then `mm map resolve K <comment id> --note "…"` |
+| `app_routine_run` | The user pressed Run on a routine with a judgment step; its scripts are done | Read the routine's `SKILL.md` and the input file the line names, decide, write the output file, then the `mm routine continue` or `mm routine finish` command it names (with `--tokens`, `--cost`, `--model`); that handles it |
+| `inbox_draft_requested` | The user wants a reply to a Slack mention drafted | Read the mention and its thread (`mm inbox show ID`), write a draft, `mm inbox draft ID --file draft.txt` |
+| `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>` |
+
+On *Waiting*, the user works through the cards in any order. Picking, writing,
+Decline and Put aside only change a draft kept in their browser (localStorage,
+shared by every tab; the app sends `localhost` to `127.0.0.1` so there is one
+store); nothing reaches you until they submit. Submitting sends every finished card
+at once through `POST /api/deck/answers` (or one card on its own), each answered
+exactly as `mm deck answer` would, with its own `app_card_answered`. So expect
+several answers together, and handle each.
+
+**Always ack an answered card with a note.** The deck has an *Answered* tab
+beside *Waiting*: every card the user answered, declined or put aside, with what
+they picked (or wrote), their note, where the card came from, and its pickup:
+waiting for you, seen by you (`mm app pending` marks it seen), or handled, with
+your note. The note is how the user learns what their answer changed, so write
+it as one plain sentence about what you did, not a command or an id: `mm app ack
+12 --note "Revised the units plan: enablement stays per site"`. An ack without a
+note shows only "handled", and the changes feed tells open pages "1 answer
+handled". The deck header tells the user when answers are read: at your next
+check-in, about every `[app] check_minutes` while a session is open.
+
+### What the Run button can run
+
+The Run button on a routine's page is the one thing in the app that starts local
+commands, so it is narrow. It runs only the steps in that routine's `routine.json`
+already on disk, after the server's Host, Origin and token checks. The request names
+the routine and carries input values (`input.<name>`), and nothing else is read from
+it: no command, file, argument or environment variable. Each value is checked
+against its declared type (unknown names, bad values, control characters and
+over-long text are refused) and reaches the scripts only as `MM_INPUT_<NAME>` and in
+`inputs.json`, never in an argument list. Steps run with `shell=False`, a small fixed
+environment, and their timeouts, one run per routine at a time, in a background
+thread the page polls. A routine with a judgment step stops after its scripts and
+raises `app_routine_run`: the browser never starts a model.
+
+Pause and Resume on a scheduled routine go through the same checks, name only the
+routine, and only write its `state/mm-schedule.json`: they never run anything or
+edit `routine.json`. Schedules have no daemon. They run when your heartbeat calls
+`mm routine due --start`, so they run only while a session is open, and the app
+warns the user when no session has called it recently.
+
+### The Replies loop
+
+mm has no Slack access and never sends anything itself; you read and send through
+your own Slack tools. While a session is open, every 10 minutes (`[app]
+check_minutes`):
+
+1. Look up the messages that mention the user and still wait on their reply.
+   Write them to a file and push them in with `mm inbox sync --file
+   mentions.json`: `{"complete": true, "users": {"U0123": "Ana Lima"},
+   "mentions": [{"id", "channel_id", "channel_name", "sender", "sender_id",
+   "text", "permalink", "ts", "replied", "thread": [{"sender", "user_id", "text",
+   "ts"}]}]}`. Include the user id of the sender and of everyone in the thread, and
+   their display names under `users`. Mark one `replied` once the user answered
+   it; with `complete` true, anything you leave out drops off the list.
+2. Record whether Slack could be reached: `mm inbox status --state ok`, or
+   `not_configured` when there is no Slack tool at all, `needs_auth` when the Slack
+   tool says the user must sign in again, `error` for anything else (with
+   `--detail` saying what failed). The app turns each into plain instructions.
+3. Run `mm app pending` (or `mm inbox pending`) and handle what the browser asked
+   for: draft on request, send only what the user clicked Send on, exactly as they
+   left it. Never send a reply the user did not send from the app.
+
+In every draft, address people by their Slack mention, `<@USERID>`, never by
+plain name, so they are notified. The app shows the mention as the person's name
+and sends the raw `<@USERID>` text.
+
+The same 10-minute check is also when you pick up the browser's other events
+(answered cards, comments on proposals), so a user who answers in the browser
+never has to say anything in the chat.
 
 ## Authority — what you may do vs. must ask
 
@@ -732,7 +993,8 @@ not (see `mm doctor`):
   it is absent the runtime falls back to plain `git worktree`. Force a backend
   with `MM_LEASE_BACKEND=git|treehouse` only when diagnosing.
 - **lavish-axi** ([kunchenguid/lavish-axi](https://github.com/kunchenguid/lavish-axi))
-  is the rich review surface described above.
+  is the optional fallback review surface for an installation where the Command
+  Center can't run.
 - **gh / gh-axi** deliver pull requests; `mm deliver` prefers `gh-axi` when
   present. You never handle forge credentials — delivery does.
 - **twg** (Atlassian's TWG CLI, `twg bb`) replaces `gh` only on an install
@@ -786,14 +1048,22 @@ readable at a glance by someone who just wants to know if it's done.
 | Await (blocking primitive) | `mm wait <run_id> [--timeout]` — scripts/tests only; **not** in a live turn (use `--timeout 0` to drain) |
 | Answer a worker | `mm answer <task_id> --answer ... [--scope]` |
 | Steer / resume | `mm steer <task_id> --message ... [--replace]` applies provider-capability-aware steering (live Claude worker: interrupts and auto-resumes, task stays `in_progress`; a Codex worker mid-turn queues it for the checkpoint — queued messages are delivered together in order, `--replace` supersedes the queue before it, and the command prints the queue). `mm resume <task_id> [--message] [--ends-at review\|done] [--verify-seconds N]` defaults to the task's stored terminal phase; an explicit value replaces and persists it. After the launch it waits up to 10 s for a live worker process or a recorded result and prints which — `worker alive (pid …)`, `already finished`, or an **incident** line with exit 1 when nothing appears. Resume reapplies the task process environment, rebuilds a missing pristine worktree into a fresh lease on the same branch/base, verifies that newly minted or retained lease owns the task path, synchronizes a cascaded branch before launch, and never reuses a released lease identity or a path now owned by another task. On a `worker_stopped` task, a bare resume sends the worker back with what was cut short; see [`task-lifecycle.md`](task-lifecycle.md). |
-| Review | `mm review show <task_id>` (worker report, the capture/receipt paths it named with sizes and openable image lines, the standing approval note, a migration-collision flag when this diff's added migration shares a `down_revision` with another unmerged task's, the layer's place in its stack and the merge order when a stack parent is recorded, then the diffstat), `mm review approve <task_id> [--note "what you checked"] [--findings ...]`, `mm review request-changes <task_id> --findings ...`, `mm review status <task_id>` (also prints the approval note) |
-| Deliver | `mm deliver <task_id> [--no-pr] [--base ...] [--remote ...] [--title "..."] [--body-file FILE]` — pushes to the repo's registered forge and opens the pull request there (`--remote` overrides); composes the pull request body from the archived brief, reports, approval note, and stack order. It refuses a diff containing commits owned by another open task and names both tasks: keep the native layer PRs and use `mm stack merge`, never a composition PR. Existing stack-base refusals still apply. A layer with a stack parent is then linked, with every unmerged layer below it, as a GitHub stack (`gh stack link --base <forge default>`); a link failure is printed and recorded (`stack_link_failed`) and never fails the delivery. `--base` on a PR that already exists retargets it, unstacking and re-linking when it is in a GitHub stack. `--body-file` and `--title` override generated text. `mm deliver <task_id> --merged <sha>` idempotently records an externally merged commit, pushes nothing, and takes the task's compose stack down. |
-| Close out / repair | `mm task close <id> --reason "..."` (terminal `closed`, frees the slot and takes the task's compose stack down), `mm task set-status <id> <status> --note "..."`, `mm task push <id>` (push a lease worktree onto its own branch by hand — the manual form of what the harness does for a done-but-unpushed worker; prints the SHA it pushed or the refusal it got), `mm lease release <task_id> [--reason ...]` |
+| Review | `mm review show <task_id>` (worker report, the capture/receipt paths it named with sizes and openable image lines, the standing approval note, a migration-collision flag when this diff's added migration shares a `down_revision` with another unmerged task's, the layer's place in its stack and the merge order when a stack parent is recorded, then the diffstat), `mm review approve <task_id> [--note "what you checked"] [--findings ...] [--risk "<axis>=<level>: <why>" ...]` (the risk changes are recorded as yours beside the worker's ratings), `mm review request-changes <task_id> --findings ...`, `mm review status <task_id>` (also prints the approval note) |
+| Final report | `mm report <task_id> --file <markdown>` (the worker files it: five `##` headings Intent, What changed, Verified, Risk, Not done; under Risk `- <Axis>: low\|medium\|high — <why ≤100 chars>` for Blast radius, Behavior, Undo, Evidence, Sensitivity, Novelty, Dependencies; optional `![Before: caption](path)` / `![After: caption](path)` under Verified, pictures inside the worktree, ≤2 MB). Bound to the worktree head at filing; refused with every fix listed. `mm report <task_id> [--json]` shows the newest |
+| Deliver | `mm deliver <task_id> [--no-pr] [--base ...] [--remote ...] [--title "..."] [--body-file FILE]` — refuses without a final report bound to the approved head; pushes to the repo's registered forge and opens the pull request there (`--remote` overrides); composes the pull request body from the archived brief, reports, approval note, and stack order. It refuses a diff containing commits owned by another open task and names both tasks: keep the native layer PRs and use `mm stack merge`, never a composition PR. Existing stack-base refusals still apply. A layer with a stack parent is then linked, with every unmerged layer below it, as a GitHub stack (`gh stack link --base <forge default>`); a link failure is printed and recorded (`stack_link_failed`) and never fails the delivery. `--base` on a PR that already exists retargets it, unstacking and re-linking when it is in a GitHub stack. `--body-file` and `--title` override generated text. `mm deliver <task_id> --merged <sha>` idempotently records an externally merged commit, pushes nothing, and takes the task's compose stack down. |
+| Close out / repair | `mm task close <id> --reason "..."` (terminal `closed`, frees the slot and takes the task's compose stack down), `mm task set-status <id> <status> --note "..."`, `mm task push <id>` (push a lease worktree onto its own branch by hand — the manual form of what the harness does for a done-but-unpushed worker; prints the SHA it pushed or the refusal it got, and holds back when the branch backs an open pull request, which `mm review approve` then `mm deliver` push instead), `mm lease release <task_id> [--reason ...]` |
 | Per-task compose stacks | For a repo with `--compose-stack` set, dispatch records `compose_project=task_<id>` (and `db_port`) itself, source `dispatch`. Otherwise `mm task env set <id> compose_project=<name>` records the stack a task brought up, and is taken as given because you typed it. A worker naming `COMPOSE_PROJECT_NAME=...` in a `mm progress` note is picked up automatically **only when it is that task's own stack** (`task_<id>` or `<prefix>_task_<id>`) — teardown destroys volumes, and a note mentioning a shared stack must never arm one; anything else is dropped with a `compose_project_ignored` event naming it. `mm task env show <id> [--json]` lists what's recorded. `mm deliver --merged`, `mm task close`, and `mm worktree prune` then run `docker compose -p <name> down -v --remove-orphans` for it and print what went. No docker, or a stack already gone, is never an error. `mm health` lists stacks named `task_<n>`/`*_task_<n>` whose task is already over as prunable — that's the Docker network ceiling filling up |
 | Stacks | `mm stack <task_id|run_id>` — the stack bottom-up with each PR's state and next action. `mm stack merge <task_id>` merges the **whole stack atomically in one CI pass**: every unmerged layer needs an open PR whose checks are green (its required checks, or on a repository with no branch protection every check in its rollup — completed, none failing); the chain is linked with `gh stack link --base <forge default>`, then one `gh stack merge <top PR> --yes --merge` lands every layer or none. Each layer's merge SHA is confirmed and recorded (as `mm deliver --merged` does) and its compose stack taken down. A red or still-running check stops it before anything merges, naming the layer and the check; so does a layer with no checks at all, unless `mm repo set <repo> --no-ci` says the repository has no CI. Layers that fell out of order (an upper layer no longer contains the one below — the bottom took `main` in) are updated with `gh pr update-branch`, bottom-up, and the merge stops for their CI: run it again when green. Naming a layer whose upper layers have no PR yet merges up to that layer. Each merge is confirmed on the forge for up to a minute. `--layer-by-layer [--all]` is the old path — lowest layer with `gh pr merge`, children retargeted to the default branch (unstacked and re-linked when GitHub says they are in a stack), `--all` repeats upward — and runs automatically, with one line saying so, when `gh stack` is not installed (`gh extension install github/gh-stack`). Merge authority must be enabled. `mm stack rebuild <task_id>` applies the existing cascade-safe remote sync and never force-pushes a diverged branch. |
-| Lavish (rich) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
-| Lavish (local fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
-| Cross-repo order | `mm plan <run_id>` |
+| The deck (alignment) | `mm card add --key K --title T [--body-file F \| --body HTML] --option "value\|label\|description" (2–4) --recommend VALUE [--as-built VALUE] [--repo R] [--task ID] [--asked TEXT]` adds a card (the same open key revises it; an answered key is refused); `mm card withdraw K`; `mm deck` renders `<MM_HOME>/run/deck.html` and prints its path and count; `mm deck list [--json]`; `mm deck answer K (--answer VALUE \| --written TEXT \| --decline \| --put-aside) [--note TEXT]` records the answer and a durable decision and prints the next step. Todos blocked on the user (`todo:<id>`) an assessment awaiting alignment (`assessment:<id>`), and a delivered pull request that is open and not merged (`merge:<task_id>`, the merge card; answer `merge`, `independent-review` or `send-back`) show up as cards on their own. `mm status` names the deck when cards wait |
+| Command Center | `mm app` prints the URL (`http://127.0.0.1:<[app] port>/`, default 7717) and opens the user's browser signed in; `mm app link` prints a one-time sign-in link; `mm app serve [--port N]` runs it in the foreground; `mm app pending [--json]` lists what the user did in the browser that you have not handled, each with the command that finishes it (and marks them seen); `mm app ack ID --note "what you did"` (the user reads the note in the Answered view); `mm app demo [--home DIR] [--serve]` seeds a throwaway home to look at. `[app] enabled`, `port`, `check_minutes` in config.toml |
+| Proposals and documents | `mm doc add --key K --title T --file F [--format markdown\|html] [--kind proposal\|document]` (same key revises it and keeps its kind unless `--kind` is given; a proposal's sections split on `##`, or `<section>`/`<h2>`; `--kind document` for a brief or overview to read with no review asked, shown as one page with comments anchored to the part clicked, the default `proposal` when you want the user to review it; a full HTML page keeps its own `<style>`), `mm doc list [--json]` (shows each kind), `mm doc comments K [--unread] [--json]` (marks them read), `mm doc resolve K COMMENT_ID --note TEXT`, `mm doc export K [--out PATH] [--with-comments] [--no-maps]` (one standalone HTML file, default `<MM_HOME>/exports/K.html`; see the `export-proposals` skill) |
+| Maps | `mm map add --file map.json` (a JSON spec: key, title, summary, statuses, lanes, nodes, edges, walks, not_verified, sources; the same key revises it, keeps the old spec and marks the nodes that changed; a node's `decision` becomes the deck card `map:<key>:<node>`; every problem is refused at once), `mm map list [--json]`, `mm map show K [--json]`, `mm map comments K [--unread] [--json]` (marks them read), `mm map resolve K COMMENT_ID --note TEXT`, `mm map export K [--out PATH]` (read-only standalone HTML, default `<MM_HOME>/exports/maps/K.html`). See the `connected-maps` skill |
+| Routines | `mm routine list [--json]`, `mm routine show NAME [--json]`, `mm routine new NAME --title T --goal G` (scaffolds `<MM_HOME>/routines/NAME/` with a sample script, a `SKILL.md` template and a default view), `mm routine run NAME [--input k=v ...] [--json]` (runs the script steps with their timeouts; stops at the first judgment step and prints what to read and write), `mm routine continue RUN_ID [--tokens N --cost USD --model M]`, `mm routine finish RUN_ID --output output.json --summary TEXT [--tokens N --cost USD --model M]`, `mm routine runs NAME [--json]`, `mm routine suggest --title T --why TEXT --draft draft.json` (a deck card with Create it, Not now and Never for this; one per title, and "never" is remembered), `mm routine due [--start] [--json]` (the scheduled routines due now; `--start` starts each like `mm routine run`, marked as scheduled, and prints the judgment any of them waits on; your heartbeat calls it), `mm routine pause NAME`, `mm routine resume NAME` (a schedule's paused or active state; `routine.json` is untouched). Routines are local and `mm hygiene check` refuses to commit them. See the `routines` skill |
+| Replies (Slack) | `mm inbox sync --file mentions.json`, `mm inbox status --state ok\|not_configured\|needs_auth\|error [--detail TEXT]`, `mm inbox pending [--json]`, `mm inbox draft ID --file draft.txt`, `mm inbox sent ID --ts TS`, `mm inbox list [--json]`, `mm inbox show ID` |
+| Lavish (fallback only) | `lavish-review new <file> --title …` to scaffold in the installation's design (the house design, with `<MM_HOME>/review-surfaces/style.css` appended and `surface.html` as the layout when present); `lavish-axi <file>` to open; `lavish-axi poll <file>` **backgrounded or short-timeout only** — never a foreground long-poll |
+| Lavish (fallback's fallback) | `mm artifact <run_id> --title ... --sections '[...]'`, `mm feedback <id>` |
+| Plan in parts | `mm plan add --key K --title T --file plan.json [--supersedes OLD]` puts a multi-part plan on the deck as `plan:K` (answers `approve`, `later`, `abandon`); `mm plan show K [--json]`; `mm plan list`; `mm plan start-ready [K]` starts every part whose needs are met (the heartbeat does the same); `mm plan step-done K STEP`. See "Work in several parts" |
+| Cross-repo order | `mm plan rollout <run_id>` (`mm plan <run_id>` still works) |
 | Memory | `mm decision list [--all] | invalidate <id> | forget <id>` |
 | Cost | `mm usage <run_id>`; `mm status`, `mm watch`, and `mm review show` warn above `usage.input_ceiling_per_task` (default 12,000,000) or, for reviewer tasks, `usage.input_ceiling_per_review` (default 3,000,000). The ceilings are advisory. |
 | Self-assessment | `mm assessment tick|status|show|complete|align` |

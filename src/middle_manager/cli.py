@@ -40,6 +40,11 @@ def _cmd_hygiene_check(args: argparse.Namespace) -> int:
     print("hygiene: private information would leave this installation:", file=sys.stderr)
     for finding in findings:
         print(f"  {finding.render()}", file=sys.stderr)
+    if any(f.line == 0 for f in findings):
+        print(
+            "Local state stays on this machine: unstage it with `git rm --cached <path>`.",
+            file=sys.stderr,
+        )
     print(
         "Middle Manager is public: describe the situation without the name, path or "
         'address (for example "a large monorepo"). A line that must keep it carries '
@@ -330,6 +335,12 @@ def _cmd_repo(args: argparse.Namespace) -> int:
     return 2
 
 
+def _app_line(server) -> str:
+    if server.app_url:
+        return f"Command Center at {server.app_url}"
+    return f"Command Center not started: {server.app_error or 'unknown reason'}"
+
+
 def _cmd_supervisor(args: argparse.Namespace) -> int:
     from middle_manager import daemon
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
@@ -348,7 +359,7 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         def body(ready) -> None:
             import signal as _signal
 
-            server = SupervisorServer()
+            server = SupervisorServer(app=True)
             try:
                 server._bind()
             except SupervisorOwned as exc:
@@ -356,6 +367,7 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
                 return
             _signal.signal(_signal.SIGTERM, lambda *_: server._stop.set())
             print(f"supervisor listening on {server.socket_path} (detached)", flush=True)
+            print(_app_line(server), flush=True)
             ready("ok")
             server._serve_loop()
 
@@ -368,13 +380,14 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         return 0
 
     if args.supervisor_cmd == "serve":
-        server = SupervisorServer()
+        server = SupervisorServer(app=True)
         try:
             server._bind()
         except SupervisorOwned as exc:
             print(f"refusing to start: {exc}", file=sys.stderr)
             return 1
         print(f"supervisor listening on {server.socket_path} (Ctrl-C to stop)")
+        print(_app_line(server))
         try:
             server._serve_loop()
         except KeyboardInterrupt:
@@ -480,39 +493,51 @@ def _dispatch_trust(args: argparse.Namespace, instructions: str, provider: str):
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
+    return run_dispatch(args)[0]
+
+
+def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, dict | None]:
+    """``mm dispatch`` with its output going to ``out``/``err``; returns (exit code, response).
+
+    The plan's parts start through here too (see :mod:`middle_manager.plan_parts`), so a
+    part gets exactly the checks, routing and stacking a hand-run dispatch gets.
+    """
     from middle_manager import brief_lint, health, preflight
     from middle_manager.config import default_worker_provider
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
 
+    out = out or sys.stdout
+    err = err or sys.stderr
+
     try:
         health.require_dispatch_capacity(args.repo)
     except health.DispatchHealthError as exc:
-        print(f"dispatch refused: {exc}", file=sys.stderr)
-        return 1
+        print(f"dispatch refused: {exc}", file=err)
+        return 1, None
 
     # Preflight first: refuse before any task state exists, and say why plainly.
     if args.accept_preflight and not (args.reason or "").strip():
         print(
             "dispatch: --accept-preflight needs --reason saying why the check is waved through",
-            file=sys.stderr,
+            file=err,
         )
-        return 2
+        return 2, None
     if args.brief and args.instructions:
-        print("dispatch: pass --brief <file> or --instructions, not both", file=sys.stderr)
-        return 1
+        print("dispatch: pass --brief <file> or --instructions, not both", file=err)
+        return 1, None
     if not args.title and not args.brief:
         print(
             "dispatch: name the objective with --title, or pass --brief <file> and let the "
             "brief's first Markdown heading name it",
-            file=sys.stderr,
+            file=err,
         )
-        return 1
+        return 1, None
     try:
         instructions = preflight.read_brief(args.brief) if args.brief else (args.instructions or "")
         preflight.check_disk()
     except preflight.PreflightError as exc:
-        print(f"dispatch refused: {exc}", file=sys.stderr)
-        return 1
+        print(f"dispatch refused: {exc}", file=err)
+        return 1, None
     # An omitted --provider means "whatever this instance runs workers as", never
     # the stub provider: defaulting to `fake` sent a real task to a fake worker on
     # 2026-09-04, which pushed a stub branch to a live GitHub remote (issue #49).
@@ -547,15 +572,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if findings:
             # Wrong premises and self-contradicting scope cost 25 and 13 reflections
             # in cycle 4 (issue #59); say so before the worker is out the door.
-            print(f"brief lint: {len(findings)} finding(s) in {args.brief}", file=sys.stderr)
-            print(brief_lint.render(findings, args.brief), file=sys.stderr)
+            print(f"brief lint: {len(findings)} finding(s) in {args.brief}", file=err)
+            print(brief_lint.render(findings, args.brief), file=err)
             if args.strict:
                 print(
                     "dispatch refused: --strict and the brief lint found problems; fix the "
                     "brief (see `mm brief lint`) or dispatch without --strict",
-                    file=sys.stderr,
+                    file=err,
                 )
-                return 1
+                return 1, None
 
     title = args.title
     if not title:
@@ -564,10 +589,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             print(
                 f"dispatch: {args.brief} has no Markdown heading to take the objective from — "
                 "open the brief with a '# ...' heading, or pass --title",
-                file=sys.stderr,
+                file=err,
             )
-            return 1
-        print(f'objective taken from the brief\'s first heading: "{title}"')
+            return 1, None
+        print(f'objective taken from the brief\'s first heading: "{title}"', file=out)
 
     if provider == "fake":
         from middle_manager import repos
@@ -577,7 +602,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             print(
                 f"warning: --provider fake on {args.repo}, whose origin is {origin} — the fake "
                 "worker writes a stub and refuses to push to a remote that is not a local path; "
-                "pass --provider claude or --provider codex for real work"
+                "pass --provider claude or --provider codex for real work",
+                file=out,
             )
 
     # The remote, starting commit and gate a worker is about to be handed (issue
@@ -587,11 +613,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         trust = _dispatch_trust(args, instructions, provider)
     except preflight.PreflightError as exc:
         hint = f" (override: --accept-preflight {exc.check} --reason ...)" if exc.check else ""
-        print(f"dispatch refused: {exc}{hint}", file=sys.stderr)
-        return 1
+        print(f"dispatch refused: {exc}{hint}", file=err)
+        return 1, None
     for check, text in trust.overridden.items():
         if text:
-            print(f"preflight {check} accepted ({args.reason}): {text}")
+            print(f"preflight {check} accepted ({args.reason}): {text}", file=out)
 
     client = SupervisorClient()
     try:
@@ -614,40 +640,45 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             preflight_reason=args.reason,
         )
     except SupervisorUnavailable as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
+        print(str(exc), file=err)
+        return 1, None
     if not resp.get("ok"):
-        print(f"dispatch failed: {resp.get('error')}", file=sys.stderr)
-        return 1
-    print(f"dispatched task {resp['task_id']} in run {resp['run_id']} (branch {resp['branch']})")
+        print(f"dispatch failed: {resp.get('error')}", file=err)
+        return 1, None
+    print(
+        f"dispatched task {resp['task_id']} in run {resp['run_id']} (branch {resp['branch']})",
+        file=out,
+    )
     if resp.get("prior_attempt"):
         print(
             f"prior attempt: task {resp['prior_attempt']} carried this objective before; the "
-            "worker's environment block says how it ended"
+            "worker's environment block says how it ended",
+            file=out,
         )
     if resp.get("routing"):
         r = resp["routing"]
-        print(f"routing: {r['tier']} ({r['model']}/{r['reasoning']}) — {r['rule']}")
+        print(f"routing: {r['tier']} ({r['model']}/{r['reasoning']}) — {r['rule']}", file=out)
     for advisory in ("migration_advisory", "overlap_advisory"):
         if resp.get(advisory):
-            print(resp[advisory])
+            print(resp[advisory], file=out)
     if resp.get("sparse_advisory"):
-        print(f"WARNING: {resp['sparse_advisory']}")
+        print(f"WARNING: {resp['sparse_advisory']}", file=out)
     if resp.get("compose_project"):
         port = f" on port {resp['db_port']}" if resp.get("db_port") else ""
         print(
             f"environment: compose project {resp['compose_project']}{port}; receipts go "
-            f"under {resp.get('evidence_path')}"
+            f"under {resp.get('evidence_path')}",
+            file=out,
         )
     elif resp.get("evidence_path"):
-        print(f"environment: receipts go under {resp['evidence_path']}")
+        print(f"environment: receipts go under {resp['evidence_path']}", file=out)
     if instructions.strip():
         # Archived whether the instructions came from a file or the command line:
         # this is the copy `mm deliver` quotes when it writes the pull request body,
         # and the only durable record of the packet a worker actually received.
         archived = preflight.archive_brief(args.repo, int(resp["task_id"]), instructions)
-        print(f"brief archived at {archived}")
-    return 0
+        print(f"brief archived at {archived}", file=out)
+    return 0, resp
 
 
 def _cmd_worktree(args: argparse.Namespace) -> int:
@@ -1133,6 +1164,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
             if note:
                 print(f"note on the standing approval: {note}")
                 print()
+            from middle_manager import final_report
+
+            print(final_report.show_block(conn, args.task_id, bundle.head_sha))
+            print()
             plan_record = plan_review_cli.show_block(args.task_id)
             if plan_record:
                 print(plan_record)
@@ -1162,10 +1197,40 @@ def _cmd_review(args: argparse.Namespace) -> int:
             print(bundle.diffstat or "(no changes)")
             return 0
         if args.review_cmd == "approve":
+            from middle_manager import final_report
+            from middle_manager.review import head_sha
+            from middle_manager.state import init_db, store
+
+            conn = init_db()
+            task = store.get_task(conn, args.task_id)
+            head = head_sha(task["worktree_path"]) if task is not None else ""
+            try:
+                # Check every override (and that there is a report to override) before
+                # the approval is written, so a typo cannot leave half a review behind.
+                for spec in args.risk:
+                    final_report.parse_override(spec)
+                if args.risk:
+                    final_report.require_report_at(conn, args.task_id, head)
+            except final_report.ReportError as exc:
+                print(f"review error: {exc}", file=sys.stderr)
+                return 1
             res = record_review(args.task_id, "approved", args.findings or "", note=args.note or "")
             print(f"approved task {args.task_id} at {res['head_sha'][:8]}")
             if res["note"]:
                 print(f"note recorded with the approval: {res['note']}")
+            if args.risk:
+                review_row = conn.execute(
+                    "SELECT id FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                    (args.task_id,),
+                ).fetchone()
+                for change in final_report.record_overrides(
+                    conn, args.task_id, res["head_sha"], args.risk, review_id=review_row["id"]
+                ):
+                    print(
+                        f"risk adjusted: {change['axis']} {change['from'] or '-'} -> "
+                        f"{change['to']} ({change['reason']})"
+                    )
+            print(final_report.show_block(conn, args.task_id, res["head_sha"]))
             return 0
         if args.review_cmd == "request-changes":
             res = record_review(args.task_id, "changes_requested", args.findings or "")
@@ -1682,24 +1747,6 @@ def _cmd_assessment(args: argparse.Namespace) -> int:
     return 2
 
 
-def _cmd_plan(args: argparse.Namespace) -> int:
-    from middle_manager.crossrepo import DependencyError, rollout_plan
-
-    try:
-        plan = rollout_plan(args.run_id)
-    except DependencyError as exc:
-        print(f"plan error: {exc}", file=sys.stderr)
-        return 1
-    if plan.missing:
-        for task, dep in plan.missing:
-            print(f"task {task} depends on {dep}, which is not in this run", file=sys.stderr)
-    if plan.cycles:
-        for cycle in plan.cycles:
-            print(f"dependency cycle among tasks: {cycle}", file=sys.stderr)
-    print("rollout order: " + " -> ".join(str(t) for t in plan.order))
-    return 0 if plan.ok else 1
-
-
 def _cmd_decision(args: argparse.Namespace) -> int:
     from middle_manager import decisions
     from middle_manager.state import init_db
@@ -1855,6 +1902,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
         nxt = board.next_steps(conn)
         blocked = board.waiting(conn)
         print(f"todos:   {len(nxt)} next, {len(blocked)} waiting")
+        from middle_manager.command_center import wake
+        from middle_manager.config import app_policy
+
+        asks = wake.pending(conn)
+        print(
+            f"app:     http://127.0.0.1:{app_policy().port}/"
+            + (f" ({len(asks)} browser request(s) waiting: `mm app pending`)" if asks else "")
+        )
         for t in nxt[:3]:
             print(f"  next:  #{t['id']} {t['text']}")
         for advisory in health.usage_advisories(conn):
@@ -1887,6 +1942,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
         row = assessments.latest_cycle(init_db())
         if row is not None and row["status"] in assessments.OPEN_STATUSES:
             print(f"review:  assessment {row['id']} {row['status']}")
+    except Exception:  # noqa: BLE001 - status must never crash
+        pass
+    try:
+        from middle_manager import deck, deck_page
+        from middle_manager.state import init_db
+
+        waiting = deck.waiting_count(init_db())
+        if waiting:
+            path = deck_page.deck_path()
+            print(f"deck:    {waiting} card(s) wait on you — `mm deck` renders {path}")
     except Exception:  # noqa: BLE001 - status must never crash
         pass
     return 0
@@ -2621,6 +2686,17 @@ def build_parser() -> argparse.ArgumentParser:
                     "in the pull request `mm deliver` opens"
                 ),
             )
+            p.add_argument(
+                "--risk",
+                action="append",
+                default=[],
+                metavar="'<axis>=<level>: <why>'",
+                help=(
+                    "change one of the worker's seven risk ratings after checking it "
+                    "(repeatable); recorded as the manager's adjustment, shown on the merge "
+                    "card and in the pull request"
+                ),
+            )
     from middle_manager import plan_review_cli
 
     plan_review_cli.add_parser(rvsub)
@@ -2713,6 +2789,15 @@ def build_parser() -> argparse.ArgumentParser:
     tlist.add_argument("--run", dest="run_id", type=int, default=None)
     tlist.add_argument("--json", action="store_true")
     todo.set_defaults(func=_cmd_todo)
+
+    from middle_manager import deck_cli, report_cli
+
+    deck_cli.add_parsers(sub)
+    report_cli.add_parser(sub)
+
+    from middle_manager.command_center import cli as command_center_cli
+
+    command_center_cli.add_parsers(sub)
 
     board_cmd = sub.add_parser("board", help="render the work board from ledger + live state")
     board_cmd.add_argument("--write", action="store_true", help="also refresh .mm/memory/tasks.md")
@@ -2863,9 +2948,9 @@ def build_parser() -> argparse.ArgumentParser:
     aalign.add_argument("--notes", default=None)
     assessment.set_defaults(func=_cmd_assessment)
 
-    plan = sub.add_parser("plan", help="compute cross-repo rollout order for a run")
-    plan.add_argument("run_id", type=int)
-    plan.set_defaults(func=_cmd_plan)
+    from middle_manager import plan_cli
+
+    plan_cli.add_parser(sub)
 
     decision = sub.add_parser("decision", help="inspect and manage durable decisions")
     dsub = decision.add_subparsers(dest="decision_cmd", required=True)
@@ -2918,16 +3003,30 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _normalize_argv(argv: list[str]) -> list[str]:
-    """Keep ``mm task <id>`` working now that ``task`` has subcommands."""
+    """Keep ``mm task <id>`` and ``mm plan <run_id>`` working now that both have subcommands."""
     if len(argv) >= 2 and argv[0] == "task" and argv[1].isdigit():
         return [argv[0], "show", *argv[1:]]
+    if len(argv) >= 2 and argv[0] == "plan" and argv[1].isdigit():
+        return [argv[0], "rollout", *argv[1:]]
     return argv
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(_normalize_argv(list(argv if argv is not None else sys.argv[1:])))
+    argv = _normalize_argv(list(argv if argv is not None else sys.argv[1:]))
+    args = parser.parse_args(argv)
+    _check_in(argv)
     return args.func(args)
+
+
+def _check_in(argv: list[str]) -> None:
+    """A manager-side command is the manager checking in; the Command Center shows when."""
+    from middle_manager.command_center import wake
+
+    if not wake.is_checkin(argv):
+        return
+    with contextlib.suppress(Exception):  # bookkeeping must never stop the command itself
+        wake.touch_manager()
 
 
 if __name__ == "__main__":

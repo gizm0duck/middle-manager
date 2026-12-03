@@ -154,3 +154,19 @@ def make_git_repo(path) -> str:
 @pytest.fixture
 def source_repo(tmp_path):
     return make_git_repo(tmp_path / "source")
+
+
+@pytest.fixture(autouse=True)
+def _delivery_report_gate_off_unless_strict(request, monkeypatch):
+    """Most delivery tests are about pushing and opening the pull request, not the report.
+
+    Delivery refuses without a final report bound to the approved head (see
+    ``final_report.require_for_delivery``). Filing one in every delivery fixture
+    would bury what those tests are about, so the gate is a no-op here; tests of
+    the gate itself carry ``@pytest.mark.strict_report`` and get the real check.
+    """
+    if "strict_report" in request.keywords:
+        return
+    from middle_manager import final_report
+
+    monkeypatch.setattr(final_report, "require_for_delivery", lambda task_id, head: None)

@@ -55,6 +55,15 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
 - `mm review show <id>` prints the latest report above the diffstat. The diff you
   review is the one at the exact head the worker named; if the head moved, start
   over.
+- **Check that the worker read the versions the task named.** When the task names
+  a commit, branch or tag (a pull request's source and destination, a commit
+  pinned in its description), the report must show that exact ref was read: the
+  SHA it fetched, not "main" or "the latest". A finding made against a nearby
+  version, however carefully caveated, is not a finding about the named one. If
+  the worker could not fetch the ref, it should have reported it as blocked with
+  the exact ref. Fetch it in the base clone (`git -C <base clone> fetch <remote>
+  <sha>`) or register the repository, have the check run again, and only then post
+  anything from it.
 
 ## 2. One consolidated rubric, then one verdict
 
@@ -116,6 +125,14 @@ and re-runs all gates each round.
   capture directory named. A done note that says "all gates pass" without per-command
   numbers is not evidence — ask for the numbers, or run the commands yourself at head,
   before approving (2026-08-31, task 36).
+- **Risk ratings**: `mm review show` prints the seven ratings from the worker's final
+  report at this head (blast radius, behavior, undo, evidence, sensitivity, novelty,
+  dependencies). Check each against the diff, not against the reason: a "low" blast
+  radius on a change to a shared helper, or "shown end to end" evidence with no
+  capture, is wrong. Approve with `--risk "<axis>=<level>: <why>"` for each one you
+  change; the user's merge card shows your value, marked as adjusted. No report at
+  this head means delivery will refuse: ask the worker to file it (`mm report`),
+  don't approve around it.
 - **Open the captures.** For anything with a visual surface, view at least one
   after-capture — the state the change most affects — before `mm review approve`. A
   report saying "screenshots captured" is not evidence; the pixels are. An action-sheet
@@ -140,9 +157,24 @@ worker's choice matches the source, the checkpoint was wrong — say so in the l
 - Accept an outside-scope repair only when the worker proves the gate cannot pass
   without it, and say so in the PR body.
 
+## 4a. When automated reviewers keep finding more
+
+Automated reviewers on a pull request often raise new findings on every fix round,
+each about the lines the last round touched. Every push restarts CI, resets the
+approvals people already gave, and delays the fix the pull request exists to ship.
+
+- The first couple of rounds, fix what is real, as usual.
+- After that, fix only critical and major findings (wrong behavior, data loss,
+  security, a broken contract). Reply to each minor one on the pull request in
+  plain words: what it is, why it is deferred, and where it will be picked up.
+- Before another round, ask the user, with the count of rounds so far, what the
+  next one would fix, and what it costs (approvals reset, CI rerun, the delay).
+  More rounds are the user's call, not a default.
+
 ## 5. Approve, deliver, and say what shipped
 
-`mm review approve <id>` at the exact head, then `mm deliver <id>` — it opens the
+`mm review approve <id>` at the exact head (with any `--risk` changes), then
+`mm deliver <id>`, which also needs the final report bound to that head — it opens the
 pull request against the task's recorded stack parent (dispatched with `--base`),
 or against `main` for a bottom layer; pass `--base` only to override. Then tell the
 user in plain terms what landed, what was flagged and not done, and what needs them,

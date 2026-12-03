@@ -7,13 +7,19 @@ worker's own closing and test reports, and the review that approved the commit. 
 rewrite is where a reviewer's context came from, and it happened outside the tool, so
 it was done differently every time and skipped whenever the day was busy.
 
-This module composes that body instead:
+This module composes that body instead, under the five headings of the worker's
+final report (see :mod:`middle_manager.final_report`):
 
-- **Why** — the first section of the archived brief, after its opening heading.
-- **What** — the worker's closing report — or, when the done note has not landed
-  yet, its newest report with the phase named — plus anything it filed under
-  "Outside scope, required to build" or "Flagged, not done" in an earlier report.
-- **Verification** — the worker's last test report and the reviewer's approval note.
+- **Intent** — the final report's Intent; without one, the first section of the
+  archived brief, after its opening heading.
+- **What changed** — the report's section; without one, the worker's closing report
+  (or, when the done note has not landed yet, its newest report with the phase
+  named), plus anything it filed under "Outside scope, required to build".
+- **Verified** — the report's section (pictures named by caption, since their paths
+  are local), or the worker's last test report, then the reviewer's approval note.
+- **Risk** — the seven ratings as a short table, with the manager's adjustments
+  marked, and the worker's notes on the calls it made.
+- **Not done** — the report's section, or anything filed under "Flagged, not done".
 - **Stack** — the branch this work was dispatched from, when that branch is a layer
   below rather than the repository's own default branch, or a plain statement that
   it targets the default branch.
@@ -183,7 +189,7 @@ def _latest_report(notes: list[dict]) -> tuple[str, str]:
     return "", ""
 
 
-def _what(notes: list[dict]) -> str:
+def _what(notes: list[dict], *, carry: tuple[str, ...] = CARRIED_HEADINGS) -> str:
     lead = _latest_note(notes, "done")
     if lead:
         parts = [lead]
@@ -199,7 +205,7 @@ def _what(notes: list[dict]) -> str:
             )
         phase_label = f"`{phase}`" if phase else "its last recorded"
         parts = [f"The worker's latest report, filed at the {phase_label} phase:\n\n{lead}"]
-    for heading in CARRIED_HEADINGS:
+    for heading in carry:
         if _normalize(heading) in _normalize(lead):
             continue  # the report already quoted above carries it, verbatim
         for entry in notes:
@@ -294,9 +300,53 @@ def _footer(task: sqlite3.Row, head: str) -> str:
     return "\n\n".join(lines)
 
 
+def _from_report(text: str) -> str:
+    """A report section for Markdown: pictures become their captions (paths are local)."""
+    from middle_manager.final_report import _FIGURE
+
+    def caption(match: re.Match) -> str:
+        words = (match.group("caption") or "").strip()
+        return f"({match.group('kind').capitalize()} picture{': ' + words if words else ''})"
+
+    return _FIGURE.sub(caption, text).strip()
+
+
+def _cell(text: str) -> str:
+    return " ".join(text.replace("|", "\\|").split())
+
+
+def _risk(conn: sqlite3.Connection, report) -> str:
+    if report is None:
+        return (
+            "No final report with risk ratings was filed for this commit, so there is "
+            "nothing to rate here."
+        )
+    from middle_manager import final_report
+
+    rows = ["| Axis | Rating | Why |", "| --- | --- | --- |"]
+    for r in final_report.effective_ratings(conn, report):
+        level = r["level"]
+        if r["adjusted"]:
+            level += f" (manager; worker said {r['worker_level']})"
+        rows.append(f"| {r['label']} | {level} | {_cell(r['reason'])} |")
+    parts = ["\n".join(rows)]
+    notes = final_report.sections(report).get("Risk notes", "").strip()
+    if notes:
+        parts.append(_cap(notes, WHAT_CAP))
+    return "\n\n".join(parts)
+
+
+def _not_done(notes: list[dict]) -> str:
+    for entry in notes:
+        carried = named_section(entry.get("note") or "", "Flagged, not done")
+        if carried:
+            return carried
+    return "The worker flagged nothing as not done."
+
+
 def compose(task_id: int, *, head_sha: str = "", conn: sqlite3.Connection | None = None) -> str:
     """The full pull request body for a delivered task."""
-    from middle_manager import progress
+    from middle_manager import final_report, progress
     from middle_manager.review import approval_note
     from middle_manager.state import init_db, store
 
@@ -306,16 +356,35 @@ def compose(task_id: int, *, head_sha: str = "", conn: sqlite3.Connection | None
         raise ValueError(f"task {task_id} not found")
     notes = progress.history(task_id, conn=conn)
     head = head_sha or ""
+    report = final_report.for_head(conn, task_id, head)
+    approval = approval_note(task_id)
+    if report is not None:
+        written = final_report.sections(report)
+        intent = _cap(_from_report(written["Intent"]), WHY_CAP)
+        what = _cap(_from_report(written["What changed"]), WHAT_CAP)
+        verified = _verification(
+            [{"phase": "test", "note": _from_report(written["Verified"])}], approval, head
+        ).replace("The worker's last verification report:", "The worker verified:", 1)
+        not_done = _cap(_from_report(written["Not done"]), WHAT_CAP)
+    else:
+        intent = _why(conn, task)
+        what = _what(notes, carry=("Outside scope, required to build",))
+        verified = _verification(notes, approval, head)
+        not_done = _not_done(notes)
 
     return (
         "\n\n".join(
             [
-                "## Why",
-                _why(conn, task),
-                "## What",
-                _what(notes),
-                "## Verification",
-                _verification(notes, approval_note(task_id), head),
+                "## Intent",
+                intent,
+                "## What changed",
+                what,
+                "## Verified",
+                verified,
+                "## Risk",
+                _risk(conn, report),
+                "## Not done",
+                not_done,
                 "## Stack",
                 _stack(conn, task),
                 "---",

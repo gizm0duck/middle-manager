@@ -38,10 +38,12 @@ def test_the_skill_states_the_rule() -> None:
     text = _text(SKILL)
     assert "name: align-with-the-user" in text
     assert (
-        "| A plan or proposal for the user to review, of any size | A Lavish review surface |"
-        in text
+        "| A plan or proposal for the user to review, of any size | The deck: a card to "
+        "approve it, one card per decision in it |" in text
     )
-    assert "| More than two things to align on | A Lavish review surface |" in text
+    assert "| More than two things to align on | The deck: one card per decision |" in text
+    # Every alignment is a card on the one standing deck, answered the same way.
+    assert "mm card add" in text and "mm deck answer" in text
     # It hands the mechanics to the surface skill rather than driving lavish-axi itself.
     assert "review-surfaces" in text
     assert "lavish-axi poll" not in text

@@ -108,6 +108,16 @@ brief and the packet the worker receives after a steer.
   package release and its API, a route, an envelope field — is stated with its source
   (file and line in a local clone, or the release tag) or explicitly marked `unknown`.
   Four tasks lost time to unstated external facts (237, 241, 242, 243).
+- **Exact versions, never a nearby one.** Every commit, branch or tag the task
+  names is the version the worker reads: a pull request's source and destination
+  branches (which may be a stack, not the default branch), a commit pinned in a
+  pull request description, a release tag. The brief names each one as a full ref
+  and says: if you cannot fetch it, stop and report it as blocked with that exact
+  ref. Never read the default branch or a nearby commit instead and caveat the
+  result; a review of the wrong version reads as a review of the right one. When a
+  worker reports a ref it can't fetch, fetch it yourself in the base clone
+  (`git -C <base clone> fetch <remote> <sha>`), or register the repository it
+  lives in, then have the check run again before anything it found is posted.
 - **Facts about the target repository come from a command run while writing the
   brief.** The next migration number, the files that register a new package, the
   number of locale files: run `ls`, `git grep` or `git ls-files` on the starting
@@ -192,7 +202,15 @@ of re-reading the brief for it.
 - **Evidence contract.** Which artefacts count as proof and how each is named or sized —
   one line per artefact. The directory is the environment block's `.mm-evidence/` inside
   the worktree (the worker creates it); do not name another. "Capture screenshots" with no destination produced two receipt-less
-  deliveries in one window (2026-09-01).
+  deliveries in one window (2026-09-01). The contract ends with the **final report**:
+  the worker files `mm report <task_id> --file <markdown>` after its last commit, with
+  the five headings Intent, What changed, Verified, Risk and Not done, and under Risk
+  seven `- <Axis>: low|medium|high — <why>` lines (blast radius, behavior, undo,
+  evidence, sensitivity, novelty, dependencies; reasons at most 100 characters).
+  Before/after captures go under Verified as `![Before: caption](path)` /
+  `![After: caption](path)`, so the user's merge card shows them. Delivery refuses
+  without a report bound to the approved head; the worker preamble already says
+  this, so the brief only names which captures count as the before and the after.
 - **Standing gate policy.** Which single gate is authoritative; what a flaky gate means
   (re-run once, then report the flake with both outputs — never loosen it, never skip
   it, never call it unrelated without checking the base branch's own runs); and when a
@@ -274,6 +292,31 @@ substitute where one is known: `chmod` → `git update-index --chmod=+x <file>` 
 delivered connected-agent task were exactly this friction (issue #79). Rewrite the
 command, or do that step yourself before dispatch.
 
+## 6b. Say what the environment can't do, up front
+
+A worker that learns its environment's limits by failing spends a turn per lesson,
+and often reports the failure as a defect in the code. The brief states, in one
+short "Environment" list before the work:
+
+- **Which commands need the sandbox off**, by name: typically `mm` itself, build
+  and package tools that write outside the worktree (a shared cache, a toolchain
+  directory), and `git fetch` from a remote the sandbox doesn't reach. Say what the
+  worker does when one is refused: record it under "Flagged, not done", never work
+  around it.
+- **Which checks cannot run there at all**, and who runs them instead: anything that
+  needs a container runtime, integration-test secrets, or a validation that needs
+  an interactive login. Name each one and say "CI runs it" or "the manager runs it
+  after delivery", so the worker neither tries for an hour nor reports the suite as
+  green without it.
+- **One push rule, the same everywhere.** It matches the task's terminal phase: a
+  task that ends at `done` pushes its lease branch, one that ends at `review`
+  leaves its commits local for the manager. Never write "do not push" in the brief
+  when the generated environment block says to push (or the reverse). A worker
+  given both follows one at random.
+- **The ticket key, when one is needed** in a commit title, branch or PR body: give
+  the exact key, or say exactly which placeholder to write (and that the manager
+  replaces it). A worker that has to guess invents one.
+
 ## 7. Don't restate the environment's command rules
 
 A `claude` dispatch already prepends them: one plain command per call, no pipes /
@@ -287,6 +330,18 @@ Codex workers have a real shell and are deliberately not given the block.
 A repo registered with `--sparse` hands the worker a sparse worktree holding only its
 directories; when the task reaches past them, the brief says so and the worker runs
 `git sparse-checkout add <dir>` in its own worktree (never edit the base clone).
+
+## 7a. Briefs for a plan in parts
+
+When the work is several pull requests approved together as one plan (`mm plan
+add`; see the runtime contract, "Work in several parts"), every part has its own
+brief and the plan file points at it. Each one must pass `mm brief lint` with no
+findings, or the plan is refused, and it is linted again, strictly, when the part
+starts. Nobody is watching at that moment. A part that is stacked starts from the
+branch of the part below while that part is still being written, so its brief says
+what it may assume from the part below (the names and files that part's own brief
+commits to), not what that part's finished diff will contain. A part that waits
+for a merge starts from `main` after the merge, and its brief says so.
 
 ## 8. Before you send it
 

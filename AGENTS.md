@@ -17,8 +17,9 @@ requests only after that review passes.
 
 When you need the user's decisions, align the same way the runtime manager does:
 follow [`.agents/skills/align-with-the-user/SKILL.md`](.agents/skills/align-with-the-user/SKILL.md).
-A plan for the user to review, or more than two things to align on, goes on a
-Lavish review surface, never a list of questions in the chat.
+A plan for the user to review, or more than two things to align on, goes on the
+deck (one card per decision with `mm card add`, answered in the Command Center,
+the local web app `mm app` points at), never a list of questions in the chat.
 
 Current state lives in git: read the recent commit messages and merged pull
 requests at the start of a development session. There is no checked-in task log.

@@ -517,6 +517,7 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
         "PATH": child["PATH"],
         "KEEP": "yes",
         "MM_HOME": child["MM_HOME"],
+        "MM_WORKER": "1",
         "COMPOSE_PROJECT_NAME": f"task_{task_id}",
         "PAPAYA_DB_PORT": str(54000 + task_id),
         "DATABASE_URL": f"postgresql://localhost:{54000 + task_id}/{added.name}_{task_id}",

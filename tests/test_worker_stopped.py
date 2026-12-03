@@ -275,6 +275,104 @@ def test_pushing_a_stopped_task_by_hand_finishes_the_job(server, source_repo) ->
 
 
 # --------------------------------------------------------------------------- #
+# A branch behind an open pull request waits for review instead
+# --------------------------------------------------------------------------- #
+
+_PR_URL = "https://forge.example.com/acmecorp/widgets/pull/7"
+
+
+def _stopped_with_unpushed_commits(client, source_repo) -> int:
+    """A finished worker whose push was refused, then the refusal cleared."""
+    hook = _reject_pushes(source_repo, "refused for the test")
+    task_id = _dispatch(client, source_repo, "NOPUSH")["task_id"]
+    _wait_status(client, task_id, {turn_end.WORKER_STOPPED})
+    hook.unlink()
+    return task_id
+
+
+def _record_delivery(conn, task_id: int, pr_url: str | None) -> None:
+    task = store.get_task(conn, task_id)
+    store.append_event(
+        conn,
+        kind="delivered",
+        payload={"task_id": task_id, "branch": task["branch"], "pr_url": pr_url},
+        run_id=task["run_id"],
+        task_id=task_id,
+    )
+
+
+def test_a_branch_behind_an_open_pull_request_is_not_pushed_for_the_worker(
+    server, source_repo
+) -> None:
+    """Pushing would land unreviewed commits on the PR and reset its approvals."""
+    from middle_manager.cli import main
+
+    srv, client = server
+    task_id = _stopped_with_unpushed_commits(client, source_repo)
+    conn = init_db()
+    _record_delivery(conn, task_id, _PR_URL)
+
+    verdict = turn_end.why_stopped(conn, task_id)
+    assert verdict.stopped and verdict.phase == "done" and verdict.unpushed >= 1
+    verdict, pushed = turn_end.rescue_unpushed(conn, task_id, verdict)
+
+    task = store.get_task(conn, task_id)
+    assert pushed is not None and pushed.pushed is False
+    assert pushed.held_for_review == _PR_URL
+    assert _branch_sha(source_repo, task["branch"]) is None, "nothing reached the remote"
+    assert not _events(task_id, turn_end.PUSHED_BY_MANAGER)
+    held = _events(task_id, turn_end.PUSH_HELD_FOR_REVIEW)
+    assert held and held[-1]["pull_request"] == _PR_URL
+    assert f"mm review approve {task_id}" in held[-1]["summary"]
+    assert f"mm deliver {task_id}" in held[-1]["summary"]
+    assert verdict.stopped is False, "commits waiting for review are not a stopped turn"
+
+    assert main(["task", "push", str(task_id)]) == 1, "the hand push holds back too"
+    assert _branch_sha(source_repo, task["branch"]) is None
+
+
+def test_a_pull_request_seen_by_the_watch_also_holds_the_push(server, source_repo) -> None:
+    """A PR opened outside `mm deliver` still backs the branch."""
+    from middle_manager import merge_card
+
+    srv, client = server
+    task_id = _stopped_with_unpushed_commits(client, source_repo)
+    conn = init_db()
+    merge_card.record_observation(conn, task_id, {"pr": 7, "state": "OPEN", "ci": "pass"})
+
+    pushed = turn_end.push_lease_branch(conn, task_id)
+    assert pushed.pushed is False and pushed.held_for_review == "PR #7"
+
+
+def test_a_pull_request_that_closed_no_longer_holds_the_push(server, source_repo) -> None:
+    from middle_manager import merge_card
+
+    srv, client = server
+    task_id = _stopped_with_unpushed_commits(client, source_repo)
+    conn = init_db()
+    _record_delivery(conn, task_id, _PR_URL)
+    merge_card.record_observation(conn, task_id, {"pr": 7, "state": "CLOSED", "ci": "pass"})
+
+    pushed = turn_end.push_lease_branch(conn, task_id)
+    task = store.get_task(conn, task_id)
+    assert pushed.pushed is True and pushed.held_for_review is None
+    assert _branch_sha(source_repo, task["branch"]) == pushed.sha
+
+
+def test_a_delivery_without_a_pull_request_does_not_hold_the_push(server, source_repo) -> None:
+    """`mm deliver --no-pr` pushed a branch nobody reviews on a forge; keep rescuing it."""
+    srv, client = server
+    task_id = _stopped_with_unpushed_commits(client, source_repo)
+    conn = init_db()
+    _record_delivery(conn, task_id, None)
+
+    verdict, pushed = turn_end.rescue_unpushed(conn, task_id, turn_end.why_stopped(conn, task_id))
+    assert pushed is not None and pushed.pushed is True
+    assert not _events(task_id, turn_end.PUSH_HELD_FOR_REVIEW)
+    assert verdict.stopped is False
+
+
+# --------------------------------------------------------------------------- #
 # What the manager sees, and what a bare resume sends
 # --------------------------------------------------------------------------- #
 

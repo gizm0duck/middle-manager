@@ -1727,18 +1727,34 @@ class Supervisor:
         watchers keyed on status strings then produce false "done" ticks. Pass the
         highest ``seq`` already handled to hear only what is new.
         """
+        from middle_manager.command_center import wake
+
         deadline = time.monotonic() + timeout
         while True:
             conn = init_db()
             actionable = [
                 e for e in store.actionable_events(conn, run_id) if int(e["seq"]) > after_seq
             ]
-            if actionable or self._all_terminal(run_id):
+            # What the user did in the Command Center belongs to no run, so it has no
+            # seq to put behind a cursor: it wakes every wait once, until it is seen.
+            browser = wake.unseen(conn)
+            if actionable or browser or self._all_terminal(run_id):
+                wake.mark_seen(conn, [int(r["id"]) for r in browser])
                 return {
                     "run_id": run_id,
                     "actionable": [
                         {"seq": e["seq"], "kind": e["kind"], "payload": e["payload"]}
                         for e in actionable
+                    ],
+                    "browser": [
+                        {
+                            "request_id": r["id"],
+                            "kind": r["kind"],
+                            "subject": r["subject"],
+                            "summary": r["summary"],
+                            "then": r["ack"],
+                        }
+                        for r in browser
                     ],
                     "all_terminal": self._all_terminal(run_id),
                 }

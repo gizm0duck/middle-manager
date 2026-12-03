@@ -28,6 +28,13 @@ A task's lease branch belongs to that task and nothing else, so pushing it takes
 nothing from anyone — :func:`rescue_unpushed` does it here (issue #50). When the
 push itself is refused, the refusal's own words become the stop reason, because
 a hook that says why is more useful than the harness guessing.
+
+That push is only safe while nobody is reading the branch. Once the branch backs
+an open pull request, a push lands commits nobody reviewed on that pull request,
+resets the approvals people already gave it, and skips the manager's review gate,
+which is bound to the head it approved. So a task with an open pull request is
+never pushed here: the harness records that the commits wait for review, and
+``mm review approve`` followed by ``mm deliver`` pushes them.
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ from middle_manager.state import store
 
 WORKER_STOPPED = "worker_stopped"
 PUSHED_BY_MANAGER = "pushed_by_manager"
+PUSH_HELD_FOR_REVIEW = "push_held_for_review"
 
 
 @dataclass
@@ -197,6 +205,8 @@ class PushResult:
     sha: str | None = None
     #: The last lines of the push's stderr, or why there was nothing to push to.
     stderr: str = ""
+    #: The open pull request the push was held back from, when that is why.
+    held_for_review: str | None = None
 
     @property
     def note(self) -> str:
@@ -211,6 +221,42 @@ def _last_lines(text: str, count: int = 20) -> str:
     return "\n".join(lines[-count:])
 
 
+def open_pull_request(conn, task) -> str | None:
+    """The open pull request a task's branch backs, as mm's own state records it.
+
+    A pull request is on record when ``mm deliver`` opened or found one, or when
+    ``mm watch`` saw one for the branch. It stops counting as open once a merge is
+    recorded on the task or the watch saw it merge or close. Nothing here asks the
+    forge, so the post-turn push can make this check every time.
+    """
+    from middle_manager import merge_card
+
+    if task is None or (task["merged_sha"] or ""):
+        return None
+    observed = merge_card.observed(conn, int(task["id"]))
+    state = str(observed.get("state") or "").upper()
+    if state in ("MERGED", "CLOSED"):
+        return None
+    row = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'delivered' "
+        "ORDER BY id DESC LIMIT 1",
+        (int(task["id"]),),
+    ).fetchone()
+    delivered: dict = {}
+    if row is not None:
+        try:
+            delivered = json.loads(row["payload"]) or {}
+        except (TypeError, ValueError):
+            delivered = {}
+    if delivered.get("pr_url"):
+        return str(delivered["pr_url"])
+    if delivered.get("pr_exists"):
+        return f"the pull request for {task['branch']}"
+    if observed.get("pr") is not None:
+        return f"PR #{observed['pr']}"
+    return None
+
+
 def push_lease_branch(conn, task_id: int) -> PushResult:
     """Push a task's worktree head to its own lease branch. Never forces.
 
@@ -218,6 +264,10 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
     the one push the harness can make on a worker's behalf without deciding whose
     commits survive. A rejected push is not raised: it comes back as a result
     carrying the remote's own words, which is what the manager needs to read.
+
+    A branch that backs an open pull request is not pushed at all: the commits
+    would land on that pull request unreviewed. The result says so, and an event
+    records that they wait for ``mm review approve`` and ``mm deliver``.
     """
     from middle_manager import lifecycle, stacks
 
@@ -260,6 +310,40 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
         ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
     )
     sha = head.stdout.strip() if head.returncode == 0 else None
+    pull_request = open_pull_request(conn, task)
+    if pull_request:
+        store.append_event(
+            conn,
+            kind=PUSH_HELD_FOR_REVIEW,
+            payload={
+                "task_id": task_id,
+                "branch": branch,
+                "remote": remote,
+                "head_sha": sha,
+                "pull_request": pull_request,
+                "summary": (
+                    f"the worker left {(sha or '')[:8]} on {branch}, which backs open "
+                    f"{pull_request}; the harness did not push it, so the commits wait for "
+                    f"review (`mm review approve {task_id}`, then `mm deliver {task_id}` "
+                    "pushes them)"
+                ),
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
+        return PushResult(
+            task_id=task_id,
+            pushed=False,
+            branch=branch,
+            remote=remote,
+            sha=sha,
+            stderr=(
+                f"{branch} backs open {pull_request}; pushing would put unreviewed commits on "
+                f"it and reset its approvals, so they wait for review (`mm review approve "
+                f"{task_id}`, then `mm deliver {task_id}` pushes them)"
+            ),
+            held_for_review=pull_request,
+        )
     from middle_manager import repos
 
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
@@ -312,6 +396,10 @@ def rescue_unpushed(
     from scratch — the push may have been the only thing wrong, or a backgrounded
     last command may still hold it open. After a refused push the branch is still
     unpushed, so the reason says so in the remote's own words.
+
+    A push held back because the branch backs an open pull request is not a stop:
+    the commits are meant to wait for review, so the unpushed reason is taken back
+    and the turn stands or falls on whatever else is wrong with it.
     """
     if not (verdict.stopped and verdict.phase == "done" and verdict.unpushed > 0):
         return verdict, None
@@ -320,6 +408,9 @@ def rescue_unpushed(
         return why_stopped(conn, task_id), pushed
     taken_back = _unpushed_reason(verdict.unpushed)
     verdict.reasons = [reason for reason in verdict.reasons if reason != taken_back]
+    if pushed.held_for_review:
+        verdict.stopped = bool(verdict.reasons)
+        return verdict, pushed
     verdict.reasons.append(
         f"the branch has {verdict.unpushed} commit(s) no remote holds, and pushing it to "
         f"{pushed.remote}/{pushed.branch} on the worker's behalf was refused too:\n{pushed.stderr}"

@@ -222,3 +222,26 @@ def test_the_cli_checks_text_files(checkout, registered, tmp_path, capsys) -> No
     assert cli.main(["hygiene", "check", "--text-file", str(clean), "--quiet"]) == 0
     assert cli.main(["hygiene", "check", "--text-file", str(clean), "--text-file", str(leaky)]) == 1
     assert "acmecorp" in capsys.readouterr().err
+
+
+def test_hygiene_refuses_a_routine_or_local_state_even_when_forced(tmp_path, monkeypatch) -> None:
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / ".gitignore").write_text(".mm/\n")
+    (repo / ".mm" / "routines" / "check" / "scripts").mkdir(parents=True)
+    (repo / ".mm" / "routines" / "check" / "routine.json").write_text("{}")
+    (repo / "notes" / "routines" / "mine").mkdir(parents=True)
+    (repo / "notes" / "routines" / "mine" / "routine.json").write_text("{}")
+    (repo / "notes" / "routines" / "mine" / "run.py").write_text("print(1)\n")
+    (repo / "docs" / "routines").mkdir(parents=True)
+    (repo / "docs" / "routines" / "SKILL.md").write_text("about routines\n")
+    monkeypatch.chdir(repo)
+    _git(repo, "add", "-f", ".mm/routines/check/routine.json", "notes", "docs")
+
+    found = {f.where: f.reason for f in hygiene.check(staged=True, cwd=str(repo))}
+
+    assert "never committed" in found[".mm/routines/check/routine.json"]
+    assert "local to its installation" in found["notes/routines/mine/routine.json"]
+    assert "local to its installation" in found["notes/routines/mine/run.py"]
+    assert "docs/routines/SKILL.md" not in found, "a file merely about routines is fine"

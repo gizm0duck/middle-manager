@@ -111,10 +111,34 @@ works end to end right now:
   and nudge them back on course — all without breaking their concentration or bugging you
   for a status update. (Machine-local and gitignored — your business stays yours.)
 - **Cross-repo aware.** Multi-repo runs are modeled as one run of dependency-linked
-  tasks, and I can compute a rollout order (`mm plan`) so shared-contract changes
-  ship in a sane sequence.
-- **Pinned, verified companions.** treehouse (worktrees), lavish-axi (rich review),
-  gh-axi (delivery) — downloaded, checksum-verified, and pinned during setup.
+  tasks, and I can compute a rollout order (`mm plan rollout`) so shared-contract
+  changes ship in a sane sequence.
+- **One approval for work in several parts.** When a change needs several pull
+  requests, you approve the whole plan once on a single card that shows when each
+  part starts and pulls the steps only you can do to the top. Then I start each part
+  myself the moment it can start, stacked and in parallel unless you asked to wait
+  for a merge.
+- **A Command Center for you.** One local web page (`mm app` prints the address,
+  `http://127.0.0.1:7717/`) with everything I need from you: the calls waiting on
+  you, one card at a time; Slack mentions waiting on your reply, with a draft I
+  write when you ask and send only when you click Send; maps of how many pieces
+  connect, to explore and comment on piece by piece; routines, the things you ask
+  for again and again made repeatable, each with a view of its latest run, a Run
+  button and every past run; my proposals to comment
+  on, section by section, and briefs to read as one page, commenting on any part you
+  click; and the history of every run, task and decision. Answer
+  there and I pick it up on my next check. You don't have to tell me in the chat.
+  Click through the cards in any order: each answer stays a draft in your browser,
+  shared by every tab, until you submit the finished ones (after a quick review of
+  what will be sent) or send one card on its own.
+  The Answered tab beside the deck shows every answer you gave, your note, and
+  whether I've seen it yet or handled it, with what I did.
+  An open page tells you when something new arrives since you loaded it (a banner,
+  badges that update and a count in the tab title, with optional desktop
+  notifications) and never reloads under you.
+- **Pinned, verified companions.** treehouse (worktrees), gh-axi (delivery), and
+  lavish-axi (a fallback review surface for where the Command Center can't run),
+  downloaded, checksum-verified, and pinned during setup.
 
 Want the milestone-by-milestone paper trail and the stuff I'm still building? It's
 in [`docs/tasks.md`](docs/tasks.md) and
@@ -183,14 +207,43 @@ mm dispatch ... --accept-preflight gate --reason "target lands in the parent PR"
 mm wait <run_id>                       # block until something needs a human
 mm answer <task_id> --answer "use /v2/health" --scope run   # recorded + reused
 mm decision list                       # inspect / invalidate / forget my memory
-mm review show <task_id> && mm review approve <task_id>
-mm deliver <task_id>                   # refused unless approved at current head
+mm report <task_id> --file report.md   # worker's final report: five headings, seven risk ratings
+mm review show <task_id> && mm review approve <task_id> [--risk "undo=medium: needs a step"]
+mm deliver <task_id>                   # refused unless approved and reported at current head
 mm deliver <task_id> --merged <sha>    # PR merged on GitHub by hand: record it, push nothing
 mm task close <task_id> --reason "superseded"   # end it, free the worktree slot
 mm task set-status <task_id> in_progress --note "status was stale"
 mm lease release <task_id>             # hand a stuck worktree slot back
-mm artifact <run_id> --title "Design review" --sections '[...]'   # Lavish HTML
-mm plan <run_id>                       # cross-repo rollout order
+mm app                                 # open the Command Center, signed in (the supervisor runs it)
+mm app link                            # a one-time sign-in link, when no browser opens by itself
+mm app serve                           # or run it in the foreground
+mm app pending                         # what you did in the browser that I still owe you
+mm app ack <id> --note "…"             # done with one of those, and what I did
+mm app demo --serve                    # a throwaway home full of sample state, to look around
+mm card add --key K --title "Cap saved searches?" --option "a|A" --option "b|B" --recommend a
+mm deck list                           # every call waiting on you, one card each (merges too)
+mm deck answer K --answer a            # recorded as a durable decision (the app does this for you)
+mm doc add --key K --title T --file proposal.md   # a write-up for you to comment on
+mm doc comments K --unread             # your new comments
+mm doc resolve K <comment id> --note "Done."      # my reply, shown under your comment
+mm doc export K [--with-comments] [--no-maps]   # one standalone HTML file to share outside the app
+mm map add --file map.json             # many connected pieces, drawn as a map you can explore
+mm map comments K --unread             # your new comments on pieces of a map
+mm map resolve K <comment id> --note "Done."      # my reply, shown under your comment
+mm map export K                        # the map on its own, as a read-only HTML file
+mm routine suggest --title T --why W --draft draft.json  # offer to make a recurring ask a routine
+mm routine run NAME                    # run a routine's scripts; I do any judgment step after
+mm routine finish <run> --output out.json --summary "..."  # close a run after its judgment step
+mm routine runs NAME                   # every run, with its time, cost and summary
+mm inbox sync --file mentions.json     # Slack mentions waiting on your reply (I fetch, mm stores)
+mm inbox status --state needs_auth     # whether I could reach Slack
+mm inbox pending                       # drafts and sends you asked for
+mm inbox draft <id> --file draft.txt   # the draft you asked for
+mm inbox sent <id> --ts <slack ts>     # the reply you approved went out
+mm artifact <run_id> --title "Design review" --sections '[...]'   # Lavish fallback only
+mm plan add --key K --title T --file plan.json   # several PRs, approved once on one card
+mm plan show K                         # each part's state and what it waits for
+mm plan rollout <run_id>               # cross-repo rollout order (`mm plan <run_id>` works too)
 mm usage <run_id>                      # model token accounting (I watch the bill)
 mm assessment status                  # cadence and current performance-review cycle
 ```
@@ -211,6 +264,9 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
   decisions I put in front of you. Without it they use the house design; a
   `style.css` here is laid over the house stylesheet, and a `surface.html` replaces
   the house layout.
+- `routines/` — the routines I built for the work you ask for again and again:
+  each one's manifest, scripts, skill, state and every run. Local to this machine
+  and never committed (`mm hygiene check` refuses them even under `git add -f`).
 - `memory/` — durable, human-readable notes in two tiers: per-instance/manager
   (`preferences.md`, `relationships.md`, `tasks.md` — the manager's work board — and
   `improvements.md` — aligned performance experiments)

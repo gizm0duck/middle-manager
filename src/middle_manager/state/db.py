@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 28
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -290,6 +290,314 @@ CREATE INDEX IF NOT EXISTS idx_improvement_actions_assessment
 CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_assessment
     ON assessment_cycles ((status IN ('ready', 'awaiting_user')))
     WHERE status IN ('ready', 'awaiting_user');
+
+-- The deck: every call waiting on the user, one card each (see deck.py). A row
+-- is either a card the manager authored with `mm card add`, or the user's answer
+-- to a card derived from other state (a todo blocked on the user, an assessment
+-- awaiting alignment), keyed by that card's stable key so it is not shown again.
+-- ``options`` is a JSON list of {value, label, description, recommended,
+-- as_built}; ``prior_body`` keeps the body a revision replaced.
+CREATE TABLE IF NOT EXISTS cards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    prior_body TEXT,
+    options TEXT NOT NULL DEFAULT '[]',
+    repo TEXT,
+    run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    asked TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    answer TEXT,
+    written TEXT,
+    note TEXT,
+    decision_id INTEGER REFERENCES decisions(id) ON DELETE SET NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status, created_at);
+
+-- A worker's final report (see final_report.py): five sections and seven risk
+-- ratings, bound to the worktree head it was filed at. Delivery refuses unless
+-- one is bound to the approved head. ``sections`` is a JSON object keyed by
+-- heading; ``ratings`` a JSON object keyed by axis, each {level, reason};
+-- ``figures`` a JSON list of before/after pictures copied under MM_HOME.
+CREATE TABLE IF NOT EXISTS final_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    head_sha TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sections TEXT NOT NULL,
+    ratings TEXT NOT NULL,
+    figures TEXT NOT NULL DEFAULT '[]',
+    added INTEGER,
+    removed INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_final_reports_task ON final_reports(task_id, head_sha);
+
+-- The manager's change to a worker's risk rating, made with `mm review approve
+-- --risk`. The worker's own rating stays on the report; this row says who moved
+-- which axis from what to what, and why.
+CREATE TABLE IF NOT EXISTS risk_adjustments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    report_id INTEGER NOT NULL REFERENCES final_reports(id) ON DELETE CASCADE,
+    review_id INTEGER REFERENCES reviews(id) ON DELETE SET NULL,
+    axis TEXT NOT NULL,
+    worker_level TEXT NOT NULL,
+    level TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    adjusted_by TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_risk_adjustments_report ON risk_adjustments(report_id, id);
+
+-- A plan split into several parts (see plan_parts.py). ``spec`` is the validated
+-- plan as JSON (parts, user steps, each part's brief copied under MM_HOME), so an
+-- edit to the source file after `mm plan add` changes nothing. ``status`` is
+-- proposed (on the deck), approved, saved (for later), abandoned or superseded.
+CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'proposed',
+    spec TEXT NOT NULL,
+    run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+    decision_id INTEGER REFERENCES decisions(id) ON DELETE SET NULL,
+    supersedes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    approved_at TEXT
+);
+
+-- One part of an approved plan: waiting, ready (its needs are met but its start
+-- was refused or has not run yet), starting (claimed by one dispatcher),
+-- dispatched (linked to its task) or done (its task merged). ``last_error`` is
+-- what the last refused start said.
+CREATE TABLE IF NOT EXISTS plan_parts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    part TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting',
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    last_error TEXT,
+    claimed_at TEXT,
+    started_at TEXT,
+    done_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (plan_id, part)
+);
+
+-- A step only the user can do: waiting (not asked yet), asked (its card is on
+-- the deck), done, or refused (the user said they cannot).
+CREATE TABLE IF NOT EXISTS plan_steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
+    step TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting',
+    card_key TEXT,
+    asked_at TEXT,
+    done_at TEXT,
+    updated_at TEXT NOT NULL,
+    UNIQUE (plan_id, step)
+);
+
+-- The Command Center (see command_center/): a local web app over this state.
+-- ``app_meta`` holds small facts the app shows: when the manager last ran a
+-- manager-side command, the Slack connection state and when it last synced.
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT,
+    updated_at TEXT NOT NULL
+);
+
+-- Something the user did in the browser that the manager has to act on: a card
+-- answered, a comment on a proposal, a reply drafted or sent. Each also raised an
+-- event of the same ``kind``. ``ack`` is the exact command that handles it;
+-- ``seen_at`` is when `mm app pending` last showed it, ``handled_at`` when it
+-- was handled.
+CREATE TABLE IF NOT EXISTS app_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    ack TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}',
+    event_id INTEGER,
+    run_id INTEGER REFERENCES runs(id) ON DELETE SET NULL,
+    task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    seen_at TEXT,
+    handled_at TEXT,
+    handled_note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_app_requests_open ON app_requests(handled_at, id);
+
+-- A write-up the manager made for the user to read and comment on (`mm doc
+-- add`): a proposal (asks for a review) or a document (a brief to read).
+-- ``sections`` is a JSON list of {slug, heading, html, hash, changed_revision};
+-- ``styles`` the source page's own <style> blocks, for a full HTML page;
+-- ``viewed_revision`` is the revision the user last opened, so a revision marks
+-- the sections that changed since.
+CREATE TABLE IF NOT EXISTS docs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'proposal',
+    format TEXT NOT NULL,
+    sections TEXT NOT NULL,
+    styles TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    viewed_revision INTEGER NOT NULL DEFAULT 0,
+    viewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS doc_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id INTEGER NOT NULL REFERENCES docs(id) ON DELETE CASCADE,
+    -- A proposal's section slug; 'page' for a comment on a document.
+    section TEXT NOT NULL,
+    -- On a document: the data-mm-anchor of the element commented on, and the
+    -- text the user picked there (or the start of that element's text).
+    anchor TEXT,
+    quote TEXT,
+    body TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    resolved_at TEXT,
+    resolution TEXT
+);
+
+-- A map the manager drew for the user (`mm map add`): pieces in lanes, the
+-- arrows between them and the walks through them. ``spec`` is the validated JSON
+-- the manager wrote; ``node_changes`` is a JSON object of node id -> the revision
+-- that last changed it, so the app marks what changed since ``viewed_revision``.
+CREATE TABLE IF NOT EXISTS maps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    node_changes TEXT NOT NULL DEFAULT '{}',
+    revision INTEGER NOT NULL DEFAULT 1,
+    viewed_revision INTEGER NOT NULL DEFAULT 0,
+    viewed_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Every spec a map has had, so a revision never loses the one before it.
+CREATE TABLE IF NOT EXISTS map_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    map_id INTEGER NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    spec TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (map_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS map_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    map_id INTEGER NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
+    node TEXT NOT NULL,
+    body TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    read_at TEXT,
+    resolved_at TEXT,
+    resolution TEXT
+);
+
+-- One run of a routine (`mm routine run`, or the Run button in the app). The
+-- routine itself is a folder under <MM_HOME>/routines/; the run's files are in
+-- ``run_dir``. ``steps`` is a JSON list of {id, type, status, started_at,
+-- seconds, exit_code}; ``current_step`` is where a waiting run resumes.
+CREATE TABLE IF NOT EXISTS routine_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    routine TEXT NOT NULL,
+    run_id TEXT NOT NULL UNIQUE,
+    started_by TEXT NOT NULL DEFAULT 'cli',
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    updated_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    duration_s REAL,
+    steps TEXT NOT NULL DEFAULT '[]',
+    current_step INTEGER NOT NULL DEFAULT 0,
+    inputs TEXT NOT NULL DEFAULT '{}',
+    tokens INTEGER,
+    cost REAL,
+    model TEXT,
+    summary TEXT,
+    output_path TEXT,
+    run_dir TEXT NOT NULL,
+    error TEXT,
+    request_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS routine_runs_by_routine ON routine_runs (routine, started_at);
+
+-- A routine the manager offered the user on the deck (`mm routine suggest`),
+-- one row per fingerprint of its title, so an offer is never made twice.
+CREATE TABLE IF NOT EXISTS routine_suggestions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    why TEXT NOT NULL,
+    draft TEXT NOT NULL,
+    card_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    routine TEXT,
+    offers INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    answered_at TEXT
+);
+
+-- Slack mentions waiting on the user's reply, pushed in by the manager session
+-- (`mm inbox sync`); mm itself never talks to Slack. ``thread`` is a JSON list of
+-- {sender, user_id, text, ts}; ``users`` a JSON object of user id -> display
+-- name. ``state`` is open, sent or dropped.
+CREATE TABLE IF NOT EXISTS inbox_items (
+    id TEXT PRIMARY KEY,
+    channel_id TEXT,
+    channel_name TEXT,
+    sender TEXT,
+    sender_id TEXT,
+    text TEXT NOT NULL DEFAULT '',
+    permalink TEXT,
+    thread TEXT NOT NULL DEFAULT '[]',
+    users TEXT NOT NULL DEFAULT '{}',
+    ts TEXT,
+    state TEXT NOT NULL DEFAULT 'open',
+    draft TEXT,
+    draft_at TEXT,
+    draft_requested_at TEXT,
+    send_text TEXT,
+    send_requested_at TEXT,
+    sent_ts TEXT,
+    sent_at TEXT,
+    first_seen_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- What the Command Center's changes feed (command_center/changes.py) reads every
+-- 15 seconds per open tab: the latest stamp of each kind, and the rows since one.
+CREATE INDEX IF NOT EXISTS idx_inbox_first_seen ON inbox_items(first_seen_at);
+CREATE INDEX IF NOT EXISTS idx_inbox_draft_at ON inbox_items(draft_at);
+CREATE INDEX IF NOT EXISTS idx_docs_updated ON docs(updated_at);
+CREATE INDEX IF NOT EXISTS idx_maps_updated ON maps(updated_at);
+CREATE INDEX IF NOT EXISTS idx_doc_comments_resolved ON doc_comments(resolved_at);
+CREATE INDEX IF NOT EXISTS idx_map_comments_resolved ON map_comments(resolved_at);
+CREATE INDEX IF NOT EXISTS idx_routine_runs_finished ON routine_runs(finished_at);
+CREATE INDEX IF NOT EXISTS idx_routine_runs_status ON routine_runs(status, updated_at);
 """
 
 
@@ -388,6 +696,20 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # When a resume carried a changes-requested review's findings to the worker
         # (issue #102); unset means the worker has not been told yet.
         conn.execute("ALTER TABLE reviews ADD COLUMN delivered_at TEXT")
+    doc_cols = _column_names(conn, "docs")
+    if "kind" not in doc_cols:
+        # Proposals ask for a review; documents are briefs to read. Every write-up
+        # stored before the two were told apart was a proposal.
+        conn.execute("ALTER TABLE docs ADD COLUMN kind TEXT NOT NULL DEFAULT 'proposal'")
+    if "styles" not in doc_cols:
+        # A full HTML page's own stylesheet, carried into each section's frame.
+        conn.execute("ALTER TABLE docs ADD COLUMN styles TEXT")
+    comment_cols = _column_names(conn, "doc_comments")
+    for col in ("anchor", "quote"):
+        # A comment on a document is an annotation on one element of the page, not
+        # on a section. Comments made before have neither and keep their section.
+        if col not in comment_cols:
+            conn.execute(f"ALTER TABLE doc_comments ADD COLUMN {col} TEXT")
     decision_cols = _column_names(conn, "decisions")
     for col in ("context", "invalidated_at"):
         if col not in decision_cols:

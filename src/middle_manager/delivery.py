@@ -2,7 +2,8 @@
 
 Delivery is the only path that leaves the machine, so it is the most conservative
 step: it refuses unless an approved review is bound to the worktree's current
-head. Push uses plain git (works against any origin); PR creation uses ``gh``
+head, and a final report (see :mod:`middle_manager.final_report`) is bound to that
+same commit. Push uses plain git (works against any origin); PR creation uses ``gh``
 (preferred: ``gh-axi`` when present), or ``twg bb`` on an install configured for
 Bitbucket (see :mod:`middle_manager.forge`), and is skippable for local fixtures.
 """
@@ -351,6 +352,14 @@ def deliver(
     approved, reason = is_approved_at_head(task_id)
     if not approved:
         raise DeliveryError(f"refusing to deliver: {reason}")
+    # And never without the worker's final report for that same commit: the merge
+    # card and the pull request body tell the change's story from it.
+    from middle_manager import final_report
+
+    try:
+        final_report.require_for_delivery(task_id, head)
+    except final_report.ReportError as exc:
+        raise DeliveryError(f"refusing to deliver: {exc}") from exc
 
     pushed = False
     if push:
