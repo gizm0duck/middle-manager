@@ -117,7 +117,10 @@ stripes, tinted panels, chips, all-caps or matching cards; color only for troubl
 
 1. **Research each workstream in parallel** when there are several: one helper per
    workstream, each told to return a link for every claim and to mark what it
-   could not verify. Merge their findings yourself; do not paste them.
+   could not verify. Merge their findings yourself; do not paste them. Every
+   search of chat and connected sources follows the `chat-research` skill: start
+   from earlier updates and cursors, pick the lookup for the job, and report
+   what was not searched.
 2. **Check open pull request and ticket states at the source** (the forge, the
    tracker), not from a summary, a chat message or a helper's paraphrase. States
    change between the research and the meeting.

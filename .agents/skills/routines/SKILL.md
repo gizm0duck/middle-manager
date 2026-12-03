@@ -215,16 +215,11 @@ routine on its schedule. Run it by hand only when the user asks.
 ## Routines that watch conversations
 
 Some routines watch a chat channel or a pull request and act on what people say.
-Reading the conversation the wrong way makes them miss messages or answer
-themselves.
+How to read the conversation (from a watermark, a channel the user owns by its
+history rather than by search, a reply thread by its id, the date-filter and
+duplicate-link traps) is the `chat-research` skill; follow it, and keep the
+routine's watermark in `$MM_STATE_DIR`. What is particular to a routine:
 
-- **Read a channel the user owns directly, from a watermark.** Search indexes lag
-  behind new messages, private ones especially, so a search for "anything new"
-  can come back empty while the message sits in the channel. Read the channel's
-  history since the last message you handled, and keep that message's id or
-  timestamp in the routine's state as the watermark.
-- **Read a reply thread you started by its thread id**, not by searching for its
-  text. The thread is where the answers to your question arrive.
 - **Never treat your own messages as commands.** Anything signed by the manager,
   or posted by the account the routine posts as, is skipped, even when it reads
   like a request. Otherwise the routine acts on its own reply.
