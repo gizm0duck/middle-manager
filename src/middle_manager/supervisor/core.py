@@ -392,6 +392,26 @@ class Supervisor:
             reasoning=reasoning,
             ends_at=ends_at,
         )
+        # Everything durable about the task is settled before the lease, which on a
+        # large sparse repository can outlast the caller's socket timeout. On
+        # 2026-12-02 a dispatch timed out while leasing and the supervisor never
+        # finished it: the brief had only ever been archived by `mm dispatch` after
+        # a reply that never came, so `mm resume` started a worker with a title and
+        # no instructions. The archive is the copy a fresh-start resume sends.
+        brief_archived = None
+        if instructions.strip():
+            from middle_manager import preflight as _preflight
+
+            # A disk that cannot take the copy must not leave a half-made task behind.
+            with contextlib.suppress(OSError):
+                brief_archived = str(_preflight.archive_brief(repo, task_id, instructions))
+        # What the work builds on is durable too: a first start from `mm resume` has
+        # only the row to learn it from, and without it would start from main.
+        store.update_task_fields(conn, task_id, stacked_on=base, stacked_on_task=stack_on)
+        # This execution now names its task, so a resume while the lease is still
+        # being cut is refused at admission instead of starting a second worker.
+        with self._lock:
+            execution.task_id = task_id
 
         # The task row exists first because the lease's branch name carries the
         # task id. If no worktree can be leased, the row must not linger as a
@@ -669,6 +689,7 @@ class Supervisor:
             "prior_attempt": prior.task_id if prior is not None else None,
             "ends_at": ends_at,
             "sparse_advisory": lease.sparse_warning,
+            "brief_archived": brief_archived,
         }
 
     def _route_and_enforce(
@@ -933,6 +954,15 @@ class Supervisor:
         process_env = (
             environment.task_process_env(conn, repo_row, task_id) if repo_row is not None else {}
         )
+        # No worker process ever ran for this task: a dispatch that never got as
+        # far as starting one. (A missing session row alone is not enough — an
+        # interrupted first turn has none yet.) This launch is the worker's first,
+        # so it gets what a dispatch would have handed it — the whole archived
+        # brief, the repo memory and the environment block — not a continuation.
+        never_ran = not session_id and not superseded and _no_runner_ever(conn, task_id)
+        fresh = _fresh_start(conn, task, repo_row, message, ends_at) if never_ran else None
+        if fresh is not None:
+            packet, scope_preserved = fresh["instructions"], True
         spec = TaskSpec(
             task_id=task_id,
             title=task["title"],
@@ -945,9 +975,13 @@ class Supervisor:
             run_id=task["run_id"],
             branch=task["branch"],
             resume_session_id=session_id,
-            steer_message=packet,
+            steer_message=packet if fresh is None else None,
             process_env=process_env,
         )
+        if fresh is not None:
+            spec.memory_preamble = fresh["memory_preamble"]
+            spec.environment = fresh["environment"]
+            spec.process_env = fresh["process_env"] or process_env
         adapter = _adapter_for(spec.provider)
         runner = RunnerGuardian(adapter)
         with self._lock:
@@ -967,6 +1001,7 @@ class Supervisor:
                 "superseded_runners": superseded,
                 "status": "in_progress",
                 "scope_preserved": scope_preserved,
+                "fresh_start": fresh is not None,
                 "ends_at": ends_at,
                 "plan_reviews_delivered": feedback.plan_review_ids,
                 "reviews_delivered": feedback.review_ids,
@@ -1051,8 +1086,33 @@ class Supervisor:
             if fetched and git("reset", "--hard", "--quiet", fetched, "--").returncode == 0:
                 head = git("rev-parse", "HEAD").stdout.strip()
                 started_from = f"branch {branch} at {head[:8]} (from {remote})"
+        base_sha = task["base_sha"]
+        if started_from is None and not base_sha:
+            # The dispatch never got this far, so the checkout starts where it would
+            # have: the branch this task is stacked on, else the forge's default. A
+            # reused pool slot is parked wherever its last task left it.
+            stacked = task["stacked_on"]
+            start = stacked or (
+                (repo_row["default_branch"] or "main") if repo_row["forge_url"] else None
+            )
+            if start:
+                try:
+                    base_sha = _start_from_branch(
+                        lease.worktree_path,
+                        start,
+                        _repos.upstream_remote(repo_row),
+                        local_source=_lease_worktree_for_branch(conn, stacked) if stacked else None,
+                    )
+                except SupervisorError:
+                    # Nothing ran: give the slot back, so the next resume starts clean.
+                    with self._lock:
+                        self._leases[task_id] = (lease, local)
+                    with contextlib.suppress(Exception):
+                        self.release_task_lease(task_id, remove_branch=True)
+                    raise
+                started_from = f"{start} at {base_sha[:8]} (this task never started before)"
         if started_from is None:
-            base = task["base_sha"] or lease.base_sha
+            base = base_sha or lease.base_sha
             reset = git("reset", "--hard", "--quiet", base, "--")
             if reset.returncode != 0:
                 raise SupervisorError(
@@ -1060,12 +1120,15 @@ class Supervisor:
                     f"commit {base[:8]}: {reset.stderr.strip()[:200]}"
                 )
             started_from = f"base commit {base[:8]} (nothing of this task's was ever pushed)"
+        # A task whose dispatch never finished has no base commit on record, and
+        # review and delivery both measure the work from it.
         store.update_task_fields(
             conn,
             task_id,
             worktree_path=lease.worktree_path,
             lease_id=lease.id,
             branch=lease.branch,
+            **({} if task["base_sha"] else {"base_sha": base_sha or lease.base_sha}),
         )
         with self._lock:
             self._leases[task_id] = (lease, repo_row["local_path"])
@@ -1836,6 +1899,51 @@ def _self_contained(conn, task, message: str | None) -> tuple[str | None, bool]:
     if not scope:
         return message, False
     return f"{message}\n\n{scope}", True
+
+
+def _no_runner_ever(conn, task_id: int) -> bool:
+    row = conn.execute("SELECT 1 FROM runners WHERE task_id = ? LIMIT 1", (task_id,)).fetchone()
+    return row is None
+
+
+def _fresh_start(conn, task, repo_row, message: str | None, ends_at: str) -> dict | None:
+    """What a first launch from ``mm resume`` hands the worker, or None to resume as usual.
+
+    Only a task with an archived brief qualifies: without one there is nothing
+    more to send than the continuation already carries.
+    """
+    try:
+        from middle_manager import pr_body
+
+        brief = pr_body.archived_brief(conn, task)
+    except Exception:  # noqa: BLE001 - a missing archive falls back to a plain resume
+        brief = ""
+    if not brief.strip():
+        return None
+    from middle_manager import environment, memory
+
+    task_id = int(task["id"])
+    instructions = f"{brief.rstrip()}\n\n{message}" if message else brief
+    block = process_env = None
+    if repo_row is not None and task["worktree_path"]:
+        prepared = environment.prepare(
+            conn,
+            repo_row,
+            task_id=task_id,
+            worktree=task["worktree_path"],
+            branch=task["branch"],
+            ends_at=ends_at,
+        )
+        block, process_env = prepared.block, prepared.process_env
+    repo = repo_row["name"] if repo_row is not None else None
+    return {
+        "instructions": instructions,
+        "memory_preamble": (
+            memory.worker_context(repo, task_id=task_id, ends_at=ends_at) if repo else None
+        ),
+        "environment": block,
+        "process_env": process_env,
+    }
 
 
 def _require_plan_reviewed(conn, task_id: int, force_reason: str | None, *, via: str) -> None:
