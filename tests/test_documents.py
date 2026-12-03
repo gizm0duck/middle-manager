@@ -148,18 +148,18 @@ def test_an_explicit_kind_on_a_revision_moves_it(conn) -> None:
 
 
 def test_each_area_lists_only_its_own_kind_newest_first(app, conn) -> None:
-    docs.add(conn, key="plan", title="The plan", text=BRIEF, fmt="markdown")
+    docs.add(conn, key="plan", title="The rollout proposal", text=BRIEF, fmt="markdown")
     docs.add(conn, key="brief-a", title="Brief A", text=BRIEF, fmt="markdown", kind="document")
     docs.add(conn, key="brief-b", title="Brief B", text=BRIEF, fmt="markdown", kind="document")
     conn.execute("UPDATE docs SET updated_at = '2026-01-01T00:00:00+00:00' WHERE key = 'brief-a'")
     conn.commit()
 
     documents = _get(app, "/documents").body
-    assert "Brief A" in documents and "Brief B" in documents and "The plan" not in documents
+    assert "Brief A" in documents and "Brief B" in documents and "The rollout proposal" not in documents
     assert documents.index("Brief B") < documents.index("Brief A")
     assert 'href="/documents/brief-b"' in documents and "New" in documents
     proposals = _get(app, "/proposals").body
-    assert "The plan" in proposals and "Brief A" not in proposals
+    assert "The rollout proposal" in proposals and "Brief A" not in proposals
     assert 'href="/documents"' in proposals  # the nav item
 
 
