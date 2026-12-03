@@ -155,7 +155,8 @@ def test_each_area_lists_only_its_own_kind_newest_first(app, conn) -> None:
     conn.commit()
 
     documents = _get(app, "/documents").body
-    assert "Brief A" in documents and "Brief B" in documents and "The rollout proposal" not in documents
+    assert "Brief A" in documents and "Brief B" in documents
+    assert "The rollout proposal" not in documents
     assert documents.index("Brief B") < documents.index("Brief A")
     assert 'href="/documents/brief-b"' in documents and "New" in documents
     proposals = _get(app, "/proposals").body
