@@ -285,6 +285,31 @@ substitute where one is known: `chmod` → `git update-index --chmod=+x <file>` 
 delivered connected-agent task were exactly this friction (issue #79). Rewrite the
 command, or do that step yourself before dispatch.
 
+## 6b. Say what the environment can't do, up front
+
+A worker that learns its environment's limits by failing spends a turn per lesson,
+and often reports the failure as a defect in the code. The brief states, in one
+short "Environment" list before the work:
+
+- **Which commands need the sandbox off**, by name: typically `mm` itself, build
+  and package tools that write outside the worktree (a shared cache, a toolchain
+  directory), and `git fetch` from a remote the sandbox doesn't reach. Say what the
+  worker does when one is refused: record it under "Flagged, not done", never work
+  around it.
+- **Which checks cannot run there at all**, and who runs them instead: anything that
+  needs a container runtime, integration-test secrets, or a validation that needs
+  an interactive login. Name each one and say "CI runs it" or "the manager runs it
+  after delivery", so the worker neither tries for an hour nor reports the suite as
+  green without it.
+- **One push rule, the same everywhere.** It matches the task's terminal phase: a
+  task that ends at `done` pushes its lease branch, one that ends at `review`
+  leaves its commits local for the manager. Never write "do not push" in the brief
+  when the generated environment block says to push (or the reverse). A worker
+  given both follows one at random.
+- **The ticket key, when one is needed** in a commit title, branch or PR body: give
+  the exact key, or say exactly which placeholder to write (and that the manager
+  replaces it). A worker that has to guess invents one.
+
 ## 7. Don't restate the environment's command rules
 
 A `claude` dispatch already prepends them: one plain command per call, no pipes /
