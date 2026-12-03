@@ -60,10 +60,11 @@ credentials.
 - **Opening a pull request:** follow the `improve-middle-manager` skill. Maintainers
   apply the same list before merging, and a pull request that misses a rule is
   rejected. `make contribution-check BASE=origin/main` is its mechanical gate.
-- **Each pull request is one step that proves something.** mm's own changes follow
-  the same principle as the work it delivers: one question per pull request, useful
-  on its own, risky changes switched off, later steps stacked. See
-  ["Pull requests are steps"](docs/manager-runtime.md#pull-requests-are-steps).
+- **Each pull request is a building block.** mm's own changes follow the same
+  principle as the work it delivers: the fewest pull requests that each answer one
+  question and are useful on their own, risky changes switched off, later blocks
+  stacked. See
+  ["Pull requests are building blocks"](docs/manager-runtime.md#pull-requests-are-building-blocks).
 - **Prerequisite: gitleaks.** Contributing requires
   [gitleaks](https://github.com/gitleaks/gitleaks) (`brew install gitleaks`). The
   `pre-commit` hook refuses every commit without it, and it scans each commit for

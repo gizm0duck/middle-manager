@@ -5,9 +5,9 @@ description: >-
   request is opened, and the same list a maintainer applies before merging one:
   gitleaks installed and the commit hooks on, no private information from the
   contributor's installation (repositories, people, companies, hosts, home paths),
-  one step per pull request (one focused outcome, stacked when there are more)
-  on current main, commit titles that state the outcome with a body that says why, tests for every behavior change, the
-  safety model untouched, docs and skills kept true, and `make contribution-check`
+  one building block per pull request (one focused outcome that stands on its own) on
+  current main, commit titles that state the outcome with a body that says why, tests
+  for every behavior change, the safety model untouched, docs and skills kept true, and `make contribution-check`
   green. Use whenever you change mm's code, docs, skills or hooks for a pull
   request, file a GitHub issue against mm (including a performance review's action
   items), when the user asks to "contribute", "upstream", "open a PR against mm"
@@ -70,18 +70,20 @@ a commit hook is checked by hand before it's posted:
 ./bin/mm hygiene check --text-file pr-body.md --text-file issue.md
 ```
 
-## 3. One step per pull request
+## 3. One building block per pull request
 
-- A pull request is one step that proves something, as the runtime contract's
-  ["Pull requests are steps"](../../../docs/manager-runtime.md#pull-requests-are-steps)
+- A pull request is a building block, as the runtime contract's
+  ["Pull requests are building blocks"](../../../docs/manager-runtime.md#pull-requests-are-building-blocks)
   defines it: it answers one question, is useful on its own, is built on rather
-  than redone by the next step, can be judged in one sitting, and ships switched
+  than redone by the next one, can be judged in one sitting, and ships switched
   off if it is risky. That one question is the one outcome a user would notice,
   delivered with the tests and docs it needs. An unrelated cleanup is its own pull
   request.
-- Work in more than one step is a stack by default, as the runtime contract's
+- Aim for the fewest blocks that each stand on their own. One that nobody would
+  notice shipping alone joins the work that uses it.
+- Work that needs more than one block is a stack, as the runtime contract's
   "Stacked pull requests" section describes, never one pull request mixing several
-  outcomes. The first pull request's description names the steps that follow; no
+  outcomes. The first pull request's description names the blocks that follow; no
   plan file is committed.
 - Squash local work-in-progress into commits a reviewer can read. Each commit
   builds and passes on its own. Once a commit is pushed, don't amend or force-push
@@ -163,7 +165,7 @@ changes, don't merge) when any of these holds, and name the rule:
    the pull request's own description. The
    contributor rewrites it before the pull request is reopened. Don't merge it and
    scrub it afterward, because a merge publishes it.
-3. More than one outcome, a step that isn't useful on its own, or unrelated churn.
+3. More than one outcome, a block that isn't useful on its own, or unrelated churn.
 4. A commit title that isn't an outcome sentence, or a body with no why.
 5. A behavior change without a test, or a test that touches the network, a provider
    or real installation state.
