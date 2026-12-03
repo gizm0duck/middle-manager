@@ -609,6 +609,16 @@ def _routines_page(req: Request) -> Response:
     found = routines.list_routines()
     items: list[str] = []
     active: list[routines.Routine] = []
+    latest = {name: routines.runs_of(req.conn, name, 1) for name, _, _ in found}
+
+    def needs_a_look(entry: tuple) -> bool:
+        name, routine, _problem = entry
+        return routine is None or bool(
+            latest[name] and latest[name][0]["status"] in ("failed", "waiting")
+        )
+
+    found = sorted(found, key=lambda entry: not needs_a_look(entry))
+    looks = sum(1 for entry in found if needs_a_look(entry))
     for name, routine, problem in found:
         if routine is None:
             items.append(
@@ -660,12 +670,25 @@ def _routines_page(req: Request) -> Response:
 <p>When you ask for the same thing again and again, the manager offers to make it a routine:
 scripts for the mechanical part, the manager only for the judgment, and a page like this for
 every run.</p></section>"""
+    if not found:
+        lede = "Work you ask for again and again, made repeatable."
+    elif looks:
+        lede = f"{looks} of {len(found)} {'needs' if looks == 1 else 'need'} a look."
+    else:
+        lede = "All working."
+    about = shell.Side(
+        "About routines",
+        "<h2>What they are</h2><p>Work you ask for again and again, made repeatable. Open one to "
+        "run it, see its latest result and look back at every run.</p>"
+        "<h2>Schedules</h2><p>A routine with a schedule runs on its own while a manager session "
+        "is open. Pause it here.</p>"
+        "<h2>Trends</h2><p>A climbing red line means a routine is getting slower. Ask the manager "
+        "to make it cheaper.</p>",
+        slim=True,
+    )
     body = f"""
 <header class="ads-header"><h1>Routines</h1>
-<p class="ads-lede">Work you ask for again and again, made repeatable. Run one, see its latest
-result in a view made for it, and look back at every run. A climbing red line means a routine
-is getting slower: ask the manager to make it cheaper. A routine with a schedule runs on its
-own while a manager session is open; pause it here.</p>
+<p class="ads-lede">{esc(lede)}</p>
 </header>{_heartbeat_note(req, active)}{listing}"""
     response = page(
         req,
@@ -674,6 +697,7 @@ own while a manager session is open; pause it here.</p>
         body=body,
         css=ROUTINE_CSS,
         script=_SCHEDULE_SCRIPT,
+        right=about,
     )
     routines.mark_viewed(req.conn)
     return response

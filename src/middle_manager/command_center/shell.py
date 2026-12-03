@@ -148,7 +148,9 @@ SHELL_CSS = """
   .cc-shell, .cc-shell--left, .cc-shell--right, .cc-shell--left.cc-shell--right {
     grid-template-columns: minmax(0, 1fr); }
   .cc-shell > .cc-side { grid-column: 1; position: static; height: auto; border: 0;
-    border-bottom: 1px solid var(--ads-border); }
+    border-top: 1px solid var(--ads-border); }
+  .cc-shell > .cc-side--left { order: 2; }
+  .cc-shell > .cc-side--right { order: 3; }
   .cc-side__grip, .cc-side__toggle { display: none !important; }
   .cc-side--collapsed > .cc-side__body { display: block; }
   .cc-side__body, .cc-side--left .cc-side__body { height: auto; padding-top: 20px;
@@ -159,7 +161,7 @@ SHELL_CSS = """
   .cc-shell > .cc-side[data-overlay].cc-side--open { display: block; position: fixed; inset: 0;
     z-index: 20; overflow-y: auto; }
   .cc-side[data-overlay] .cc-side__back { display: inline-flex; align-items: center;
-    min-height: 44px; border: 0; background: none; padding: 0; font: inherit; cursor: pointer;
+    min-height: 44px; border: 0; background: none; padding: 0 16px; font: inherit; cursor: pointer;
     color: var(--ads-color-text-subtle); }
   .cc-side[data-overlay] .cc-side__body { padding-top: 8px; }
 }

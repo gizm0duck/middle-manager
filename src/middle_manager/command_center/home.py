@@ -262,15 +262,57 @@ def live_operations_html(conn: sqlite3.Connection, now: datetime) -> str:
 
 
 HOME_CSS = """
-.cc-home > * + * { margin-top: var(--ads-space-600); }
+.cc-home > * + * { margin-top: 44px; }
+.cc-qs { list-style: none; margin: 0; padding: 0; }
+.cc-qs > li { margin: 0; border-top: 1px solid var(--ads-border); }
+.cc-qs > li:last-child { border-bottom: 1px solid var(--ads-border); }
+.cc-q { display: grid; grid-template-columns: 150px minmax(0, 1fr) 130px; gap: 0 24px; width: 100%;
+  align-items: baseline; box-sizing: border-box; min-height: 46px; padding: 11px 16px;
+  margin: 0 -16px; width: calc(100% + 32px); border: 0; background: none; color: inherit;
+  font: inherit; text-align: left; cursor: pointer; }
+.cc-q__topic { color: var(--hue, var(--ads-color-text-subtle)); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.cc-q__title { font-weight: 500; line-height: 1.4; overflow-wrap: anywhere; }
+.cc-q__fact { color: var(--ads-color-text-subtle); text-align: right; }
+.cc-q__fact--draft { color: var(--ads-bg-brand-bold); font-weight: 600; }
+.cc-q:hover .cc-q__title { text-decoration: underline; text-decoration-thickness: 1px;
+  text-underline-offset: 4px; }
+.cc-q[aria-current="true"] { background: var(--ads-bg-selected); }
+.cc-q:focus-visible { outline: 2px solid var(--ads-border-focused); outline-offset: -2px; }
+/* The open question, in the sidebar: no box around it, its project's color on its title. */
+.cc-side .deck-card.ads-card { border: 0; padding: 0; background: none; }
+.cc-side .deck-card .ads-card__title { font-size: 22px; line-height: 27px; letter-spacing: -.02em;
+  font-weight: 600; color: var(--hue, var(--ads-color-text)); }
+.cc-side .deck-pager { padding-right: 44px; }
+.cc-side .deck-form .ads-choice { border-width: 1px 0 0; padding: 11px 0; background: none; }
+.cc-side .deck-form .ads-choice + .ads-choice { margin-top: 0; }
+.cc-side .deck-form .ads-choice:last-of-type { border-bottom-width: 1px; }
+.cc-side .deck-form .ads-choice:has(input:checked) { border-color: var(--ads-border); }
+.cc-side .deck-form .ads-choice:has(input:checked) .ads-choice__label {
+  color: var(--hue, var(--ads-color-text)); }
+.cc-side .merge-card { display: block; }
+.cc-side .merge-card > * + * { margin-top: var(--ads-space-200); }
+.cc-bands { display: flex; height: 150px; margin: 22px 0; }
+.cc-bands i { flex: 1; animation: cc-rise .45s cubic-bezier(.22, 1, .36, 1) both; }
+.cc-bands i:nth-child(1) { background: var(--mm-hue-1); animation-delay: 0ms; }
+.cc-bands i:nth-child(2) { background: var(--mm-hue-2); animation-delay: 40ms; }
+.cc-bands i:nth-child(3) { background: var(--mm-hue-3); animation-delay: 80ms; }
+.cc-bands i:nth-child(4) { background: var(--mm-hue-4); animation-delay: 120ms; }
+.cc-bands i:nth-child(5) { background: var(--mm-hue-5); animation-delay: 160ms; }
+.cc-bands i:nth-child(6) { background: var(--mm-hue-6); animation-delay: 200ms; }
+@keyframes cc-rise { from { clip-path: inset(100% 0 0 0); } to { clip-path: inset(0); } }
+@media (prefers-reduced-motion: reduce) { .cc-bands i { animation: none; } }
 .cc-desk > * + * { margin-top: var(--ads-space-200); }
-.cc-desk__head { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline;
+.cc-desk__head { display: flex; flex-wrap: wrap; gap: 4px 24px; align-items: flex-start;
   justify-content: space-between; }
-.cc-desk__head h1 { font-size: 24px; line-height: 30px; letter-spacing: -.01em; margin: 0; }
+.cc-desk__head h1 { font-size: 26px; line-height: 32px; letter-spacing: -.022em; font-weight: 600;
+  margin: 0; }
+.cc-desk__head .cc-deck-tabs { margin: 0; border: 0; }
 .cc-desk__head p { margin: 0; color: var(--ads-color-text-subtle); }
 .cc-desk-empty strong { color: var(--ads-color-text); }
-.cc-home-h { font-size: 20px; line-height: 26px; letter-spacing: -.01em;
-  margin: 0 0 var(--ads-space-150); }
+.cc-home-h { font-size: 15px; line-height: 20px; font-weight: 600; margin: 0 0 6px; }
+.cc-desk > .cc-home-h { margin-top: 28px; }
+.cc-desk > .cc-qs { margin-top: 0; }
 .cc-home-empty { margin: 0; color: var(--ads-color-text-subtle); }
 .cc-lanes { list-style: none; margin: 0; padding: 0; display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -301,9 +343,51 @@ HOME_CSS = """
 .cc-more > summary::-webkit-details-marker { display: none; }
 .cc-more[open] > summary { display: none; }
 .cc-more > .cc-works { border-top: 1px solid var(--ads-border); }
+@media (max-width: 1100px) {
+  .cc-q { grid-template-columns: minmax(0, 1fr) auto; }
+  .cc-q__topic { grid-column: 1 / -1; font-size: 13px; }
+}
 @media (max-width: 720px) {
   .cc-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cc-lanes > li { padding: 8px 0; }
   .cc-work { flex-wrap: wrap; }
 }
+"""
+
+#: The list and the open card follow each other: picking a question opens its card, and the
+#: list marks which card is open and which have an answer waiting to be sent.
+DESK_SCRIPT = r"""
+(function () {
+  var rows = Array.prototype.slice.call(document.querySelectorAll('[data-card-row]'));
+  if (!rows.length) return;
+  rows.forEach(function (row) {
+    row.addEventListener('click', function () {
+      document.dispatchEvent(new CustomEvent('deck:go', {
+        detail: { at: Number(row.dataset.at) } }));
+      mm.side.open('right');
+    });
+    row.addEventListener('keydown', function (e) {
+      var step = { ArrowDown: 1, ArrowUp: -1 }[e.key], to = rows[rows.indexOf(row) + (step || 0)];
+      if (!step || !to) return;
+      e.preventDefault();
+      to.focus();
+    });
+  });
+  document.addEventListener('deck:shown', function (e) {
+    rows.forEach(function (row) {
+      row.setAttribute('aria-current', String(Number(row.dataset.at) === e.detail.at));
+    });
+    var body = document.querySelector('.cc-side--right .cc-side__body');
+    if (body) body.scrollTop = 0;
+  });
+  document.addEventListener('deck:wanted', function () { mm.side.open('right'); });
+  document.addEventListener('deck:painted', function (e) {
+    rows.forEach(function (row) {
+      var fact = row.querySelector('.cc-q__fact');
+      var ready = e.detail.ready.indexOf(row.dataset.cardRow) >= 0;
+      fact.textContent = ready ? 'Ready to send' : fact.dataset.fact;
+      fact.classList.toggle('cc-q__fact--draft', ready);
+    });
+  });
+})();
 """

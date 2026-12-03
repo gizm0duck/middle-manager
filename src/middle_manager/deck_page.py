@@ -134,6 +134,11 @@ def _age(created_at: str, now: datetime) -> str:
     return f"{days} day{'s' if days != 1 else ''} old"
 
 
+def age_text(card: deck.Card, now: datetime) -> str:
+    """How old a card is, for a list of cards."""
+    return _age(card.created_at, now)
+
+
 def _none(_card: deck.Card) -> list[str]:
     return []
 
@@ -240,8 +245,9 @@ def _card(index: int, card: deck.Card, now: datetime, *, app: bool = False) -> s
     key = _e(card.key)
     fields = _choices(index, card, app=app) if card.options else _WRITTEN_FIELD.format(i=index)
     written_only = "" if card.options else " data-written-only"
+    project = f' data-project="{_e(card.repo)}"' if card.repo else ""
     return f"""
-    <article class="ads-card deck-card" id="card-{index}" data-key="{key}"
+    <article class="ads-card deck-card" id="card-{index}"{project} data-key="{key}"
              data-revision="{_e(draft_revision(card))}"{hidden}>
       <div>
         <h2 class="ads-card__title">{_e(title)}</h2>
@@ -305,6 +311,7 @@ PAGER_SCRIPT = r"""
   }
   var prev = document.querySelector('[data-deck-prev]');
   var next = document.querySelector('[data-deck-next]');
+  document.addEventListener('deck:go', function (e) { show(e.detail.at); });
   if (prev) prev.addEventListener('click', function () { show(at - 1); });
   if (next) next.addEventListener('click', function () { show(at + 1); });
   document.addEventListener('keydown', function (e) {

@@ -98,9 +98,16 @@ def _p(text: Any) -> str:
     return f"<p>{esc(str(text))}</p>" if text not in (None, "") else ""
 
 
-def runs(conn: sqlite3.Connection, *, repo: str | None = None, status: str | None = None) -> list:
-    """Runs newest first, each with its tasks (filtered by repo and task status)."""
+def runs(
+    conn: sqlite3.Connection,
+    *,
+    repo: str | None = None,
+    status: str | None = None,
+    query: str | None = None,
+) -> list:
+    """Runs newest first, each with its tasks, filtered by repo, status and title words."""
     repos = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM repos").fetchall()}
+    words = (query or "").lower().split()
     out = []
     for run in conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall():
         tasks = []
@@ -112,8 +119,10 @@ def runs(conn: sqlite3.Connection, *, repo: str | None = None, status: str | Non
                 continue
             if status and t["status"] != status:
                 continue
+            if not all(w in str(t["title"]).lower() for w in words):
+                continue
             tasks.append({"row": t, "repo": name})
-        if (repo or status) and not tasks:
+        if (repo or status or words) and not tasks:
             continue
         out.append({"run": run, "tasks": tasks})
     return out
@@ -182,6 +191,27 @@ def _event_body(conn: sqlite3.Connection, kind: str, p: dict[str, Any]) -> str:
     if kind in ("answer", "auto_answered"):
         text = p.get("answer") or text
     return _p(text)
+
+
+def latest_tasks(conn: sqlite3.Connection, limit: int) -> list[sqlite3.Row]:
+    """The tasks that changed most recently, newest first."""
+    return conn.execute(
+        "SELECT id, title, status, updated_at FROM tasks ORDER BY updated_at DESC, id DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+
+
+def pull_request_url(conn: sqlite3.Connection, task_id: int) -> str | None:
+    """The task's pull request, when its delivery recorded one at an https address."""
+    rows = conn.execute(
+        "SELECT * FROM events WHERE task_id = ? AND kind = 'delivered' ORDER BY id DESC",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        url = str(_payload(row).get("pr_url") or "")
+        if url.startswith("https://"):
+            return url
+    return None
 
 
 def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:

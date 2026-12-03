@@ -34,6 +34,7 @@ from middle_manager.command_center.web import (
     json_response,
     nav_counts,
     page,
+    project_css,
     register_nav,
     register_route,
     time_tag,
@@ -95,15 +96,76 @@ _DECK_FOOTER = """
   </footer>"""
 
 
-#: The desk's empty state, in the manager's voice.
+#: The desk's empty state, in the manager's voice, over the project colors.
 _DESK_EMPTY = """
   <section class="cc-desk-empty" aria-label="Cards">
+    <div class="cc-bands" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
     <p><strong>Nothing on your desk.</strong> I've got it.</p>
   </section>"""
 
+#: The desk's list, in the order the user should take it. A group with no cards is left out.
+_GROUPS = ("A worker is waiting", "Pick an answer", "Write an answer", "Put aside")
+
+
+def _group_of(card: deck.Card) -> str:
+    if card.status == "put_aside":
+        return "Put aside"
+    if card.blocks_worker:
+        return "A worker is waiting"
+    return "Pick an answer" if card.options else "Write an answer"
+
+
+def _desk_row(at: int, card: deck.Card, now: Any) -> str:
+    """One question in the list; picking it opens its card in the sidebar."""
+    project = f' data-project="{esc(card.repo)}"' if card.repo else ""
+    fact = deck_page.age_text(card, now)
+    topic = card.repo or ("To-do" if card.kind == "todo" else deck.kind_of(card).label)
+    return (
+        f'<li><button type="button" class="cc-q" data-card-row="{esc(card.key)}" '
+        f'data-at="{at}"{project}><span class="cc-q__topic">'
+        f"{esc(topic)}</span>"
+        f'<span class="cc-q__title">{esc(deck.heading(card.title))}</span>'
+        f'<span class="cc-q__fact" data-fact="{esc(fact)}">{esc(fact)}</span></button></li>'
+    )
+
+
+def _desk_list(cards: list[deck.Card], now: Any) -> str:
+    groups: dict[str, list[str]] = {g: [] for g in _GROUPS}
+    for at, card in enumerate(cards):
+        groups[_group_of(card)].append(_desk_row(at, card, now))
+    return "".join(
+        f'<h2 class="cc-home-h">{esc(g)}</h2><ul class="cc-qs">{"".join(rows)}</ul>'
+        for g, rows in groups.items()
+        if rows
+    )
+
+
+_NUMBERS = (
+    "No",
+    "One",
+    "Two",
+    "Three",
+    "Four",
+    "Five",
+    "Six",
+    "Seven",
+    "Eight",
+    "Nine",
+    "Ten",
+    "Eleven",
+    "Twelve",
+)
+
+
+def _desk_heading(waiting: int) -> str:
+    if not waiting:
+        return "Nothing needs you"
+    n = _NUMBERS[waiting] if waiting < len(_NUMBERS) else str(waiting)
+    return f"{n} {'question needs' if waiting == 1 else 'questions need'} you"
+
 
 def _deck_page(req: Request) -> Response:
-    """Home: the user's desk (the deck) first, then the plan, then Live operations."""
+    """Home: the questions (the deck) and the open one beside them, then the rest of the work."""
     cards = deck.open_cards(req.conn)
     waiting = sum(1 for c in cards if c.status == "open")
     aside = len(cards) - waiting
@@ -113,29 +175,36 @@ def _deck_page(req: Request) -> Response:
         count += f", {ready} with choices ready"
     if aside:
         count += f", {aside} put aside"
-    stack = (
-        deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER, app=True)
-        if cards
-        else _DESK_EMPTY
-    )
     body = f"""
 <div class="cc-home">
   <section class="cc-desk" aria-labelledby="cc-desk-title">
-    <div class="cc-desk__head"><h1 id="cc-desk-title">Your desk</h1><p>{esc(count)}</p></div>
-    {answered.deck_tabs(req.conn, "waiting")}{stack}
+    <div class="cc-desk__head"><div><h1 id="cc-desk-title">{esc(_desk_heading(waiting))}</h1>
+      <p>{esc(count)}</p></div>{answered.deck_tabs(req.conn, "waiting")}</div>
+    {_desk_list(cards, req.now) if cards else _DESK_EMPTY}
     {answered.pickup_line(req)}
   </section>
   {home.lanes_html(req.conn, req.now)}
   {home.live_operations_html(req.conn, req.now)}
 </div>"""
+    side = (
+        shell.Side(
+            "The open question",
+            deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER, app=True),
+            overlay=True,
+        )
+        if cards
+        else None
+    )
     return page(
         req,
         active="deck",
         title="Your desk",
         body=body,
-        css=deck_page.css() + answered.ANSWERED_CSS + home.HOME_CSS,
-        script=deck_page.PAGER_SCRIPT
+        css=deck_page.css() + answered.ANSWERED_CSS + home.HOME_CSS + project_css(req.conn),
+        script=home.DESK_SCRIPT
+        + deck_page.PAGER_SCRIPT
         + deck_drafts.deck_script(answered.anchor_href(""), answered.PATH),
+        right=side,
     )
 
 
@@ -272,26 +341,8 @@ _PHASE_WORDS = {
 def _replies_page(req: Request) -> Response:
     items = inbox.open_items(req.conn)
     if items:
-        lis = []
-        for row in items:
-            users = inbox.users_of(row)
-            phase = inbox.phase(row)
-            tag = (
-                f' <span class="ads-lozenge ads-lozenge--inprogress">{esc(_PHASE_WORDS[phase])}'
-                "</span>"
-                if _PHASE_WORDS.get(phase)
-                else ""
-            )
-            channel = f"#{row['channel_name']}" if row["channel_name"] else "a direct message"
-            lis.append(
-                f'<li><a class="cc-item" href="/replies/{quote(row["id"])}">'
-                f"<div><strong>{esc(row['sender'] or 'Someone')}</strong> in {esc(channel)}{tag}"
-                f'</div><div class="cc-item__meta">{_ago_of_ts(row, req)}</div>'
-                f'<div class="cc-preview">{inbox.render_text(row["text"], users)}</div></a></li>'
-            )
-        listing = f'<ul class="cc-list" aria-label="Mentions">{"".join(lis)}</ul>'
-    else:
-        listing = """<section class="ads-empty"><h2>No one is waiting on a reply</h2>
+        return _reply_view(req, items[0])
+    listing = """<section class="ads-empty"><h2>No one is waiting on a reply</h2>
 <p>Mentions that need your reply show up here after the manager's next Slack check.</p>
 </section>"""
     body = f"""
@@ -362,6 +413,16 @@ _REPLY_SCRIPT = r"""
 """
 
 
+_REPLY_CSS = """
+.cc-thread { list-style: none; margin: 0; padding: 0; max-width: 64ch; }
+.cc-thread > li { padding: 12px 0; border-bottom: 1px solid var(--ads-border); }
+.cc-thread .cc-quote { color: var(--ads-color-text-subtle); }
+.cc-reply__said { font-size: 18px; line-height: 27px; padding: 12px 0; }
+.cc-reply .ads-section { max-width: 720px; }
+.cc-reply .ads-section > h2 { font-size: 15px; line-height: 20px; }
+"""
+
+
 def _thread_html(row: sqlite3.Row, users: dict[str, str], req: Request) -> str:
     thread = inbox.thread_of(row)
     if not thread:
@@ -376,10 +437,7 @@ def _thread_html(row: sqlite3.Row, users: dict[str, str], req: Request) -> str:
             f'<div class="cc-quote">{inbox.render_text(str(entry.get("text") or ""), users)}'
             "</div></li>"
         )
-    return (
-        '<section class="ads-section"><h2>The thread</h2>'
-        f'<ul class="cc-list ads-stack">{"".join(items)}</ul></section>'
-    )
+    return f'<section aria-label="The thread"><ul class="cc-thread">{"".join(items)}</ul></section>'
 
 
 def _replies_rail(req: Request, current: str) -> shell.Side:
@@ -404,21 +462,36 @@ def _replies_rail(req: Request, current: str) -> shell.Side:
     return shell.Side("Waiting on a reply", shell.rail("Waiting on a reply", items, note))
 
 
+def _reply_about(req: Request, row: sqlite3.Row, channel: str) -> shell.Side:
+    """Where the message is from, how long it has waited, and how fresh the list is."""
+    link = row["permalink"] or ""
+    open_link = (
+        f'<p><a href="{esc(link)}" rel="noreferrer" target="_blank">Open in Slack</a></p>'
+        if link.startswith("https://")
+        else ""
+    )
+    body = (
+        f"<h2>Where</h2><p>{esc(channel)}</p>{open_link}"
+        f"<h2>Waiting since</h2><p>{_ago_of_ts(row, req)}</p>"
+        f"<h2>Slack</h2>{_connection_message(req)}"
+    )
+    return shell.Side("About this message", body, slim=True)
+
+
 def _reply_page(req: Request) -> Response:
     item_id = req.match.group("id") if req.match else ""
     try:
         row = inbox.get(req.conn, item_id)
     except inbox.InboxError:
         return _not_found(req, "replies", "That mention isn't in the list any more.")
+    return _reply_view(req, row)
+
+
+def _reply_view(req: Request, row: sqlite3.Row) -> Response:
+    """One conversation: everyone who waits, the thread and the reply, and what it is about."""
     users = inbox.users_of(row)
     phase = inbox.phase(row)
     channel = f"#{row['channel_name']}" if row["channel_name"] else "a direct message"
-    link = row["permalink"] or ""
-    open_link = (
-        f'<a href="{esc(link)}" rel="noreferrer" target="_blank">Open in Slack</a>'
-        if link.startswith("https://")
-        else ""
-    )
     if phase == "new":
         action = """<div class="ads-row"><button type="button" class="ads-btn ads-btn--primary"
   data-ask-draft>Propose a response</button></div>"""
@@ -458,25 +531,24 @@ def _reply_page(req: Request) -> Response:
     else:
         action = '<p class="ads-muted">This mention was replied to outside the Command Center.</p>'
     body = f"""
-<nav class="ads-breadcrumbs"><a href="/replies">Replies</a></nav>
-<header class="ads-header">
-  <h1>{esc(row["sender"] or "Someone")} in {esc(channel)}</h1>
-  <div class="ads-row"><span class="ads-lozenge">{_ago_of_ts(row, req)}</span>{open_link}</div>
-</header>
-<article class="ads-card" data-reply="{esc(row["id"])}" data-phase="{esc(phase)}"
+<header class="ads-header"><h1>{esc(row["sender"] or "Someone")}</h1>
+  <p class="ads-lede">{esc(channel)}</p></header>
+{_thread_html(row, users, req)}
+<article class="cc-reply" data-reply="{esc(row["id"])}" data-phase="{esc(phase)}"
          data-users="{esc(json.dumps(users))}">
-  <div class="cc-quote">{inbox.render_text(row["text"], users)}</div>
+  <div class="cc-quote cc-reply__said">{inbox.render_text(row["text"], users)}</div>
   <section class="ads-section"><h2>Your reply</h2>{action}
     <p class="ads-form__status" role="status" data-reply-status></p></section>
-</article>
-{_thread_html(row, users, req)}"""
+</article>"""
     return page(
         req,
         active="replies",
         title="Reply",
         body=body,
+        css=_REPLY_CSS,
         script=_REPLY_SCRIPT,
         left=_replies_rail(req, row["id"]),
+        right=_reply_about(req, row, channel),
     )
 
 
@@ -845,24 +917,54 @@ def _status_lozenge(status: str) -> str:
     return f'<span class="ads-lozenge{cls}">{esc(words)}</span>'
 
 
+_HISTORY_CSS = """
+.cc-find { padding: 0 24px 0 32px; }
+.cc-find .ads-field { margin: 0 0 14px; }
+.cc-find .ads-input { width: 100%; box-sizing: border-box; }
+.cc-find .ads-form__actions { display: flex; gap: 16px; align-items: center; }
+.cc-result { display: grid; grid-template-columns: minmax(0, 1fr) 150px 130px 110px; gap: 0 24px;
+  align-items: baseline; padding: 11px 0; color: inherit; text-decoration: none; }
+.cc-result strong { font-weight: 500; overflow-wrap: anywhere; }
+.cc-result:hover strong { text-decoration: underline; text-decoration-thickness: 1px;
+  text-underline-offset: 4px; }
+.cc-result > span { color: var(--ads-color-text-subtle); }
+.cc-result__project { color: var(--hue, var(--ads-color-text-subtle)) !important; }
+.cc-run { padding: 20px 0 6px; }
+.cc-run > h2 { font-size: 15px; line-height: 20px; margin: 0; }
+.cc-run .cc-list { margin-top: 6px; border-top: 1px solid var(--ads-border); }
+.cc-how { margin-top: var(--ads-space-300); }
+.cc-how > summary { cursor: pointer; width: fit-content; padding: 8px 0; font-weight: 600; }
+.cc-facts { display: grid; grid-template-columns: 140px 1fr; gap: 8px 24px; margin: 20px 0 0; }
+.cc-facts dt { color: var(--ads-color-text-subtle); }
+.cc-facts dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 1100px) {
+  .cc-result { grid-template-columns: minmax(0, 1fr) auto; }
+  .cc-result__when, .cc-result__project { grid-column: 1 / -1; }
+}
+@media (max-width: 820px) { .cc-find { padding: 0 16px; } }
+"""
+
+
 def _task_row(entry: dict[str, Any], req: Request, *, extra: str = "") -> str:
-    """One task in History: its title, then what it is and where it stands."""
+    """One result in History: what it was, where, how it ended, and when."""
     row = entry["row"]
-    facts = [f"task {int(row['id'])}", entry["repo"], extra]
+    project = f' data-project="{esc(entry["repo"])}"' if entry["repo"] else ""
+    said = ", ".join(f for f in (f"task {int(row['id'])}", extra) if f)
     return (
-        f'<li><a class="cc-item" href="/history/task/{int(row["id"])}">'
-        f"<div><strong>{esc(row['title'])}</strong></div>"
-        f'<div class="cc-item__meta">{_status_lozenge(row["status"])} '
-        f"{esc(' · '.join(f for f in facts if f))} · updated "
-        f"{time_tag(row['updated_at'], req.now)}</div></a></li>"
+        f'<li><a class="cc-result" href="/history/task/{int(row["id"])}"{project}>'
+        f'<strong title="{esc(said)}">{esc(row["title"])}</strong>'
+        f'<span class="cc-result__project">{esc(entry["repo"] or "")}</span>'
+        f"<span>{_status_lozenge(row['status'])}</span>"
+        f'<span class="cc-result__when">{time_tag(row["updated_at"], req.now)}</span></a></li>'
     )
 
 
 def _history_page(req: Request) -> Response:
     repo = req.query.get("repo") or None
     status = req.query.get("status") or None
+    q = (req.query.get("q") or "").strip()
     repos = [r["name"] for r in req.conn.execute("SELECT name FROM repos ORDER BY name")]
-    runs = history.runs(req.conn, repo=repo, status=status)
+    runs = history.runs(req.conn, repo=repo, status=status, query=q or None)
 
     def options(values: list[str], chosen: str | None, empty: str) -> str:
         out = [f'<option value="">{esc(empty)}</option>']
@@ -871,14 +973,17 @@ def _history_page(req: Request) -> Response:
             out.append(f'<option value="{esc(v)}"{sel}>{esc(v.replace("_", " "))}</option>')
         return "".join(out)
 
-    filters = f"""<form class="cc-filters" method="get" action="/history">
-  <div class="ads-field"><label class="ads-label" for="f-repo">Repository</label>
+    clear = '<a href="/history">Show everything</a>' if (repo or status or q) else ""
+    filters = f"""<h2>Find</h2><form class="cc-find" method="get" action="/history" role="search">
+  <div class="ads-field"><label class="ads-label" for="f-q">Words in the title</label>
+    <input class="ads-input" id="f-q" name="q" type="search" value="{esc(q)}"></div>
+  <div class="ads-field"><label class="ads-label" for="f-repo">Project</label>
     <select class="ads-input" id="f-repo" name="repo">{options(repos, repo, "All")}</select></div>
-  <div class="ads-field"><label class="ads-label" for="f-status">Status</label>
+  <div class="ads-field"><label class="ads-label" for="f-status">Result</label>
     <select class="ads-input" id="f-status" name="status">{
         options(list(history.TASK_STATUSES), status, "Any")
     }</select></div>
-  <button type="submit" class="ads-btn">Filter</button>
+  <div class="ads-form__actions"><button type="submit" class="ads-btn">Show</button>{clear}</div>
 </form>"""
     if runs:
         rows = []
@@ -902,15 +1007,22 @@ def _history_page(req: Request) -> Response:
             )
         listing = f'<ul class="cc-list">{"".join(rows)}</ul>'
     else:
-        what = "matches those filters" if (repo or status) else "has run yet"
+        what = "matches those filters" if (repo or status or q) else "has run yet"
         listing = f"""<section class="ads-empty"><h2>Nothing {esc(what)}</h2>
 <p>Every run and task the manager starts is recorded here.</p></section>"""
     body = f"""
 <header class="ads-header"><h1>History</h1>
 <p class="ads-lede">Everything the team has done, newest first, from Middle Manager's own
 record.</p>
-</header>{_history_tabs("tasks")}{filters}{listing}"""
-    return page(req, active="history", title="History", body=body)
+</header>{_history_tabs("tasks")}{listing}"""
+    return page(
+        req,
+        active="history",
+        title="History",
+        body=body,
+        css=_HISTORY_CSS + project_css(req.conn),
+        left=shell.Side("Find in history", filters),
+    )
 
 
 def _task_page(req: Request) -> Response:
@@ -930,19 +1042,51 @@ def _task_page(req: Request) -> Response:
         timeline = f'<ol class="cc-timeline">{items}</ol>'
     else:
         timeline = '<p class="ads-muted">Nothing has been recorded for this task yet.</p>'
-    facts = [f"task {task_id}", f"run {int(task['run_id'])}"]
+    facts = [("Result", _status_lozenge(task["status"]))]
     if repo:
-        facts.append(repo["name"])
+        facts.append(("Project", esc(repo["name"])))
+    facts.append(("Last update", time_tag(task["updated_at"], req.now)))
+    url = history.pull_request_url(req.conn, task_id)
+    if url:
+        link = f'<a href="{esc(url)}" target="_blank" rel="noopener noreferrer">{esc(url)}</a>'
+        facts.append(("Pull request", link))
     if task["branch"]:
-        facts.append(task["branch"])
+        facts.append(("Branch", esc(task["branch"])))
+    facts.append(("Task", f"{task_id}, in run {int(task['run_id'])}"))
+    rows = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in facts)
+    live = " open" if task["status"] in ("in_progress", "requested", "blocked") else ""
     body = f"""
-<nav class="ads-breadcrumbs"><a href="/history">History</a></nav>
-<header class="ads-header"><h1>{esc(task["title"])}</h1>
-<div class="ads-row">{_status_lozenge(task["status"])}{
-        "".join(f'<span class="ads-lozenge">{esc(f)}</span>' for f in facts)
-    }</div></header>
-<section class="ads-section" aria-label="Timeline">{timeline}</section>"""
-    return page(req, active="history", title=task["title"], body=body, css=merge_card.MERGE_CSS)
+<header class="ads-header"><h1>{esc(task["title"])}</h1></header>
+<dl class="cc-facts">{rows}</dl>
+<details class="cc-how"{live}><summary>How it got there</summary>
+<section class="ads-section" aria-label="Timeline">{timeline}</section></details>"""
+    return page(
+        req,
+        active="history",
+        title=task["title"],
+        body=body,
+        css=merge_card.MERGE_CSS + _HISTORY_CSS,
+        left=_results_rail(req, task_id),
+    )
+
+
+def _results_rail(req: Request, current: int) -> shell.Side:
+    """The latest results, beside the one being read."""
+    items = []
+    for row in history.latest_tasks(req.conn, 30):
+        at = wake.parse_time(row["updated_at"])
+        ago = wake.ago((req.now - at).total_seconds()) if at else ""
+        status = str(row["status"]).replace("_", " ").capitalize()
+        items.append(
+            (
+                f"/history/task/{int(row['id'])}",
+                row["title"],
+                ", ".join(f for f in (status, ago) if f),
+                int(row["id"]) == current,
+            )
+        )
+    side = '<p class="cc-rail__note"><a href="/history">Search all of History</a></p>'
+    return shell.Side("Latest results", shell.rail("Latest results", items) + side)
 
 
 def _decisions_page(req: Request) -> Response:

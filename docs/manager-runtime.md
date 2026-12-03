@@ -799,9 +799,9 @@ check intervals, so keep checking in. The title bar says the state in words: *Su
 off* when it is not running, *Manager is away* when you are stale, otherwise *Running*
 and how many workers are active. Opening it shows both facts and what to do.
 
-The home page starts with Your desk. A card a running worker waits on comes first,
-then cards with choices, then cards that need the user's own words. A card shows one
-short title: when its text is long, the title is the first clause and the rest opens
+The home page starts with Your desk: a list of every question, and the open one in the
+sidebar beside it. A card a running worker waits on comes first, then cards with
+choices, then cards that need the user's own words. A card shows one short title: when its text is long, the title is the first clause and the rest opens
 under *Show the full note*. So **start a to-do blocked on the user with a short clause
 that says what you need** ("Pick the launch date: ..."). A to-do has one answer box.
 

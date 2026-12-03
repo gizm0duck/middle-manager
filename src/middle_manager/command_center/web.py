@@ -398,6 +398,24 @@ def health_words(level: str, workers: int) -> str:
     return f"Running, {workers} worker{'s' if workers != 1 else ''} active"
 
 
+_PROJECT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+#: How many project colors there are (``--mm-hue-1`` and on); later projects reuse them.
+HUES = 6
+
+
+def project_css(conn: sqlite3.Connection) -> str:
+    """Each registered project's color, as ``--hue`` on what carries ``data-project``.
+
+    The order is the projects' names, so a project keeps its color from page to page.
+    """
+    names = [str(r["name"]) for r in conn.execute("SELECT name FROM repos ORDER BY name")]
+    return "".join(
+        f'[data-project="{name}"] {{ --hue: var(--mm-hue-{i % HUES + 1}); }}\n'
+        for i, name in enumerate(names)
+        if _PROJECT.match(name)
+    )
+
+
 def title_bar(req: Request, active: str) -> str:
     links = []
     counts = nav_counts(req.conn)

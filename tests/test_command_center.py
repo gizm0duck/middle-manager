@@ -431,7 +431,8 @@ def test_the_deck_page_shows_every_kind_and_escapes_todos(app, conn, tmp_path) -
 def test_the_deck_page_has_an_empty_state(app) -> None:
     body = _get(app, "/").body
     assert "Nothing on your desk.</strong> I've got it." in body
-    assert ">Your desk</h1><p>0 waiting</p>" in body
+    assert ">Nothing needs you</h1>" in body and "<p>0 waiting</p>" in body
+    assert 'data-side="right"' not in body, "no question, no sidebar for one"
 
 
 # --------------------------------------------------------------------------- home
@@ -520,6 +521,91 @@ def test_cards_with_choices_come_before_cards_that_need_words(app, conn) -> None
     _card(conn)
     assert [bool(c.options) for c in deck.open_cards(conn)] == [True, False]
     assert "2 waiting, 1 with choices ready" in _get(app, "/").body
+
+
+def test_the_desk_lists_every_question_and_opens_one_beside_it(app, conn) -> None:
+    board.add("Pick a launch date", blocked_on="user", conn=conn)
+    _card(conn)
+    body = _get(app, "/").body
+    page, side = body.split('data-side="right"', 1)
+    assert "Two questions need you</h1>" in page
+    assert page.index(">Pick an answer<") < page.index('data-card-row="limit"')
+    assert page.index('data-card-row="limit"') < page.index(">Write an answer<")
+    assert page.count("data-card-row=") == 2 and "<article" not in page
+    assert side.count("<article") == 2, "the cards themselves are in the sidebar"
+    for at, key in enumerate(c.key for c in deck.open_cards(conn)):
+        assert f'data-card-row="{key}" data-at="{at}"' in page, "a row opens its own card"
+
+
+def test_a_question_a_worker_waits_on_comes_first(app, conn) -> None:
+    _card(conn)
+    live = _task_at(conn, "Live one", "in_progress", phase="implement")
+    deck.add_card(
+        conn,
+        key="stuck",
+        title="Which endpoint?",
+        options=[deck.Option("a", "A"), deck.Option("b", "B")],
+        recommend="a",
+        task_id=live,
+    )
+    body = _get(app, "/").body
+    assert body.index(">A worker is waiting<") < body.index('data-card-row="stuck"')
+    assert body.index('data-card-row="stuck"') < body.index(">Pick an answer<")
+
+
+def test_a_project_name_never_reaches_the_stylesheet_unless_it_is_plain(conn) -> None:
+    from middle_manager.command_center import web
+
+    conn.execute("UPDATE repos SET name = 'x\"]{}*{color:red}' WHERE name = 'web-app'")
+    conn.commit()
+    assert web.project_css(conn) == ""
+    conn.execute("UPDATE repos SET name = 'web-app'")
+    conn.commit()
+    assert web.project_css(conn) == '[data-project="web-app"] { --hue: var(--mm-hue-1); }\n'
+
+
+def test_replies_opens_on_the_first_conversation_with_the_others_beside_it(app, conn) -> None:
+    inbox.sync(
+        conn,
+        [
+            {"id": "m1", "sender": "Ana", "text": "first", "ts": "1", "channel_name": "web-app"},
+            {"id": "m2", "sender": "Ben", "text": "second", "ts": "2"},
+        ],
+    )
+    first = inbox.open_items(conn)[0]
+    body = _get(app, "/replies").body
+    rail = body[body.index('data-side="left"') : body.index("<main")]
+    assert "Ana" in rail and "Ben" in rail and rail.count("aria-current=page") == 1
+    assert f'data-reply="{first["id"]}"' in body and "Waiting since" in body
+
+
+def test_history_finds_results_by_the_words_in_their_title(app, conn) -> None:
+    _task_at(conn, "Saved searches keep their order", "delivered")
+    _task_at(conn, "Billing page loads", "delivered")
+    body = _get(app, "/history?q=ORDER+saved").body
+    assert "Saved searches keep their order" in body and "Billing page loads" not in body
+    assert "Show everything" in body
+    assert "Nothing matches those filters" in _get(app, "/history?q=nowhere").body
+
+
+def test_a_result_leads_with_its_outcome_and_only_links_a_safe_pull_request(app, conn) -> None:
+    task_id = _task_at(conn, "Saved searches", "delivered")
+    run_id = store.get_task(conn, task_id)["run_id"]
+
+    def deliver(url: str) -> str:
+        store.append_event(
+            conn, kind="delivered", payload={"pr_url": url}, run_id=run_id, task_id=task_id
+        )
+        return _get(app, f"/history/task/{task_id}").body
+
+    assert (
+        "javascript:"
+        not in deliver("javascript:alert(1)").split("<main", 1)[1].split("How it got there", 1)[0]
+    )
+    body = deliver("https://forge.example.com/acmecorp/web-app/pull/3")
+    assert 'href="https://forge.example.com/acmecorp/web-app/pull/3"' in body
+    assert body.index("<dt>Result</dt>") < body.index("How it got there")
+    assert '<details class="cc-how">' in body, "a finished task's steps are folded away"
 
 
 def test_live_operations_lists_only_what_runs_now(app, conn) -> None:
