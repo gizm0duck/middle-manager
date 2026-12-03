@@ -104,7 +104,13 @@ _DESK_EMPTY = """
   </section>"""
 
 #: The desk's list, in the order the user should take it. A group with no cards is left out.
-_GROUPS = ("A worker is waiting", "Pick an answer", "Write an answer", "Put aside")
+_GROUPS = (
+    "A worker is waiting",
+    "Decide first",
+    "Pick an answer",
+    "Write an answer",
+    "Put aside",
+)
 
 
 def _group_of(card: deck.Card) -> str:
@@ -112,13 +118,15 @@ def _group_of(card: deck.Card) -> str:
         return "Put aside"
     if card.blocks_worker:
         return "A worker is waiting"
+    if card.details.first:
+        return "Decide first"
     return "Pick an answer" if card.options else "Write an answer"
 
 
 def _desk_row(at: int, card: deck.Card, now: Any) -> str:
     """One question in the list; picking it opens its card in the sidebar."""
     project = f' data-project="{esc(card.repo)}"' if card.repo else ""
-    fact = deck_page.age_text(card, now)
+    fact = card.details.why_now or deck_page.age_text(card, now)
     topic = card.repo or ("To-do" if card.kind == "todo" else deck.kind_of(card).label)
     return (
         f'<li><button type="button" class="cc-q" data-card-row="{esc(card.key)}" '
@@ -179,7 +187,8 @@ def _deck_page(req: Request) -> Response:
 <div class="cc-home">
   <section class="cc-desk" aria-labelledby="cc-desk-title">
     <div class="cc-desk__head"><div><h1 id="cc-desk-title">{esc(_desk_heading(waiting))}</h1>
-      <p>{esc(count)}</p></div>{answered.deck_tabs(req.conn, "waiting")}</div>
+      <p>{esc(count)}</p>{home.since_html(req.conn, req.now)}</div>
+    {answered.deck_tabs(req.conn, "waiting")}</div>
     {_desk_list(cards, req.now) if cards else _DESK_EMPTY}
     {answered.pickup_line(req)}
   </section>

@@ -63,7 +63,7 @@ import re
 import shlex
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -110,6 +110,8 @@ class Option:
     description: str = ""
     recommended: bool = False
     as_built: bool = False
+    #: How hard the choice is to take back, one of :data:`UNDO`, when the manager said.
+    undo: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -118,7 +120,70 @@ class Option:
             "description": self.description,
             "recommended": self.recommended,
             "as_built": self.as_built,
+            "undo": self.undo,
         }
+
+
+#: What taking a choice back would be like, and the words the card uses.
+UNDO = {"easy": "Easy to undo", "hard": "Hard to undo", "no": "Can't be undone"}
+#: How sure a piece of evidence is, and the words the card uses.
+EVIDENCE = {"verified": "Verified", "judgment": "My judgment", "unchecked": "Not checked"}
+WHY_NOW_MAX = 40
+MAX_EVIDENCE = 8
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """One thing a question rests on: how sure it is, where to see it, when it was checked."""
+
+    kind: str
+    text: str
+    url: str = ""
+    at: str = ""
+
+
+@dataclass(frozen=True)
+class Details:
+    """What the manager knows about a question beyond its choices. Every part is optional."""
+
+    why_now: str = ""
+    holds_up: str = ""
+    after: str = ""
+    first: bool = False
+    evidence: tuple[Evidence, ...] = ()
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self))
+
+
+def details_from(raw: str | None) -> Details:
+    """Stored details, tolerant of anything that doesn't read as them."""
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        return Details()
+    if not isinstance(data, dict):
+        return Details()
+    evidence = []
+    for e in data.get("evidence") or []:
+        if isinstance(e, dict) and e.get("kind") in EVIDENCE and e.get("text"):
+            names = ("kind", "text", "url", "at")
+            evidence.append(Evidence(**{k: str(e.get(k) or "") for k in names}))
+    words = {k: str(data.get(k) or "") for k in ("why_now", "holds_up", "after")}
+    return Details(**words, first=data.get("first") is True, evidence=tuple(evidence))
+
+
+def parse_evidence(spec: str, *, at: str) -> Evidence:
+    """``kind|what it is|https://where`` (the address is optional)."""
+    parts = [p.strip() for p in spec.split("|", 2)]
+    if len(parts) < 2 or parts[0] not in EVIDENCE or not parts[1]:
+        raise CardError(
+            f"evidence is 'verified|judgment|unchecked', then '|text|url', got {spec!r}"
+        )
+    url = parts[2] if len(parts) > 2 else ""
+    if url and not re.match(r"^https://[^\s]+$", url):
+        raise CardError(f"an evidence address must be https://, got {url!r}")
+    return Evidence(parts[0], parts[1], url, "" if parts[0] == "unchecked" else at)
 
 
 @dataclass
@@ -142,6 +207,7 @@ class Card:
     context: dict[str, Any] = field(default_factory=dict)
     blocks_worker: bool = False
     source: str = "authored"
+    details: Details = field(default_factory=Details)
 
     def option(self, value: str) -> Option | None:
         return next((o for o in self.options if o.value == value), None)
@@ -281,6 +347,7 @@ def _card_from_row(row: sqlite3.Row) -> Card:
         revision=row["revision"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        details=details_from(row["details"]),
     )
 
 
@@ -310,6 +377,7 @@ def add_card(
     repo: str | None = None,
     task_id: int | None = None,
     asked: str | None = None,
+    details: Details | None = None,
 ) -> tuple[Card, bool]:
     """Create or revise an authored card. Returns the card and whether it was a revision."""
     key = key.strip()
@@ -354,6 +422,11 @@ def add_card(
             "or leave out --repo"
         )
 
+    details = details or Details()
+    if len(details.why_now) > WHY_NOW_MAX:
+        raise CardError(f"--why-now is one short phrase, at most {WHY_NOW_MAX} characters")
+    if len(details.evidence) > MAX_EVIDENCE:
+        raise CardError(f"at most {MAX_EVIDENCE} pieces of evidence")
     now = _now()
     opts = json.dumps([o.to_dict() for o in options])
     existing = _row(conn, key)
@@ -362,10 +435,23 @@ def add_card(
         conn.execute(
             """
             INSERT INTO cards (key, kind, title, body, options, repo, run_id, task_id, asked,
-                               status, revision, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)
+                               details, status, revision, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)
             """,
-            (key, kind, title, body, opts, repo, run_id, task_id, asked, now, now),
+            (
+                key,
+                kind,
+                title,
+                body,
+                opts,
+                repo,
+                run_id,
+                task_id,
+                asked,
+                details.to_json(),
+                now,
+                now,
+            ),
         )
     elif existing["status"] in SETTLED:
         said = existing["answer"] or existing["written"] or "-"
@@ -377,11 +463,24 @@ def add_card(
         conn.execute(
             """
             UPDATE cards SET kind = ?, title = ?, body = ?, prior_body = ?, options = ?, repo = ?,
-                run_id = ?, task_id = ?, asked = ?, status = 'open', revision = revision + 1,
-                updated_at = ?
+                run_id = ?, task_id = ?, asked = ?, details = ?, status = 'open',
+                revision = revision + 1, updated_at = ?
             WHERE key = ?
             """,
-            (kind, title, body, existing["body"], opts, repo, run_id, task_id, asked, now, key),
+            (
+                kind,
+                title,
+                body,
+                existing["body"],
+                opts,
+                repo,
+                run_id,
+                task_id,
+                asked,
+                details.to_json(),
+                now,
+                key,
+            ),
         )
     conn.commit()
     card = _card_from_row(_row(conn, key))
@@ -657,6 +756,7 @@ def open_cards(conn: sqlite3.Connection) -> list[Card]:
         key=lambda c: (
             c.status == "put_aside",
             not c.blocks_worker,
+            not c.details.first,
             not c.options,
             _parse(c.created_at) or epoch,
             c.key,

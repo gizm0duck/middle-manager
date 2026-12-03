@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 30
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -317,7 +317,8 @@ CREATE TABLE IF NOT EXISTS cards (
     revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    answered_at TEXT
+    answered_at TEXT,
+    details TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_cards_status ON cards(status, created_at);
 
@@ -704,6 +705,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "styles" not in doc_cols:
         # A full HTML page's own stylesheet, carried into each section's frame.
         conn.execute("ALTER TABLE docs ADD COLUMN styles TEXT")
+    if "details" not in _column_names(conn, "cards"):
+        # Why a question matters now, what waits on it and what it rests on.
+        conn.execute("ALTER TABLE cards ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
     comment_cols = _column_names(conn, "doc_comments")
     for col in ("anchor", "quote"):
         # A comment on a document is an annotation on one element of the page, not

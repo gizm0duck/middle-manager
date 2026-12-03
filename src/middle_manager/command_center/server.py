@@ -40,6 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
+from middle_manager import pr_check
 from middle_manager.command_center import changes, signin
 from middle_manager.command_center import pages as _pages  # noqa: F401 - registers routes
 from middle_manager.command_center.web import Request, Response, find_route, json_response
@@ -139,6 +140,7 @@ class App:
         check_minutes: int = 10,
         connect: Callable[[], sqlite3.Connection] | None = None,
         supervisor_up: Callable[[], bool] = _supervisor_up,
+        check_pulls: Callable[[Callable[[], sqlite3.Connection]], object] | None = None,
     ) -> None:
         from middle_manager.state import db, init_db
 
@@ -150,6 +152,8 @@ class App:
         self.check_minutes = check_minutes
         self.connect = connect
         self.supervisor_up = supervisor_up
+        #: Looks up the deck's pull requests in the background; off unless it is given.
+        self.check_pulls = check_pulls
 
     def refuse(self, method: str, headers, path: str) -> tuple[int, str] | None:
         """Why this request is refused, or ``None`` when it may proceed."""
@@ -258,9 +262,11 @@ class App:
             )
             response = route.handler(req)
             response.nonce = req.nonce
-            return response
         finally:
             conn.close()
+        if method == "GET" and parts.path == "/" and self.check_pulls is not None:
+            self.check_pulls(self.connect)  # in the background; the next load shows it
+        return response
 
 
 def _handler_class(app: App) -> type[BaseHTTPRequestHandler]:
@@ -342,7 +348,11 @@ def from_config(**overrides) -> App:
     from middle_manager.config import app_policy
 
     policy = app_policy()
-    kwargs = {"port": policy.port, "check_minutes": policy.check_minutes}
+    kwargs = {
+        "port": policy.port,
+        "check_minutes": policy.check_minutes,
+        "check_pulls": pr_check.kick,
+    }
     kwargs.update(overrides)
     return App(**kwargs)
 

@@ -29,6 +29,7 @@ import math
 import re
 import shlex
 import sqlite3
+from datetime import UTC, datetime
 from typing import Any
 
 from middle_manager import deck, final_report
@@ -85,9 +86,20 @@ def observed(conn: sqlite3.Connection, task_id: int) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def record_observation(conn: sqlite3.Connection, task_id: int, entry: dict[str, Any]) -> None:
-    """Keep ``mm watch``'s latest look at a pull request, for the card's facts strip."""
-    seen = {"pr": entry.get("pr"), "state": entry.get("state"), "ci": entry.get("ci")}
+def record_observation(
+    conn: sqlite3.Connection,
+    task_id: int,
+    entry: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> None:
+    """Keep the latest look at a pull request and when it was taken, for the card's facts."""
+    seen = {
+        "pr": entry.get("pr"),
+        "state": entry.get("state"),
+        "ci": entry.get("ci"),
+        "checked_at": (now or datetime.now(UTC)).isoformat(timespec="seconds"),
+    }
     if observed(conn, task_id) != seen:
         store.set_task_env(conn, task_id, OBSERVED_KEY, json.dumps(seen), source="watch")
 
@@ -103,6 +115,16 @@ def _stacked_on(conn: sqlite3.Connection, task: sqlite3.Row) -> str | None:
         if parent is not None and parent["branch"]:
             return f"stacked on {parent['branch']}"
     return None
+
+
+def closed_unmerged(conn: sqlite3.Connection, task_id: int) -> bool:
+    """Was this task's pull request last seen closed on the forge without a merge?"""
+    return str(observed(conn, task_id).get("state") or "").upper() == "CLOSED"
+
+
+def waiting_tasks(conn: sqlite3.Connection) -> list[int]:
+    """The tasks whose pull request the deck asks the user to merge."""
+    return [int(c.context["task_id"]) for c in _merge_cards(conn)]
 
 
 def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
@@ -147,6 +169,7 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
                 and review["head_sha"] == head
             ),
             "checks": seen.get("ci"),
+            "checked_at": seen.get("checked_at"),
             "stacked_on": _stacked_on(conn, task),
             "report": None,
         }
@@ -394,12 +417,21 @@ def _merge_body(card: deck.Card) -> str:
         facts.append(f"+{int(report['added'])} −{int(report['removed'] or 0)}")
     if ctx.get("stacked_on"):
         facts.append(str(ctx["stacked_on"]))
+    facts.append(_checked_words(ctx.get("checked_at")))
     parts.append(
         '<ul class="merge-facts" aria-label="Facts">'
         + "".join(f"<li>{_e(f)}</li>" for f in facts)
         + "</ul></div>"
     )
     return "\n".join(parts)
+
+
+def _checked_words(checked_at: Any) -> str:
+    """When the pull request was last really looked up, or that it never was."""
+    at = deck._parse(checked_at) if isinstance(checked_at, str) else None
+    if at is None:
+        return "not checked since it was delivered"
+    return f"last checked {at.astimezone(UTC).strftime('%Y-%m-%d %H:%M')} UTC"
 
 
 def _merge_facts(card: deck.Card) -> list[str]:

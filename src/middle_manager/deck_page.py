@@ -86,6 +86,15 @@ _DECK_CSS = """
 .deck-pill { margin-left: var(--ads-space-100); font-size: 12px;
   color: var(--ads-color-text-subtle); white-space: nowrap; }
 .deck-choice__key { color: var(--ads-color-text-subtlest); margin-right: var(--ads-space-050); }
+.deck-undo--hard { color: var(--ads-color-text-danger); }
+.deck-details h3 { font-size: 15px; line-height: 20px; margin: 22px 0 4px; }
+.deck-details p { margin: 0; color: var(--ads-color-text-subtle); max-width: 64ch; }
+.deck-evidence { list-style: none; margin: 0; padding: 0; }
+.deck-evidence > li { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 0 12px;
+  margin: 0; padding: 7px 0; border-top: 1px solid var(--ads-border); overflow-wrap: anywhere; }
+.deck-evidence > li > span, .deck-evidence small { color: var(--ads-color-text-subtle); }
+.deck-evidence > li[data-evidence="unchecked"] > span { color: var(--ads-color-text-danger); }
+.deck-evidence small { display: block; font-size: 13px; }
 .deck-written { display: none; }
 .deck-form:has(input[value="__written__"]:checked) .deck-written,
 .deck-form[data-written-only] .deck-written { display: block; }
@@ -177,6 +186,10 @@ def _option(index: int, n: int, opt: deck.Option, *, preselect: bool = True) -> 
         pills += '<span class="deck-pill">As built today</span>'
     desc = f'<div class="ads-choice__desc">{_e(opt.description)}</div>' if opt.description else ""
     checked = " checked" if opt.recommended and preselect else ""
+    undo = deck.UNDO.get(opt.undo, "")
+    if undo:
+        tone = "" if opt.undo == "easy" else " deck-undo--hard"
+        desc += f'<div class="ads-choice__desc deck-undo{tone}">{_e(undo)}</div>'
     return (
         f'<label class="ads-choice" for="c{index}-o{n}">'
         f'<input type="radio" id="c{index}-o{n}" name="choice" value="{_e(opt.value)}" '
@@ -263,7 +276,34 @@ def _card(index: int, card: deck.Card, now: datetime, *, app: bool = False) -> s
         <p class="ads-form__status" role="status"></p>
         <pre class="ads-code deck-cmd" hidden><code></code></pre>
       </form>
+      {_details(card)}
     </article>"""
+
+
+def _details(card: deck.Card) -> str:
+    """What waits on the answer, what happens next, and what the question rests on."""
+    d = card.details
+    parts = [
+        f"<h3>{heading}</h3><p>{_e(text)}</p>"
+        for heading, text in (("Waiting on this", d.holds_up), ("After you answer", d.after))
+        if text
+    ]
+    if d.evidence:
+        rows = []
+        for e in d.evidence:
+            text = _e(e.text)
+            if e.url.startswith("https://"):
+                text = f'<a href="{_e(e.url)}" target="_blank" rel="noopener noreferrer">{text}</a>'
+            at = deck._parse(e.at)
+            when = f"<small>{at.strftime('%Y-%m-%d')}</small>" if at else ""
+            rows.append(
+                f'<li data-evidence="{_e(e.kind)}"><span>{_e(deck.EVIDENCE[e.kind])}</span>'
+                f"<div>{text}{when}</div></li>"
+            )
+        parts.append(
+            f'<h3>What this is based on</h3><ul class="deck-evidence">{"".join(rows)}</ul>'
+        )
+    return f'<div class="deck-details">{"".join(parts)}</div>' if parts else ""
 
 
 #: A card with nothing to pick from has one box, and the box is the answer.

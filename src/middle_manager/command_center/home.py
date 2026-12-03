@@ -15,7 +15,8 @@ Execute   ``in_progress`` at ``implement``, ``test`` or ``blocked``.
 Verify    ``in_progress`` whose newest note is ``review`` or ``done`` (wrapping up),
           ``worker_done`` (waiting on the manager's review), and ``delivered`` with a
           pull request on record that has not merged or closed.
-Ship      ``delivered`` with a merge on record, or delivered without a pull request.
+Ship      ``delivered`` with a merge on record or seen on the forge, or delivered without
+          a pull request. One whose pull request was closed unmerged is in no lane.
           Only the most recent few are shown.
 ========  ===========================================================================
 
@@ -32,6 +33,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 
+from middle_manager import merge_card
 from middle_manager.command_center import wake
 from middle_manager.command_center.web import esc
 from middle_manager.state import store
@@ -101,6 +103,9 @@ def lane_of(conn: sqlite3.Connection, task: sqlite3.Row) -> tuple[str, str] | No
             return "Ship", "merged"
         if _open_pr(conn, task):
             return "Verify", "pull request open"
+        seen = merge_card.observed(conn, int(task["id"]))
+        if str(seen.get("state") or "").upper() == "CLOSED":
+            return None  # closed on the forge without a merge: over, and nothing shipped
         return "Ship", "delivered"
     return "Execute", status.replace("_", " ")
 
@@ -261,8 +266,67 @@ def live_operations_html(conn: sqlite3.Connection, now: datetime) -> str:
     )
 
 
+#: A visit ends after this long with no look at the desk; the next look starts a new one.
+VISIT_MINUTES = 30
+VISIT_META = "desk_visit"
+
+
+def last_visit(conn: sqlite3.Connection, now: datetime) -> datetime | None:
+    """When the user's previous visit to the desk ended; records this look.
+
+    Looks less than :data:`VISIT_MINUTES` apart are one visit, so a reload doesn't
+    make everything old.
+    """
+    try:
+        saved = json.loads(wake.get_meta(conn, VISIT_META) or "{}")
+    except ValueError:
+        saved = {}
+    looked = wake.parse_time(saved.get("looked"))
+    before = wake.parse_time(saved.get("before"))
+    if looked is not None and (now - looked).total_seconds() > VISIT_MINUTES * 60:
+        before = looked
+    saved = {"looked": now.isoformat(), "before": before.isoformat() if before else None}
+    wake.set_meta(conn, VISIT_META, json.dumps(saved))
+    return before
+
+
+def since_html(conn: sqlite3.Connection, now: datetime) -> str:
+    """One line on what happened since the user's previous visit, or nothing on the first."""
+    before = last_visit(conn, now)
+    if before is None:
+        return ""
+    since = before.isoformat()
+
+    def count(sql: str) -> int:
+        return int(conn.execute(sql, (since,)).fetchone()[0])
+
+    finished = count(
+        "SELECT COUNT(DISTINCT task_id) FROM events WHERE kind = 'delivered' AND created_at > ?"
+    )
+    broke = count(
+        "SELECT COUNT(*) FROM tasks WHERE status IN ('failed', 'worker_stopped', "
+        "'needs_recovery') AND updated_at > ?"
+    )
+    handled = count(
+        "SELECT COUNT(*) FROM app_requests WHERE kind = 'app_card_answered' AND handled_at > ?"
+    )
+    facts = [
+        f"{n} {one if n == 1 else many}"
+        for n, one, many in (
+            (finished, "task finished", "tasks finished"),
+            (broke, "task stopped or failed", "tasks stopped or failed"),
+            (handled, "of your answers handled", "of your answers handled"),
+        )
+        if n
+    ]
+    ago = wake.ago((now - before).total_seconds())
+    said = ", ".join(facts) if facts else "nothing new"
+    return f'<p class="cc-since">Since your last visit, {esc(ago)}: {esc(said)}.</p>'
+
+
 HOME_CSS = """
 .cc-home > * + * { margin-top: 44px; }
+.cc-since { margin: 2px 0 0; color: var(--ads-color-text-subtle); }
 .cc-qs { list-style: none; margin: 0; padding: 0; }
 .cc-qs > li { margin: 0; border-top: 1px solid var(--ads-border); }
 .cc-qs > li:last-child { border-bottom: 1px solid var(--ads-border); }
