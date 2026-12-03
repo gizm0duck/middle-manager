@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -39,6 +40,24 @@ def add_parsers(sub) -> None:
     cadd.add_argument("--repo", help="registered repository this is about")
     cadd.add_argument("--task", type=int, dest="task_id", help="task this is about")
     cadd.add_argument("--asked", help="the user's own words that prompted it")
+    cadd.add_argument("--why-now", default="", metavar="TEXT", help="a short phrase for the list")
+    cadd.add_argument("--holds-up", default="", metavar="TEXT", help="what waits on the answer")
+    cadd.add_argument("--after", default="", metavar="TEXT", help="what happens once answered")
+    cadd.add_argument("--first", action="store_true", help="the user should decide this first")
+    cadd.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        metavar="KIND|TEXT|URL",
+        help="what it rests on: verified, judgment or unchecked, then the fact (URL optional)",
+    )
+    cadd.add_argument(
+        "--undo",
+        action="append",
+        default=[],
+        metavar="VALUE=HOW",
+        help="how hard a choice is to take back: easy, hard or no",
+    )
     cadd.add_argument("--kind", default="decision", help="card kind (default: decision)")
     cwd = csub.add_parser("withdraw", help="take a card off the deck unanswered")
     cwd.add_argument("key")
@@ -81,6 +100,20 @@ def _cmd_card(args: argparse.Namespace) -> int:
         if args.card_cmd == "add":
             body = args.body_file.read_text(encoding="utf-8") if args.body_file else args.body or ""
             options = [deck.parse_option(spec) for spec in args.option]
+            for spec in args.undo:
+                value, _, how = spec.partition("=")
+                option = next((o for o in options if o.value == value), None)
+                if option is None or how not in deck.UNDO:
+                    raise deck.CardError(f"--undo is an option's value=easy|hard|no, got {spec!r}")
+                option.undo = how
+            at = datetime.now(UTC).isoformat(timespec="seconds")
+            details = deck.Details(
+                why_now=args.why_now.strip(),
+                holds_up=args.holds_up.strip(),
+                after=args.after.strip(),
+                first=args.first,
+                evidence=tuple(deck.parse_evidence(spec, at=at) for spec in args.evidence),
+            )
             prior = decisions.find_matching(conn, args.title)
             card, revised = deck.add_card(
                 conn,
@@ -94,6 +127,7 @@ def _cmd_card(args: argparse.Namespace) -> int:
                 task_id=args.task_id,
                 asked=args.asked,
                 kind=args.kind,
+                details=details,
             )
             if prior is not None:
                 print(

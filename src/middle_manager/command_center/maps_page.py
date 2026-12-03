@@ -24,7 +24,7 @@ import sqlite3
 from typing import Any
 from urllib.parse import quote
 
-from middle_manager.command_center import maps, wake
+from middle_manager.command_center import maps, shell, wake
 from middle_manager.command_center.web import (
     NavItem,
     Request,
@@ -50,7 +50,7 @@ _TONE_TOKEN = {
 MAP_CSS = (
     "\n".join(f".mp-tone-{t} {{ --mp-tone: var({v}); }}" for t, v in _TONE_TOKEN.items())
     + """
-main.ads-page:has(.mp-stage) { max-width: 1400px; }
+.ads-page > .ads-section:has(.mp-stage) { max-width: 1500px; }
 .mp-summary { max-width: 76ch; }
 .mp-summary p { margin: 0; }
 .mp-summary p + p { margin-top: var(--ads-space-100); }
@@ -61,7 +61,7 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
   align-items: center; }
 .mp-chips, .mp-walks { display: flex; gap: 6px; flex-wrap: wrap; }
 .mp-chip { border: 1px solid var(--ads-border-bold); background: var(--ads-surface);
-  color: var(--ads-color-text); border-radius: 999px; padding: 3px 11px; font: inherit;
+  color: var(--ads-color-text); border-radius: 2px; padding: 5px 11px; font: inherit;
   font-size: 13px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .mp-chip[aria-pressed="false"] { color: var(--ads-color-text-subtlest);
   background: var(--ads-surface-sunken); text-decoration: line-through; }
@@ -103,7 +103,7 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
   transition: opacity .2s; pointer-events: none; paint-order: stroke;
   stroke: var(--ads-surface-sunken); stroke-width: 5px; stroke-linejoin: round; }
 .mp-edge-label.mp-show { opacity: 1; }
-.mp-dim { opacity: .14; }
+.mp-dim { opacity: .3; }
 .mp-node { cursor: pointer; transition: opacity .2s; }
 .mp-box { fill: var(--ads-surface-raised); stroke: var(--ads-border-bold); stroke-width: 1; }
 .mp-node.mp-tone-todo .mp-box { stroke-dasharray: 4 3; fill: var(--ads-surface); }
@@ -124,7 +124,7 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
 .mp-node.mp-current .mp-box { animation: mp-beat .65s ease-out; }
 @keyframes mp-beat { 0% { stroke-width: 7; } 100% { stroke-width: 3; } }
 .mp-tip { position: absolute; pointer-events: none; background: var(--ads-color-text);
-  color: var(--ads-surface); font-size: 12.5px; padding: 6px 9px; border-radius: 5px;
+  color: var(--ads-surface); font-size: 13px; padding: 6px 9px; border-radius: 2px;
   max-width: 280px; opacity: 0; transition: opacity .12s; z-index: 5; line-height: 1.4; }
 .mp-panel { border: 1px solid var(--ads-border); border-left: 0;
   background: var(--ads-surface-raised);
@@ -142,14 +142,31 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
 .mp-panel dd { margin: 0; }
 .mp-close { position: absolute; right: 10px; top: 8px; border: 0; background: none;
   color: var(--ads-color-text-subtle); font-size: 22px; line-height: 1; cursor: pointer;
-  padding: 4px 8px; border-radius: 4px; }
+  padding: 4px 8px; border-radius: 2px; }
 .mp-panel-inner { position: relative; }
+/* In the page's own sidebar (the map page), the panel is just its contents. */
+.cc-side .mp-panel { display: block; border: 0; border-radius: 0; background: none; padding: 0;
+  max-height: none !important; overflow: visible; }
+.cc-side .mp-panel h3 { font-size: 22px; line-height: 1.2; letter-spacing: -.02em;
+  font-weight: 600; margin-right: 72px; }
+.cc-side .mp-panel h4 { font-size: 15px; color: var(--ads-color-text); margin-top: 22px; }
+.cc-side .mp-close { right: 34px; top: -8px; }
+.cc-side .mp-panel .mp-summary p:first-child { font-size: 17px; line-height: 25px; }
+@media (min-width: 821px) { .mp-summary--narrow { display: none; } }
+.mp-answer { margin-top: var(--ads-space-100); }
+.mp-answer fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.mp-answer label.mp-pick { display: grid; grid-template-columns: 16px 1fr; gap: 0 12px;
+  align-items: start; padding: 10px 0; border-top: 1px solid var(--ads-border); cursor: pointer; }
+.mp-answer .mp-pick:last-child { border-bottom: 1px solid var(--ads-border); }
+.mp-answer .mp-pick input { margin: 4px 0 0; }
+.mp-answer .mp-pick b { font-weight: 600; }
+.mp-answer .mp-pick span { display: block; color: var(--ads-color-text-subtle); }
+.mp-answer .mp-words { margin-top: 10px; }
 .mp-status { display: inline-flex; align-items: center; gap: 5px; font-weight: 650;
   font-size: 13px; }
 .mp-go { border: 0; background: none; color: var(--ads-color-link); padding: 0; font: inherit;
   cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 2px; }
-.mp-decision { background: var(--ads-surface-sunken);
-  padding: var(--ads-space-100) var(--ads-space-150); border-radius: var(--ads-radius-small); }
+.mp-decision > :first-child { margin-top: 0; }
 .mp-panel textarea { width: 100%; box-sizing: border-box; }
 .mp-legend { display: flex; flex-wrap: wrap; gap: var(--ads-space-100) var(--ads-space-200);
   font-size: 12px; color: var(--ads-color-text-subtle); align-items: center; }
@@ -162,6 +179,9 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
 .mp-details[open] > summary { margin-bottom: var(--ads-space-150); }
 .mp-sources { font-size: 13px; color: var(--ads-color-text-subtle); }
 .mp-sources a + a::before, .mp-sources span + span::before { content: ""; }
+@media (max-width: 820px) {
+  .cc-side .mp-close { display: none; }
+}
 @media (max-width: 980px) {
   .mp-stage.mp-open { grid-template-columns: minmax(0, 1fr); }
   .mp-stage.mp-open .mp-mapwrap { border-radius: var(--ads-radius-medium); }
@@ -179,11 +199,16 @@ _MAP_SCRIPT = r"""
 (function () {
   var data = JSON.parse(document.getElementById('mp-data').textContent);
   var NS = 'http://www.w3.org/2000/svg';
-  var W = 232, H = 64, PAD = 8, LANE_W = W + 2 * PAD, GAP = 28, X0 = 14, ROW0 = 76, STEP = 94;
+  var W = 232, H = 64, PAD = 8, LANE_W = W + 2 * PAD, X0 = 14, ROW0 = 76, STEP = 94;
+  // Room between lanes for the reasons on the arrows, as far as the page's width allows.
+  var lanes = data.lanes.length;
+  var GAP = lanes < 2 ? 28 : Math.max(28, Math.min(112, (1240 - lanes * LANE_W) / (lanes - 1)));
   var svg = document.getElementById('mp-map');
   var stage = document.getElementById('mp-stage');
   var wrap = document.getElementById('mp-mapwrap');
   var panel = document.getElementById('mp-panel');
+  var side = panel.closest('.cc-side');  // the map page's own sidebar, when it has one
+  var rest = panel.cloneNode(true);  // what the panel says while nothing is picked
   var tip = document.getElementById('mp-tip');
   var live = document.getElementById('mp-live');
   var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -238,7 +263,7 @@ _MAP_SCRIPT = r"""
   });
   data.lanes.forEach(function (l) {
     var x = laneX(l.id);
-    el('rect', { 'class': 'mp-lane', x: x, y: 14, width: LANE_W, height: height - 28, rx: 8 }, svg);
+    el('rect', { 'class': 'mp-lane', x: x, y: 14, width: LANE_W, height: height - 28, rx: 2 }, svg);
     var t = el('text', { 'class': 'mp-lane-title', x: x + 14, y: 38 }, svg);
     t.textContent = l.title; fit(t, LANE_W - 24);
     if (l.sub) {
@@ -289,7 +314,7 @@ _MAP_SCRIPT = r"""
     var g = el('g', { 'class': 'mp-node mp-tone-' + s.tone, tabindex: '0', role: 'button',
       'aria-label': label, 'data-node': n.id,
       transform: 'translate(' + P.x + ',' + P.y + ')' }, nodeG);
-    el('rect', { 'class': 'mp-box', width: W, height: H, rx: 8 }, g);
+    el('rect', { 'class': 'mp-box', width: W, height: H, rx: 2 }, g);
     el('rect', { 'class': 'mp-bar', x: 0, y: 8, width: 4, height: H - 16, rx: 2 }, g);
     var t = el('text', { 'class': 'mp-t', x: 16, y: 22 }, g);
     t.textContent = n.title;
@@ -329,7 +354,9 @@ _MAP_SCRIPT = r"""
   var labelG = el('g', {}, svg);
   edgeEls.forEach(function (e) {
     var mid = e.p.getPointAtLength(e.p.getTotalLength() / 2);
-    e.t = el('text', { 'class': 'mp-edge-label', x: mid.x, y: mid.y - 6, 'text-anchor': 'middle' },
+    var upright = byId[e.a].lane === byId[e.b].lane;
+    e.t = el('text', { 'class': 'mp-edge-label', x: mid.x, y: mid.y + (upright ? 4 : -6),
+      'text-anchor': 'middle' },
       labelG);
     e.t.textContent = e.reason;
   });
@@ -428,9 +455,12 @@ _MAP_SCRIPT = r"""
       kids.push(h('p', { text: c.status === 'open' ? 'Not answered yet.' :
         'Put aside; not answered yet.' }));
     } else if (c && (c.status === 'open' || c.status === 'put_aside')) {
-      var a = h('a', { href: '/#card=' + encodeURIComponent(c.key),
-        text: c.status === 'open' ? 'Answer it on your desk' :
-          'Put aside; open it on your desk' });
+      if (data.answerUrl) {
+        kids = [kids[0], answerForm(n, d, c)];
+        if (c.status === 'put_aside') kids.push(h('p', { cls: 'ads-subtlest',
+          text: 'You put this aside.' }));
+      }
+      var a = h('a', { href: '/#card=' + encodeURIComponent(c.key), text: 'Open it on your desk' });
       kids.push(h('p', {}, [a]));
     } else if (c && c.status === 'answered') {
       kids.push(h('p', { text: 'You answered: ' + c.said }));
@@ -440,6 +470,52 @@ _MAP_SCRIPT = r"""
       kids.push(h('p', { cls: 'ads-subtlest', text: 'Not on the deck.' }));
     }
     return h('div', { cls: 'mp-decision' }, kids);
+  }
+  /** The decision's card, answered from here: the same answer the desk would send. */
+  function answerForm(n, d, c) {
+    var name = 'mp-pick-' + n.id;
+    function pick(value, label, description, recommended) {
+      return h('label', { cls: 'mp-pick' }, [
+        h('input', { type: 'radio', name: name, value: value }),
+        h('div', {}, [h('b', { text: label + (recommended ? ' (recommended)' : '') }),
+          description ? h('span', { text: description }) : null])]);
+    }
+    var picks = d.options.map(function (o) {
+      return pick(o.value, o.label, o.description, o.value === d.recommend);
+    });
+    picks.push(pick('', 'Something else', 'Write your own answer.', false));
+    var words = h('textarea', { cls: 'ads-textarea mp-words', rows: '2', hidden: '',
+      'aria-label': 'Your answer' });
+    var btn = h('button', { type: 'submit', cls: 'ads-btn ads-btn--primary', text: 'Submit' });
+    var st = h('p', { cls: 'ads-form__status', role: 'status' });
+    var set = h('fieldset', {}, [h('legend', { cls: 'cc-sr', text: d.question })].concat(picks));
+    var f = h('form', { cls: 'mp-answer' }, [set, words,
+      h('div', { cls: 'ads-form__actions' }, [btn]), st]);
+    function picked() { return f.querySelector('input[name="' + name + '"]:checked'); }
+    f.addEventListener('change', function () {
+      var p = picked();
+      words.hidden = !p || p.value !== '';
+      st.textContent = '';
+    });
+    f.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var p = picked(), own = words.value.trim();
+      if (!p) { st.textContent = 'Pick an answer first.'; return; }
+      if (!p.value && !own) { st.textContent = 'Write your answer first.'; return; }
+      btn.disabled = true; st.textContent = 'Sending…';
+      mm.post(data.answerUrl, p.value ? { key: c.key, action: 'answer', value: p.value }
+        : { key: c.key, action: 'written', written: own })
+        .then(function (r) {
+          if (!r.ok) {
+            st.textContent = r.error || 'That did not go through.';
+            btn.disabled = false;
+            return;
+          }
+          mm.flash('Answered. The manager will pick it up.', 'success');
+          location.reload();
+        });
+    });
+    return f;
   }
   function commentForm(n) {
     var area = h('textarea', { cls: 'ads-textarea', id: 'mp-comment', rows: '3' });
@@ -527,7 +603,8 @@ _MAP_SCRIPT = r"""
   var wide = window.matchMedia('(min-width: 981px)');
   function fitOpen() {
     var beside = !!selected && wide.matches;
-    svg.style.minWidth = Math.round(width * (beside ? 0.72 : 0.85)) + 'px';
+    svg.style.minWidth = Math.round(width * (side || beside ? 0.72 : 0.85)) + 'px';
+    if (side) return;
     panel.style.maxHeight = beside ? Math.max(wrap.offsetHeight, 320) + 'px' : '';
   }
   function reveal(id) {
@@ -538,13 +615,21 @@ _MAP_SCRIPT = r"""
   window.addEventListener('resize', fitOpen);
   function select(id, fromHash) {
     if (!byId[id]) return;
-    selected = id; renderPanel(id); stage.classList.add('mp-open');
+    selected = id; renderPanel(id);
+    if (side) { side.querySelector('.cc-side__body').scrollTop = 0; mm.side.open('right'); }
+    else stage.classList.add('mp-open');
     if (!fromHash) setHash('#node=' + encodeURIComponent(id));
     paint(); fitOpen(); reveal(id);
   }
   function closePanel(refocus) {
     var was = selected;
     selected = null; stage.classList.remove('mp-open'); panel.textContent = '';
+    if (side) {
+      Array.prototype.forEach.call(rest.cloneNode(true).childNodes, function (c) {
+        panel.appendChild(c.cloneNode(true));
+      });
+      mm.side.close('right');
+    }
     setHash(location.pathname + location.search);
     paint(); fitOpen();
     if (refocus && was && nodeEls[was]) nodeEls[was].focus();
@@ -886,6 +971,8 @@ def map_data(
         "comments": comments,
         # Where the comment box posts; an exported or routine copy has none.
         "commentUrl": f"/api/maps/{quote(spec['key'])}/comment" if comments else None,
+        # Where a decision on the map is answered: the deck, the same as its card.
+        "answerUrl": "/api/deck/answer" if comments else None,
     }
 
 
@@ -896,11 +983,13 @@ def explore_html(
     changed: set[str] | None = None,
     cards: dict[str, sqlite3.Row] | None = None,
     heading: str = "Explore how the pieces connect",
+    panel: bool = True,
 ) -> str:
     """The interactive map, its controls, legend and table, and the data it draws.
 
     One per page: the script (``_MAP_SCRIPT``, styled by ``MAP_CSS``) finds it by
     id. A routine's ``map`` view section reuses it this way, without comments.
+    ``panel`` is false on a page that puts the details panel in its own sidebar.
     """
     changed, cards = changed or set(), cards or {}
     chips = "".join(
@@ -929,6 +1018,7 @@ def explore_html(
         if data.get("comments", True)
         else "Click it for the\ndetails and its links."
     )
+    side = '  <aside class="mp-panel" id="mp-panel" aria-live="polite"></aside>\n' if panel else ""
     return f"""<section class="ads-section" aria-labelledby="mp-explore">
 <h2 class="mp-h2" id="mp-explore">{esc(heading)}</h2>
 <p class="ads-subtlest">Hover or focus a box to light up what it touches and why. {what}
@@ -946,13 +1036,25 @@ Filter by status, owner or words, or run a walk.</p>
 <div class="mp-stage" id="mp-stage">
   <div class="mp-mapwrap" id="mp-mapwrap"><svg id="mp-map" role="group"
     aria-label="{esc(spec["title"])}"></svg></div>
-  <aside class="mp-panel" id="mp-panel" aria-live="polite"></aside>
-  <div class="mp-tip" id="mp-tip" role="tooltip"></div>
+{side}  <div class="mp-tip" id="mp-tip" role="tooltip"></div>
 </div>
 {_LEGEND}
 {_table(spec, changed, cards, static=bool(data.get("static")))}
 </section>
 <script type="application/json" id="mp-data">{_json_script(data)}</script>"""
+
+
+def _maps_rail(req: Request, key: str) -> shell.Side | None:
+    """The other maps, when there are any."""
+    rows = maps.list_maps(req.conn)
+    if len(rows) < 2:
+        return None
+    items = []
+    for row in rows:
+        waiting = maps.open_decisions(req.conn, row)
+        fact = f"{_plural(waiting, 'decision')} for you" if waiting else ""
+        items.append((f"/maps/{quote(row['key'])}", row["title"], fact, row["key"] == key))
+    return shell.Side("Maps", shell.rail("Maps", items))
 
 
 def _map_page(req: Request) -> Response:
@@ -1023,12 +1125,26 @@ def _map_page(req: Request) -> Response:
 <header class="ads-header"><h1>{esc(spec["title"])}</h1>
 <div class="ads-row">{"".join(tags)}</div></header>
 {removed_html}
-<div class="mp-summary">{summary}</div>
-{explore_html(spec, data, changed=changed, cards=cards)}
+<div class="mp-summary mp-summary--narrow">{summary}</div>
+{explore_html(spec, data, changed=changed, cards=cards, panel=False)}
 {not_verified}
 {sources}"""
+    details = shell.Side(
+        "Details",
+        '<div class="mp-panel" id="mp-panel" aria-live="polite"><h2>In short</h2>'
+        f'<div class="mp-summary">{summary}</div><p class="ads-subtlest">Pick a piece on the map '
+        "to see its details here.</p></div>",
+        overlay=True,
+    )
     response = page(
-        req, active="maps", title=spec["title"], body=body, css=MAP_CSS, script=_MAP_SCRIPT
+        req,
+        active="maps",
+        title=spec["title"],
+        body=body,
+        css=MAP_CSS,
+        script=_MAP_SCRIPT,
+        left=_maps_rail(req, key),
+        right=details,
     )
     maps.mark_viewed(req.conn, key)
     return response

@@ -134,12 +134,17 @@ DECK_SCRIPT = r"""
   cards.forEach(function (c) { shown[c.dataset.key] = true; });
   core.prune(store, shown);  // answered elsewhere, withdrawn, merged: no longer open
   if (!cards.length) return;
-  var m = /card=([^&]+)/.exec(location.hash || '');
-  if (m) {
+  function fromHash() {
+    var m = /card=([^&]+)/.exec(location.hash || '');
+    if (!m) return;
     var want = decodeURIComponent(m[1]);
     var at = cards.findIndex(function (c) { return c.dataset.key === want; });
-    if (at > 0) for (var i = 0; i < at; i++) document.querySelector('[data-deck-next]').click();
+    if (at < 0) return;
+    document.dispatchEvent(new CustomEvent('deck:go', { detail: { at: at } }));
+    document.dispatchEvent(new CustomEvent('deck:wanted'));
   }
+  fromHash();
+  window.addEventListener('hashchange', fromHash);
   var drafts = {};  // card key -> the draft in effect (a stale one is not, until applied)
   function form(card) { return card.querySelector('.deck-form'); }
   function labels(card) {
@@ -203,6 +208,8 @@ DECK_SCRIPT = r"""
   function paint() {
     cards.forEach(paintCard);
     var n = ready().length;
+    document.dispatchEvent(new CustomEvent('deck:painted', {
+      detail: { ready: ready().map(function (c) { return c.dataset.key; }) } }));
     if (count) count.textContent = n ? ' · ' + core.readyText(n) : '';
     if (bar) bar.hidden = n < 2;  // one answer has its own button on the card
     if (open) { open.disabled = !n; open.textContent = core.submitLabel(n); }

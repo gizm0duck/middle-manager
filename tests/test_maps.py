@@ -9,7 +9,7 @@ import re
 import pytest
 
 from middle_manager import cli, deck
-from middle_manager.command_center import demo, maps, server, wake
+from middle_manager.command_center import demo, maps, maps_page, pages, server, wake
 from middle_manager.state import init_db, store
 from test_command_center import TOKEN, _get, _post
 
@@ -409,6 +409,42 @@ def test_pages_escape_everything_from_the_spec(app, conn) -> None:
     assert parsed["nodes"][0]["desc"] == HOSTILE  # intact, set as text by the page
     # The drawing never builds HTML from spec strings.
     assert "innerHTML" not in page
+
+
+def test_a_decision_is_answered_from_the_map_the_same_way_as_on_the_desk(app, conn) -> None:
+    spec = _spec()
+    spec["nodes"].append(_decision_node())
+    maps.add(conn, spec)
+    body = _get(app, "/maps/launch").body
+    data = re.search(r'id="mp-data">(.*?)</script>', body, re.S)
+    parsed = json.loads(data.group(1))
+    assert parsed["answerUrl"] == "/api/deck/answer"
+    node = next(n for n in parsed["nodes"] if n["id"] == "rollout")
+    option = node["decision"]["options"][0]["value"]
+    _, outcome, _, _ = pages.answer_card(conn, node["card"]["key"], action="answer", value=option)
+    assert outcome.answer == option
+    after = _get(app, "/maps/launch").body
+    card = json.loads(re.search(r'id="mp-data">(.*?)</script>', after, re.S).group(1))
+    assert next(n for n in card["nodes"] if n["id"] == "rollout")["card"]["status"] == "answered"
+
+
+def test_a_copy_of_a_map_cannot_send_an_answer() -> None:
+    spec = maps.validate(_spec())
+    assert maps_page.map_data(spec, comments=False)["answerUrl"] is None
+
+
+def test_the_details_sit_in_the_sidebar_and_the_other_maps_beside_it(app, conn) -> None:
+    maps.add(conn, _spec())
+    body = _get(app, "/maps/launch").body
+    side = body[body.index('data-side="right"') :]
+    assert 'id="mp-panel"' in side and "Pick a piece on the map" in side
+    assert body.count('id="mp-panel"') == 1
+    assert 'data-side="left"' not in body, "one map needs no list of maps"
+    other = {**_spec(), "key": "second", "title": "Another map"}
+    maps.add(conn, other)
+    body = _get(app, "/maps/launch").body
+    left = body[body.index('data-side="left"') : body.index("<main")]
+    assert "Another map" in left and left.count("aria-current=page") == 1
 
 
 def test_the_map_page_has_every_part_in_order(app, conn) -> None:

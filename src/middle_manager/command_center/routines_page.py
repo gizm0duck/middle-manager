@@ -47,7 +47,7 @@ from typing import Any
 from urllib.parse import quote
 
 from middle_manager import deck_page
-from middle_manager.command_center import maps, maps_page, routines
+from middle_manager.command_center import maps, maps_page, routines, shell, wake
 from middle_manager.command_center.web import (
     NavItem,
     Request,
@@ -609,6 +609,16 @@ def _routines_page(req: Request) -> Response:
     found = routines.list_routines()
     items: list[str] = []
     active: list[routines.Routine] = []
+    latest = {name: routines.runs_of(req.conn, name, 1) for name, _, _ in found}
+
+    def needs_a_look(entry: tuple) -> bool:
+        name, routine, _problem = entry
+        return routine is None or bool(
+            latest[name] and latest[name][0]["status"] in ("failed", "waiting")
+        )
+
+    found = sorted(found, key=lambda entry: not needs_a_look(entry))
+    looks = sum(1 for entry in found if needs_a_look(entry))
     for name, routine, problem in found:
         if routine is None:
             items.append(
@@ -660,12 +670,25 @@ def _routines_page(req: Request) -> Response:
 <p>When you ask for the same thing again and again, the manager offers to make it a routine:
 scripts for the mechanical part, the manager only for the judgment, and a page like this for
 every run.</p></section>"""
+    if not found:
+        lede = "Work you ask for again and again, made repeatable."
+    elif looks:
+        lede = f"{looks} of {len(found)} {'needs' if looks == 1 else 'need'} a look."
+    else:
+        lede = "All working."
+    about = shell.Side(
+        "About routines",
+        "<h2>What they are</h2><p>Work you ask for again and again, made repeatable. Open one to "
+        "run it, see its latest result and look back at every run.</p>"
+        "<h2>Schedules</h2><p>A routine with a schedule runs on its own while a manager session "
+        "is open. Pause it here.</p>"
+        "<h2>Trends</h2><p>A climbing red line means a routine is getting slower. Ask the manager "
+        "to make it cheaper.</p>",
+        slim=True,
+    )
     body = f"""
 <header class="ads-header"><h1>Routines</h1>
-<p class="ads-lede">Work you ask for again and again, made repeatable. Run one, see its latest
-result in a view made for it, and look back at every run. A climbing red line means a routine
-is getting slower: ask the manager to make it cheaper. A routine with a schedule runs on its
-own while a manager session is open; pause it here.</p>
+<p class="ads-lede">{esc(lede)}</p>
 </header>{_heartbeat_note(req, active)}{listing}"""
     response = page(
         req,
@@ -674,6 +697,7 @@ own while a manager session is open; pause it here.</p>
         body=body,
         css=ROUTINE_CSS,
         script=_SCHEDULE_SCRIPT,
+        right=about,
     )
     routines.mark_viewed(req.conn)
     return response
@@ -823,10 +847,37 @@ def _load(req: Request) -> routines.Routine | Response:
         return _not_found(req, str(exc))
 
 
-def _page_with_view(req: Request, title: str, body: str, has_map: bool) -> Response:
+def _rail(req: Request, current: str) -> shell.Side:
+    """Every routine, beside the one being read."""
+    items = []
+    for name, routine, _problem in routines.list_routines():
+        latest = routines.runs_of(req.conn, name, 1)
+        if routine is None:
+            fact = "Cannot load"
+        elif not latest:
+            fact = "Never run"
+        else:
+            at = wake.parse_time(latest[0]["started_at"])
+            ago = wake.ago((req.now - at).total_seconds()) if at else ""
+            status = str(latest[0]["status"]).replace("_", " ").capitalize()
+            fact = ", ".join(f for f in (status, ago) if f)
+        title = routine.title if routine is not None else name
+        items.append((f"/routines/{quote(name)}", title, fact, name == current))
+    return shell.Side("Routines", shell.rail("Routines", items))
+
+
+def _page_with_view(req: Request, title: str, body: str, has_map: bool, current: str) -> Response:
     css = ROUTINE_CSS + (maps_page.MAP_CSS if has_map else "")
     script = _RUN_SCRIPT + _SCHEDULE_SCRIPT + (maps_page._MAP_SCRIPT if has_map else "")
-    return page(req, active="routines", title=title, body=body, css=css, script=script)
+    return page(
+        req,
+        active="routines",
+        title=title,
+        body=body,
+        css=css,
+        script=script,
+        left=_rail(req, current),
+    )
 
 
 def _routine_page(req: Request) -> Response:
@@ -899,7 +950,7 @@ def _routine_page(req: Request) -> Response:
 {_inputs_form(routine, busy is not None)}
 {latest_html}
 <section class="ads-section"><h2>History</h2>{_history(req, routine.name, rows)}</section>"""
-    return _page_with_view(req, routine.title, body, has_map)
+    return _page_with_view(req, routine.title, body, has_map, routine.name)
 
 
 def _tail(path: Path) -> str:
@@ -992,7 +1043,7 @@ def _run_page(req: Request) -> Response:
 <section class="ads-section"><h2>Result</h2>{view}</section>
 <section class="ads-section"><h2>Inputs</h2>{inputs_html}</section>
 <section class="ads-section rt-steps"><h2>Steps</h2>{"".join(steps)}</section>"""
-    return _page_with_view(req, routine.title, body, has_map)
+    return _page_with_view(req, routine.title, body, has_map, routine.name)
 
 
 _FRONT = re.compile(r"\A---\n.*?\n---\n", re.S)

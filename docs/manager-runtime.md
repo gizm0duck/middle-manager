@@ -799,11 +799,23 @@ check intervals, so keep checking in. The title bar says the state in words: *Su
 off* when it is not running, *Manager is away* when you are stale, otherwise *Running*
 and how many workers are active. Opening it shows both facts and what to do.
 
-The home page starts with Your desk. A card a running worker waits on comes first,
-then cards with choices, then cards that need the user's own words. A card shows one
-short title: when its text is long, the title is the first clause and the rest opens
+The home page starts with Your desk: a list of every question, and the open one in the
+sidebar beside it. A card a running worker waits on comes first, then cards with
+choices, then cards that need the user's own words. A card shows one short title: when its text is long, the title is the first clause and the rest opens
 under *Show the full note*. So **start a to-do blocked on the user with a short clause
 that says what you need** ("Pick the launch date: ..."). A to-do has one answer box.
+
+Say on the card what the user would otherwise have to work out. `mm card add` takes
+`--why-now` (a short phrase shown in the list), `--holds-up` (what waits on the answer),
+`--after` (what happens next), `--first` (decide this first), `--undo VALUE=easy|hard|no`
+per option, and `--evidence "verified|text|https://..."` (or `judgment`, `unchecked`) for
+each thing the question rests on. Use `verified` only for what you looked up; its date is
+recorded. The desk also says what finished, broke or was handled since the user's last
+visit.
+
+A pull request on the deck is looked up on the forge in the background when Your desk is
+opened, at most every five minutes. One that was merged or closed leaves the deck; an open
+one says when it was last checked. A look that fails changes nothing.
 
 Below the desk, the plan counts every task in five lanes, from its status and newest
 progress note: *Intake* (requested), *Plan* (in progress, no note yet or a plan note),

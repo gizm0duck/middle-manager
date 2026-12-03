@@ -41,7 +41,6 @@ FRAME_CSS = """
 """
 
 CSS = """
-main.ads-page:has(.cc-docwrap) { max-width: 1240px; }
 .cc-dochead { display: flex; align-items: center; gap: var(--ads-space-100); flex-wrap: wrap;
   margin-bottom: var(--ads-space-150); }
 .cc-dochead__title { font-weight: 650; margin-right: var(--ads-space-100); }
@@ -61,7 +60,7 @@ main.ads-page:has(.cc-docwrap) { max-width: 1240px; }
   padding: var(--ads-space-150); }
 .cc-annot-pop > * + * { margin-top: var(--ads-space-100); }
 .cc-annot-pop textarea { width: 100%; box-sizing: border-box; }
-.cc-annot-quote { background: var(--ads-surface-sunken); border-radius: 8px;
+.cc-annot-quote { background: var(--ads-surface-sunken); border-radius: 2px;
   padding: 6px 10px; color: var(--ads-color-text-subtle); font-size: 13px;
   overflow-wrap: anywhere; margin: 0; }
 .cc-annot-drawer { margin-bottom: var(--ads-space-200); border: 1px solid var(--ads-border);

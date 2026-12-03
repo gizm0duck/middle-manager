@@ -262,7 +262,9 @@ def test_watch_keeps_its_last_look_at_each_pull_request(mm_home, tmp_path, monke
         ],
     )
     watch.tick(conn)
-    assert json.loads(store.get_task_env(conn, task_id, merge_card.OBSERVED_KEY)) == {
+    seen = json.loads(store.get_task_env(conn, task_id, merge_card.OBSERVED_KEY))
+    assert seen.pop("checked_at"), "a look records when it was taken"
+    assert seen == {
         "pr": 41,
         "state": "MERGED",
         "ci": "pass",
