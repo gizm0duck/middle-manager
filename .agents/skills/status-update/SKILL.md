@@ -122,6 +122,12 @@ cleanup from the 15th.</strong></p>
    Absence of evidence in a chat search is not evidence. If you cannot confirm it,
    it goes under *Not verified*. This rule exists because a status update once said
    a customer email had not been sent when it had.
+   **The same holds for why something happened.** A root cause ranked from
+   reading the code is a guess until the team that owns the system confirms it.
+   Label it as a guess in the text ("likely, from the code: …"), put it next to a
+   link to the question you asked the owning team, and when they answer, correct
+   it in place under the same key: the guess becomes their answer, with a link to
+   it.
 4. **Store it** as a document: `mm doc add --key K --title "…" --file update.html
    --kind document`, and give the user the URL `mm doc add` prints.
 5. **Render it and look** before handing it over: open it in the Command Center,
