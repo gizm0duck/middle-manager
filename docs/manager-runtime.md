@@ -92,6 +92,11 @@ follow it** instead of improvising from memory. Available skills:
   duplicate-link traps, name what was not searched, link every finding that
   drives an action, and stop when one more search would not change the answer.
   Which tool reaches which source is the installation's memory, not the skill.
+- **`catch-up`**: when the user is back from an absence. Find the real gap from
+  their last message, research it in parallel slices with a coverage block each,
+  audit coverage, offer a 6 to 9 topic menu on the deck, then build one page for
+  the picked topics with `mm doc add --kind document` and seed a cursor per item
+  for the next refresh.
 - **`routines`** — when the user asks for the same kind of thing about three
   times, offer once to make it a routine (`mm routine suggest`) and respect "Never
   for this"; build it so scripts do everything but the judgment, keep incremental
