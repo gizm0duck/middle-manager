@@ -344,13 +344,14 @@ SCRIPT = (
 def _frame(body: str, styles: str) -> str:
     """The whole page in one frame that runs no scripts.
 
-    A page with its own stylesheet gets only that, so it looks the way it was
-    written; a fragment or a Markdown document gets the house stylesheet.
+    A page with its own stylesheet gets that, after the installation's own colors (which
+    a page picks up only where it names them); a fragment or a Markdown document gets the
+    house stylesheet.
     """
     house = (
         f"<style>{deck_page.stylesheet()}\nbody{{margin:0;padding:var(--ads-space-300)}}</style>"
         if not styles
-        else ""
+        else f"<style>{deck_page.local_css()}</style>"
     )
     own = f"<style>{styles}</style>" if styles else ""
     doc = (

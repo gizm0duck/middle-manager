@@ -59,7 +59,7 @@ plan, a design, a recommendation they should push back on. A *document*
 status overview, a research summary. Documents live under *Documents*, and each
 is shown as one whole page, exactly as you wrote it: no sections, no comment
 boxes. The user comments by clicking a part of the page (a paragraph, a list item,
-a table row, a tile) or selecting text; the comment carries a quote of that text,
+a table row) or selecting text; the comment carries a quote of that text,
 and raises the same `app_doc_comment`. `mm doc comments K` shows the quote; a
 comment whose part you rewrote in a later revision is listed as on an earlier
 version, so keep unchanged text unchanged when you revise. Revising a key without

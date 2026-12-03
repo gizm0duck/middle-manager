@@ -79,10 +79,10 @@ follow it** instead of improvising from memory. Available skills:
   Confirm anything you say has not happened at the system of record first.
 - **`manager-brief`** — when that status update is for a conversation with a
   manager or stakeholder, or a weekly status for leadership, lay it out from the
-  skill's dashboard template: a takeaway title, "What I need from you" beside "My
-  concern", one status tile per workstream with a chip from a fixed set and an
-  expand with the evidence, a decision bar, a staffing table, and a collapsed "Not
-  verified, and sources". The `status-update` skill still owns the research and
+  skill's template: a takeaway title, "What I need from you", "My concern", one row
+  per workstream with a status word from a fixed set and an expand with the
+  evidence, the decision, a staffing table, and a collapsed "Not verified, and
+  sources". Every HTML write-up follows its "How it looks" rules. The `status-update` skill still owns the research and
   the fact-checking.
 - **`routines`** — when the user asks for the same kind of thing about three
   times, offer once to make it a routine (`mm routine suggest`) and respect "Never

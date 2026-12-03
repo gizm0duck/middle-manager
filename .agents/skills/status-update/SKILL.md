@@ -12,7 +12,7 @@ description: >-
   "has not happened" at the system of record, check pull request and ticket states
   at the source, render and look before handing it over, and revise in place when
   the user corrects a fact. An update meant for a conversation with a manager or
-  stakeholder uses the `manager-brief` skill's dashboard layout; this skill still
+  stakeholder uses the `manager-brief` skill's layout; this skill still
   owns its research and fact-checking. Use when the user asks for a status update,
   a brief before a meeting, a weekly summary, "catch me up on X, Y and Z", or
   "what do I tell my manager".
@@ -34,7 +34,7 @@ decision is a card on the deck, linked from the document.
 **Meant for a manager or stakeholder?** When the update is a brief for a
 conversation with a manager or stakeholder, or a weekly status for leadership, lay
 it out with the `manager-brief` skill (its template has the asks, the concern, one
-tile per workstream and the decision bar). This skill still owns everything about
+row per workstream and the decision). This skill still owns everything about
 getting the facts right: the writing rules and the process below apply to it in
 full. The format below is for every other update, such as a catch-up for the user
 themself.
@@ -50,8 +50,8 @@ comments by clicking any part of it.
 2. **Opening summary, unlabeled, 2 to 4 sentences.** The state of things overall,
    with the one decision or ask in **bold**. No heading above it; it is the first
    thing on the page.
-3. **One talking point per workstream, numbered.** Each is an `<h3>` whose heading
-   is a status headline: "1. Report export: works in staging, production slipping
+3. **One talking point per workstream.** Each is an `<h3>` whose heading
+   is a status headline: "Report export: works in staging, production slipping
    to January". Under it, 2 to 4 bullets, each with a link to its evidence (the
    pull request, the ticket, the dashboard, the thread). Then a `<details>` expand
    with the specifics: dates, numbers, owners, a small table if it helps.
@@ -59,8 +59,8 @@ comments by clicking any part of it.
    minute; everything else goes in the expand.
 4. **The ask.** A table, one row per effort: the effort, its rough size (labeled an
    estimate), why now, and when staffing or support is needed.
-5. **Decision to raise.** One boxed recommendation that states the trade-off: what
-   you recommend, what it costs, and what the alternative costs.
+5. **Decision to raise.** One recommendation, in bold, then the trade-off: what it
+   costs, and what the alternative costs.
 6. **Not verified.** Every claim taken second-hand or not checked at its source,
    each with who or what it came from. Empty is fine; say "Nothing: every claim
    above was checked at its source."
@@ -72,14 +72,13 @@ A skeleton:
 ```html
 <!doctype html>
 <html><head><meta charset="utf-8"><title>…</title>
-<style>.decision { border: 2px solid #1f6feb; border-radius: 6px; padding: 12px; }</style>
 </head><body>
 <h1>Report export is on track; the import cleanup needs a second engineer</h1>
 <p>Two of three workstreams are on schedule. Import cleanup is two weeks behind
 because one engineer is covering it. <strong>Ask: one more engineer for import
 cleanup from the 15th.</strong></p>
 <h2>Workstreams</h2>
-<h3>1. Report export: works in staging, production slipping to January</h3>
+<h3>Report export: works in staging, production slipping to January</h3>
 <ul>
   <li>All 14 report types pass in staging (<a href="…">test run</a>).</li>
   <li>Production waits on the storage quota increase (<a href="…">request</a>).</li>
@@ -90,13 +89,18 @@ cleanup from the 15th.</strong></p>
 <h2>The ask</h2>
 <table><tr><th>Effort</th><th>Rough size (estimate)</th><th>Why now</th><th>Needed by</th></tr>…</table>
 <h2>Decision to raise</h2>
-<div class="decision"><strong>Recommend:</strong> … <strong>Trade-off:</strong> …</div>
+<p><strong>I recommend …</strong></p>
+<p>What it costs, and what the alternative costs.</p>
 <h2>Not verified</h2>
 <ul><li>…, from …</li></ul>
 <h2>Sources</h2>
 <p>Prepared 2026-12-02. Sources: …</p>
 </body></html>
 ```
+
+It carries no stylesheet, so the Command Center's own applies. When a page truly
+needs its own `<style>`, follow "How it looks" in the `manager-brief` skill: no
+stripes, tinted panels, chips, all-caps or matching cards; color only for trouble.
 
 ## Writing rules
 
