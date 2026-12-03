@@ -99,7 +99,7 @@ def test_a_version_27_database_gains_comment_anchors_and_keeps_its_comments(mm_h
     conn.close()
 
     migrated = init_db(path)
-    assert schema_version(migrated) == SCHEMA_VERSION == 28
+    assert schema_version(migrated) == SCHEMA_VERSION
     (old,) = docs.comments(migrated, "plan")
     assert (old["section"], old["body"], old["anchor"], old["quote"]) == (
         "next-week",

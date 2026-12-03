@@ -754,10 +754,16 @@ def _history_tabs(active: str) -> str:
     )
 
 
+#: A status whose own word would not say who has to act.
+_STATUS_WORDS = {"waiting": "waiting on the manager"}
+
+
 def _status_lozenge(status: str) -> str:
     tone = {
         "delivered": "success",
         "in_progress": "inprogress",
+        "running": "inprogress",
+        "waiting": "moved",
         "failed": "removed",
         "needs_recovery": "removed",
         "worker_stopped": "moved",
@@ -765,7 +771,8 @@ def _status_lozenge(status: str) -> str:
         "worker_done": "new",
     }.get(status, "")
     cls = f" ads-lozenge--{tone}" if tone else ""
-    return f'<span class="ads-lozenge{cls}">{esc(status.replace("_", " "))}</span>'
+    words = _STATUS_WORDS.get(status, status.replace("_", " "))
+    return f'<span class="ads-lozenge{cls}">{esc(words)}</span>'
 
 
 def _task_row(entry: dict[str, Any], req: Request, *, extra: str = "") -> str:

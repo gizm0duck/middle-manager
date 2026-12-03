@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -722,6 +722,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         for col in ("observation", "likely_cause", "measurement"):
             if col not in action_cols:
                 conn.execute(f"ALTER TABLE improvement_actions ADD COLUMN {col} TEXT")
+    if 0 < schema_version(conn) < 29:
+        # Nothing used to change a run's status once it started, so every run read
+        # "running" for good. Correct them once; from here each task change does it.
+        # ``updated_at`` stays: the handoff orders runs by when work last happened.
+        from middle_manager.state.store import RUN_STATUS_SQL
+
+        conn.execute(
+            f"UPDATE runs SET status = {RUN_STATUS_SQL} WHERE status IN ('requested', 'running') "
+            "AND EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = runs.id)"
+        )
     conn.commit()
 
 
