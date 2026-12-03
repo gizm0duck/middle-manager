@@ -402,7 +402,12 @@ class Supervisor:
         if instructions.strip():
             from middle_manager import preflight as _preflight
 
-            brief_archived = str(_preflight.archive_brief(repo, task_id, instructions))
+            # A disk that cannot take the copy must not leave a half-made task behind.
+            with contextlib.suppress(OSError):
+                brief_archived = str(_preflight.archive_brief(repo, task_id, instructions))
+        # What the work builds on is durable too: a first start from `mm resume` has
+        # only the row to learn it from, and without it would start from main.
+        store.update_task_fields(conn, task_id, stacked_on=base, stacked_on_task=stack_on)
         # This execution now names its task, so a resume while the lease is still
         # being cut is refused at admission instead of starting a second worker.
         with self._lock:
@@ -1081,8 +1086,33 @@ class Supervisor:
             if fetched and git("reset", "--hard", "--quiet", fetched, "--").returncode == 0:
                 head = git("rev-parse", "HEAD").stdout.strip()
                 started_from = f"branch {branch} at {head[:8]} (from {remote})"
+        base_sha = task["base_sha"]
+        if started_from is None and not base_sha:
+            # The dispatch never got this far, so the checkout starts where it would
+            # have: the branch this task is stacked on, else the forge's default. A
+            # reused pool slot is parked wherever its last task left it.
+            stacked = task["stacked_on"]
+            start = stacked or (
+                (repo_row["default_branch"] or "main") if repo_row["forge_url"] else None
+            )
+            if start:
+                try:
+                    base_sha = _start_from_branch(
+                        lease.worktree_path,
+                        start,
+                        _repos.upstream_remote(repo_row),
+                        local_source=_lease_worktree_for_branch(conn, stacked) if stacked else None,
+                    )
+                except SupervisorError:
+                    # Nothing ran: give the slot back, so the next resume starts clean.
+                    with self._lock:
+                        self._leases[task_id] = (lease, local)
+                    with contextlib.suppress(Exception):
+                        self.release_task_lease(task_id, remove_branch=True)
+                    raise
+                started_from = f"{start} at {base_sha[:8]} (this task never started before)"
         if started_from is None:
-            base = task["base_sha"] or lease.base_sha
+            base = base_sha or lease.base_sha
             reset = git("reset", "--hard", "--quiet", base, "--")
             if reset.returncode != 0:
                 raise SupervisorError(
@@ -1091,15 +1121,14 @@ class Supervisor:
                 )
             started_from = f"base commit {base[:8]} (nothing of this task's was ever pushed)"
         # A task whose dispatch never finished has no base commit on record, and
-        # review and delivery both measure the work from it. The lease's is the
-        # commit this checkout was cut from, so it becomes the task's.
+        # review and delivery both measure the work from it.
         store.update_task_fields(
             conn,
             task_id,
             worktree_path=lease.worktree_path,
             lease_id=lease.id,
             branch=lease.branch,
-            **({} if task["base_sha"] else {"base_sha": lease.base_sha}),
+            **({} if task["base_sha"] else {"base_sha": base_sha or lease.base_sha}),
         )
         with self._lock:
             self._leases[task_id] = (lease, repo_row["local_path"])

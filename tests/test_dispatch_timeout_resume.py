@@ -11,6 +11,7 @@ then crashed on the reviews table's NOT NULL base_sha.
 from __future__ import annotations
 
 import shutil
+import subprocess
 import threading
 import time
 from collections import namedtuple
@@ -107,6 +108,103 @@ def test_a_dispatch_that_died_while_leasing_resumes_with_its_brief_and_can_be_ap
     assert stored["base_sha"] == after["base_sha"]
 
 
+def _git(path, *args: str) -> str:
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    argv = ["git", "-C", str(path), *identity, *args]
+    return subprocess.run(argv, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _lease_dies_next(monkeypatch) -> None:
+    real_acquire = LeaseManager.acquire
+    calls = {"n": 0}
+
+    def dies_once(self, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("supervisor stopped while leasing")
+        return real_acquire(self, **kwargs)
+
+    monkeypatch.setattr(LeaseManager, "acquire", dies_once)
+
+
+def _parent_with_work(added) -> tuple[int, str]:
+    parent = Supervisor().dispatch_task(
+        repo=added.name, title="The layer below", instructions=BRIEF, provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _status(parent) == "worker_done")
+    tree = store.get_task(init_db(), parent)["worktree_path"]
+    _git(tree, "commit", "--allow-empty", "-qm", "the layer below")
+    # A finished layer is on the forge; that is where the next one starts from.
+    branch = _git(tree, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(tree, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    return parent, _git(tree, "rev-parse", "HEAD")
+
+
+def test_a_stacked_task_that_never_started_resumes_on_the_layer_below(
+    mm_home, source_repo, monkeypatch, launched
+) -> None:
+    added = repos.add_repo(source_repo)
+    parent, tip = _parent_with_work(added)
+    _lease_dies_next(monkeypatch)
+    with pytest.raises(RuntimeError):
+        Supervisor().dispatch_task(
+            repo=added.name,
+            title="The layer above",
+            instructions=BRIEF,
+            provider="fake",
+            stack_on=parent,
+        )
+    child = _newest_task_id()
+    before = store.get_task(init_db(), child)
+    assert before["stacked_on_task"] == parent, "recorded before the lease, not after"
+    Supervisor().resume_task(child)
+    _wait_for(lambda: _status(child) == "worker_done")
+    after = store.get_task(init_db(), child)
+    assert after["base_sha"] == tip, "measured from the layer below, not from main"
+    _git(after["worktree_path"], "merge-base", "--is-ancestor", tip, "HEAD")
+
+
+def test_a_stack_parent_that_is_gone_refuses_the_first_start_and_keeps_no_worktree(
+    mm_home, source_repo, monkeypatch, launched
+) -> None:
+    added = repos.add_repo(source_repo)
+    parent, _tip = _parent_with_work(added)
+    _lease_dies_next(monkeypatch)
+    with pytest.raises(RuntimeError):
+        Supervisor().dispatch_task(
+            repo=added.name,
+            title="The layer above",
+            instructions=BRIEF,
+            provider="fake",
+            stack_on=parent,
+        )
+    child = _newest_task_id()
+    store.update_task_fields(init_db(), child, stacked_on="mm/no-such-branch")
+    ran = len(launched)
+    with pytest.raises(SupervisorError):
+        Supervisor().resume_task(child)
+    assert len(launched) == ran, "no worker starts from the wrong place"
+    assert store.get_task(init_db(), child)["base_sha"] is None
+
+
+def test_a_brief_that_cannot_be_archived_does_not_stop_the_dispatch(
+    mm_home, source_repo, monkeypatch, launched
+) -> None:
+    from middle_manager import preflight
+
+    added = repos.add_repo(source_repo)
+
+    def full_disk(*_a):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(preflight, "archive_brief", full_disk)
+    result = Supervisor().dispatch_task(
+        repo=added.name, title="Add the widget", instructions=BRIEF, provider="fake"
+    )
+    assert result["brief_archived"] is None
+    _wait_for(lambda: _status(result["task_id"]) == "worker_done")
+
+
 def test_a_resume_while_the_lease_is_still_being_cut_is_refused(
     mm_home, source_repo, monkeypatch, launched
 ) -> None:
@@ -177,7 +275,7 @@ def test_cli_dispatch_says_what_a_timeout_means(tmp_path, monkeypatch, capsys) -
     monkeypatch.setattr(client_mod, "SupervisorClient", SlowClient)
     brief = Path(tmp_path, "brief.md")
     brief.write_text(BRIEF)
-    rc = cli.main(["dispatch", "--repo", "papaya", "--brief", str(brief)])
+    rc = cli.main(["dispatch", "--repo", "storefront", "--brief", str(brief)])
     err = capsys.readouterr().err
     assert rc == 1
     assert "did not answer in time" in err and "mm status" in err
