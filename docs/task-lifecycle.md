@@ -129,6 +129,17 @@ That post-turn push first proves the task's recorded lease is still active. If a
 `lease_released` event returned the slot, the push is skipped and a
 `push_skipped_no_live_lease` event records why; the stale task path is never used.
 
+It also never pushes a branch that backs an open pull request: one `mm deliver`
+opened or found, or one `mm watch` has seen for the branch, until a merge is
+recorded or the watch sees it merge or close. A push there would land commits
+nobody reviewed on that pull request, reset the approvals people already gave it,
+and skip the review gate. Instead a `push_held_for_review` event names the pull
+request and the commits wait for review: `mm review approve <id>`, then
+`mm deliver <id>` pushes them. Waiting for review is not a stop, so the task lands
+on `worker_done` unless something else cut the turn short. `mm task push <id>`
+holds back the same way. A task delivered without a pull request is pushed as
+before.
+
 If the remote refuses the push, the task stays `worker_stopped` and the reason
 carries the last 20 lines of the push's stderr, so `mm task <id>` shows the hook's
 own words rather than a guess. `mm task push <id>` is the same push run by hand —
