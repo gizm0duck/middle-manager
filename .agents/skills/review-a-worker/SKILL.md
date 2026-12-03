@@ -137,6 +137,20 @@ worker's choice matches the source, the checkpoint was wrong — say so in the l
 - Accept an outside-scope repair only when the worker proves the gate cannot pass
   without it, and say so in the PR body.
 
+## 4a. When automated reviewers keep finding more
+
+Automated reviewers on a pull request often raise new findings on every fix round,
+each about the lines the last round touched. Every push restarts CI, resets the
+approvals people already gave, and delays the fix the pull request exists to ship.
+
+- The first couple of rounds, fix what is real, as usual.
+- After that, fix only critical and major findings (wrong behavior, data loss,
+  security, a broken contract). Reply to each minor one on the pull request in
+  plain words: what it is, why it is deferred, and where it will be picked up.
+- Before another round, ask the user, with the count of rounds so far, what the
+  next one would fix, and what it costs (approvals reset, CI rerun, the delay).
+  More rounds are the user's call, not a default.
+
 ## 5. Approve, deliver, and say what shipped
 
 `mm review approve <id>` at the exact head (with any `--risk` changes), then
