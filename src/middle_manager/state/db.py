@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS repos (
     compose_stack TEXT,
     db_port_base INTEGER,
     -- The variable name the port travels under in make overrides and the root
-    -- .env (default DB_PORT; papaya-backend uses PAPAYA_DB_PORT).
+    -- .env (default DB_PORT; acme-backend uses APP_DB_PORT).
     db_port_variable TEXT,
     push_hook_runs_full_suite INTEGER,
     local_gate TEXT,
@@ -627,7 +627,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "forge_url" not in repo_cols:
         # Where pull requests are opened. A repo registered from a local path has
         # a local `origin`, which is no forge at all: delivery could push but had
-        # nowhere to open the PR (2026-09-04, papaya-infra).
+        # nowhere to open the PR (2026-09-04, acme-infra).
         conn.execute("ALTER TABLE repos ADD COLUMN forge_url TEXT")
     task_cols = _column_names(conn, "tasks")
     if "stacked_on" not in task_cols:

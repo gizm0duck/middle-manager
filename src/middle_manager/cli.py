@@ -2287,7 +2287,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help=(
             "the variable name the port travels under in make overrides and the root .env "
-            "(default DB_PORT; e.g. PAPAYA_DB_PORT); empty string restores the default"
+            "(default DB_PORT; e.g. APP_DB_PORT); empty string restores the default"
         ),
     )
     rset.add_argument(

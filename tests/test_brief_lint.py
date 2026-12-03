@@ -296,7 +296,9 @@ def fake_supervisor(monkeypatch):
 def test_dispatch_warns_by_default_and_refuses_with_strict(home, fake_supervisor, capsys) -> None:
     brief = home / "brief.md"
     brief.write_text(GOOD_DEFECT.replace("## Expected discrepancies\n", "## Notes\n"))
-    rc = cli.main(["dispatch", "--repo", "papaya", "--brief", str(brief), "--provider", "claude"])
+    rc = cli.main(
+        ["dispatch", "--repo", "storefront", "--brief", str(brief), "--provider", "claude"]
+    )
     assert rc == 0
     captured = capsys.readouterr()
     assert "brief lint: 1 finding(s)" in captured.err
@@ -306,7 +308,16 @@ def test_dispatch_warns_by_default_and_refuses_with_strict(home, fake_supervisor
 
     fake_supervisor.clear()
     rc = cli.main(
-        ["dispatch", "--repo", "papaya", "--brief", str(brief), "--provider", "claude", "--strict"]
+        [
+            "dispatch",
+            "--repo",
+            "storefront",
+            "--brief",
+            str(brief),
+            "--provider",
+            "claude",
+            "--strict",
+        ]
     )
     assert rc == 1
     captured = capsys.readouterr()
@@ -318,7 +329,16 @@ def test_dispatch_of_a_clean_brief_says_nothing_about_lint(home, fake_supervisor
     brief = home / "brief.md"
     brief.write_text(GOOD_DEFECT)
     rc = cli.main(
-        ["dispatch", "--repo", "papaya", "--brief", str(brief), "--provider", "claude", "--strict"]
+        [
+            "dispatch",
+            "--repo",
+            "storefront",
+            "--brief",
+            str(brief),
+            "--provider",
+            "claude",
+            "--strict",
+        ]
     )
     assert rc == 0
     assert "brief lint" not in capsys.readouterr().err
@@ -347,7 +367,7 @@ def test_dispatch_passes_ends_at_to_lint_and_supervisor(home, fake_supervisor, c
             [
                 "dispatch",
                 "--repo",
-                "papaya",
+                "storefront",
                 "--brief",
                 str(brief),
                 "--provider",
@@ -446,7 +466,16 @@ def test_dispatch_strict_refuses_a_brief_with_no_scope_boundaries(
     brief = home / "brief.md"
     brief.write_text(_without(GOOD_DEFECT, "Out of scope"))
     rc = cli.main(
-        ["dispatch", "--repo", "papaya", "--brief", str(brief), "--provider", "claude", "--strict"]
+        [
+            "dispatch",
+            "--repo",
+            "storefront",
+            "--brief",
+            str(brief),
+            "--provider",
+            "claude",
+            "--strict",
+        ]
     )
     assert rc == 1
     err = capsys.readouterr().err

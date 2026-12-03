@@ -179,32 +179,32 @@ def test_sync_of_an_unregistered_repo_says_so(mm_home) -> None:
 # Registration carries the forge — the place a pull request can be opened
 # --------------------------------------------------------------------------- #
 
-GITHUB_URL = "https://github.com/Papaya-HQ/papaya-infra"
+GITHUB_URL = "https://github.com/acmecorp/acme-infra"
 
 
 def test_forge_urls_are_recognised_and_reduced_to_owner_and_name() -> None:
     for url in (
         GITHUB_URL,
         GITHUB_URL + ".git",
-        "git@github.com:Papaya-HQ/papaya-infra.git",
-        "ssh://git@github.com/Papaya-HQ/papaya-infra",
+        "git@github.com:acmecorp/acme-infra.git",
+        "ssh://git@github.com/acmecorp/acme-infra",
     ):
         assert repos.is_forge_url(url), url
-        assert repos.forge_slug(url) == "Papaya-HQ/papaya-infra"
-    for not_a_forge in ("/Users/me/workspace/papaya-infra", "", None, "https://example.com/x/y"):
+        assert repos.forge_slug(url) == "acmecorp/acme-infra"
+    for not_a_forge in ("/Users/me/workspace/acme-infra", "", None, "https://example.com/x/y"):
         assert not repos.is_forge_url(not_a_forge)
 
 
 def test_only_a_plain_path_counts_as_a_local_remote() -> None:
     """What decides whether the fake provider may push (issue #49)."""
-    for local in ("/Users/me/workspace/papaya-infra", "../peer.git", "./x", "relative/path"):
+    for local in ("/Users/me/workspace/acme-infra", "../peer.git", "./x", "relative/path"):
         assert repos.is_local_remote(local), local
     for elsewhere in (
         GITHUB_URL,
-        "git@github.com:Papaya-HQ/papaya-infra.git",
-        "ssh://git@github.com/Papaya-HQ/papaya-infra",
+        "git@github.com:acmecorp/acme-infra.git",
+        "ssh://git@github.com/acmecorp/acme-infra",
         "http://internal.example/x.git",
-        "file:///Users/me/workspace/papaya-infra",
+        "file:///Users/me/workspace/acme-infra",
         # Unreadable is not a licence to push.
         "",
         "   ",
@@ -256,7 +256,7 @@ def test_the_same_forge_repository_cannot_be_registered_twice(
     repos.add_repo(source)
 
     with pytest.raises(repos.RepoError) as exc:
-        repos.add_repo(GITHUB_URL + ".git", name="papaya-infra-delivery")
+        repos.add_repo(GITHUB_URL + ".git", name="acme-infra-delivery")
     assert "already registered as 'source'" in str(exc.value)
 
 
@@ -278,7 +278,7 @@ def test_nothing_pushes_into_a_checkout_registered_without_a_forge(tmp_path, mm_
 
 @pytest.mark.strict_forge
 def test_add_from_a_path_with_a_local_origin_refuses_until_a_forge_is_named(
-    tmp_path, mm_home
+    tmp_path, mm_home, monkeypatch
 ) -> None:
     upstream = _make_source_repo(tmp_path / "upstream")
     source = _make_source_repo(tmp_path / "source")
@@ -291,6 +291,7 @@ def test_add_from_a_path_with_a_local_origin_refuses_until_a_forge_is_named(
     assert upstream in message  # the refusal names what it found instead of a forge
     assert repos.list_repos() == []
 
+    _clone_forge_from(source, monkeypatch)
     added = repos.add_repo(source, forge_url=GITHUB_URL)
     assert added.forge_url == GITHUB_URL
 
@@ -316,16 +317,19 @@ def test_add_from_a_url_records_that_url_as_the_forge(tmp_path, mm_home, monkeyp
 
     monkeypatch.setattr(repos, "_git", fake_git)
     added = repos.add_repo(GITHUB_URL)
-    assert added.name == "papaya-infra"
+    assert added.name == "acme-infra"
     assert added.forge_url == GITHUB_URL
 
 
 @pytest.mark.strict_forge
-def test_repo_list_and_doctor_surface_a_repo_with_no_forge(tmp_path, mm_home, capsys) -> None:
+def test_repo_list_and_doctor_surface_a_repo_with_no_forge(
+    tmp_path, mm_home, capsys, monkeypatch
+) -> None:
     from middle_manager.cli import main
     from middle_manager.setup.doctor import render_text
 
     source = _make_source_repo(tmp_path / "source")
+    _clone_forge_from(source, monkeypatch)
     assert main(["repo", "add", source, "--forge-url", GITHUB_URL]) == 0
     assert GITHUB_URL in capsys.readouterr().out
 
@@ -382,7 +386,8 @@ def test_delivery_pushes_and_opens_the_pr_on_the_registered_forge(
     from middle_manager import delivery
     from middle_manager.state import init_db, store
 
-    source = _make_source_repo(tmp_path / "papaya-infra")
+    source = _make_source_repo(tmp_path / "acme-infra")
+    _clone_forge_from(source, monkeypatch)
     added = repos.add_repo(source, forge_url=GITHUB_URL)
 
     conn = init_db()
@@ -406,7 +411,7 @@ def test_delivery_pushes_and_opens_the_pr_on_the_registered_forge(
     push_argv = next(a for a in calls if a[:2] == ["git", "push"])
     assert push_argv[2] == "origin"  # the base clone was cloned from the forge
     pr_argv = next(a for a in calls if a[:3] == ["gh", "pr", "create"])
-    assert pr_argv[pr_argv.index("--repo") + 1] == "Papaya-HQ/papaya-infra"
+    assert pr_argv[pr_argv.index("--repo") + 1] == "acmecorp/acme-infra"
 
     # An explicit remote still wins.
     calls.clear()

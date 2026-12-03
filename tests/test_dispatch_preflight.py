@@ -49,8 +49,8 @@ def test_floor_is_env_overridable(monkeypatch) -> None:
 
 
 def test_archive_brief_keeps_the_exact_packet(home) -> None:
-    path = preflight.archive_brief("papaya", 42, "the brief\n")
-    assert path == home / ".mm" / "briefs" / "papaya" / "task-42.md"
+    path = preflight.archive_brief("storefront", 42, "the brief\n")
+    assert path == home / ".mm" / "briefs" / "storefront" / "task-42.md"
     assert path.read_text() == "the brief\n"
 
 
@@ -126,11 +126,11 @@ def test_cli_dispatch_archives_the_brief_it_sent(home, monkeypatch, capsys) -> N
     monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100e9, 20e9, 80e9))
     brief = home / "brief.md"
     brief.write_text("# Build it\n")
-    rc = cli.main(["dispatch", "--repo", "papaya", "--title", "t", "--brief", str(brief)])
+    rc = cli.main(["dispatch", "--repo", "storefront", "--title", "t", "--brief", str(brief)])
     out = capsys.readouterr().out
     assert rc == 0
     assert sent["instructions"] == "# Build it\n"
-    archived = home / ".mm" / "briefs" / "papaya" / "task-7.md"
+    archived = home / ".mm" / "briefs" / "storefront" / "task-7.md"
     assert archived.read_text() == "# Build it\n"
     assert "brief archived" in out
 

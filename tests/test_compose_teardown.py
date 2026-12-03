@@ -128,8 +128,8 @@ def test_task_env_set_and_show_round_trip(repo, capsys):
 def test_task_env_set_replaces_an_earlier_value(repo):
     task_id = _task(repo)
     compose.record_project(task_id, "task_7")
-    compose.record_project(task_id, "papaya_task_7")
-    assert compose.project_for(task_id) == "papaya_task_7"
+    compose.record_project(task_id, "acme_task_7")
+    assert compose.project_for(task_id) == "acme_task_7"
     assert len(store.task_env(init_db(), task_id)) == 1
 
 
@@ -158,8 +158,8 @@ def test_a_progress_note_naming_this_tasks_own_stack_records_it(repo):
 
 def test_a_prefixed_per_task_name_is_this_tasks_own_stack_too(repo):
     task_id = _task(repo)
-    progress.record(task_id, phase="implement", note=f"COMPOSE_PROJECT_NAME=papaya_task_{task_id}")
-    assert compose.project_for(task_id) == f"papaya_task_{task_id}"
+    progress.record(task_id, phase="implement", note=f"COMPOSE_PROJECT_NAME=acme_task_{task_id}")
+    assert compose.project_for(task_id) == f"acme_task_{task_id}"
 
 
 def test_a_progress_note_without_a_stack_records_nothing(repo):
@@ -171,13 +171,13 @@ def test_a_progress_note_without_a_stack_records_nothing(repo):
 # --------------------------------------------------------------------------- #
 # A note is prose, and what it arms is `down -v`
 #
-# This machine runs shared stacks (chat-with-agents) and the user's own
-# (radar_phase6_7) beside the per-task ones. A worker that merely *mentions* one
+# This machine runs shared stacks (shared-services) and the user's own
+# (own_feature_stack) beside the per-task ones. A worker that merely *mentions* one
 # must never arm a teardown that would take its volumes with it.
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize("shared", ["chat-with-agents", "radar_phase6_7", "papaya-backend"])
+@pytest.mark.parametrize("shared", ["shared-services", "own_feature_stack", "acme-backend"])
 def test_a_note_naming_a_shared_stack_is_ignored(repo, shared):
     task_id = _task(repo)
 
@@ -205,7 +205,7 @@ def test_a_note_naming_another_tasks_stack_is_ignored(repo):
 
 def test_an_ignored_note_arms_no_teardown_at_all(repo, fake_docker):
     task_id = _task(repo, status="worker_done")
-    progress.record(task_id, phase="implement", note="COMPOSE_PROJECT_NAME=chat-with-agents")
+    progress.record(task_id, phase="implement", note="COMPOSE_PROJECT_NAME=shared-services")
 
     res = delivery.record_merged(task_id, "f" * 40)
 
@@ -216,15 +216,15 @@ def test_an_ignored_note_arms_no_teardown_at_all(repo, fake_docker):
 def test_the_manager_can_still_set_a_name_a_note_would_not_have_been_trusted_for(repo):
     """`mm task env set` is a decision, not a mention, so it stays free-form."""
     task_id = _task(repo)
-    assert main(["task", "env", "set", str(task_id), "compose_project=chat-with-agents"]) == 0
-    assert compose.project_for(task_id) == "chat-with-agents"
+    assert main(["task", "env", "set", str(task_id), "compose_project=shared-services"]) == 0
+    assert compose.project_for(task_id) == "shared-services"
 
 
 @pytest.mark.parametrize(
     ("note", "expected"),
     [
         ("COMPOSE_PROJECT_NAME=task_9", "task_9"),
-        ('export COMPOSE_PROJECT_NAME="papaya_task_9"', "papaya_task_9"),
+        ('export COMPOSE_PROJECT_NAME="acme_task_9"', "acme_task_9"),
         ("COMPOSE_PROJECT_NAME: task_9", "task_9"),
         ("no stack here", None),
     ],
@@ -401,7 +401,7 @@ def test_health_lists_stacks_whose_task_is_over(repo, docker_ls, capsys):
     live = _task(repo, status="in_progress", title="live work")
     docker_ls["projects"] = [
         {"Name": f"task_{done}", "Status": "running(1)"},
-        {"Name": f"papaya_task_{live}", "Status": "running(2)"},
+        {"Name": f"acme_task_{live}", "Status": "running(2)"},
         {"Name": "someone-elses-app", "Status": "running(3)"},
     ]
 
@@ -445,7 +445,7 @@ def test_a_broken_docker_compose_ls_is_treated_as_no_stacks(repo, docker_ls):
 
 @pytest.mark.parametrize(
     ("project", "task_id"),
-    [("task_12", 12), ("papaya_task_12", 12), ("task_12_extra", None), ("mytask_12", None)],
+    [("task_12", 12), ("acme_task_12", 12), ("task_12_extra", None), ("mytask_12", None)],
 )
 def test_task_id_of_reads_the_project_naming_convention(project, task_id):
     assert compose.task_id_of(project) == task_id

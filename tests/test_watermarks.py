@@ -10,7 +10,7 @@ from middle_manager import cli, watermarks
 from middle_manager.state import store
 from middle_manager.state.db import init_db
 
-TICKET = "https://papaya.example/work-items/abc-123"
+TICKET = "https://tracker.example/work-items/abc-123"
 
 
 @pytest.fixture

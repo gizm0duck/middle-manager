@@ -1139,11 +1139,11 @@ yourself with `mm supervisor start` (detached: its own session, pid and log unde
 first under memory pressure (2026-09-09: three live workers orphaned) — and do not ask
 the user to. Run the heartbeat the same way: `mm watch --detach`.
 
-### Papaya backend environment recipe
+### A repository with its own database stack
 
-Register the Papaya backend's two URL templates on the repository row; do not
-hand-edit live `.mm` state:
+When a repository reads its own port variable and database address, record them on its
+row; do not hand-edit live `.mm` state:
 
 ```sh
-mm repo set papaya-backend-monorepo --compose-stack yes --db-port-base 55000 --db-port-variable PAPAYA_DB_PORT --db-url-template 'postgresql+asyncpg://lightwork:lightwork@localhost:{port}/lightwork' --test-db-url-template 'postgresql+asyncpg://lightwork:lightwork@localhost:{port}/lightwork_test' --source-line-ceiling 1000 --needs-elevated-localhost
+mm repo set web-app --compose-stack yes --db-port-base 55000 --db-port-variable APP_DB_PORT --db-url-template 'postgresql+asyncpg://app:app@localhost:{port}/app' --test-db-url-template 'postgresql+asyncpg://app:app@localhost:{port}/app_test' --source-line-ceiling 1000 --needs-elevated-localhost
 ```

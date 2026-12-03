@@ -160,7 +160,9 @@ def test_dispatch_without_a_provider_uses_the_configured_worker_provider(
 ) -> None:
     _claude_config()
 
-    assert cli.main(["dispatch", "--repo", "papaya", "--title", "t", "--instructions", "go"]) == 0
+    assert (
+        cli.main(["dispatch", "--repo", "storefront", "--title", "t", "--instructions", "go"]) == 0
+    )
 
     capsys.readouterr()
     assert sent_dispatch["provider"] == "claude"
@@ -175,7 +177,7 @@ def test_dispatch_still_takes_fake_when_it_is_asked_for(mm_home, sent_dispatch, 
             [
                 "dispatch",
                 "--repo",
-                "papaya",
+                "storefront",
                 "--title",
                 "t",
                 "--instructions",
@@ -219,7 +221,7 @@ def test_dispatch_warns_when_fake_would_run_against_a_repo_with_a_remote_origin(
 ) -> None:
     _claude_config()
     added = repos.add_repo(source_repo)
-    remote = "https://example.invalid/papaya.git"
+    remote = "https://example.invalid/storefront.git"
     subprocess.run(
         ["git", "-C", added.local_path, "remote", "set-url", "origin", remote], check=True
     )

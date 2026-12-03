@@ -18,7 +18,7 @@ def _task(source_repo: str) -> tuple[int, Path]:
         added.name,
         compose_stack="yes",
         db_port_base="54000",
-        db_port_variable="PAPAYA_DB_PORT",
+        db_port_variable="APP_DB_PORT",
         db_url_template="postgresql://localhost:{port}/{name}_{task_id}",
         test_db_url_template="postgresql://localhost:{port}/{name}_{task_id}_test",
     )
@@ -52,7 +52,7 @@ def test_receipt_tees_task_environment_and_uses_injected_clock(
     monkeypatch.setenv("TEST_DATABASE_URL", "manager-test")
     code = (
         "import json, os; print(json.dumps({k: os.environ.get(k) for k in "
-        "['COMPOSE_PROJECT_NAME','PAPAYA_DB_PORT','DATABASE_URL','TEST_DATABASE_URL',"
+        "['COMPOSE_PROJECT_NAME','APP_DB_PORT','DATABASE_URL','TEST_DATABASE_URL',"
         "'UV_CACHE_DIR','RUFF_CACHE_DIR','MYPY_CACHE_DIR','VIRTUAL_ENV']}))"
     )
     ticks = iter([10.0, 12.5])
@@ -66,7 +66,7 @@ def test_receipt_tees_task_environment_and_uses_injected_clock(
     payload = json.loads(Path(result.output_path).read_text())
     assert json.loads(capsys.readouterr().out) == payload
     assert payload["COMPOSE_PROJECT_NAME"] == f"task_{task_id}"
-    assert payload["PAPAYA_DB_PORT"] == str(54000 + task_id)
+    assert payload["APP_DB_PORT"] == str(54000 + task_id)
     assert payload["DATABASE_URL"].endswith(f"/backend_{task_id}")
     assert payload["TEST_DATABASE_URL"].endswith(f"/backend_{task_id}_test")
     assert payload["VIRTUAL_ENV"] is None
