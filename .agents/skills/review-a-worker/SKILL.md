@@ -88,6 +88,15 @@ and re-runs all gates each round.
   "Flagged, not done" with its effect on the outcome, and the decision is yours or
   the user's under the authority rules — not the worker's. This is one pass of the
   same rubric, not a separate cycle.
+- **One building block**: the change meets the five conditions in the runtime contract's
+  ["Pull requests are building blocks"](../../../docs/manager-runtime.md#pull-requests-are-building-blocks):
+  it answers one question, is useful on its own, is built on rather than redone by
+  the next one, can be judged in one sitting with tests that show the behavior,
+  and ships switched off if it is risky, with the way to turn it on in the PR. Its
+  description names the blocks that follow, and no plan file is committed. A change
+  that answers two questions is split into stacked blocks. One that nobody would
+  notice shipping alone is joined with the work that uses it. Neither is delivered
+  as it is.
 - **Contract / data**: wire shapes exactly as frozen; no invented fields; no
   client-side recomputation of server-owned values.
 - **The target repository's own review rules**: before approving, read what the

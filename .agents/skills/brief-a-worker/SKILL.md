@@ -67,6 +67,26 @@ steer *says* ("Out of scope is amended: …"); it is never something a packet om
 See [`docs/brief-example.md`](../../../docs/brief-example.md) for a complete short
 brief and the packet the worker receives after a steer.
 
+## 0a. A brief that changes code briefs one building block
+
+A pull request is a building block (the runtime contract,
+["Pull requests are building blocks"](../../../docs/manager-runtime.md#pull-requests-are-building-blocks)).
+Aim for the fewest that each stand on their own. Every brief that changes code says,
+under Goals or Intent:
+
+- **The one question this block answers.** A brief that asks the reviewer to judge
+  two designs is two briefs.
+- **How it is useful on its own**: merged and deployed, what works and what it
+  doesn't break. A stub that exists only for a later block doesn't qualify. If
+  nobody would notice it shipping alone, join it with the work that uses it.
+- **How it ships switched off**, when it is risky: the flag or setting that keeps it
+  disabled in production, and how it gets turned on.
+- **The blocks that follow**, one line each, which the worker puts in the pull
+  request description. Never as a plan file committed to the repository.
+
+When the capability is too big for one block, outline all of them and write this
+block's brief. What it teaches you may change the next one.
+
 ## 1. The packet itself
 
 - **Durable file, never a shell substitution.** Write the brief under

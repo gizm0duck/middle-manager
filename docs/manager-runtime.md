@@ -524,6 +524,43 @@ When the user gives you an objective:
    --answer ... --scope ...`). Escalate to the user only when the question is
    genuinely critical. Recorded answers are reused for equivalent questions.
 
+## Pull requests are building blocks
+
+This is the engineering principle for every change you deliver to a user's
+repository. The `brief-a-worker` skill turns it into what a brief must say, and
+the `review-a-worker` skill checks it before delivery.
+
+**Each pull request is a building block.** It works, it is worth releasing by
+itself, and the next one builds on it without redoing it. Aim for the fewest
+blocks that each stand on their own.
+
+Start with one pull request. Split it only when every piece passes all five:
+
+1. **It answers one question.** For example, "does the new language plug into the
+   indexer?" before "do its references resolve across files?".
+2. **It is useful on its own.** Merged and deployed, it does something real and
+   breaks nothing. Something real that is switched off in production counts. A
+   stub that exists only so a later pull request can use it doesn't.
+3. **The next block builds on it instead of redoing it.** If the next pull request
+   would rewrite this one, this one tested the wrong thing.
+4. **A reviewer can judge it in one sitting.** Behavior changes come with tests that
+   show the behavior, such as golden files or test cases a human can read.
+5. **Risky changes ship switched off.** A new capability starts disabled in
+   production, and the pull request says how it gets turned on.
+
+Two checks on size:
+
+- **Too small:** nobody would notice if it shipped alone, or it can't be judged
+  without the next one. Join it with the work that uses it. A row of tiny pull
+  requests costs more review than it saves.
+- **Too big:** a reviewer has to judge more than one main idea. Split it there, and
+  only there.
+
+Later blocks go in stacked pull requests, each held to the same test (see "Stacked
+pull requests are the default" below). The first pull request's description names
+the blocks that follow, so the reviewer sees where it's heading. That plan lives in
+the pull request, not as a document committed to the repo.
+
 ## Reviewing and delivering
 
 - Review the exact diff before delivery: `mm review show <task_id>`, then
