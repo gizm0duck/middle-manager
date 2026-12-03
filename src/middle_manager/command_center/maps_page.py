@@ -1,4 +1,4 @@
-"""The maps section, "The plan" in the nav: every map, and one map you can explore.
+"""The maps section, "Maps" in the nav: every map, and one map you can explore.
 
 A map page reads top to bottom: the takeaway, the summary (answer first), the
 interactive map, the same pieces as a table, what was not verified, and the
@@ -51,8 +51,7 @@ MAP_CSS = (
     "\n".join(f".mp-tone-{t} {{ --mp-tone: var({v}); }}" for t, v in _TONE_TOKEN.items())
     + """
 main.ads-page:has(.mp-stage) { max-width: 1400px; }
-.mp-summary { border-left: 3px solid var(--ads-border-bold);
-  padding: 2px 0 2px var(--ads-space-200); max-width: 80ch; }
+.mp-summary { max-width: 76ch; }
 .mp-summary p { margin: 0; }
 .mp-summary p + p { margin-top: var(--ads-space-100); }
 .mp-summary p:first-child { font-size: 16px; line-height: 24px; }
@@ -109,7 +108,7 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
 .mp-box { fill: var(--ads-surface-raised); stroke: var(--ads-border-bold); stroke-width: 1; }
 .mp-node.mp-tone-todo .mp-box { stroke-dasharray: 4 3; fill: var(--ads-surface); }
 .mp-node.mp-tone-risk .mp-box { stroke: var(--ads-border-danger); }
-.mp-bar { fill: var(--mp-tone); }
+.mp-bar { display: none; }
 .mp-t { fill: var(--ads-color-text); font-size: 13.5px; font-weight: 650; }
 .mp-s { fill: var(--ads-color-text-subtle); font-size: 11.5px; }
 .mp-st { fill: var(--ads-color-text-subtle); font-size: 11px; font-weight: 650; }
@@ -134,8 +133,8 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
   overflow-wrap: anywhere; }
 .mp-stage.mp-open .mp-panel { display: block; }
 .mp-panel h3 { margin: 2px 32px 4px 0; font-size: 18px; line-height: 1.25; }
-.mp-panel h4 { margin: var(--ads-space-200) 0 4px; font-size: 12px; letter-spacing: .04em;
-  text-transform: uppercase; color: var(--ads-color-text-subtlest); font-weight: 700; }
+.mp-panel h4 { margin: var(--ads-space-200) 0 4px; font-size: 13px;
+  color: var(--ads-color-text-subtle); font-weight: 600; }
 .mp-panel p { margin: 6px 0; }
 .mp-panel ul { margin: 4px 0; padding-left: 18px; }
 .mp-panel dl { margin: 10px 0; display: grid; grid-template-columns: 70px 1fr; gap: 4px 10px; }
@@ -150,7 +149,6 @@ main.ads-page:has(.mp-stage) { max-width: 1400px; }
 .mp-go { border: 0; background: none; color: var(--ads-color-link); padding: 0; font: inherit;
   cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 2px; }
 .mp-decision { background: var(--ads-surface-sunken);
-  border-left: 3px solid var(--ads-border-discovery);
   padding: var(--ads-space-100) var(--ads-space-150); border-radius: var(--ads-radius-small); }
 .mp-panel textarea { width: 100%; box-sizing: border-box; }
 .mp-legend { display: flex; flex-wrap: wrap; gap: var(--ads-space-100) var(--ads-space-200);
@@ -768,12 +766,12 @@ def _maps_page(req: Request) -> Response:
 <p>When the manager needs to show you how many pieces connect (a proposal with dependencies,
 what blocks a launch, why something broke), it draws a map here.</p></section>"""
     body = f"""
-<header class="ads-header"><h1>The plan</h1>
+<header class="ads-header"><h1>Maps</h1>
 <p class="ads-lede">How the pieces connect, drawn by the manager. Hover a box to see what it
 touches, click it for the details, and comment on any piece; the manager replies under your
 comment. Decisions on a map are cards on your desk.</p>
 </header>{listing}"""
-    return page(req, active="maps", title="The plan", body=body, css=MAP_CSS)
+    return page(req, active="maps", title="Maps", body=body, css=MAP_CSS)
 
 
 def _table(
@@ -1021,7 +1019,7 @@ def _map_page(req: Request) -> Response:
         else ""
     )
     body = f"""
-<nav class="ads-breadcrumbs"><a href="/maps">The plan</a></nav>
+<nav class="ads-breadcrumbs"><a href="/maps">Maps</a></nav>
 <header class="ads-header"><h1>{esc(spec["title"])}</h1>
 <div class="ads-row">{"".join(tags)}</div></header>
 {removed_html}
@@ -1047,7 +1045,7 @@ def _map_comment(req: Request) -> Response:
 
 
 _KEY = r"(?P<key>[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
-register_nav(NavItem("maps", "The plan", "/maps", 15, maps.attention_count))
+register_nav(NavItem("maps", "Maps", "/maps", 15, maps.attention_count))
 register_route("GET", "/maps", _maps_page)
 register_route("GET", f"/maps/{_KEY}", _map_page)
 register_route("POST", f"/api/maps/{_KEY}/comment", _map_comment)

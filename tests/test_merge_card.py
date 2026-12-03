@@ -192,7 +192,7 @@ def test_the_card_tells_the_story_with_pictures_and_facts(mm_home, tmp_path) -> 
 
     card = page[page.index(f'data-key="merge:{task_id}"') :]
     card = card[: card.index("</article>")]
-    assert 'ads-lozenge--success">Ready to merge' in card
+    assert "<span>Ready to merge</span>" in card
     assert ">PR #41<" in card and ">web-app<" in card
     assert "Let people keep a search and run it again later." in card
     assert "<li>A Save button on the results page.</li>" in card

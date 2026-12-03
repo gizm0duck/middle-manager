@@ -61,8 +61,8 @@ main.ads-page:has(.cc-docwrap) { max-width: 1240px; }
   padding: var(--ads-space-150); }
 .cc-annot-pop > * + * { margin-top: var(--ads-space-100); }
 .cc-annot-pop textarea { width: 100%; box-sizing: border-box; }
-.cc-annot-quote { border-left: 3px solid var(--ads-border-warning);
-  padding-left: var(--ads-space-100); color: var(--ads-color-text-subtle); font-size: 13px;
+.cc-annot-quote { background: var(--ads-surface-sunken); border-radius: 8px;
+  padding: 6px 10px; color: var(--ads-color-text-subtle); font-size: 13px;
   overflow-wrap: anywhere; margin: 0; }
 .cc-annot-drawer { margin-bottom: var(--ads-space-200); border: 1px solid var(--ads-border);
   border-radius: var(--ads-radius-medium); padding: var(--ads-space-150);
@@ -344,13 +344,14 @@ SCRIPT = (
 def _frame(body: str, styles: str) -> str:
     """The whole page in one frame that runs no scripts.
 
-    A page with its own stylesheet gets only that, so it looks the way it was
-    written; a fragment or a Markdown document gets the house stylesheet.
+    A page with its own stylesheet gets that, after the installation's own colors (which
+    a page picks up only where it names them); a fragment or a Markdown document gets the
+    house stylesheet.
     """
     house = (
         f"<style>{deck_page.stylesheet()}\nbody{{margin:0;padding:var(--ads-space-300)}}</style>"
         if not styles
-        else ""
+        else f"<style>{deck_page.local_css()}</style>"
     )
     own = f"<style>{styles}</style>" if styles else ""
     doc = (

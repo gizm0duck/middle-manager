@@ -402,7 +402,7 @@ def _merge_body(card: deck.Card) -> str:
     return "\n".join(parts)
 
 
-def _merge_lozenges(card: deck.Card) -> list[str]:
+def _merge_facts(card: deck.Card) -> list[str]:
     number = card.context.get("pr_number")
     return [f"PR #{number}" if number is not None else "PR open"]
 
@@ -455,8 +455,10 @@ def _merge_next(card: deck.Card, outcome: deck.Outcome) -> str:
 
 MERGE_CSS = """
 .merge-card { display: grid; gap: var(--ads-space-150) var(--ads-space-300);
-  grid-template-columns: minmax(0, 1fr) minmax(180px, 260px);
-  grid-template-areas: "story radar" "shots shots" "notdone notdone" "facts facts"; }
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 220px);
+  grid-template-areas: "story radar" "notdone radar" "shots shots" "facts facts";
+  grid-template-rows: auto 1fr; max-width: 900px; }
+.merge-card:not(:has(.merge-radar)) { display: block; }
 .merge-story { grid-area: story; min-width: 0; }
 .merge-story > * + *, .merge-notdone > * + * { margin-top: var(--ads-space-100); }
 .merge-radar { grid-area: radar; margin: 0; align-self: start; }
@@ -514,8 +516,7 @@ deck.register_kind(
         "Ready to merge",
         _merge_body,
         _merge_next,
-        tone="success",
-        lozenges=_merge_lozenges,
+        facts=_merge_facts,
         css=MERGE_CSS,
     )
 )

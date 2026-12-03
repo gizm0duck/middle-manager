@@ -249,14 +249,14 @@ def test_page_one_form_per_card_with_the_recommendation_preselected(mm_home) -> 
     assert "Deck card " in page and "Record it with: " in page
     assert "queueKey: key" in page and "window.lavish.queuePrompt" in page
     checked = re.findall(r'<input type="radio"[^>]*value="([^"]+)"[^>]*checked>', page)
-    assert checked == ["fifty", "no", "__written__"]  # a todo card has no options
+    assert checked == ["fifty", "no"]  # a todo card has no options, so no radio
+    assert page.count("data-written-only>") == 1
     assert page.count("Recommended</span>") == 2
     assert page.count("As built today") == 1
     assert "You asked:</strong> can we &lt;cap&gt; them?" in page
     assert "Pick &lt;b&gt;the&lt;/b&gt; launch date &amp; time" in page
     assert "<b>the</b>" not in page
-    assert "1 of 3" in page and "data-many" in page
-    assert "Something else" in page and "Anything to add?" in page
+    assert "1 of 3" in page and "Something else" in page and "Note (optional)" in page
     assert "Send answer" in page and "Put aside" in page and "Decline" in page
     assert "<script src" not in page
     assert not re.search(r"https?://", page)
@@ -295,9 +295,20 @@ def test_an_unregistered_repo_says_how_to_register_it_or_to_leave_it_out(mm_home
     assert "`mm repo add <path-or-url>`" in message and "leave out --repo" in message
 
 
-def test_the_cards_behind_peek_out_above_the_shown_card() -> None:
-    css = deck_page._DECK_CSS
-    pile = re.findall(r"^\.deck-pile\[data-many\]::(before|after) \{([^}]*)\}", css, re.M)
-    assert sorted(side for side, _ in pile) == ["after", "before"]
-    assert pile and all("top:" in rule and "bottom" not in rule for _, rule in pile)
-    assert ".deck-pile[data-many] { padding-top:" in css
+@pytest.mark.parametrize(
+    ("text", "title"),
+    [
+        ("Cap saved searches?", "Cap saved searches?"),
+        ("Fold the decisions into the next plan: " + "word " * 40, None),
+        ("GATE: run the deploy of service.yml (with the flags set, " + "word " * 40, None),
+        ("word " * 60, None),
+    ],
+)
+def test_a_heading_is_the_first_clause_and_never_long(text, title) -> None:
+    out = deck.heading(text)
+    assert out == (title or out) and len(out) <= deck.TITLE_MAX + 1
+    assert out.endswith("…") or text.startswith(out)
+    if text.startswith("Fold"):
+        assert out == "Fold the decisions into the next plan"
+    if text.startswith("GATE"):
+        assert out == "GATE: run the deploy of service.yml"

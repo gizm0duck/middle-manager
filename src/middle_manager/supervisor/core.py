@@ -381,7 +381,6 @@ class Supervisor:
     ) -> dict:
         if run_id is None:
             run_id = store.create_run(conn, title)
-            store.set_run_status(conn, run_id, "running")
 
         task_id = store.add_task(
             conn,

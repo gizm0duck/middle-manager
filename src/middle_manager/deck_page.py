@@ -6,7 +6,7 @@ installation's ``<MM_HOME>/review-surfaces/style.css`` when there is one, the sa
 way ``lavish-review new`` builds a surface. No CDN, no external script: it renders
 offline, with or without Lavish.
 
-One card shows at a time, with the rest peeking behind it; a pager (and the ``[``
+One card shows at a time; a pager (and the ``[``
 and ``]`` keys) moves through them and the number keys pick an option. On this
 static page each card is one form, and its submit queues exactly one Lavish prompt
 keyed by the card, so sending again replaces the earlier answer. Without Lavish the
@@ -14,7 +14,7 @@ page shows the ``mm deck answer`` command instead. The Command Center renders th
 same cards with ``stack_html(..., app=True)``: answers are drafts until submitted
 (see ``command_center/deck_drafts.py``).
 
-The generic parts of a card (lozenges, title, "You asked", options, footer) are
+The generic parts of a card (title, facts, "You asked", options, footer) are
 rendered here; the body comes from the card kind's ``body_html`` (see ``KINDS``).
 """
 
@@ -45,42 +45,50 @@ def deck_path() -> Path:
     return run_dir() / "deck.html"
 
 
-def stylesheet() -> str:
-    parts = [HOUSE_CSS.read_text(encoding="utf-8")] if HOUSE_CSS.exists() else []
+def house_css() -> str:
+    return HOUSE_CSS.read_text(encoding="utf-8") if HOUSE_CSS.exists() else ""
+
+
+def local_css() -> str:
+    """The installation's own rules, such as its colors; they go last so they win."""
     local = mm_home() / "review-surfaces" / "style.css"
-    if local.exists():
-        parts.append(local.read_text(encoding="utf-8"))
-    return "\n".join(parts)
+    return local.read_text(encoding="utf-8") if local.exists() else ""
+
+
+def stylesheet() -> str:
+    return "\n".join(part for part in (house_css(), local_css()) if part)
 
 
 _DECK_CSS = """
 .deck-stack > * + * { margin-top: var(--ads-space-200); }
-/* The cards behind peek out above the shown one, like a stack seen from the front. */
-.deck-pile { position: relative; isolation: isolate; }
-.deck-pile[data-many] { padding-top: var(--ads-space-150); }
-.deck-pile[data-many]::before, .deck-pile[data-many]::after {
-  content: ""; position: absolute; z-index: -1; height: 24px;
-  border-radius: var(--ads-radius-large); background: var(--ads-surface-raised);
-  box-shadow: var(--ads-shadow-raised);
-}
-/* ::after paints over ::before, so it is the nearer (wider, lower) card. */
-.deck-pile[data-many]::before { left: 24px; right: 24px; top: 0; opacity: 0.7; }
-.deck-pile[data-many]::after { left: 12px; right: 12px; top: 6px; }
 .deck-card { min-width: 0; }
 .deck-card[hidden] { display: none; }
-.deck-asked { border-left: 3px solid var(--ads-border-discovery);
-  padding-left: var(--ads-space-150); color: var(--ads-color-text-subtle); }
+.deck-card.ads-card { border: 1px solid var(--ads-border); box-shadow: none; }
+.deck-card .ads-card__title { font-size: 18px; line-height: 25px; max-width: 60ch;
+  text-wrap: balance; overflow-wrap: anywhere; }
+.deck-facts { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: var(--ads-space-050) 0 0;
+  font-size: 13px; line-height: 18px; color: var(--ads-color-text-subtle); }
+.deck-facts__urgent { font-weight: 600; color: var(--ads-color-text); }
+.deck-facts__ready { font-weight: 600; color: var(--ads-color-text-success); }
+.deck-asked { color: var(--ads-color-text-subtle); max-width: 72ch; }
+.deck-note > summary { cursor: pointer; width: fit-content; text-decoration: underline;
+  text-underline-offset: 3px; }
+.deck-note > p { margin: var(--ads-space-100) 0 0; max-width: 72ch; overflow-wrap: anywhere; }
+.deck-form { max-width: 720px; }
+.deck-form legend { padding: 0; margin-bottom: var(--ads-space-100); }
+.deck-form textarea[name="note"] { min-height: 44px; }
+.deck-form .ads-choice { border: 1px solid var(--ads-border);
+  padding: var(--ads-space-100) var(--ads-space-150); }
+.deck-form .ads-choice + .ads-choice { margin-top: var(--ads-space-100); }
+.deck-form .ads-choice:has(input:checked) { border-color: var(--ads-border-brand); }
 .deck-body { min-width: 0; overflow-wrap: anywhere; }
 .deck-body > * + * { margin-top: var(--ads-space-100); }
-.deck-pill { display: inline-block; margin-left: var(--ads-space-050);
-  padding: 0 var(--ads-space-100); border-radius: 999px; font-size: 11px; line-height: 16px;
-  font-weight: 600; vertical-align: middle; white-space: nowrap; }
-.deck-pill--recommended { background: var(--ads-bg-success-bold);
-  color: var(--ads-color-text-inverse); }
-.deck-pill--built { border: 1px solid var(--ads-border-bold); color: var(--ads-color-text-subtle); }
+.deck-pill { margin-left: var(--ads-space-100); font-size: 12px;
+  color: var(--ads-color-text-subtle); white-space: nowrap; }
 .deck-choice__key { color: var(--ads-color-text-subtlest); margin-right: var(--ads-space-050); }
 .deck-written { display: none; }
-.deck-form:has(input[value="__written__"]:checked) .deck-written { display: block; }
+.deck-form:has(input[value="__written__"]:checked) .deck-written,
+.deck-form[data-written-only] .deck-written { display: block; }
 .deck-actions .deck-send { order: 3; margin-left: auto; }
 .deck-actions .deck-quiet { order: 1; }
 .deck-cmd[hidden] { display: none; }
@@ -92,6 +100,7 @@ _DECK_CSS = """
   box-shadow: inset 0 0 0 1px var(--ads-border-selected, var(--ads-border-bold)); }
 .deck-draft-state:empty { display: none; }
 .deck-stale[hidden] { display: none; }
+.deck-submitbar[hidden], .deck-actions [hidden] { display: none; }
 .deck-submitbar { position: sticky; bottom: 0; z-index: 2; display: flex; gap: var(--ads-space-150);
   align-items: center; justify-content: space-between; flex-wrap: wrap;
   margin-top: var(--ads-space-200); padding: var(--ads-space-150) var(--ads-space-200);
@@ -129,42 +138,38 @@ def _none(_card: deck.Card) -> list[str]:
     return []
 
 
-def _lozenges(card: deck.Card, now: datetime, *, ready_marker: bool = False) -> str:
+def _facts(card: deck.Card, now: datetime, *, ready_marker: bool = False) -> str:
+    """One quiet line under the title: what the card is, where it is from, how old."""
     kind = deck.kind_of(card)
-    items = [f'<span class="ads-lozenge ads-lozenge--{_e(kind.tone)}">{_e(kind.label)}</span>']
-    items += [f'<span class="ads-lozenge">{_e(x)}</span>' for x in (kind.lozenges or _none)(card)]
-    if card.status == "put_aside":
-        items.append('<span class="ads-lozenge ads-lozenge--moved">Put aside</span>')
+    items = []
     if card.blocks_worker:
-        items.append(
-            '<span class="ads-lozenge ads-lozenge--bold ads-lozenge--moved">'
-            "Blocks a running worker</span>"
-        )
+        items.append('<span class="deck-facts__urgent">Blocks a running worker</span>')
+    if card.status == "put_aside":
+        items.append("<span>Put aside</span>")
+    facts = [kind.label, *(kind.facts or _none)(card)]
     if card.repo:
-        items.append(f'<span class="ads-lozenge">{_e(card.repo)}</span>')
+        facts.append(card.repo)
     if card.task_id is not None:
-        items.append(
-            f'<span class="ads-lozenge ads-lozenge--inprogress">task {card.task_id}</span>'
-        )
+        facts.append(f"task {card.task_id}")
     age = _age(card.created_at, now)
     if age:
-        items.append(f'<span class="ads-lozenge">{_e(age)}</span>')
+        facts.append(age)
     if card.revision > 1:
-        items.append(f'<span class="ads-lozenge">revision {card.revision}</span>')
+        facts.append(f"revision {card.revision}")
+    items += [f"<span>{_e(fact)}</span>" for fact in facts]
     if ready_marker:
         items.append(
-            '<span class="ads-lozenge ads-lozenge--success" data-ready-marker hidden>'
-            "&#10003; Ready to submit</span>"
+            '<span class="deck-facts__ready" data-ready-marker hidden>Ready to submit</span>'
         )
-    return '<div class="ads-row">' + "".join(items) + "</div>"
+    return f'<p class="deck-facts">{"".join(items)}</p>'
 
 
 def _option(index: int, n: int, opt: deck.Option, *, preselect: bool = True) -> str:
     pills = ""
     if opt.recommended:
-        pills += '<span class="deck-pill deck-pill--recommended">Recommended</span>'
+        pills += '<span class="deck-pill">Recommended</span>'
     if opt.as_built:
-        pills += '<span class="deck-pill deck-pill--built">As built today</span>'
+        pills += '<span class="deck-pill">As built today</span>'
     desc = f'<div class="ads-choice__desc">{_e(opt.description)}</div>' if opt.description else ""
     checked = " checked" if opt.recommended and preselect else ""
     return (
@@ -177,17 +182,17 @@ def _option(index: int, n: int, opt: deck.Option, *, preselect: bool = True) -> 
 
 
 #: The Command Center's card actions: nothing here submits the form. Picking, typing,
-#: Decline and Put aside only change the card's draft; "Submit just this one" sends it.
+#: Decline and Put aside only change the card's draft; "Submit answer" sends it.
 _APP_ACTIONS = """
         <div class="ads-form__actions deck-actions">
           <button type="button" class="ads-btn ads-btn--primary deck-send"
-                  data-submit-one>Submit just this one</button>
+                  data-submit-one>Submit answer</button>
           <button type="button" class="ads-btn ads-btn--subtle deck-quiet"
                   data-choose="decline" aria-pressed="false">Decline</button>
           <button type="button" class="ads-btn ads-btn--subtle deck-quiet"
                   data-choose="put_aside" aria-pressed="false">Put aside</button>
           <button type="button" class="ads-btn ads-btn--subtle deck-quiet"
-                  data-clear>Clear</button>
+                  data-clear hidden>Clear</button>
         </div>
         <div class="ads-message ads-message--warning deck-stale" role="status"
              data-draft-stale hidden>
@@ -219,10 +224,13 @@ def draft_revision(card: deck.Card) -> str:
 
 def _card(index: int, card: deck.Card, now: datetime, *, app: bool = False) -> str:
     kind = deck.kind_of(card)
-    options = "".join(
-        _option(index, n, o, preselect=not app) for n, o in enumerate(card.options, 1)
+    title = deck.heading(card.title)
+    note = (
+        '<details class="deck-note"><summary>Show the full note</summary>'
+        f"<p>{_e(card.title)}</p></details>"
+        if title != " ".join(card.title.split())
+        else ""
     )
-    other_checked = "" if card.options else " checked"
     asked = (
         f'<p class="deck-asked"><strong>You asked:</strong> {_e(card.asked)}</p>'
         if card.asked
@@ -230,22 +238,47 @@ def _card(index: int, card: deck.Card, now: datetime, *, app: bool = False) -> s
     )
     hidden = " hidden" if index else ""
     key = _e(card.key)
+    fields = _choices(index, card, app=app) if card.options else _WRITTEN_FIELD.format(i=index)
+    written_only = "" if card.options else " data-written-only"
     return f"""
     <article class="ads-card deck-card" id="card-{index}" data-key="{key}"
              data-revision="{_e(draft_revision(card))}"{hidden}>
-      {_lozenges(card, now, ready_marker=app)}
-      <h2 class="ads-card__title">{_e(card.title)}</h2>
+      <div>
+        <h2 class="ads-card__title">{_e(title)}</h2>
+        {_facts(card, now, ready_marker=app)}
+      </div>
       {asked}
       <div class="deck-body">{kind.body_html(card)}</div>
+      {note}
       <form class="ads-form deck-form" data-lavish-question="{key}" data-key="{key}"
-            data-title="{_e(card.title)}">
-        <fieldset style="border:0;margin:0;padding:0;min-width:0">
+            data-title="{_e(title)}"{written_only}>
+        {fields}
+        {_APP_ACTIONS if app else _LAVISH_ACTIONS}
+        <p class="ads-form__status" role="status"></p>
+        <pre class="ads-code deck-cmd" hidden><code></code></pre>
+      </form>
+    </article>"""
+
+
+#: A card with nothing to pick from has one box, and the box is the answer.
+_WRITTEN_FIELD = """<div class="ads-field deck-written">
+          <label class="ads-label" for="c{i}-written">Your answer</label>
+          <textarea class="ads-textarea" id="c{i}-written" name="written" rows="3"
+                    placeholder="Tell the manager what to do"></textarea>
+        </div>"""
+
+
+def _choices(index: int, card: deck.Card, *, app: bool) -> str:
+    """The options, "Something else" with its own box, and an optional note."""
+    options = "".join(
+        _option(index, n, o, preselect=not app) for n, o in enumerate(card.options, 1)
+    )
+    return f"""<fieldset style="border:0;margin:0;padding:0;min-width:0">
           <legend class="ads-label">Your answer</legend>
           {options}
           <label class="ads-choice" for="c{index}-other">
-            <input type="radio" id="c{index}-other" name="choice" value="{WRITTEN}"{other_checked}>
-            <span><span class="ads-choice__label">Something else</span>
-            <div class="ads-choice__desc">Say it in your own words.</div></span>
+            <input type="radio" id="c{index}-other" name="choice" value="{WRITTEN}">
+            <span><span class="ads-choice__label">Something else</span></span>
           </label>
         </fieldset>
         <div class="ads-field deck-written">
@@ -253,15 +286,9 @@ def _card(index: int, card: deck.Card, now: datetime, *, app: bool = False) -> s
           <textarea class="ads-textarea" id="c{index}-written" name="written" rows="2"></textarea>
         </div>
         <div class="ads-field">
-          <label class="ads-label" for="c{index}-note">Anything to add?</label>
-          <textarea class="ads-textarea" id="c{index}-note" name="note" rows="2"
-                    placeholder="Optional: anything the answer alone does not say"></textarea>
-        </div>
-        {_APP_ACTIONS if app else _LAVISH_ACTIONS}
-        <p class="ads-form__status" role="status"></p>
-        <pre class="ads-code deck-cmd" hidden><code></code></pre>
-      </form>
-    </article>"""
+          <label class="ads-label" for="c{index}-note">Note (optional)</label>
+          <textarea class="ads-textarea" id="c{index}-note" name="note" rows="1"></textarea>
+        </div>"""
 
 
 PAGER_SCRIPT = r"""
@@ -316,8 +343,9 @@ LAVISH_SCRIPT = r"""
       var answer = null, written = null, label = null;
       if (action === 'answer') {
         var picked = f.querySelector('input[name="choice"]:checked');
-        if (!picked) { status.textContent = 'Pick an option first.'; return; }
-        if (picked.value === '__WRITTEN__') {
+        var own = f.hasAttribute('data-written-only');
+        if (!picked && !own) { status.textContent = 'Pick an option first.'; return; }
+        if (own || picked.value === '__WRITTEN__') {
           written = String(fd.get('written') || '').trim();
           if (!written) { status.textContent = 'Write your answer in the box first.'; return; }
           action = 'written';
@@ -380,9 +408,8 @@ _SUBMIT_HTML = """
       submit them, so nothing here is sent without it. Answer the manager in the chat
       instead; it records your answer with <code>mm deck answer</code>.</p></div></div>
     </noscript>
-    <div class="deck-submitbar" data-submitbar>
-      <p class="deck-submitbar__text" data-ready-summary aria-live="polite">Nothing is ready to
-      submit yet. Answers stay drafts in this browser until you submit them.</p>
+    <div class="deck-submitbar" data-submitbar hidden>
+      <p class="deck-submitbar__text" data-ready-summary aria-live="polite"></p>
       <button type="button" class="ads-btn ads-btn--primary" data-submit-open
               disabled>Submit answers</button>
     </div>
@@ -411,7 +438,6 @@ def stack_html(
     """
     if not cards:
         return EMPTY
-    many = " data-many" if len(cards) > 1 else ""
     ready = (
         ' <span class="deck-pager__ready" data-ready-count aria-live="polite"></span>'
         if app
@@ -420,13 +446,13 @@ def stack_html(
     return f"""
   <section class="deck-stack" aria-label="Cards">
     <div class="ads-row ads-row--between deck-pager">
-      <button type="button" class="ads-btn ads-btn--subtle ads-btn--sm" data-deck-prev
-              aria-label="Previous card">&larr; Previous</button>
+      <button type="button" class="ads-btn" data-deck-prev
+              aria-label="Previous card">Previous</button>
       <span><span class="deck-pager__pos" aria-live="polite">1 of {len(cards)}</span>{ready}</span>
-      <button type="button" class="ads-btn ads-btn--subtle ads-btn--sm" data-deck-next
-              aria-label="Next card">Next &rarr;</button>
+      <button type="button" class="ads-btn" data-deck-next
+              aria-label="Next card">Next</button>
     </div>
-    <div class="deck-pile"{many}>{"".join(_card(i, c, now, app=app) for i, c in enumerate(cards))}
+    <div class="deck-pile">{"".join(_card(i, c, now, app=app) for i, c in enumerate(cards))}
     </div>{_SUBMIT_HTML if app else ""}
   </section>{footer}"""
 
@@ -445,8 +471,9 @@ def render(cards: list[deck.Card], *, now: datetime | None = None) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Waiting on you ({waiting})</title>
 <style>
-{stylesheet()}
+{house_css()}
 {css()}
+{local_css()}
 </style>
 </head>
 <body>

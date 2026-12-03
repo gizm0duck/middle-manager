@@ -777,7 +777,7 @@ def _body(card: deck.Card) -> str:
     )
 
 
-def _lozenges(card: deck.Card) -> list[str]:
+def _facts(card: deck.Card) -> list[str]:
     spec = card.context["spec"]
     n, k = len(spec["parts"]), len(spec.get("user_steps") or [])
     out = [f"{n} part{'s' if n != 1 else ''}"]
@@ -1404,8 +1404,7 @@ PLAN_CSS = """
 .plan-strip__row > * + * { margin-top: var(--ads-space-025); }
 .plan-strip__head { display: flex; flex-wrap: wrap; align-items: baseline;
   gap: var(--ads-space-050) var(--ads-space-100); }
-.plan-strip__id { font-size: 11px; font-weight: 600; text-transform: uppercase;
-  letter-spacing: 0.04em; color: var(--ads-color-text-subtle); }
+.plan-strip__id { font-size: 13px; font-weight: 600; color: var(--ads-color-text-subtle); }
 .plan-strip__row--step .plan-strip__id { color: var(--ads-color-text-warning); }
 .plan-strip__repo { font-size: 12px; color: var(--ads-color-text-subtlest); }
 .plan-strip__when { font-weight: 500; }
@@ -1428,8 +1427,7 @@ deck.register_kind(
         "Plan",
         _body,
         _next,
-        tone="inprogress",
-        lozenges=_lozenges,
+        facts=_facts,
         css=PLAN_CSS,
     )
 )

@@ -272,13 +272,12 @@ def test_the_title_bar_counts_open_cards_and_unanswered_mentions(app, conn) -> N
     assert 'Your desk <span class="cc-badge" aria-label="3 open">3</span>' in body
     assert 'Replies <span class="cc-badge" aria-label="2 open">2</span>' in body
     assert "Supervisor running · 0 workers" in body
-    for label in ("The plan", "Routines", "Documents", "Proposals", "History"):
+    for label in ("Maps", "Routines", "Documents", "Proposals", "History"):
         assert f">{label}</a>" in body
     nav = body.split('<nav class="cc-nav"', 1)[1].split("</nav>", 1)[0]
-    assert "Waiting on you" not in nav and ">Maps<" not in nav
+    assert "Waiting on you" not in nav and "The plan" not in nav
     assert 'aria-label="Middle Manager, home"' in body
     assert "<span>MIDDLE</span>" in body and 'class="cc-mark__second">MANAGER</span>' in body
-    assert "You bring the work.<br>I run it to done." in body
     assert 'rel="icon" href="data:image/svg+xml,' in body
 
 
@@ -287,7 +286,7 @@ def test_the_nav_marks_the_current_section_with_the_accent(app, conn) -> None:
     assert 'href="/history" data-nav="history" aria-current="page"' in body
     assert 'data-nav="deck" aria-current' not in body
     assert "--mm-accent: #E4502B" in body, "the accent is a token in the app stylesheet"
-    assert 'a[aria-current="page"]' in body and "inset 0 -2px 0 var(--mm-accent)" in body
+    assert '.cc-nav a[aria-current="page"]' in body
 
 
 def test_the_status_light_follows_the_supervisor_and_the_manager(conn) -> None:
@@ -301,12 +300,35 @@ def test_the_status_light_follows_the_supervisor_and_the_manager(conn) -> None:
     wake.touch_manager(conn)
     assert status(True) == "green"
     app = server.App(port=7717, token=TOKEN, supervisor_up=lambda: True)
-    assert "Status: green" in _get(app, "/").body
+    body = _get(app, "/").body
+    assert "Running, no workers active" in body and "Status: " not in body
+    _task_at(conn, "One", "in_progress")
+    assert "Running, 1 worker active" in _get(app, "/").body
+    off = server.App(port=7717, token=TOKEN, supervisor_up=lambda: False)
+    assert "Supervisor is off" in _get(off, "/").body
+
+
+def test_the_installations_own_colors_load_last_so_they_win(app, mm_home) -> None:
+    (mm_home / "review-surfaces").mkdir(parents=True, exist_ok=True)
+    (mm_home / "review-surfaces" / "style.css").write_text(":root { --mine: 1; }")
+    css = _get(app, "/").body.split("<style>", 1)[1].split("</style>", 1)[0]
+    assert css.rstrip().endswith(":root { --mine: 1; }")
+
+
+def test_no_page_shouts_or_wears_a_stripe(app, conn) -> None:
+    _card(conn)
+    maps_css = _get(app, "/maps").body
+    for path in ("/", "/answered", "/replies", "/routines", "/proposals", "/history"):
+        css = _get(app, path).body.split("</style>", 1)[0]
+        ours = css[css.index("--mm-accent") :]
+        assert "border-left: 3px" not in ours and "border-left: 4px" not in ours, path
+        assert "letter-spacing: .06em" not in ours, path
+    assert "border-left: 3px" not in maps_css[maps_css.index("--mm-accent") :]
 
 
 def test_a_stale_manager_shows_amber_with_what_to_do(app, conn) -> None:
     body = _get(app, "/").body
-    assert "Status: amber" in body
+    assert "Manager is away" in body
     assert "Manager hasn't checked in yet" in body
     assert "Open Claude Code or Codex in the Middle Manager folder" in body
     wake.touch_manager(conn)
@@ -409,7 +431,7 @@ def test_the_deck_page_shows_every_kind_and_escapes_todos(app, conn, tmp_path) -
 def test_the_deck_page_has_an_empty_state(app) -> None:
     body = _get(app, "/").body
     assert "Nothing on your desk.</strong> I've got it." in body
-    assert "Your desk · 0 waiting on you" in body
+    assert ">Your desk</h1><p>0 waiting</p>" in body
 
 
 # --------------------------------------------------------------------------- home
@@ -454,24 +476,53 @@ def test_home_puts_each_task_in_its_plan_lane(app, conn) -> None:
     assert lanes == {
         "Intake": {ids["queued"]},
         "Plan": {ids["planning"]},
-        "Execute": {ids["building"], ids["stopped"]},
+        "Execute": {ids["building"]},
         "Verify": {ids["review"], ids["pr"]},
         "Ship": {ids["merged"]},
+        "Failed or stopped": {ids["stopped"]},
     }
 
     body = _get(app, "/").body
     plan, desk, ops = (
         body.index(s) for s in ('id="cc-plan-title"', 'id="cc-desk-title"', 'id="cc-ops-title"')
     )
-    assert plan < desk < ops, "the plan on top, the desk below it, Live operations beside"
+    assert desk < plan < ops, "what waits on the user first, then the plan, then what runs"
     for lane in home.LANES:
         assert f'data-lane="{lane.lower()}"' in body
     assert "Live operations" in body
     assert f'href="/history/task/{ids["stopped"]}"' in body and "worker stopped" in body
-    assert "Closed" not in body.split('id="cc-plan-title"', 1)[1].split("cc-desk-title", 1)[0]
+    plan_html = body.split('id="cc-plan-title"', 1)[1].split('id="cc-ops-title"', 1)[0]
+    assert "Closed" not in plan_html
+    assert 'data-lane="execute"><span>Execute</span> <b>1</b>' in plan_html
+    assert "cc-work__state--bad" in plan_html.split("Failed or stopped", 1)[1]
 
 
-def test_live_operations_lists_workers_and_each_routines_latest_run(app, conn) -> None:
+def test_a_long_group_folds_after_the_first_few(app, conn) -> None:
+    for n in range(5):
+        _task_at(conn, f"Broke {n}", "failed")
+    body = _get(app, "/").body
+    assert "Show 2 more" in body and body.count('class="cc-work"') == 5
+
+
+def test_a_long_to_do_shows_a_short_title_once_and_one_answer_box(app, conn) -> None:
+    note = "Pick the launch date for saved searches: " + "the details go on. " * 20
+    board.add(note, blocked_on="user", conn=conn)
+    body = _get(app, "/").body
+    card = body[body.index("<article") : body.index("</article>")]
+    assert "<h2" in card and ">Pick the launch date for saved searches</h2>" in card
+    assert "Show the full note" in card and card.count("the details go on.") == 20
+    assert "data-written-only" in card and card.count("<textarea") == 1
+    assert 'type="radio"' not in card and "Something else" not in card
+
+
+def test_cards_with_choices_come_before_cards_that_need_words(app, conn) -> None:
+    board.add("Pick a launch date", blocked_on="user", conn=conn)
+    _card(conn)
+    assert [bool(c.options) for c in deck.open_cards(conn)] == [True, False]
+    assert "2 waiting, 1 with choices ready" in _get(app, "/").body
+
+
+def test_live_operations_lists_only_what_runs_now(app, conn) -> None:
     live = _task_at(conn, "Live one", "in_progress", phase="implement")
     now = datetime.now(UTC).isoformat()
     for run_id, status in (("r1", "failed"), ("r2", "succeeded")):
@@ -483,14 +534,17 @@ def test_live_operations_lists_workers_and_each_routines_latest_run(app, conn) -
     conn.commit()
     body = _get(app, "/").body
     ops = body.split('id="cc-ops-title"', 1)[1]
-    assert f"task {live} · implementer" in ops and "in progress" in ops
-    assert ops.count(">channel-watch<") == 1, "one row per routine"
-    assert "succeeded" in ops and "cc-ops__state--ok" in ops
+    assert f'href="/history/task/{live}"' in ops and ">Live one<" in ops and "implement" in ops
+    assert "channel-watch" not in ops, "a finished run is not live"
+    conn.execute("UPDATE routine_runs SET status = 'waiting' WHERE run_id = 'r2'")
+    conn.commit()
+    ops = _get(app, "/").body.split('id="cc-ops-title"', 1)[1]
+    assert ops.count(">channel-watch<") == 1 and "waiting on the manager" in ops
 
 
 def test_live_operations_says_so_when_nothing_runs(app) -> None:
     body = _get(app, "/").body
-    assert "No workers yet." in body and "No routines have run yet." in body
+    assert "Nothing is running." in body
 
 
 def test_mm_deck_still_writes_the_static_fallback(app, conn) -> None:
@@ -863,6 +917,13 @@ def test_history_lists_runs_newest_first_and_filters(app, conn) -> None:
     body = _get(app, "/history?status=delivered").body
     assert "Nothing matches those filters" in body
     assert "Nothing has run yet" not in body
+
+
+def test_history_shows_a_run_of_one_same_named_task_once(app, conn) -> None:
+    _task_at(conn, "Keep searches", "delivered")
+    body = _get(app, "/history").body
+    assert body.count(">Keep searches<") == 1
+    assert "cc-run" not in body.split("<main", 1)[1], "no run heading repeats the task"
 
 
 def test_history_empty_state(app) -> None:

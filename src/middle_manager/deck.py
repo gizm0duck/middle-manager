@@ -34,13 +34,13 @@ logic:
   store), and ``collect(conn) -> list[Card]`` returning its open cards. A derived
   source sets ``Card.stamp`` so an answer hides the card until the item changes.
 - ``KINDS`` (add with :func:`register_kind`): a :class:`CardKind` has the
-  lozenge ``label``, ``body_html(card) -> str`` (the card body as HTML; anything
+  ``label``, ``body_html(card) -> str`` (the card body as HTML; anything
   not written in code must be escaped here, or cleaned with ``safe_html.clean``),
   ``next_step(card, outcome) -> str`` (the line ``mm deck answer`` prints: what the
   manager does next),
   ``authorable`` (whether ``mm card add --kind`` may create it), and optionally
-  ``tone`` (the label lozenge's style), ``lozenges(card) -> list[str]`` (extra
-  plain-text lozenges after the label) and ``css`` (rules its body needs, included
+  ``facts(card) -> list[str]`` (extra plain-text facts after the
+  label) and ``css`` (rules its body needs, included
   in the page once).
 - ``ANSWER_HOOKS`` (add with :func:`register_answer_hook`): called as
   ``hook(conn, card, outcome)`` after every answer is recorded, for a source whose
@@ -50,8 +50,9 @@ logic:
 The merge card (``merge:<task_id>``, in :mod:`middle_manager.merge_card`) is a
 kind and a source registered from outside this file, the way a later kind should be.
 
-Order: open cards oldest first, but a card whose task has a running worker comes
-first; put-aside cards come last.
+Order: a card whose task has a running worker comes first, then cards with choices
+to pick from, then cards that need the user's own words; oldest first within each.
+Put-aside cards come last.
 """
 
 from __future__ import annotations
@@ -187,10 +188,8 @@ class CardKind:
     body_html: Callable[[Card], str]
     next_step: Callable[[Card, Outcome], str]
     authorable: bool = False
-    #: The lozenge style of the kind label (``ads-lozenge--<tone>``).
-    tone: str = "new"
-    #: Extra lozenges after the kind label, as plain text (the page escapes them).
-    lozenges: Callable[[Card], list[str]] | None = None
+    #: Extra facts after the kind label, as plain text (the page escapes them).
+    facts: Callable[[Card], list[str]] | None = None
     #: Stylesheet rules the kind's body needs; the page includes each kind's once.
     css: str = ""
 
@@ -222,6 +221,28 @@ def register_answer_hook(
 ) -> None:
     if hook not in ANSWER_HOOKS:
         ANSWER_HOOKS.append(hook)
+
+
+#: Where a long title can end: a sentence, a clause, a bracket.
+_TITLE_END = re.compile(r"[.;:](?=\s)|\s(?=\()")
+TITLE_MIN, TITLE_MAX = 24, 120
+
+
+def heading(text: str) -> str:
+    """A title short enough to scan: ``text`` itself, or its first clause.
+
+    A to-do's text is often a whole note. The card shows this, and the note in full
+    behind a disclosure, so nothing is lost and nothing is printed twice.
+    """
+    text = " ".join((text or "").split())
+    if len(text) <= TITLE_MAX:
+        return text
+    for match in _TITLE_END.finditer(text):
+        if match.start() > TITLE_MAX:
+            break
+        if match.start() >= TITLE_MIN:
+            return text[: match.start()].rstrip()
+    return text[:TITLE_MAX].rsplit(" ", 1)[0].rstrip(" ,;:(") + "…"
 
 
 def kind_of(card: Card) -> CardKind:
@@ -511,15 +532,15 @@ def _decision_next(card: Card, outcome: Outcome) -> str:
 
 
 def _todo_body(card: Card) -> str:
-    parts = [f"<p>{_e(card.title)}</p>"]
+    parts = []
     waits_on = card.context.get("waits_on")
     if waits_on:
-        parts.append(f'<p class="ads-muted">Waiting on you for: {_e(waits_on)}</p>')
-    parts.append(
-        '<p class="ads-subtlest ads-small">From the manager\'s todo list '
-        f"(todo #{int(card.context['todo_id'])}).</p>"
-    )
+        parts.append(f"<p>Waiting on you for: {_e(waits_on)}</p>")
     return "\n".join(parts)
+
+
+def _todo_facts(card: Card) -> list[str]:
+    return [f"to-do {int(card.context['todo_id'])}"]
 
 
 def _todo_next(card: Card, outcome: Outcome) -> str:
@@ -584,7 +605,7 @@ def _assessment_next(card: Card, outcome: Outcome) -> str:
 
 
 register_kind(CardKind("decision", "Decision", _decision_body, _decision_next, authorable=True))
-register_kind(CardKind("todo", "Waiting on you", _todo_body, _todo_next))
+register_kind(CardKind("todo", "Waiting on you", _todo_body, _todo_next, facts=_todo_facts))
 register_kind(CardKind("assessment", "Performance review", _assessment_body, _assessment_next))
 register_source(CardSource("authored", None, _authored))
 register_source(CardSource("todo", "todo:", _todo_cards))
@@ -636,6 +657,7 @@ def open_cards(conn: sqlite3.Connection) -> list[Card]:
         key=lambda c: (
             c.status == "put_aside",
             not c.blocks_worker,
+            not c.options,
             _parse(c.created_at) or epoch,
             c.key,
         )

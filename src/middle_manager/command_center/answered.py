@@ -277,10 +277,11 @@ def _item_html(c: AnsweredCard, now: datetime) -> str:
     return (
         f'<li class="cc-answered" id="{esc(c.anchor)}" data-key="{esc(c.key)}" '
         f'data-status="{esc(c.status)}">'
+        f'<h2 class="cc-answered__q">{esc(deck.heading(c.title))}</h2>'
         f'<div class="ads-row"><span class="ads-lozenge ads-lozenge--{tone}">'
         f"{esc(STATUS_WORDS[c.status])}</span>"
         f'<span class="cc-item__meta">{time_tag(c.answered_at, now)} · {source}</span></div>'
-        f'<h2 class="cc-answered__q">{esc(c.title)}</h2>{said}{note}'
+        f"{said}{note}"
         f"{pickup_html(c.pickup, now)}</li>"
     )
 
@@ -315,10 +316,9 @@ def deck_tabs(conn: sqlite3.Connection, active: str) -> str:
         ("answered", PATH, f"Answered ({answered_count(conn)})"),
     ]
     return (
-        '<nav class="ads-row cc-deck-tabs" aria-label="Your desk views">'
+        '<nav class="cc-tabs cc-deck-tabs" aria-label="Your desk views">'
         + "".join(
-            f'<a class="ads-btn ads-btn--sm ads-btn--{"primary" if k == active else "subtle"}"'
-            f' href="{href}" data-tab="{k}"{" aria-current=page" if k == active else ""}>'
+            f'<a href="{href}" data-tab="{k}"{" aria-current=page" if k == active else ""}>'
             f"{esc(label)}</a>"
             for k, href, label in tabs
         )
@@ -391,14 +391,8 @@ def _answered_page(req: Request) -> Response:
         listing = """<section class="ads-empty"><h2>You haven't answered a card yet</h2>
 <p>Each card you answer, decline or put aside shows up here with what you said and what the
 manager did with it.</p></section>"""
-    count = (
-        f"{total} answer{'s' if total != 1 else ''}"
-        if not (q or status or pickup)
-        else f"{len(items)} of {total}"
-    )
     body = f"""
 <header class="ads-header">
-  <div class="ads-row"><span class="ads-lozenge">{esc(count)}</span></div>
   <h1>Your desk</h1>
   <p class="ads-lede">What you said on each card, newest first, and whether the manager has
   picked it up.</p>

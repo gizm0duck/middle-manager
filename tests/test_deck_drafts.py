@@ -37,7 +37,7 @@ def _batch(app, answers, **kw):
 # --------------------------------------------------------------------------- the page
 
 
-def test_nothing_on_a_card_submits_it_but_submit_just_this_one(app, conn) -> None:
+def test_nothing_on_a_card_submits_it_but_submit_answer(app, conn) -> None:
     _card(conn)
     body = _get(app, "/").body
     form = body[body.index('<form class="ads-form deck-form"') : body.index("</form>")]
@@ -46,9 +46,10 @@ def test_nothing_on_a_card_submits_it_but_submit_just_this_one(app, conn) -> Non
     assert 'type="submit"' not in form
     for marker in ("data-submit-one", 'data-choose="decline"', 'data-choose="put_aside"'):
         assert marker in form, marker
-    assert "Submit just this one" in form and "Send answer" not in form
+    assert "Submit answer<" in form and "Send answer" not in form
     assert "data-ready-marker hidden" in body and "data-ready-count" in body
     assert "data-submit-open" in body and "<dialog" in body and "data-review-confirm" in body
+    assert "data-submitbar hidden" in body, "the batch bar waits for two ready answers"
     assert "<noscript>" in body and "nothing here is sent without it" in body
 
 
@@ -62,7 +63,7 @@ def test_moving_and_picking_send_nothing() -> None:
     assert "fetch(" not in script and "sendBeacon" not in script
     assert "f.addEventListener('submit', function (e) { e.preventDefault(); });" in script
     send_calls = [m.start() for m in re.finditer(r"\bsend\(", script)]
-    assert len(send_calls) == 3, "defined once, called from Submit just this one and Confirm"
+    assert len(send_calls) == 3, "defined once, called from Submit answer and Confirm"
     # There is no keyboard shortcut that submits.
     keys = deck_page.PAGER_SCRIPT[deck_page.PAGER_SCRIPT.index("keydown") :]
     assert "send(" not in keys and ".post(" not in keys and ".click()" not in keys
@@ -81,7 +82,7 @@ def test_drafts_live_in_the_browser_shared_by_every_tab() -> None:
     assert "window.localStorage" in script and "sessionStorage" not in script
     assert "window.addEventListener('storage'" in script
     # A field the user is in is never overwritten from another tab.
-    assert "if (box !== focused)" in script and "if (!inRadios)" in script
+    assert "if (box && box !== focused)" in script and "if (!inRadios)" in script
     # Saving a draft never reaches the server.
     assert "/api/deck/draft" not in script
 

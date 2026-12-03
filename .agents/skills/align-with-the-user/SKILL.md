@@ -102,7 +102,9 @@ A write-up the user should read and react to (a design, a comparison, a plan in
 prose) goes into the app as a proposal: `mm doc add --key K --title T --file
 proposal.md` (Markdown split on `##` headings, or HTML split on `<section>` or
 `<h2>`). Adding the same key again revises it, and the user sees which sections
-changed since they last looked. They comment per section; each comment wakes you
+changed since they last looked. An HTML proposal follows "How it looks" in the
+`manager-brief` skill (no stripes, tinted panels, chips, all-caps or matching cards).
+They comment per section; each comment wakes you
 (`app_doc_comment`). Read new ones with `mm doc comments K --unread` and answer
 each with `mm doc resolve K <comment id> --note "…"`, which shows your reply under
 it. Every decision in the proposal is its own card (`mm card add`), linked from

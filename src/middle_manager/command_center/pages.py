@@ -96,17 +96,22 @@ _DECK_FOOTER = """
 
 #: The desk's empty state, in the manager's voice.
 _DESK_EMPTY = """
-  <section class="ads-empty cc-desk-empty" aria-label="Cards">
+  <section class="cc-desk-empty" aria-label="Cards">
     <p><strong>Nothing on your desk.</strong> I've got it.</p>
   </section>"""
 
 
 def _deck_page(req: Request) -> Response:
-    """Home: the plan lanes, then the user's desk (the deck), beside Live operations."""
+    """Home: the user's desk (the deck) first, then the plan, then Live operations."""
     cards = deck.open_cards(req.conn)
     waiting = sum(1 for c in cards if c.status == "open")
     aside = len(cards) - waiting
-    count = f"{waiting} waiting on you" + (f", {aside} put aside" if aside else "")
+    ready = sum(1 for c in cards if c.status == "open" and c.options)
+    count = f"{waiting} waiting"
+    if ready:
+        count += f", {ready} with choices ready"
+    if aside:
+        count += f", {aside} put aside"
     stack = (
         deck_page.stack_html(cards, req.now, footer=_DECK_FOOTER, app=True)
         if cards
@@ -114,17 +119,13 @@ def _deck_page(req: Request) -> Response:
     )
     body = f"""
 <div class="cc-home">
-  <div class="cc-home__main">
-    {home.lanes_html(req.conn)}
-    <section class="cc-desk" aria-labelledby="cc-desk-title">
-      <h1 class="cc-home-h cc-desk__title" id="cc-desk-title">Your desk · {esc(count)}</h1>
-      <p class="ads-subtle ads-small">Every call that waits on you, one card at a time. Work
-      through them in any order; each answer stays a draft until you submit it.</p>
-      {answered.pickup_line(req)}
-      {answered.deck_tabs(req.conn, "waiting")}{stack}
-    </section>
-  </div>
-  <aside class="cc-home__side">{home.live_operations_html(req.conn, req.now)}</aside>
+  <section class="cc-desk" aria-labelledby="cc-desk-title">
+    <div class="cc-desk__head"><h1 id="cc-desk-title">Your desk</h1><p>{esc(count)}</p></div>
+    {answered.deck_tabs(req.conn, "waiting")}{stack}
+    {answered.pickup_line(req)}
+  </section>
+  {home.lanes_html(req.conn, req.now)}
+  {home.live_operations_html(req.conn, req.now)}
 </div>"""
     return page(
         req,
@@ -400,7 +401,6 @@ def _reply_page(req: Request) -> Response:
   data-ask-draft>Propose a response</button></div>"""
     elif phase == "drafting":
         action = f"""<div class="ads-message ads-message--discovery" role="status">
-  <span class="ads-message__icon" aria-hidden="true">…</span>
   <div class="ads-message__body"><p class="ads-message__title">Drafting…</p>
   <p>You asked {esc(when(row["draft_requested_at"], req.now))}. The draft shows up here once the
   manager writes it.</p></div></div>"""
@@ -674,12 +674,14 @@ def _doc_page(req: Request, kind: str) -> Response:
             f'<h2 class="ads-card__title">{esc(s["heading"])}{mark}</h2>'
             f'<div class="cc-section-body">{content}</div>'
             f"{said_html}"
+            '<details class="cc-comment-box"><summary>Comment on this section</summary>'
             f'<form class="ads-form" data-comment-form data-section="{esc(slug)}" '
             f'data-url="/api/{area}/{quote(key)}/comment">'
-            f'<label class="ads-label" for="c-{esc(slug)}">Comment on this section</label>'
+            f'<label class="ads-label" for="c-{esc(slug)}">Your comment</label>'
             f'<textarea class="ads-textarea" id="c-{esc(slug)}" rows="2"></textarea>'
             '<div class="ads-form__actions"><button type="submit" class="ads-btn">Comment'
-            '</button></div><p class="ads-form__status" role="status"></p></form></section>'
+            '</button></div><p class="ads-form__status" role="status"></p></form></details>'
+            "</section>"
         )
     revised = (
         f'<span class="ads-lozenge ads-lozenge--moved">{_plural(len(changed), "section")} '
@@ -743,20 +745,25 @@ def _history_tabs(active: str) -> str:
         ("decisions", "/history/decisions", "Decisions"),
     ]
     return (
-        '<nav class="ads-row" aria-label="History views">'
+        '<nav class="cc-tabs" aria-label="History views">'
         + "".join(
-            f'<a class="ads-btn ads-btn--sm ads-btn--{"primary" if k == active else "subtle"}"'
-            f' href="{href}"{" aria-current=page" if k == active else ""}>{label}</a>'
+            f'<a href="{href}"{" aria-current=page" if k == active else ""}>{label}</a>'
             for k, href, label in tabs
         )
         + "</nav>"
     )
 
 
+#: A status whose own word would not say who has to act.
+_STATUS_WORDS = {"waiting": "waiting on the manager"}
+
+
 def _status_lozenge(status: str) -> str:
     tone = {
         "delivered": "success",
         "in_progress": "inprogress",
+        "running": "inprogress",
+        "waiting": "moved",
         "failed": "removed",
         "needs_recovery": "removed",
         "worker_stopped": "moved",
@@ -764,7 +771,21 @@ def _status_lozenge(status: str) -> str:
         "worker_done": "new",
     }.get(status, "")
     cls = f" ads-lozenge--{tone}" if tone else ""
-    return f'<span class="ads-lozenge{cls}">{esc(status.replace("_", " "))}</span>'
+    words = _STATUS_WORDS.get(status, status.replace("_", " "))
+    return f'<span class="ads-lozenge{cls}">{esc(words)}</span>'
+
+
+def _task_row(entry: dict[str, Any], req: Request, *, extra: str = "") -> str:
+    """One task in History: its title, then what it is and where it stands."""
+    row = entry["row"]
+    facts = [f"task {int(row['id'])}", entry["repo"], extra]
+    return (
+        f'<li><a class="cc-item" href="/history/task/{int(row["id"])}">'
+        f"<div><strong>{esc(row['title'])}</strong></div>"
+        f'<div class="cc-item__meta">{_status_lozenge(row["status"])} '
+        f"{esc(' · '.join(f for f in facts if f))} · updated "
+        f"{time_tag(row['updated_at'], req.now)}</div></a></li>"
+    )
 
 
 def _history_page(req: Request) -> Response:
@@ -790,33 +811,26 @@ def _history_page(req: Request) -> Response:
   <button type="submit" class="ads-btn">Filter</button>
 </form>"""
     if runs:
-        cards = []
+        rows = []
         for entry in runs:
-            run = entry["run"]
-            tasks = "".join(
-                f'<li><a class="cc-item" href="/history/task/{int(t["row"]["id"])}">'
-                f"<div>{_status_lozenge(t['row']['status'])} <strong>{esc(t['row']['title'])}"
-                f"</strong></div>"
-                f'<div class="cc-item__meta">task {int(t["row"]["id"])}'
-                f"{' · ' + esc(t['repo']) if t['repo'] else ''} · updated "
-                f"{time_tag(t['row']['updated_at'], req.now)}</div></a></li>"
-                for t in entry["tasks"]
-            )
-            tasks_html = (
-                f'<ul class="cc-list">{tasks}</ul>'
-                if tasks
+            run, tasks = entry["run"], entry["tasks"]
+            run_facts = f"run {int(run['id'])}"
+            if len(tasks) == 1 and tasks[0]["row"]["title"] == run["objective"]:
+                # A run of one task by the same name is that task: one row, its own status.
+                rows.append(_task_row(tasks[0], req, extra=run_facts))
+                continue
+            inner = "".join(_task_row(t, req) for t in tasks)
+            inner_html = (
+                f'<ul class="cc-list cc-run__tasks">{inner}</ul>'
+                if inner
                 else '<p class="ads-muted">No tasks in this run.</p>'
             )
-            cards.append(
-                f'<section class="ads-card"><div class="ads-row">'
-                f'<span class="ads-lozenge">run {int(run["id"])}</span>'
-                f"{_status_lozenge(run['status'])}"
-                '<span class="ads-subtlest ads-small">started '
-                f"{time_tag(run['created_at'], req.now)}</span></div>"
-                f'<h2 class="ads-card__title">{esc(run["objective"])}</h2>'
-                f"{tasks_html}</section>"
+            rows.append(
+                f'<li class="cc-run"><h2 class="ads-card__title">{esc(run["objective"])}</h2>'
+                f'<div class="cc-item__meta">{_status_lozenge(run["status"])} {run_facts} · '
+                f"started {time_tag(run['created_at'], req.now)}</div>{inner_html}</li>"
             )
-        listing = f'<div class="ads-stack">{"".join(cards)}</div>'
+        listing = f'<ul class="cc-list">{"".join(rows)}</ul>'
     else:
         what = "matches those filters" if (repo or status) else "has run yet"
         listing = f"""<section class="ads-empty"><h2>Nothing {esc(what)}</h2>
@@ -872,8 +886,9 @@ def _decisions_page(req: Request) -> Response:
             + "</tbody></table></div>"
         )
     else:
-        what = f"matches “{esc(q)}”" if q else "has been decided yet"
-        table = f'<section class="ads-empty"><h2>No decision {what}</h2></section>'
+        what = f"No decision matches “{esc(q)}”" if q else "No decisions yet"
+        why = "" if q else "<p>Every card you answer is kept here with what you said.</p>"
+        table = f'<section class="ads-empty"><h2>{what}</h2>{why}</section>'
     body = f"""
 <header class="ads-header"><h1>History</h1>
 <p class="ads-lede">Every decision you have made and every card you answered.</p></header>

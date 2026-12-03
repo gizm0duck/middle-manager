@@ -6,92 +6,70 @@
 <title>Search latency is back on track; the billing migration needs a second engineer</title>
 <!--
   Manager brief template. Replace every placeholder; keep the structure.
-  Status chips come from a fixed set: red = At risk; amber = Watch, Slipping, Paused;
-  idle (grey) = Unstaffed; green = Done. The tile's border color matches its chip.
+  Status words come from a fixed set: At risk (class "risk"); Watch, Slipping or Paused
+  (class "warn"); Unstaffed; Done. The colors follow the Command Center's when it shows
+  the page, and the fallbacks below when the file is opened on its own.
 -->
 <style>
   :root {
-    --page: #f4f3ef; --card: #fbfbf9; --sunk: #ecebe6; --ink: #1c1e22; --muted: #5a606a;
-    --hair: #dedcd5; --link: #2b5ea7;
-    --go: #1d6b47; --gosoft: #e0f1e8; --risk: #a33320; --risksoft: #f7e2dd;
-    --warn: #8a5a00; --warnsoft: #fbefd5; --idle: #5a606a; --idlesoft: #ecebe6;
+    color-scheme: light dark;
+    --page: var(--ads-surface, #fcfcfb); --ink: var(--ads-color-text, #22252a);
+    --muted: var(--ads-color-text-subtle, #555b65); --hair: var(--ads-border, #d9dbdf);
+    --link: var(--ads-color-link, #2b5ea7);
+    --risk: var(--mm-stop, #a33320); --warn: var(--mm-warn, #835500);
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --page: #16181c; --card: #1c1f24; --sunk: #23262c; --ink: #e7e8ea; --muted: #a3a9b3;
-      --hair: #2b2f36; --link: #86aef0;
-      --go: #7fd3a6; --gosoft: #15301f; --risk: #ff9a8a; --risksoft: #3a1f1a;
-      --warn: #f2c46b; --warnsoft: #33280f; --idle: #a3a9b3; --idlesoft: #23262c;
+      --page: var(--ads-surface, #16181c); --ink: var(--ads-color-text, #e7e8ea);
+      --muted: var(--ads-color-text-subtle, #a3a9b3); --hair: var(--ads-border, #34383f);
+      --link: var(--ads-color-link, #86aef0);
+      --risk: var(--mm-stop, #ff9a8a); --warn: var(--mm-warn, #f2c46b);
     }
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--page); color: var(--ink);
     font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; }
-  main { max-width: 1180px; margin: 0 auto; padding: 28px 24px 40px; }
-  a { color: var(--link); text-underline-offset: 2px; }
-  h1 { font-size: 26px; line-height: 1.2; margin: 0 0 4px; letter-spacing: -.015em; }
-  .sub { color: var(--muted); margin: 0 0 16px; font-size: 14px; }
+  main { max-width: 860px; margin: 0 auto; padding: 32px 24px 48px; }
+  a { color: var(--link); text-underline-offset: 3px; }
+  a:focus-visible, summary:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+  h1 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; letter-spacing: -.015em;
+    max-width: 30ch; text-wrap: balance; }
+  h2 { font-size: 18px; line-height: 1.3; margin: 36px 0 10px; }
+  h3 { font-size: 15px; line-height: 1.4; margin: 0; }
+  p { margin: 0 0 8px; max-width: 72ch; }
+  ul, ol { margin: 0; padding-left: 22px; max-width: 72ch; }
+  li { margin: 4px 0; }
+  .sub, footer { color: var(--muted); font-size: 14px; }
+  .asks { font-size: 16px; }
+  .asks li { margin: 8px 0; padding-left: 2px; }
 
-  /* Hero row: the asks beside the concern. */
-  .hero { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 18px; }
-  .box { background: var(--card); border: 1px solid var(--hair); border-radius: 10px;
-    padding: 16px 18px; }
-  .box h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 650; }
-  .ask { border: 2px solid var(--ink); }
-  .ask ol { margin: 0; padding-left: 20px; }
-  .ask li { margin: 5px 0; font-weight: 600; }
-  .concern { background: var(--warnsoft); border-color: transparent; }
-  .concern p { margin: 0 0 6px; font-size: 14.5px; }
-  .concern ul { margin: 4px 0 0; padding-left: 18px; font-size: 13.5px; }
+  /* One row per workstream: its name and state, where it stands, what is next. */
+  .work { border-top: 1px solid var(--hair); padding: 16px 0; }
+  .work:last-of-type { border-bottom: 1px solid var(--hair); }
+  .work .top { display: flex; flex-wrap: wrap; gap: 2px 16px; justify-content: space-between;
+    align-items: baseline; margin-bottom: 4px; }
+  .work p { margin: 0 0 4px; }
+  .state { font-size: 14px; color: var(--muted); }
+  .state.risk { color: var(--risk); font-weight: 600; }
+  .state.warn { color: var(--warn); font-weight: 600; }
+  .next { color: var(--muted); }
+  details { margin-top: 6px; }
+  summary { cursor: pointer; width: fit-content; min-height: 24px; text-decoration: underline;
+    text-underline-offset: 3px; font-size: 14px; }
+  details > div { font-size: 14px; margin-top: 8px; }
 
-  /* One tile per workstream. */
-  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 12px; margin: 8px 0 22px; }
-  .tile { background: var(--card); border: 1px solid var(--hair);
-    border-left: 6px solid var(--idle); border-radius: 10px; padding: 12px 14px;
-    display: flex; flex-direction: column; gap: 6px; }
-  .tile.red { border-left-color: var(--risk); }
-  .tile.amber { border-left-color: var(--warn); }
-  .tile.green { border-left-color: var(--go); }
-  .tile .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .tile h3 { font-size: 15px; margin: 0; }
-  .chip { font-size: 11.5px; font-weight: 700; padding: 2px 8px; border-radius: 10px;
-    white-space: nowrap; }
-  .chip.red { background: var(--risksoft); color: var(--risk); }
-  .chip.amber { background: var(--warnsoft); color: var(--warn); }
-  .chip.green { background: var(--gosoft); color: var(--go); }
-  .chip.idle { background: var(--idlesoft); color: var(--idle); }
-  .big { font-size: 24px; font-weight: 750; font-variant-numeric: tabular-nums;
-    letter-spacing: -.01em; }
-  .big small { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-left: 4px; }
-  .line { font-size: 14px; }
-  .next { font-size: 12.5px; color: var(--muted); }
-  details { margin-top: 2px; }
-  summary { cursor: pointer; color: var(--link); font-size: 12.5px; font-weight: 600; }
-  details > div { font-size: 13px; margin-top: 6px; }
-  details ul { margin: 4px 0; padding-left: 18px; }
-  details li { margin: 3px 0; }
-
-  /* The decision to raise. */
-  .decision { display: flex; gap: 16px; align-items: flex-start; background: var(--card);
-    border: 1px solid var(--hair); border-radius: 10px; padding: 16px 18px; }
-  .decision .tag { background: var(--ink); color: var(--card); font-weight: 700;
-    font-size: 12px; padding: 3px 9px; border-radius: 6px; white-space: nowrap; }
-  .decision p { margin: 2px 0; }
-
-  /* Staffing or asks. */
-  h2.sec { font-size: 15px; margin: 22px 0 8px; }
-  table { border-collapse: collapse; width: 100%; font-size: 14px; background: var(--card);
-    border: 1px solid var(--hair); border-radius: 10px; overflow: hidden; }
-  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--hair);
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 10px 16px 10px 0; border-bottom: 1px solid var(--hair);
     vertical-align: top; }
-  th { font-size: 12.5px; color: var(--muted); }
-  td.n { font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; }
-
-  .fine { margin-top: 22px; }
-  .fine summary { font-size: 13px; }
-  footer { font-size: 12px; color: var(--muted); margin-top: 18px; }
-  @media (max-width: 760px) { .hero { grid-template-columns: 1fr; } }
+  th { color: var(--muted); font-weight: 600; }
+  .n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .fine { margin-top: 32px; }
+  footer { margin-top: 20px; max-width: 72ch; }
+  @media (max-width: 560px) {
+    main { padding: 24px 16px 40px; }
+    summary { min-height: 44px; display: list-item; padding: 10px 0; }
+  }
 </style>
 </head>
 <body>
@@ -99,86 +77,69 @@
   <h1>Search latency is back on track; the billing migration needs a second engineer</h1>
   <p class="sub">Brief for the weekly check-in, 2 December. Four workstreams, one decision.</p>
 
-  <div class="hero">
-    <div class="box ask">
-      <h2>What I need from you</h2>
-      <ol>
-        <li>One more engineer on the billing migration from 15 December, for about four weeks (estimate).</li>
-        <li>A yes or no on pausing the reporting refresh until January (see the decision below).</li>
-        <li>An introduction to the owner of the shared queue, so we can agree on a retry limit.</li>
-      </ol>
-    </div>
-    <div class="box concern">
-      <h2>My concern</h2>
-      <p>The billing cutover date assumes two engineers. With one, it moves from 12 January to early February.</p>
-      <ul>
-        <li>Two of the five invoice types are migrated.</li>
-        <li>The old system's support contract ends on 31 January.</li>
-      </ul>
-    </div>
-  </div>
+  <h2>What I need from you</h2>
+  <ol class="asks">
+    <li>One more engineer on the billing migration from 15 December, for about four weeks (estimate).</li>
+    <li>A yes or no on pausing the reporting refresh until January (see the decision below).</li>
+    <li>An introduction to the owner of the shared queue, so we can agree on a retry limit.</li>
+  </ol>
 
-  <div class="tiles">
-    <div class="tile red">
-      <div class="top"><h3>Billing migration</h3><span class="chip red">At risk</span></div>
-      <div class="big">2 of 5<small>invoice types moved</small></div>
-      <div class="line">On schedule only with a second engineer; one person is covering it.</div>
-      <div class="next">Next: credit notes, due 9 December.</div>
-      <details><summary>Details and evidence</summary><div><ul>
-        <li><strong>Done:</strong> standard and recurring invoices (<a href="https://example.com/pr/101" target="_blank" rel="noopener">the recurring invoice change</a>).</li>
-        <li><strong>Left:</strong> credit notes, refunds, multi-currency (<a href="https://example.com/ticket/202" target="_blank" rel="noopener">the migration plan</a>).</li>
-        <li><strong>Deadline:</strong> the old system's support ends 31 January (<a href="https://example.com/doc/contract" target="_blank" rel="noopener">contract summary</a>).</li>
-      </ul></div></details>
-    </div>
+  <h2>My concern</h2>
+  <p>The billing cutover date assumes two engineers. With one, it moves from 12 January to early February.</p>
+  <ul>
+    <li>Two of the five invoice types are migrated.</li>
+    <li>The old system's support contract ends on 31 January.</li>
+  </ul>
 
-    <div class="tile amber">
-      <div class="top"><h3>Reporting refresh</h3><span class="chip amber">Slipping</span></div>
-      <div class="big">1 week<small>behind plan</small></div>
-      <div class="line">The new charts work in staging; the export step fails on large accounts.</div>
-      <div class="next">Next: a fix for large exports, in review (<a href="https://example.com/pr/103" target="_blank" rel="noopener">the export fix</a>).</div>
-      <details><summary>Details and evidence</summary><div><ul>
-        <li>12 of 14 charts pass in staging (<a href="https://example.com/run/77" target="_blank" rel="noopener">test run</a>).</li>
-        <li>Exports over 50,000 rows time out after 30 seconds (<a href="https://example.com/ticket/204" target="_blank" rel="noopener">the timeout ticket</a>).</li>
-      </ul></div></details>
-    </div>
+  <h2>Where things stand</h2>
+  <section class="work">
+    <div class="top"><h3>Billing migration</h3><span class="state risk">At risk</span></div>
+    <p>2 of 5 invoice types have moved. It is on schedule only with a second engineer; one person is covering it.</p>
+    <p class="next">Next: credit notes, due 9 December.</p>
+    <details><summary>Details and evidence</summary><div><ul>
+      <li><strong>Done:</strong> standard and recurring invoices (<a href="https://example.com/pr/101" target="_blank" rel="noopener">the recurring invoice change</a>).</li>
+      <li><strong>Left:</strong> credit notes, refunds, multi-currency (<a href="https://example.com/ticket/202" target="_blank" rel="noopener">the migration plan</a>).</li>
+      <li><strong>Deadline:</strong> the old system's support ends 31 January (<a href="https://example.com/doc/contract" target="_blank" rel="noopener">contract summary</a>).</li>
+    </ul></div></details>
+  </section>
+  <section class="work">
+    <div class="top"><h3>Reporting refresh</h3><span class="state warn">Slipping</span></div>
+    <p>One week behind plan. The new charts work in staging; the export step fails on large accounts.</p>
+    <p class="next">Next: a fix for large exports, in review (<a href="https://example.com/pr/103" target="_blank" rel="noopener">the export fix</a>).</p>
+    <details><summary>Details and evidence</summary><div><ul>
+      <li>12 of 14 charts pass in staging (<a href="https://example.com/run/77" target="_blank" rel="noopener">test run</a>).</li>
+      <li>Exports over 50,000 rows time out after 30 seconds (<a href="https://example.com/ticket/204" target="_blank" rel="noopener">the timeout ticket</a>).</li>
+    </ul></div></details>
+  </section>
+  <section class="work">
+    <div class="top"><h3>Queue retries</h3><span class="state">Unstaffed</span></div>
+    <p>3% of jobs are retried twice or more. Nobody owns it yet; it costs about one support ticket a day (estimate).</p>
+    <p class="next">Gap: no owner on the shared queue side.</p>
+    <details><summary>Details and evidence</summary><div><ul>
+      <li>Retry counts for November (<a href="https://example.com/dash/queue" target="_blank" rel="noopener">queue dashboard</a>).</li>
+    </ul></div></details>
+  </section>
+  <section class="work">
+    <div class="top"><h3>Search latency</h3><span class="state">Done</span></div>
+    <p>180 ms at the 95th percentile, down from 420. The new index shipped on 28 November and has held for four days.</p>
+    <p class="next">Next: nothing; monitoring stays on for two weeks.</p>
+    <details><summary>Details and evidence</summary><div><ul>
+      <li>Latency dashboard for the last seven days (<a href="https://example.com/dash/search" target="_blank" rel="noopener">dashboard</a>).</li>
+      <li>The index change (<a href="https://example.com/pr/99" target="_blank" rel="noopener">the index change</a>), merged 27 November.</li>
+    </ul></div></details>
+  </section>
 
-    <div class="tile green">
-      <div class="top"><h3>Search latency</h3><span class="chip green">Done</span></div>
-      <div class="big">180 ms<small>p95, down from 420</small></div>
-      <div class="line">The new index shipped on 28 November and has held for four days.</div>
-      <div class="next">Next: nothing; monitoring stays on for two weeks.</div>
-      <details><summary>Details and evidence</summary><div><ul>
-        <li>Latency dashboard for the last seven days (<a href="https://example.com/dash/search" target="_blank" rel="noopener">dashboard</a>).</li>
-        <li>The index change (<a href="https://example.com/pr/99" target="_blank" rel="noopener">the index change</a>), merged 27 November.</li>
-      </ul></div></details>
-    </div>
+  <h2>The decision to make</h2>
+  <p><strong>I recommend pausing the reporting refresh until January and moving its engineer to billing.</strong></p>
+  <p>Billing keeps its 12 January date, and the new reports reach customers three weeks later than planned.
+    The alternative keeps reports on time and moves billing past the support deadline.</p>
 
-    <div class="tile">
-      <div class="top"><h3>Queue retries</h3><span class="chip idle">Unstaffed</span></div>
-      <div class="big">3%<small>of jobs retried twice or more</small></div>
-      <div class="line">Nobody owns it yet; it costs about one support ticket a day (estimate).</div>
-      <div class="next">Gap: no owner on the shared queue side.</div>
-      <details><summary>Details and evidence</summary><div><ul>
-        <li>Retry counts for November (<a href="https://example.com/dash/queue" target="_blank" rel="noopener">queue dashboard</a>).</li>
-      </ul></div></details>
-    </div>
-  </div>
-
-  <div class="decision">
-    <span class="tag">Decision</span>
-    <div>
-      <p><strong>Recommend: pause the reporting refresh until January and move its engineer to billing.</strong></p>
-      <p>Trade-off: billing keeps its 12 January date; the new reports reach customers three weeks later than planned.
-        The alternative keeps reports on time and moves billing past the support deadline.</p>
-    </div>
-  </div>
-
-  <h2 class="sec">Staffing</h2>
-  <table>
-    <tr><th>Effort</th><th>Size (estimate)</th><th>Why now</th></tr>
+  <h2>Staffing</h2>
+  <div class="scroll"><table>
+    <tr><th>Effort</th><th class="n">Size (estimate)</th><th>Why now</th></tr>
     <tr><td>Billing migration, second engineer</td><td class="n">4 weeks</td><td>The old system's support ends 31 January.</td></tr>
     <tr><td>Queue retries, an owner</td><td class="n">1 week</td><td>One support ticket a day until it is fixed.</td></tr>
-  </table>
+  </table></div>
 
   <details class="fine"><summary>Not verified, and sources</summary><div><ul>
     <li><strong>Not verified:</strong> the support-ticket rate for queue retries is an estimate from one week of tickets.</li>

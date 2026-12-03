@@ -327,8 +327,6 @@ kbd {
   font-size: 11px;
   line-height: 16px;
   font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--ads-color-text-subtlest);
 }
 @media (max-width: 720px) {
@@ -359,8 +357,6 @@ kbd {
   font-size: 11px;
   line-height: 16px;
   font-weight: 700;
-  letter-spacing: 0.02em;
-  text-transform: uppercase;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -487,7 +483,7 @@ kbd {
   border-radius: var(--ads-radius-large);
   padding: var(--ads-space-200);
 }
-.ads-stat__label { font-size: 12px; line-height: 16px; font-weight: 600; color: var(--ads-color-text-subtlest); text-transform: uppercase; letter-spacing: 0.04em; }
+.ads-stat__label { font-size: 12px; line-height: 16px; font-weight: 600; color: var(--ads-color-text-subtle); }
 .ads-stat__value { font-size: 28px; line-height: 32px; font-weight: 700; margin-top: var(--ads-space-050); font-variant-numeric: tabular-nums; }
 .ads-stat__hint { font-size: 12px; line-height: 16px; color: var(--ads-color-text-subtle); margin-top: var(--ads-space-050); }
 .ads-stat--warning { border-color: var(--ads-border-warning); }
@@ -514,14 +510,14 @@ kbd {
 .ads-table tbody tr:last-child { border-bottom: 0; }
 .ads-table tbody tr:hover { background: var(--ads-surface-hovered); }
 .ads-table td.ads-num, .ads-table th.ads-num { text-align: right; }
-.ads-table tr.ads-table__row--warning td:first-child { box-shadow: inset 3px 0 0 var(--ads-border-warning); }
-.ads-table tr.ads-table__row--danger td:first-child { box-shadow: inset 3px 0 0 var(--ads-border-danger); }
-.ads-table tr.ads-table__row--success td:first-child { box-shadow: inset 3px 0 0 var(--ads-border-success); }
+.ads-table tr.ads-table__row--warning td:first-child { color: var(--ads-color-text-warning); font-weight: 600; }
+.ads-table tr.ads-table__row--danger td:first-child { color: var(--ads-color-text-danger); font-weight: 600; }
+.ads-table tr.ads-table__row--success td:first-child { font-weight: 600; }
 
 /* ------------------------------------------------------------ key/value */
 
 .ads-kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--ads-space-050) var(--ads-space-200); margin: 0; }
-.ads-kv dt { color: var(--ads-color-text-subtlest); font-weight: 600; font-size: 12px; line-height: 20px; text-transform: uppercase; letter-spacing: 0.04em; }
+.ads-kv dt { color: var(--ads-color-text-subtlest); font-weight: 600; font-size: 12px; line-height: 20px; }
 .ads-kv dd { margin: 0; }
 
 /* ------------------------------------------------------------ forms (native controls) */

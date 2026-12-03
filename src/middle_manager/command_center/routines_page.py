@@ -72,7 +72,6 @@ ROUTINE_CSS = (
   color: var(--rt-tone, var(--ads-color-text)); }
 .rt-pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%;
   background: var(--rt-tone, var(--ads-border-bold)); flex: none; }
-.rt-stat { border-left: 4px solid var(--rt-tone, var(--ads-border)); }
 .rt-stat .ads-stat__value { color: var(--rt-tone, var(--ads-color-text)); }
 .rt-routine { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 24px;
   align-items: center; }
@@ -92,8 +91,7 @@ ROUTINE_CSS = (
 .rt-view h3 { font-size: 16px; line-height: 20px; margin: 0 0 var(--ads-space-100); }
 .rt-compare { display: grid; gap: var(--ads-space-200);
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-.rt-compare h4 { margin: 0 0 6px; font-size: 12px; letter-spacing: .04em;
-  text-transform: uppercase; color: var(--ads-color-text-subtlest); }
+.rt-compare h4 { margin: 0 0 6px; font-size: 13px; color: var(--ads-color-text-subtle); }
 .rt-compare ul { margin: 0; padding-left: 18px; }
 .rt-was { color: var(--ads-color-text-subtlest); text-decoration: line-through; }
 .rt-form { display: flex; flex-wrap: wrap; gap: var(--ads-space-150); align-items: end; }

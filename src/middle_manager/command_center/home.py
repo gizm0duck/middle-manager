@@ -11,9 +11,7 @@ Lane      Tasks
 ========  ===========================================================================
 Intake    ``requested``: dispatched, no worker has started yet.
 Plan      ``in_progress`` with no progress note yet, or a newest note of ``plan``.
-Execute   ``in_progress`` at ``implement``, ``test`` or ``blocked``, and the stuck
-          states a resume picks back up: ``worker_stopped``, ``blocked``, ``failed``,
-          ``needs_recovery``.
+Execute   ``in_progress`` at ``implement``, ``test`` or ``blocked``.
 Verify    ``in_progress`` whose newest note is ``review`` or ``done`` (wrapping up),
           ``worker_done`` (waiting on the manager's review), and ``delivered`` with a
           pull request on record that has not merged or closed.
@@ -21,9 +19,10 @@ Ship      ``delivered`` with a merge on record, or delivered without a pull requ
           Only the most recent few are shown.
 ========  ===========================================================================
 
-``closed`` and ``cancelled`` tasks are not shown. Live operations lists the
-workers (the most recently updated tasks, live ones first) and every routine
-with its latest run.
+Work that failed or stopped (``worker_stopped``, ``blocked``, ``failed``,
+``needs_recovery``) is in no lane: it is not moving, so it has a list of its own.
+``closed`` and ``cancelled`` tasks are not shown. Live operations lists only what
+is running now: workers, and routines that are running or wait on the manager.
 """
 
 from __future__ import annotations
@@ -38,8 +37,10 @@ from middle_manager.command_center.web import esc
 from middle_manager.state import store
 
 LANES = ("Intake", "Plan", "Execute", "Verify", "Ship")
-#: How many items a lane shows before it says how many more there are.
-LANE_LIMIT = 6
+#: Work that is not moving: counted apart from the lanes, so Execute means executing.
+STOPPED = "Failed or stopped"
+#: How many items a group shows before the rest fold away.
+LANE_LIMIT = 3
 #: How many shipped tasks the Ship lane keeps.
 SHIP_LIMIT = 5
 #: How many workers and routines Live operations lists.
@@ -92,7 +93,7 @@ def lane_of(conn: sqlite3.Connection, task: sqlite3.Row) -> tuple[str, str] | No
             str(phase), str(phase)
         )
     if status in _STUCK:
-        return "Execute", status.replace("_", " ")
+        return STOPPED, status.replace("_", " ")
     if status == "worker_done":
         return "Verify", "ready for review"
     if status == "delivered":
@@ -111,7 +112,7 @@ def plan_lanes(conn: sqlite3.Connection) -> dict[str, list[LaneItem]]:
         "WHERE t.status NOT IN (?, ?) ORDER BY t.updated_at DESC, t.id DESC",
         _OVER,
     ).fetchall()
-    lanes: dict[str, list[LaneItem]] = {lane: [] for lane in LANES}
+    lanes: dict[str, list[LaneItem]] = {lane: [] for lane in (*LANES, STOPPED)}
     for row in rows:
         placed = lane_of(conn, row)
         if placed is None:
@@ -132,38 +133,49 @@ def plan_lanes(conn: sqlite3.Connection) -> dict[str, list[LaneItem]]:
     return lanes
 
 
-def _item_html(item: LaneItem) -> str:
-    where = f"{item.repo} · " if item.repo else ""
-    tone = {"Verify": " cc-lane-item--verify", "Ship": " cc-lane-item--ship"}.get(item.lane, "")
+def _item_html(item: LaneItem, now: datetime) -> str:
+    bad = " cc-work__state--bad" if item.lane == STOPPED else ""
+    facts = [f for f in (item.repo, f"task {item.task_id}", _ago(item.updated_at, now)) if f]
     return (
-        f'<li><a class="cc-lane-item{tone}" href="/history/task/{item.task_id}" '
-        f'data-task="{item.task_id}"><span class="cc-lane-item__title">{esc(item.title)}</span>'
-        f'<span class="cc-lane-item__sub">{esc(where)}task {item.task_id} · '
-        f"{esc(item.state)}</span></a></li>"
+        f'<li><a class="cc-work" href="/history/task/{item.task_id}" '
+        f'data-task="{item.task_id}"><span class="cc-work__main">'
+        f'<span class="cc-work__title">{esc(item.title)}</span>'
+        f'<span class="cc-work__sub">{esc(" · ".join(facts))}</span></span>'
+        f'<span class="cc-work__state{bad}">{esc(item.state)}</span></a></li>'
     )
 
 
-def lanes_html(conn: sqlite3.Connection) -> str:
-    lanes = plan_lanes(conn)
-    cols = []
-    for lane in LANES:
-        items = lanes[lane]
-        shown = items[:LANE_LIMIT]
-        more = len(items) - len(shown)
-        body = "".join(_item_html(i) for i in shown)
-        if more:
-            body += f'<li class="cc-lane__more">and {more} more in History</li>'
-        if not items:
-            body = '<li class="cc-lane__none">None</li>'
-        cols.append(
-            f'<section class="cc-lane" data-lane="{esc(lane.lower())}" aria-label="{esc(lane)}">'
-            f'<h3 class="cc-lane__head">{esc(lane)} <span>{len(items)}</span></h3>'
-            f'<ul class="cc-lane__items">{body}</ul></section>'
+def _group_html(lane: str, items: list[LaneItem], now: datetime) -> str:
+    """One heading and its work; everything past the first few folds away."""
+    rows = [_item_html(i, now) for i in items]
+    more = ""
+    if len(rows) > LANE_LIMIT:
+        more = (
+            f'<details class="cc-more"><summary>Show {len(rows) - LANE_LIMIT} more</summary>'
+            f'<ul class="cc-works">{"".join(rows[LANE_LIMIT:])}</ul></details>'
         )
+    return (
+        f'<section class="cc-group"><h3 class="cc-group__h">{esc(lane)} <span>{len(items)}</span>'
+        f'</h3><ul class="cc-works">{"".join(rows[:LANE_LIMIT])}</ul>{more}</section>'
+    )
+
+
+def lanes_html(conn: sqlite3.Connection, now: datetime) -> str:
+    """The five lanes as one row of counts, then the work itself: what broke comes first."""
+    lanes = plan_lanes(conn)
+    counts = "".join(
+        f'<li data-lane="{esc(lane.lower())}"><span>{esc(lane)}</span> '
+        f"<b>{len(lanes[lane])}</b>"
+        f"{' <span>latest</span>' if lane == 'Ship' and lanes[lane] else ''}</li>"
+        for lane in LANES
+    )
+    groups = "".join(
+        _group_html(lane, lanes[lane], now) for lane in (STOPPED, *LANES) if lanes[lane]
+    )
     return (
         '<section class="cc-plan" aria-labelledby="cc-plan-title">'
         '<h2 class="cc-home-h" id="cc-plan-title">The plan</h2>'
-        f'<div class="cc-lanes">{"".join(cols)}</div></section>'
+        f'<ul class="cc-lanes" aria-label="Tasks in each step">{counts}</ul>{groups}</section>'
     )
 
 
@@ -174,28 +186,7 @@ def lanes_html(conn: sqlite3.Connection) -> str:
 class OpsRow:
     label: str
     state: str
-    tone: str  # "ok", "busy", "bad"
     href: str
-
-
-_WORKER_TONE = {
-    "in_progress": "busy",
-    "requested": "busy",
-    "worker_done": "ok",
-    "delivered": "ok",
-    "worker_stopped": "bad",
-    "blocked": "bad",
-    "failed": "bad",
-    "needs_recovery": "bad",
-}
-
-_RUN_TONE = {
-    "running": "busy",
-    "waiting": "busy",
-    "succeeded": "ok",
-    "failed": "bad",
-    "timed_out": "bad",
-}
 
 
 def _ago(value: str | None, now: datetime) -> str:
@@ -204,23 +195,22 @@ def _ago(value: str | None, now: datetime) -> str:
 
 
 def workers(conn: sqlite3.Connection, now: datetime) -> list[OpsRow]:
-    """The live workers first, then the most recently finished, newest first."""
+    """The tasks a worker is on now, newest first."""
     rows = conn.execute(
-        "SELECT id, title, role, status, updated_at FROM tasks WHERE status NOT IN (?, ?) "
-        "ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, updated_at DESC, id DESC "
-        "LIMIT ?",
-        (*_OVER, OPS_LIMIT),
+        "SELECT id, title, status, updated_at FROM tasks WHERE status IN ('in_progress', "
+        "'requested') ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, "
+        "updated_at DESC, id DESC LIMIT ?",
+        (OPS_LIMIT,),
     ).fetchall()
     out = []
     for row in rows:
-        status = str(row["status"])
+        phase = _latest_phase(conn, int(row["id"])) if row["status"] == "in_progress" else None
         ago = _ago(row["updated_at"], now)
-        state = status.replace("_", " ") + (f" · {ago}" if ago and status != "in_progress" else "")
+        state = phase or str(row["status"]).replace("_", " ")
         out.append(
             OpsRow(
-                label=f"task {row['id']} · {row['role'] or 'worker'}",
-                state=state,
-                tone=_WORKER_TONE.get(status, "ok"),
+                label=str(row["title"]),
+                state=state + (f" · {ago}" if ago else ""),
                 href=f"/history/task/{row['id']}",
             )
         )
@@ -228,99 +218,92 @@ def workers(conn: sqlite3.Connection, now: datetime) -> list[OpsRow]:
 
 
 def routine_rows(conn: sqlite3.Connection, now: datetime) -> list[OpsRow]:
-    """Each routine with its latest run, the most recently run first."""
+    """Each routine whose latest run is going, or waits on the manager."""
     rows = conn.execute(
-        "SELECT routine, status, started_at, finished_at FROM routine_runs r WHERE id = "
+        "SELECT routine, status, started_at FROM routine_runs r WHERE id = "
         "(SELECT id FROM routine_runs WHERE routine = r.routine "
-        "ORDER BY started_at DESC, id DESC LIMIT 1) ORDER BY started_at DESC LIMIT ?",
+        "ORDER BY started_at DESC, id DESC LIMIT 1) AND status IN ('running', 'waiting') "
+        "ORDER BY started_at DESC LIMIT ?",
         (OPS_LIMIT,),
     ).fetchall()
     out = []
     for row in rows:
-        status = str(row["status"])
-        ago = _ago(row["finished_at"] or row["started_at"], now)
+        ago = _ago(row["started_at"], now)
+        state = "waiting on the manager" if row["status"] == "waiting" else "running"
         out.append(
             OpsRow(
                 label=str(row["routine"]),
-                state=status + (f" · {ago}" if ago else ""),
-                tone=_RUN_TONE.get(status, "ok"),
+                state=state + (f" · {ago}" if ago else ""),
                 href=f"/routines/{row['routine']}",
             )
         )
     return out
 
 
-def _ops_list(title: str, rows: list[OpsRow], empty: str) -> str:
-    if not rows:
-        items = f'<li class="cc-ops__none">{esc(empty)}</li>'
-    else:
+def live_operations_html(conn: sqlite3.Connection, now: datetime) -> str:
+    rows = workers(conn, now) + routine_rows(conn, now)
+    if rows:
         items = "".join(
-            f'<li><a class="cc-ops__row" href="{esc(r.href)}"><span>{esc(r.label)}</span>'
-            f'<span class="cc-ops__state cc-ops__state--{esc(r.tone)}">{esc(r.state)}</span>'
-            "</a></li>"
+            f'<li><a class="cc-work" href="{esc(r.href)}"><span class="cc-work__main">'
+            f'<span class="cc-work__title">{esc(r.label)}</span></span>'
+            f'<span class="cc-work__state">{esc(r.state)}</span></a></li>'
             for r in rows
         )
-    return f'<h3 class="cc-ops__h">{esc(title)}</h3><ul class="cc-ops__list">{items}</ul>'
-
-
-def live_operations_html(conn: sqlite3.Connection, now: datetime) -> str:
+        body = f'<ul class="cc-works">{items}</ul>'
+    else:
+        body = (
+            '<p class="cc-home-empty">Nothing is running. Workers and routines show here '
+            "while they run.</p>"
+        )
     return (
         '<section class="cc-ops" aria-labelledby="cc-ops-title">'
-        '<h2 class="cc-ops__title" id="cc-ops-title">Live operations</h2>'
-        + _ops_list("Workers", workers(conn, now), "No workers yet.")
-        + _ops_list("Routines", routine_rows(conn, now), "No routines have run yet.")
-        + "</section>"
+        f'<h2 class="cc-home-h" id="cc-ops-title">Live operations</h2>{body}</section>'
     )
 
 
 HOME_CSS = """
-.ads-page:has(.cc-home) { max-width: 1240px; }
-.cc-desk > * + * { margin-top: var(--ads-space-150); }
+.cc-home > * + * { margin-top: var(--ads-space-600); }
+.cc-desk > * + * { margin-top: var(--ads-space-200); }
+.cc-desk__head { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline;
+  justify-content: space-between; }
+.cc-desk__head h1 { font-size: 24px; line-height: 30px; letter-spacing: -.01em; margin: 0; }
+.cc-desk__head p { margin: 0; color: var(--ads-color-text-subtle); }
 .cc-desk-empty strong { color: var(--ads-color-text); }
-.cc-home { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(260px, 1fr);
-  gap: var(--ads-space-300); align-items: start; }
-.cc-home__main > * + * { margin-top: var(--ads-space-400); }
-.cc-home-h { font-size: 13px; line-height: 18px; font-weight: 650;
-  color: var(--ads-color-text-subtle); margin: 0 0 var(--ads-space-150); }
-.cc-lanes { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: var(--ads-space-150); }
-.cc-lane__head { display: flex; justify-content: space-between; font-size: 12px;
-  font-weight: 650; color: var(--ads-color-text-subtle); margin: 0 0 var(--ads-space-100); }
-.cc-lane__head span { color: var(--ads-color-text); }
-.cc-lane__items { list-style: none; margin: 0; padding: 0; }
-.cc-lane__items > li + li { margin-top: var(--ads-space-100); }
-.cc-lane-item { display: block; background: var(--ads-surface-raised, var(--ads-surface));
-  border: 1px solid var(--ads-border); border-radius: 8px; padding: 9px 10px;
-  color: inherit; text-decoration: none; font-size: 13px; }
-.cc-lane-item:hover { border-color: var(--ads-border-bold); }
-.cc-lane-item--verify { border-left: 3px solid var(--mm-warn); }
-.cc-lane-item--ship { border-left: 3px solid var(--mm-go); }
-.cc-lane-item__title { display: block; font-weight: 600; line-height: 1.25;
-  overflow-wrap: anywhere; }
-.cc-lane-item__sub { display: block; color: var(--ads-color-text-subtle); font-size: 12px;
-  margin-top: 3px; }
-.cc-lane__none, .cc-lane__more { color: var(--ads-color-text-subtlest); font-size: 12px; }
-.cc-ops { background: var(--mm-term); color: var(--mm-term-ink); border-radius: 10px;
-  padding: 14px 16px; font-family: var(--ads-font-code); }
-.cc-ops__title { font-family: var(--ads-font-code); font-size: 13px; font-weight: 600;
-  color: var(--mm-term-ink); opacity: .75; margin: 0 0 var(--ads-space-100); }
-.cc-ops__h { font-family: var(--ads-font-code); font-size: 11px; font-weight: 600;
-  letter-spacing: .06em; text-transform: uppercase; color: var(--mm-term-ink); opacity: .55;
-  margin: var(--ads-space-150) 0 2px; }
-.cc-ops__list { list-style: none; margin: 0; padding: 0; }
-.cc-ops__list > li + li { border-top: 1px solid var(--mm-term-line); }
-.cc-ops__row { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0;
-  color: inherit; text-decoration: none; font-size: 12.5px; }
-.cc-ops__row:hover { text-decoration: underline; }
-.cc-ops__row > span:first-child { overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap; }
-.cc-ops__state { white-space: nowrap; }
-.cc-ops__state--ok { color: var(--mm-term-green); }
-.cc-ops__state--busy { color: var(--mm-term-amber); }
-.cc-ops__state--bad { color: var(--mm-term-red); }
-.cc-ops__none { padding: 6px 0; font-size: 12.5px; opacity: .7; }
-@media (max-width: 960px) {
-  .cc-home { grid-template-columns: minmax(0, 1fr); }
+.cc-home-h { font-size: 20px; line-height: 26px; letter-spacing: -.01em;
+  margin: 0 0 var(--ads-space-150); }
+.cc-home-empty { margin: 0; color: var(--ads-color-text-subtle); }
+.cc-lanes { list-style: none; margin: 0; padding: 0; display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border: solid var(--ads-border); border-width: 1px 0; }
+.cc-lanes > li { margin: 0; padding: 10px 12px; color: var(--ads-color-text-subtle); }
+.cc-lanes > li:first-child { padding-left: 0; }
+.cc-lanes b { color: var(--ads-color-text); font-variant-numeric: tabular-nums;
+  margin-left: 6px; }
+.cc-group { margin-top: var(--ads-space-300); }
+.cc-group__h { font-size: 15px; line-height: 20px; margin: 0 0 4px; }
+.cc-group__h span { font-weight: 400; color: var(--ads-color-text-subtle);
+  font-variant-numeric: tabular-nums; margin-left: 4px; }
+.cc-works { list-style: none; margin: 0; padding: 0; }
+.cc-works > li { margin: 0; }
+.cc-works > li + li { border-top: 1px solid var(--ads-border); }
+.cc-work { display: flex; gap: 4px 20px; justify-content: space-between; align-items: baseline;
+  padding: 10px 0; color: inherit; text-decoration: none; }
+.cc-work:hover .cc-work__title { text-decoration: underline; text-underline-offset: 3px; }
+.cc-work__main { min-width: 0; }
+.cc-work__title { display: block; font-weight: 500; max-width: 72ch; overflow-wrap: anywhere; }
+.cc-work__sub { display: block; font-size: 13px; color: var(--ads-color-text-subtle); }
+.cc-work__state { flex: none; font-size: 13px; color: var(--ads-color-text-subtle); }
+.cc-work__state::first-letter { text-transform: uppercase; }
+.cc-work__state { display: inline-block; }
+.cc-work__state--bad { color: var(--mm-stop); font-weight: 600; }
+.cc-more > summary { cursor: pointer; width: fit-content; padding: 10px 0;
+  text-decoration: underline; text-underline-offset: 3px; list-style: none; }
+.cc-more > summary::-webkit-details-marker { display: none; }
+.cc-more[open] > summary { display: none; }
+.cc-more > .cc-works { border-top: 1px solid var(--ads-border); }
+@media (max-width: 720px) {
   .cc-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cc-lanes > li { padding: 8px 0; }
+  .cc-work { flex-wrap: wrap; }
 }
 """

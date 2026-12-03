@@ -85,6 +85,36 @@ def get_run(conn: sqlite3.Connection, run_id: int) -> sqlite3.Row | None:
     return conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
+#: Task statuses that mean a worker is on it, or about to be.
+_RUNNING = ("requested", "in_progress")
+#: Task statuses that wait for the manager or the user to act.
+_WAITING = ("blocked", "worker_done", "worker_stopped", "needs_recovery")
+
+#: A run's status, worked out from its tasks. The first case that fits wins.
+RUN_STATUS_SQL = f"""
+CASE
+  WHEN EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = runs.id AND t.status IN {_RUNNING})
+    THEN 'running'
+  WHEN EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = runs.id AND t.status IN {_WAITING})
+    THEN 'waiting'
+  WHEN EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = runs.id AND t.status = 'failed')
+    THEN 'failed'
+  WHEN EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = runs.id AND t.status = 'delivered')
+    THEN 'delivered'
+  ELSE 'closed'
+END
+"""
+
+
+def sync_run_status(conn: sqlite3.Connection, run_id: int) -> None:
+    """Make a run's status follow its tasks. A run with no tasks keeps the one it has."""
+    conn.execute(
+        f"UPDATE runs SET status = {RUN_STATUS_SQL} "
+        "WHERE id = ? AND EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = runs.id)",
+        (run_id,),
+    )
+
+
 def set_run_status(conn: sqlite3.Connection, run_id: int, status: str) -> None:
     conn.execute(
         "UPDATE runs SET status = ?, updated_at = ? WHERE id = ?",
@@ -115,6 +145,7 @@ def add_task(
         """,
         (run_id, repo_id, role, title, provider, model, reasoning, ends_at, now, now),
     )
+    sync_run_status(conn, run_id)
     conn.commit()
     return int(cur.lastrowid)
 
@@ -134,6 +165,9 @@ def set_task_status(conn: sqlite3.Connection, task_id: int, status: str) -> None
         "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
         (status, _now(), task_id),
     )
+    row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None:
+        sync_run_status(conn, int(row["run_id"]))
     conn.commit()
 
 
