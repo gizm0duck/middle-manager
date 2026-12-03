@@ -642,6 +642,17 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
     except SupervisorUnavailable as exc:
         print(str(exc), file=err)
         return 1, None
+    except TimeoutError:
+        # The supervisor is still working (leasing a worktree on a large repository
+        # can take minutes) and the task row may already exist with its brief
+        # archived. Dispatching again would start the same objective twice.
+        print(
+            "dispatch: the supervisor did not answer in time; it may still be starting the "
+            "task. Check `mm status` before dispatching again; a task that never got a "
+            "worker resumes with its full brief (`mm resume <id>`).",
+            file=err,
+        )
+        return 1, None
     if not resp.get("ok"):
         print(f"dispatch failed: {resp.get('error')}", file=err)
         return 1, None
@@ -676,7 +687,11 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
         # Archived whether the instructions came from a file or the command line:
         # this is the copy `mm deliver` quotes when it writes the pull request body,
         # and the only durable record of the packet a worker actually received.
-        archived = preflight.archive_brief(args.repo, int(resp["task_id"]), instructions)
+        # The supervisor archives it before leasing, so a dispatch whose reply
+        # times out still leaves it; a supervisor from before that does not.
+        archived = resp.get("brief_archived") or preflight.archive_brief(
+            args.repo, int(resp["task_id"]), instructions
+        )
         print(f"brief archived at {archived}", file=out)
     return 0, resp
 

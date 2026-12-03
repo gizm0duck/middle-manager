@@ -76,6 +76,7 @@ def record_review(
     task = store.get_task(conn, task_id)
     if task is None:
         raise ReviewError(f"task {task_id} not found")
+    base = _recorded_base(conn, task)
     head = head or head_sha(task["worktree_path"])
     note = (note or "").strip()
     conn.execute(
@@ -83,7 +84,7 @@ def record_review(
         INSERT INTO reviews (task_id, base_sha, head_sha, verdict, findings, note, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (task_id, task["base_sha"], head, verdict, findings, note, datetime.now(UTC).isoformat()),
+        (task_id, base, head, verdict, findings, note, datetime.now(UTC).isoformat()),
     )
     conn.commit()
     store.append_event(
@@ -94,6 +95,30 @@ def record_review(
         task_id=task_id,
     )
     return {"task_id": task_id, "verdict": verdict, "head_sha": head, "note": note}
+
+
+def _recorded_base(conn, task) -> str:
+    """The commit the task's work is measured from, or a ReviewError saying why not.
+
+    A task whose dispatch never finished can reach review with no base on its
+    row; on 2026-12-02 approving one crashed on the reviews table's NOT NULL
+    constraint. The lease the task holds records the commit its checkout was cut
+    from, so that is used, and kept on the task for delivery.
+    """
+    if task["base_sha"]:
+        return task["base_sha"]
+    lease = None
+    if task["lease_id"]:
+        lease = conn.execute(
+            "SELECT base_sha FROM leases WHERE id = ?", (task["lease_id"],)
+        ).fetchone()
+    if lease is None or not lease["base_sha"]:
+        raise ReviewError(
+            f"task {task['id']} has no base commit on record, so there is nothing to measure "
+            f"its work from; `mm resume {task['id']}` records one when it leases a worktree"
+        )
+    store.update_task_fields(conn, int(task["id"]), base_sha=lease["base_sha"])
+    return lease["base_sha"]
 
 
 def latest_review(task_id: int):
