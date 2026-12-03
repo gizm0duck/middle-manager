@@ -61,8 +61,8 @@ main.ads-page:has(.cc-docwrap) { max-width: 1240px; }
   padding: var(--ads-space-150); }
 .cc-annot-pop > * + * { margin-top: var(--ads-space-100); }
 .cc-annot-pop textarea { width: 100%; box-sizing: border-box; }
-.cc-annot-quote { border-left: 3px solid var(--ads-border-warning);
-  padding-left: var(--ads-space-100); color: var(--ads-color-text-subtle); font-size: 13px;
+.cc-annot-quote { background: var(--ads-surface-sunken); border-radius: 8px;
+  padding: 6px 10px; color: var(--ads-color-text-subtle); font-size: 13px;
   overflow-wrap: anywhere; margin: 0; }
 .cc-annot-drawer { margin-bottom: var(--ads-space-200); border: 1px solid var(--ads-border);
   border-radius: var(--ads-radius-medium); padding: var(--ads-space-150);

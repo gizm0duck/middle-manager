@@ -148,76 +148,120 @@ def json_response(data: Any, status: int = 200) -> Response:
 
 APP_CSS = """
 :root { --mm-accent: #E4502B; --mm-accent-ink: #ffffff; --mm-go: #1F7A47; --mm-warn: #A06A00;
-  --mm-stop: #C9372C; --mm-term: #101413; --mm-term-line: #1F2723; --mm-term-ink: #DDE6E1;
-  --mm-term-green: #62D68E; --mm-term-amber: #F2C25B; --mm-term-red: #FF8F73; }
+  --mm-stop: #C9372C; }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --mm-accent: #F0643F; --mm-go: #4BCE97;
-    --mm-warn: #E2B203; --mm-stop: #F87168; --mm-term: #0B0E0D; --mm-term-line: #1C2420; }
+    --mm-warn: #E2B203; --mm-stop: #F87168; }
 }
 :root[data-theme="dark"] { --mm-accent: #F0643F; --mm-go: #4BCE97; --mm-warn: #E2B203;
-  --mm-stop: #F87168; --mm-term: #0B0E0D; --mm-term-line: #1C2420; }
-/* Orange is the only accent: the house design's brand blue becomes ink for primary
-   buttons and the accent for links, selection and focus. */
+  --mm-stop: #F87168; }
+/* The accent is for links and focus; primary buttons and the picked choice are ink. An
+   installation's own colors (review-surfaces/style.css) load after this and win. */
 :root { --ads-bg-brand-bold: #16171A; --ads-bg-brand-bold-hovered: #34363B;
   --ads-bg-brand-bold-pressed: #000000; --ads-color-text-brand: #B93A1C;
-  --ads-color-link: #B93A1C; --ads-color-link-pressed: #8F2C14; --ads-border-brand: #E4502B;
-  --ads-border-focused: #E4502B; --ads-bg-selected: #FCEAE4; --ads-bg-selected-hovered: #F8D5CA; }
+  --ads-color-link: #B93A1C; --ads-color-link-pressed: #8F2C14;
+  --ads-border-brand: var(--ads-bg-brand-bold);
+  --ads-border-focused: #E4502B; --ads-bg-selected: var(--ads-surface-sunken);
+  --ads-bg-selected-hovered: var(--ads-surface-hovered); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) { --ads-bg-brand-bold: #ECECEA;
     --ads-bg-brand-bold-hovered: #D4D4D1; --ads-bg-brand-bold-pressed: #BDBDB9;
     --ads-color-text-brand: #F58A6B; --ads-color-link: #F58A6B; --ads-color-link-pressed: #F0643F;
-    --ads-border-brand: #F0643F; --ads-border-focused: #F0643F; --ads-bg-selected: #3A1F17;
-    --ads-bg-selected-hovered: #4A271C; }
+    --ads-border-brand: var(--ads-bg-brand-bold);
+  --ads-border-focused: #F0643F; }
 }
 :root[data-theme="dark"] { --ads-bg-brand-bold: #ECECEA; --ads-bg-brand-bold-hovered: #D4D4D1;
   --ads-bg-brand-bold-pressed: #BDBDB9; --ads-color-text-brand: #F58A6B;
-  --ads-color-link: #F58A6B; --ads-color-link-pressed: #F0643F; --ads-border-brand: #F0643F;
-  --ads-border-focused: #F0643F; --ads-bg-selected: #3A1F17; --ads-bg-selected-hovered: #4A271C; }
+  --ads-color-link: #F58A6B; --ads-color-link-pressed: #F0643F;
+  --ads-border-brand: var(--ads-bg-brand-bold);
+  --ads-border-focused: #F0643F; }
 body { margin: 0; }
 [hidden] { display: none !important; }
+/* Shared rules for every page: quiet facts instead of all-caps tags, one set of control
+   sizes, one focus ring, one page width, and no colored stripes. */
+.ads-page { max-width: 1040px; }
+.ads-header h1 { font-size: 24px; line-height: 30px; letter-spacing: -.01em; }
+.ads-header .ads-lede { font-size: 14px; line-height: 21px; }
+.ads-lozenge, .ads-lozenge[class*="--"] { padding: 0; background: none; font-size: 13px;
+  line-height: 18px; font-weight: 400; letter-spacing: 0; text-transform: none;
+  color: var(--ads-color-text-subtle); }
+.ads-lozenge:first-child::first-letter, .ads-lozenge[class*="--"]::first-letter {
+  text-transform: uppercase; }
+.ads-lozenge[class*="--success"], .ads-lozenge[class*="--inprogress"],
+.ads-lozenge[class*="--new"], .ads-lozenge[class*="--discovery"] { font-weight: 600;
+  color: var(--ads-color-text); }
+.ads-lozenge[class*="--moved"] { font-weight: 600; color: var(--mm-warn); }
+.ads-lozenge[class*="--removed"] { font-weight: 600; color: var(--mm-stop); }
+.ads-row:has(> .ads-lozenge) { gap: 2px 14px; }
+.cc-item .ads-lozenge { margin-left: 8px; }
+.cc-item__meta .ads-lozenge { margin: 0 6px 0 0; }
+.ads-breadcrumbs + .ads-header { margin-top: var(--ads-space-100); }
+.ads-page > .cc-list { margin-top: var(--ads-space-200); }
+body:has(.mp-stage) .cc-bar__inner { max-width: 1400px; }
+body:has(.cc-docwrap) .cc-bar__inner { max-width: 1240px; }
+.ads-eyebrow, .ads-stat__label { font-size: 13px; line-height: 18px; font-weight: 600;
+  letter-spacing: 0; text-transform: none; color: var(--ads-color-text-subtle); }
+.ads-message { border-radius: 10px; }
+.ads-message__icon { display: none; }
+.ads-message { grid-template-columns: minmax(0, 1fr); }
+.ads-btn { height: 36px; line-height: 36px; border-radius: 8px; }
+.ads-btn--sm { height: 32px; line-height: 32px; font-size: 13px; padding: 0 12px; }
+.ads-input, .ads-textarea, .ads-select { border-width: 1px; border-radius: 8px; }
+.ads-input, .ads-select { min-height: 36px; }
+.ads-label { font-size: 13px; line-height: 18px; color: var(--ads-color-text); }
+.ads-card { border: 1px solid var(--ads-border); box-shadow: none; border-radius: 12px; }
+.ads-empty { text-align: left; border: 0; padding: var(--ads-space-200) 0; max-width: 60ch; }
+.ads-empty h2 { font-size: 16px; line-height: 22px; margin: 0 0 4px; }
+.ads-empty p { margin: 0; }
+.ads-page :is(a, button, input, select, textarea, summary):focus-visible,
+.cc-bar :is(a, button, input, summary):focus-visible {
+  outline: 2px solid var(--ads-border-focused); outline-offset: 2px; }
+::selection { background: var(--ads-bg-brand-bold); color: var(--ads-color-text-inverse); }
+:root { accent-color: var(--ads-bg-brand-bold); caret-color: var(--ads-color-text); }
+.cc-tabs { display: flex; gap: 20px; border-bottom: 1px solid var(--ads-border); }
+.cc-tabs a { color: var(--ads-color-text-subtle); text-decoration: none; padding: 8px 0;
+  min-height: 36px; box-sizing: border-box; font-weight: 600; }
+.cc-tabs a:hover { color: var(--ads-color-text); }
+.cc-tabs a[aria-current="page"] { color: var(--ads-color-text);
+  box-shadow: inset 0 -2px 0 var(--ads-bg-brand-bold); }
 .cc-bar { background: var(--ads-surface); color: var(--ads-color-text);
   border-bottom: 1px solid var(--ads-border); }
-.cc-bar__inner { max-width: 1240px; margin: 0 auto; padding: 10px var(--ads-space-300);
-  display: flex; align-items: center; gap: var(--ads-space-250, 20px); flex-wrap: wrap; }
-.cc-brand { display: flex; align-items: center; gap: 12px; color: inherit; text-decoration: none; }
-.cc-mark { font-weight: 900; font-size: 17px; line-height: .92; letter-spacing: -.01em; }
+.cc-bar__inner { max-width: 1040px; box-sizing: border-box; margin: 0 auto;
+  padding: 10px var(--ads-space-300); display: flex; align-items: center; gap: 20px; }
+.cc-brand { color: inherit; text-decoration: none; flex: none; }
+.cc-mark { display: block; font-weight: 900; font-size: 15px; line-height: .94;
+  letter-spacing: -.01em; }
 .cc-mark > span { display: block; }
 .cc-mark__second { color: var(--mm-accent); }
-.cc-tagline { font-size: 12px; line-height: 1.3; color: var(--ads-color-text-subtle);
-  border-left: 1px solid var(--ads-border-bold); padding-left: 12px; }
-.cc-nav { display: flex; gap: 2px; flex-wrap: wrap; }
-.cc-nav a { color: var(--ads-color-text-subtle); text-decoration: none; padding: 6px 10px;
-  font-weight: 600; font-size: 13.5px; display: inline-flex; align-items: center; gap: 6px;
-  white-space: nowrap; border-radius: 6px; }
+.cc-nav { display: flex; gap: 2px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.cc-nav::-webkit-scrollbar { display: none; }
+.cc-nav a { color: var(--ads-color-text-subtle); text-decoration: none; padding: 0 10px;
+  min-height: 36px; font-weight: 500; font-size: 14px; display: inline-flex;
+  align-items: center; gap: 6px; white-space: nowrap; border-radius: 8px; }
 .cc-nav a:hover { color: var(--ads-color-text); background: var(--ads-surface-hovered); }
-.cc-nav a[aria-current="page"] { color: var(--ads-color-text); border-radius: 0;
-  box-shadow: inset 0 -2px 0 var(--mm-accent); }
-.cc-badge { min-width: 18px; padding: 0 5px; border-radius: 999px; background: var(--mm-accent);
-  color: var(--mm-accent-ink); font-size: 11px; line-height: 18px; font-weight: 700;
-  text-align: center; }
-.cc-status { margin-left: auto; text-align: right; font-size: 12px; line-height: 16px;
-  color: var(--ads-color-text-subtle); }
-.cc-status__line { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
-.cc-health { font-size: 13px; color: var(--ads-color-text); font-weight: 600; }
-.cc-status__detail { color: var(--ads-color-text-subtlest); font-size: 11.5px; }
-.cc-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mm-go); flex: none; }
-.cc-dot--amber { background: var(--mm-warn); }
-.cc-dot--red { background: var(--mm-stop); }
-.cc-checkin--stale { color: var(--mm-warn); }
-.cc-checkin__help { color: var(--mm-warn); max-width: 250px; margin-left: auto; }
+.cc-nav a[aria-current="page"] { color: var(--ads-color-text); font-weight: 600;
+  background: var(--ads-bg-neutral); }
+.cc-badge { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
+  color: var(--ads-color-text); }
+.cc-status { margin-left: auto; flex: none; display: flex; align-items: center; gap: 12px;
+  font-size: 13px; }
+.cc-health { color: var(--ads-color-text-subtle); }
+.cc-health--amber { color: var(--mm-warn); font-weight: 600; }
+.cc-health--red { color: var(--mm-stop); font-weight: 600; }
+.cc-checkin--stale, .cc-offline { color: var(--mm-warn); }
 .cc-flash { position: fixed; right: var(--ads-space-300); bottom: var(--ads-space-300);
   z-index: 5; max-width: 440px; box-shadow: var(--ads-shadow-overlay); }
 .cc-mention { color: var(--ads-color-text-brand); font-weight: 600; }
 .cc-list { list-style: none; margin: 0; padding: 0; }
 .cc-list > li + li { border-top: 1px solid var(--ads-border); }
-.cc-item { display: block; padding: var(--ads-space-150) var(--ads-space-100); color: inherit;
+.cc-item { display: block; padding: var(--ads-space-150) 0; color: inherit;
   text-decoration: none; border-radius: var(--ads-radius-medium); }
-.cc-item:hover { background: var(--ads-surface-hovered); }
+.cc-item:hover strong { text-decoration: underline; text-underline-offset: 3px; }
 .cc-item__meta { color: var(--ads-color-text-subtlest); font-size: 12px; }
 .cc-preview { color: var(--ads-color-text-subtle); overflow: hidden; text-overflow: ellipsis;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.cc-quote { border-left: 3px solid var(--ads-border-bold); padding-left: var(--ads-space-150);
-  overflow-wrap: anywhere; }
+.cc-quote { background: var(--ads-surface-sunken); border-radius: 8px; padding: 10px 14px;
+  max-width: 72ch; overflow-wrap: anywhere; }
 .cc-timeline { list-style: none; margin: 0; padding: 0; position: relative; }
 .cc-timeline > li { position: relative; padding: 0 0 var(--ads-space-200) var(--ads-space-300); }
 .cc-timeline > li::before { content: ""; position: absolute; left: 6px; top: 6px; bottom: -6px;
@@ -225,33 +269,38 @@ body { margin: 0; }
 .cc-timeline > li:last-child::before { display: none; }
 .cc-timeline > li::after { content: ""; position: absolute; left: 1px; top: 4px; width: 12px;
   height: 12px; border-radius: 50%; background: var(--ads-surface);
-  border: 2px solid var(--ads-border-brand); }
+  border: 2px solid var(--ads-border-bold); box-sizing: border-box; }
 .cc-timeline__when { color: var(--ads-color-text-subtlest); font-size: 12px; }
 .cc-timeline__body { overflow-wrap: anywhere; }
 .cc-timeline__body > * + * { margin-top: var(--ads-space-075, 6px); }
 .cc-filters { display: flex; gap: var(--ads-space-100); flex-wrap: wrap; align-items: end; }
 .cc-filters .ads-field { margin: 0; }
 .cc-filters input[type=search] { min-width: min(360px, 70vw); }
-.cc-changed { border-left: 3px solid var(--ads-border-warning); }
 .cc-comment { background: var(--ads-surface-sunken); border-radius: var(--ads-radius-medium);
   padding: var(--ads-space-100) var(--ads-space-150); overflow-wrap: anywhere; }
-.cc-comment__reply { margin-top: var(--ads-space-100); padding-left: var(--ads-space-150);
-  border-left: 3px solid var(--ads-border-success); }
+.cc-comment__reply { margin-top: var(--ads-space-100); padding-left: var(--ads-space-150); }
+.cc-comment-box > summary { cursor: pointer; width: fit-content; text-decoration: underline;
+  text-underline-offset: 3px; color: var(--ads-color-text-subtle); }
+.cc-comment-box[open] > summary { margin-bottom: var(--ads-space-100); }
+.cc-comment-box .ads-form { max-width: 720px; }
+.cc-section-body > :is(p, ul, ol) { max-width: 76ch; }
 .cc-doc-frame { width: 100%; border: 0; min-height: 80px; display: block; }
 .cc-section-body { overflow-wrap: anywhere; }
 .cc-section-body > * + * { margin-top: var(--ads-space-100); }
-.cc-offline { color: var(--mm-warn); }
 .cc-menu { position: relative; }
-.cc-menu > summary { list-style: none; cursor: pointer; color: var(--ads-color-text-subtle);
-  padding: 4px 10px;
-  border-radius: 6px; font-size: 18px; line-height: 22px; }
+.cc-menu > summary { list-style: none; cursor: pointer; min-height: 36px; padding: 0 10px;
+  border-radius: 8px; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .cc-menu > summary::-webkit-details-marker { display: none; }
-.cc-menu > summary:hover, .cc-menu[open] > summary { background: var(--ads-surface-hovered);
-  color: var(--ads-color-text); }
-.cc-menu__panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 6; width: 280px;
-  background: var(--ads-surface-raised); color: var(--ads-color-text);
-  border-radius: var(--ads-radius-medium); box-shadow: var(--ads-shadow-overlay);
-  padding: var(--ads-space-150); }
+.cc-menu > summary:hover, .cc-menu[open] > summary { background: var(--ads-surface-hovered); }
+.cc-menu > summary svg { width: 12px; height: 12px; flex: none; fill: none;
+  stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.cc-menu__panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 6; width: 290px;
+  background: var(--ads-surface-raised); color: var(--ads-color-text); border-radius: 12px;
+  border: 1px solid var(--ads-border); box-shadow: var(--ads-shadow-overlay);
+  padding: var(--ads-space-200); }
+.cc-menu__panel > p { margin: 0 0 var(--ads-space-100); }
+.cc-menu__panel > .cc-menu__item { padding-top: var(--ads-space-150);
+  border-top: 1px solid var(--ads-border); }
 .cc-menu__item { display: flex; gap: 8px; align-items: center; font-weight: 600; }
 .cc-menu__hint { margin: 6px 0 0; color: var(--ads-color-text-subtle); font-size: 12px; }
 .cc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
@@ -269,13 +318,19 @@ body { margin: 0; }
   align-items: baseline; flex-wrap: wrap; }
 .cc-notify__list a { overflow-wrap: anywhere; }
 .cc-notify__when { color: var(--ads-color-text-subtlest); font-size: 12px; }
-@media (max-width: 720px) {
-  .cc-status { margin-left: 0; text-align: left; width: 100%; }
-  .cc-status__line { justify-content: flex-start; }
-  .cc-checkin__help { margin-left: 0; }
-  .cc-bar__inner { position: relative; }
-  .cc-menu { position: absolute; top: 10px; right: var(--ads-space-300); }
+@media (max-width: 900px) {
+  .cc-bar__inner { flex-wrap: wrap; gap: 6px 12px; }
+  .cc-nav { order: 3; width: 100%; }
 }
+@media (max-width: 720px) {
+  .cc-bar__inner { padding-left: var(--ads-space-200); padding-right: var(--ads-space-200); }
+}
+@media (max-width: 720px), (pointer: coarse) {
+  .ads-btn, .ads-btn--sm { height: 44px; line-height: 44px; }
+  .ads-input, .ads-select, .cc-nav a, .cc-tabs a, .cc-menu > summary { min-height: 44px; }
+  .cc-tabs a { padding: 12px 0; }
+}
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
 """
 
 
@@ -303,14 +358,8 @@ def nav_counts(conn: sqlite3.Connection) -> dict[str, int]:
     return counts
 
 
-#: The one line of voice in the title bar.
-TAGLINE = ("You bring the work.", "I run it to done.")
-
-_HEALTH_DOT = {"green": "", "amber": " cc-dot--amber", "red": " cc-dot--red"}
-
-
 def health(supervisor_up: bool, manager_stale: bool) -> str:
-    """The title bar's one-word status, from the two facts it already shows.
+    """The level behind the title bar's status, from the two facts its menu shows.
 
     Red: the supervisor is not running, so no worker can start or finish. Amber: it
     runs, but the manager has not checked in lately (or ever), so answers wait.
@@ -321,6 +370,17 @@ def health(supervisor_up: bool, manager_stale: bool) -> str:
     if manager_stale:
         return "amber"
     return "green"
+
+
+def health_words(level: str, workers: int) -> str:
+    """The status in words, so nobody has to know what a color means."""
+    if level == "red":
+        return "Supervisor is off"
+    if level == "amber":
+        return "Manager is away"
+    if not workers:
+        return "Running, no workers active"
+    return f"Running, {workers} worker{'s' if workers != 1 else ''} active"
 
 
 def title_bar(req: Request, active: str) -> str:
@@ -338,7 +398,7 @@ def title_bar(req: Request, active: str) -> str:
     supervisor = (
         f"Supervisor running · {workers} worker{'s' if workers != 1 else ''}"
         if up
-        else "Supervisor not running"
+        else "Supervisor not running. Start it with mm supervisor start."
     )
     seen = wake.manager_freshness(req.conn, req.check_minutes, now=req.now)
     if seen.never:
@@ -348,37 +408,33 @@ def title_bar(req: Request, active: str) -> str:
     help_line = ""
     if seen.stale:
         help_line = (
-            '<div class="cc-checkin__help">Open Claude Code or Codex in the Middle Manager '
-            "folder so it can pick up your answers.</div>"
+            "<p>Open Claude Code or Codex in the Middle Manager "
+            "folder so it can pick up your answers.</p>"
         )
     level = health(up, seen.stale)
     stale = " cc-checkin--stale" if seen.stale else ""
     return f"""<header class="cc-bar"><div class="cc-bar__inner">
   <a class="cc-brand" href="/" aria-label="Middle Manager, home">
     <span class="cc-mark" aria-hidden="true"><span>MIDDLE</span><span
-      class="cc-mark__second">MANAGER</span></span>
-    <span class="cc-tagline">{TAGLINE[0]}<br>{TAGLINE[1]}</span></a>
+      class="cc-mark__second">MANAGER</span></span></a>
   <nav class="cc-nav" aria-label="Sections">{"".join(links)}</nav>
-  <div class="cc-status" role="status">
-    <div class="cc-status__line cc-health" data-health="{level}"><span
-      class="cc-dot{_HEALTH_DOT[level]}"></span>Status: {level}</div>
-    <div class="cc-status__line cc-status__detail">{esc(supervisor)}</div>
-    <div class="cc-status__line cc-status__detail cc-checkin{stale}">{
-        esc(checkin, quote=False)
-    }</div>
-    {help_line}
-    <div class="cc-status__line cc-offline" data-offline hidden><span class="cc-dot cc-dot--amber">
-      </span>Can't reach mm, retrying</div>
+  <div class="cc-status">
+    <span class="cc-offline" role="status" data-offline hidden>Can't reach mm, retrying</span>
+    <details class="cc-menu">
+      <summary class="cc-health cc-health--{level}" data-health="{level}">{
+        esc(health_words(level, workers))
+    }<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+      <div class="cc-menu__panel">
+        <p>{esc(supervisor)}</p>
+        <p class="cc-checkin{stale}">{esc(checkin, quote=False)}</p>
+        {help_line}
+        <label class="cc-menu__item"><input type="checkbox" data-desktop-toggle>
+          Desktop notifications</label>
+        <p class="cc-menu__hint" data-desktop-hint>Off. When on, your browser shows a notice
+          when something new arrives while you're in another window.</p>
+      </div>
+    </details>
   </div>
-  <details class="cc-menu">
-    <summary aria-label="Settings"><span aria-hidden="true">&#8943;</span></summary>
-    <div class="cc-menu__panel">
-      <label class="cc-menu__item"><input type="checkbox" data-desktop-toggle>
-        Desktop notifications</label>
-      <p class="cc-menu__hint" data-desktop-hint>Off. When on, your browser shows a notice
-        when something new arrives while you're in another window.</p>
-    </div>
-  </details>
 </div></header>"""
 
 
@@ -705,9 +761,10 @@ def page(
 <link rel="icon" href="{FAVICON}">
 <title>{esc(title)} · {APP_NAME}</title>
 <style>
-{deck_page.stylesheet()}
+{deck_page.house_css()}
 {APP_CSS}
 {css}
+{deck_page.local_css()}
 </style>
 </head>
 <body>

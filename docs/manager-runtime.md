@@ -778,9 +778,10 @@ loopback only). The browser has to be signed in: `mm app` prints the URL and ope
 the user's browser with a link that signs it in, works once and expires after two
 minutes (30 days signed in, then `mm app` again). When no browser opens,
 `mm app link` prints such a link for them. Workers are refused both, and
-`mm deck answer`. Point the user there, never at a file path or a Lavish page: *Your desk* (the deck, on the home page under the plan
-lanes, beside Live operations), *Replies* (Slack mentions
-waiting on their reply), *The plan* (maps of many connected pieces, `mm map add`,
+`mm deck answer`. Point the user there,
+never at a file path or a Lavish page: *Your desk* (the deck, at the top of the home
+page, above the plan and Live operations), *Replies* (Slack mentions
+waiting on their reply), *Maps* (many connected pieces, `mm map add`,
 at `/maps`; see the
 `connected-maps` skill), *Routines* (recurring work made repeatable: each routine's
 own view of its latest run, a Run button, its schedule in plain words with Pause
@@ -794,17 +795,24 @@ follows the `status-update` skill, and one for a manager or stakeholder the
 (runs, tasks and every decision, from mm's own record). It shows when you last
 ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
-check intervals, so keep checking in. The title bar's *Status* light comes from the
-same two facts: red when the supervisor is not running, amber when you are stale,
-green otherwise.
+check intervals, so keep checking in. The title bar says the state in words: *Supervisor is
+off* when it is not running, *Manager is away* when you are stale, otherwise *Running*
+and how many workers are active. Opening it shows both facts and what to do.
 
-The home page puts every task that is not over in one of five plan lanes, from its
-status and newest progress note: *Intake* (requested), *Plan* (in progress, no note
-yet or a plan note), *Execute* (implementing, testing, or stopped, blocked, failed
-or needing recovery), *Verify* (wrapping up, ready for your review, or delivered with
-a pull request still open) and *Ship* (merged, or delivered without a pull request;
-the latest few). Your desk sits below the lanes, and *Live operations* beside them
-lists the workers and each routine's latest run.
+The home page starts with Your desk. A card a running worker waits on comes first,
+then cards with choices, then cards that need the user's own words. A card shows one
+short title: when its text is long, the title is the first clause and the rest opens
+under *Show the full note*. So **start a to-do blocked on the user with a short clause
+that says what you need** ("Pick the launch date: ..."). A to-do has one answer box.
+
+Below the desk, the plan counts every task in five lanes, from its status and newest
+progress note: *Intake* (requested), *Plan* (in progress, no note yet or a plan note),
+*Execute* (implementing or testing), *Verify* (wrapping up, ready for your review, or
+delivered with a pull request still open) and *Ship* (merged, or delivered without a
+pull request; the latest few). Work that failed, stopped or needs recovery is in no
+lane: it is listed first, as *Failed or stopped*. *Live operations* lists only what is
+running now: workers, and routines that are running or wait on you. The installation's
+own colors go in `<MM_HOME>/review-surfaces/style.css`, which loads last.
 
 Every page notices what arrives after it was loaded. It asks `GET /api/changes`
 every 15 seconds while its tab is visible (loopback Host and the session cookie

@@ -71,7 +71,7 @@ expands work. A status update has its own format and process: follow the
 for a manager or stakeholder.
 When many interconnected things are the point (a proposal or decision with
 dependencies, three or more pieces whose relationships matter), use a map instead
-of prose: *The plan* (the maps section, `/maps`) draws them in lanes with the reason on every arrow, the
+of prose: *Maps* (`/maps`) draws them in lanes with the reason on every arrow, the
 `connected-maps` skill says how to author one, its decision nodes become cards,
 and a comment on a piece raises `app_map_comment`.
 `mm deck list` is still the one answer to "what do you need from me".

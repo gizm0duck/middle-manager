@@ -17,7 +17,9 @@ A card is *ready* once it has an answer: an option picked, words written in, or
 Decline or Put aside. The pager says "2 of 5 · 3 ready to submit", each ready card
 carries a marker, and the submit bar's "Submit 3 answers" opens a review of exactly
 what will be sent. Confirm posts the ready ones together to ``/api/deck/answers``;
-"Submit just this one" on a card posts only that card. Nothing else sends. Sent
+"Submit answer" on a card posts only that card, and the bar shows only once two are
+ready. A card with no options has one box, and its words are the answer. Nothing
+else sends. Sent
 drafts are cleared; a card that failed keeps its draft and the toast names it.
 
 There is no keyboard shortcut for submitting: one could fire by accident. Without
@@ -114,7 +116,8 @@ var mmDeckCore = (function () {
     return n ? 'Submit ' + n + ' answer' + (n === 1 ? '' : 's') : 'Submit answers';
   }
   return {
-    WRITTEN: WRITTEN, storageKey: storageKey, isEmpty: isEmpty, isReady: isReady, load: load,
+    WRITTEN: WRITTEN, trim: trim, storageKey: storageKey, isEmpty: isEmpty,
+    isReady: isReady, load: load,
     save: save, clear: clear, said: said, answer: answer, batch: batch, prune: prune,
     readyText: readyText,
     submitLabel: submitLabel
@@ -149,10 +152,13 @@ DECK_SCRIPT = r"""
   function read(card) {
     var f = form(card), picked = f.querySelector('input[name="choice"]:checked');
     var d = drafts[card.dataset.key] || {};
+    var written = f.querySelector('textarea[name="written"]').value;
+    var note = f.querySelector('textarea[name="note"]');  // a one-box card has none
+    var own = f.hasAttribute('data-written-only') && !!core.trim(written);
     return {
-      choice: picked ? picked.value : null,
-      written: f.querySelector('textarea[name="written"]').value,
-      note: f.querySelector('textarea[name="note"]').value,
+      choice: picked ? picked.value : own ? core.WRITTEN : null,
+      written: written,
+      note: note ? note.value : '',
       decided: d.decided || null
     };
   }
@@ -168,13 +174,15 @@ DECK_SCRIPT = r"""
     }
     ['written', 'note'].forEach(function (name) {
       var box = f.querySelector('textarea[name="' + name + '"]');
-      if (box !== focused) box.value = d[name] || '';
+      if (box && box !== focused) box.value = d[name] || '';
     });
   }
   function paintCard(card) {
     var key = card.dataset.key, d = drafts[key], ready = core.isReady(d);
     var marker = card.querySelector('[data-ready-marker]');
     if (marker) marker.hidden = !ready;
+    var clear = card.querySelector('[data-clear]');
+    if (clear) clear.hidden = core.isEmpty(d);
     Array.prototype.forEach.call(card.querySelectorAll('[data-choose]'), function (b) {
       b.setAttribute('aria-pressed', String(!!d && d.decided === b.dataset.choose));
     });
@@ -191,17 +199,18 @@ DECK_SCRIPT = r"""
   var count = document.querySelector('[data-ready-count]');
   var summary = document.querySelector('[data-ready-summary]');
   var open = document.querySelector('[data-submit-open]');
+  var bar = document.querySelector('[data-submitbar]');
   function paint() {
     cards.forEach(paintCard);
     var n = ready().length;
     if (count) count.textContent = n ? ' · ' + core.readyText(n) : '';
+    if (bar) bar.hidden = n < 2;  // one answer has its own button on the card
     if (open) { open.disabled = !n; open.textContent = core.submitLabel(n); }
     if (summary) {
       summary.textContent = n
-        ? n + ' of ' + cards.length + ' card' + (cards.length === 1 ? '' : 's') +
-          ' ready. Review them, then send; the rest stay on the deck.'
-        : 'Nothing is ready to submit yet. Answers stay drafts in this browser until you ' +
-          'submit them.';
+        ? n + ' of ' + cards.length + ' cards ready. Review them, then send; the rest stay on ' +
+          'the deck.'
+        : '';
     }
   }
   function remember(card) {
