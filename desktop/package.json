@@ -1,0 +1,19 @@
+{
+  "name": "middle-manager-desktop",
+  "productName": "Middle Manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A macOS window onto Middle Manager's Command Center.",
+  "license": "MIT",
+  "main": "src/main.js",
+  "scripts": {
+    "prestart": "node node_modules/electron/install.js",
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "package": "electron-packager . \"Middle Manager\" --platform=darwin --out=dist --overwrite --asar --icon=icons/icon.icns --app-bundle-id=io.github.middle-manager.desktop --app-category-type=public.app-category.developer-tools --darwin-dark-mode-support --ignore=\"^/(dist|test|icons)(/|$)\""
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "electron": "45.6.1"
+  }
+}

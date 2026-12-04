@@ -257,6 +257,38 @@ mm usage <run_id>                      # model token accounting (I watch the bil
 mm assessment status                  # cadence and current performance-review cycle
 ```
 
+### The Command Center as a Mac app (optional)
+
+Rather have me in my own window than a browser tab? `desktop/` is a small Electron
+app for macOS that opens the same Command Center, with a native menu, Command-1 to
+Command-9 for the sections, Command-[ and Command-] for back and forward, and the
+window remembered where you left it. Nothing else needs it: the Python install, the
+tests and the contribution check never touch Node.
+
+```bash
+cd desktop
+npm install
+npm start          # run it from this checkout
+npm run package    # build an unsigned Middle Manager.app under desktop/dist/
+npm test           # its own tests (plain Node)
+```
+
+On launch it finds `mm` in this order: `$MM_BIN`; `mmPath` in its settings file
+(`~/Library/Application Support/Middle Manager/settings.json`, which Help > Open the
+Settings File shows you); the `bin/mm` of the checkout the app sits in; then `mm` on
+your login shell's PATH. `MM_HOME` comes from the app's environment, then `mmHome` in
+that settings file, then your login shell, else mm's own default. If the Command
+Center is already up (the supervisor runs it), the app uses it. Otherwise it starts
+`mm app serve` itself and stops it when you quit. It never starts or stops the
+supervisor. It signs in with `mm app link`. If any step fails, an alert on the window
+tells you what to run, with Try Again; when it can't find `mm`, Locate mm lets you pick
+your checkout's `bin/mm` and remembers it.
+
+The package is unsigned, so the first time you open it, Control-click it and choose
+Open. To sign and notarize it later, add `--osx-sign` and `--osx-notarize` (with
+your Developer ID and an app-specific password or API key) to the `package` script.
+See `@electron/packager`'s documentation for the options.
+
 ## Where I keep everything
 
 All my working state lives under `.mm/` (gitignored — it's my desk, not the repo):

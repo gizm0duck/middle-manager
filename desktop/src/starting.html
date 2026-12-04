@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Middle Manager</title>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { margin: 0; height: 100%; background: transparent; }
+  body { display: grid; place-items: center; -webkit-app-region: drag; cursor: default;
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; color: #44546f;
+    -webkit-user-select: none; user-select: none; }
+  main { max-width: 34em; padding: 0 32px; }
+  h1 { margin: 0; font-size: 13px; font-weight: 600; }
+  main:has(> p:empty) h1 { text-align: center; }
+  /* What to run can be selected and copied. */
+  p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere;
+    -webkit-app-region: no-drag; -webkit-user-select: text; user-select: text; cursor: text; }
+  p:empty { display: none; }
+  @media (prefers-color-scheme: dark) { body { color: #9fadbc; } }
+</style>
+</head>
+<body><main role="status"><h1 data-title>Opening the Command Center…</h1><p data-detail></p></main></body>
+</html>
