@@ -140,6 +140,12 @@ def _write_record(path: str, providers: dict, note: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from middle_manager import worker_process
+
+    refused = worker_process.entry_point_refusal("python -m middle_manager.probes")
+    if refused:
+        print(refused, file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(prog="python -m middle_manager.probes")
     sub = parser.add_subparsers(dest="command", required=True)
 

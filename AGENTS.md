@@ -51,9 +51,10 @@ critical.
 
 ## Delivery
 
-Review the exact commit that will be pushed. `mm pr open` refuses unless an
-approved review is bound to the current head SHA. Workers never receive forge
-credentials.
+Review the exact commit that will be pushed. `mm deliver` refuses unless an
+approved review is bound to the current head SHA. Workers get no forge CLI and may
+push only their own lease branch; under `MM_WORKER` the only `mm` commands they can
+run are `mm progress`, `mm reflect` and `mm report`, for their own task.
 
 ## Operating discipline
 

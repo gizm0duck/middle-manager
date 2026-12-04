@@ -234,8 +234,8 @@ def _repo_tasks_template(name: str) -> str:
 
 Shared workspace for this repo. **Workers** add durable follow-ups here as they go; the
 **manager** reads it when planning the next task. Live progress is *not* logged here —
-workers report it with `mm progress <task_id> --phase ... --note ...`, and
-`mm memory show --repo {name}` renders that log from state. Keep entries short.
+workers report it with `mm progress <task_id> --phase ... --note ...`, and the
+manager reads that log from state. Keep entries short.
 
 ## Now / next
 - Things to pick up next in this repo.

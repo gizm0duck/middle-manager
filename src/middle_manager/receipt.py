@@ -82,7 +82,7 @@ def run(
     evidence_dir.mkdir(parents=True, exist_ok=True)
     output_path = _available_path(evidence_dir, _slug(command))
     values = environment.task_process_env(conn, repo_row, task_id)
-    child_env = worker_env(dict(os.environ), task_values=values)
+    child_env = worker_env(dict(os.environ), task_values=values, task_id=task_id)
 
     started = monotonic()
     try:

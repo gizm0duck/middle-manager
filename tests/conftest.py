@@ -10,6 +10,21 @@ from middle_manager.providers import capability
 
 
 @pytest.fixture(autouse=True)
+def _not_a_worker_process(monkeypatch):
+    """Run every test as the manager, even when the suite itself runs inside a worker.
+
+    A worker's environment carries ``MM_WORKER=1`` and ``MM_TASK_ID``, and under them
+    ``mm`` refuses every manager command. A worker running this suite (or a test that
+    shells out to ``mm``) would inherit both, so manager commands would fail with
+    exit 2. Tests that exercise the worker path set them explicitly.
+    """
+    from middle_manager import worker_process
+
+    monkeypatch.delenv(worker_process.ENV, raising=False)
+    monkeypatch.delenv(worker_process.TASK_ENV, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _force_git_lease_backend(monkeypatch):
     """Keep the hermetic suite on the git lease backend.
 
