@@ -843,6 +843,14 @@ class Supervisor:
         task = store.get_task(conn, task_id)
         if task is None:
             raise SupervisorError(f"task {task_id} not found")
+        # A closed or cancelled task is over: resuming it (or steering it, which
+        # resumes) would lease a worktree again for work the manager ended.
+        if task["status"] in ("closed", "cancelled"):
+            raise SupervisorError(
+                f"task {task_id} is {task['status']}; it is over and is not resumed. "
+                "Dispatch a new task, or reopen this one first with "
+                f'`mm task set-status {task_id} worker_stopped --note "..."`'
+            )
         if plan_gate:
             _require_plan_reviewed(conn, task_id, force_unreviewed, via="resume")
         from middle_manager import environment
@@ -1586,8 +1594,11 @@ class Supervisor:
                     )
             # Only stamp the task when this runner is still the task's session; a
             # crash in a session that a resume already replaced says nothing about
-            # the worker now running.
-            if not store.live_runners_for_task(conn, spec.task_id):
+            # the worker now running, and a task already closed, cancelled or
+            # delivered keeps the status the manager gave it.
+            crashed = store.get_task(conn, spec.task_id)
+            over = crashed is not None and crashed["status"] in lifecycle.TERMINAL_STATUSES
+            if not over and not store.live_runners_for_task(conn, spec.task_id):
                 store.set_task_status(conn, spec.task_id, "failed")
             store.append_event(
                 conn,
@@ -1866,6 +1877,64 @@ class Supervisor:
         # Recovery may have freed slots, and a restart has no other trigger.
         retried = self.retry_deferred_continuations()
         return {"reconciled": findings, "continuations": retried}
+
+    # How long a stop waits for an interrupted worker to exit before killing it,
+    # and then for the runner thread to finish recording the retired session.
+    STOP_DRAIN_SECONDS = 20.0
+    STOP_KILL_SECONDS = 5.0
+
+    def stop_task(self, task_id: int, *, reason: str) -> dict:
+        """Stop the task's worker and retire its session, without touching its status.
+
+        Used by `mm task close`: a task the manager ends must not keep a worker
+        running in a worktree that is about to be removed. The runner is marked
+        superseded *before* the signal, so its exit is recorded as a retired
+        session (``runner_superseded``) rather than stamped on the task as
+        ``failed``. A worker that ignores the interrupt is killed.
+        """
+        conn = init_db()
+        task = store.get_task(conn, task_id)
+        if task is None:
+            raise SupervisorError(f"task {task_id} not found")
+        with self._lock:
+            runner = self._runners.get(task_id)
+            thread = self._threads.get(task_id)
+        retired = store.supersede_runners(conn, task_id, reason=reason)
+        was_running = runner is not None and runner.is_running()
+        killed = False
+        if was_running:
+            runner.interrupt()
+            if thread is not None:
+                thread.join(timeout=self.STOP_DRAIN_SECONDS)
+            if runner.is_running():
+                runner.kill()
+                killed = True
+        # The runner thread may still be recording the turn (or, after a natural
+        # exit, committing and pushing it); let it finish before the caller moves on.
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=self.STOP_KILL_SECONDS)
+        still_running = runner is not None and runner.is_running()
+        store.append_event(
+            conn,
+            kind="worker_stop",
+            payload={
+                "task_id": task_id,
+                "reason": reason,
+                "superseded_runners": retired,
+                "was_running": was_running,
+                "killed": killed,
+                "still_running": still_running,
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
+        return {
+            "task_id": task_id,
+            "was_running": was_running,
+            "killed": killed,
+            "stopped": not still_running,
+            "superseded_runners": retired,
+        }
 
     def release_task_lease(self, task_id: int, *, remove_branch: bool = False) -> None:
         with self._lock:

@@ -903,6 +903,10 @@ def _cmd_task(args: argparse.Namespace) -> int:
         if args.task_cmd == "close":
             res = close_task(args.task_id, args.reason)
             lease = res.get("lease") or {}
+            worker = res.get("worker") or {}
+            if worker.get("was_running"):
+                how = "killed it" if worker.get("killed") else "it stopped"
+                print(f"task {args.task_id}: its worker was running; interrupted it and {how}")
             print(
                 f"task {args.task_id}: {res['previous_status']} -> closed "
                 f"({res['reason']}); {lease.get('note', 'no lease on record')}"

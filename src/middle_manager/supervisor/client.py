@@ -98,6 +98,9 @@ class SupervisorClient:
             }
         )
 
+    def stop_task(self, task_id: int, reason: str) -> dict:
+        return self._call({"cmd": "stop_task", "task_id": task_id, "reason": reason})
+
     def reconcile(self) -> dict:
         return self._call({"cmd": "reconcile"})
 

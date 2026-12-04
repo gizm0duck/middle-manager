@@ -135,6 +135,20 @@ class RunnerGuardian:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(os.getpgid(proc.pid), self.adapter.interrupt_signal())
 
+    def is_running(self) -> bool:
+        """True while this runner's worker process has not exited."""
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    def kill(self) -> None:
+        """Stop the worker's whole process group now, for a worker that ignored the interrupt."""
+        import signal
+
+        proc = self._proc
+        if proc and proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+
     def run(
         self,
         spec: TaskSpec,
@@ -218,6 +232,16 @@ class RunnerGuardian:
         # that ended it — must not rewrite the task's status or raise an actionable
         # error, or a live resumed worker reads as `failed` (2026-09-01, codex).
         session_id = result.session_id or session_seen
+        # A task that was closed, cancelled or delivered while this turn ran is
+        # over: its ending is recorded against the retired session like a
+        # superseded one, never written over the status the manager chose, and
+        # nothing is committed or pushed into a worktree that may be gone.
+        from middle_manager.lifecycle import TERMINAL_STATUSES
+
+        task_row = store.get_task(conn, spec.task_id)
+        ended_status = task_row["status"] if task_row is not None else None
+        if ended_status in TERMINAL_STATUSES:
+            store.supersede_runners(conn, spec.task_id, reason=f"task {ended_status}")
         if store.is_runner_superseded(conn, runner_id):
             self.superseded = True
             store.update_runner(

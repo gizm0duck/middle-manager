@@ -7,12 +7,15 @@ outlived its worker. A one-liner writes a status with no event behind it, so the
 next reader has no idea why the state changed; every operation here records the
 reason as a durable event.
 
-Everything works from the DB, so none of it needs a running supervisor.
+Everything works from the DB, so none of it needs a running supervisor, except
+closing a task whose worker is still running, which asks the supervisor to stop
+that worker first.
 """
 
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 from pathlib import Path
 
 from middle_manager import compose
@@ -106,6 +109,50 @@ def _lease_row(conn: sqlite3.Connection, task: sqlite3.Row) -> sqlite3.Row | Non
     ).fetchone()
 
 
+def _save_uncommitted(worktree_path: str, task_id: int, reason: str) -> list[str]:
+    """Commit a worktree's uncommitted changes onto its own branch; the paths saved.
+
+    Releasing a slot removes the worktree by force, so edits nobody committed (a
+    failed or stopped worker's, usually) would go with it. They are committed to
+    the lease branch, which the release keeps. A commit the repository's hooks
+    refuse stops the release instead: nothing is removed that was not saved.
+    """
+    if not worktree_path or not Path(worktree_path).is_dir():
+        return []
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", *args], cwd=worktree_path, capture_output=True, text=True, check=False
+        )
+
+    status = git("status", "--porcelain")
+    if status.returncode != 0 or not status.stdout.strip():
+        return []
+    paths = [line[3:] for line in status.stdout.splitlines() if line.strip()]
+    added = git("add", "-A")
+    committed = (
+        git(
+            "-c",
+            "user.name=Middle Manager",
+            "-c",
+            "user.email=manager@mm.local",  # the auto-commit identity; hygiene: allow
+            "commit",
+            "-qm",
+            f"task {task_id}: uncommitted work saved before its slot was released\n\n{reason}",
+        )
+        if added.returncode == 0
+        else added
+    )
+    if committed.returncode != 0:
+        detail = (committed.stderr or committed.stdout).strip()
+        raise LifecycleError(
+            f"worktree {worktree_path} has uncommitted changes ({len(paths)} path(s)) and "
+            f"they could not be committed to its branch: {detail}. The lease is kept so "
+            "nothing is lost; commit or discard them, then release again"
+        )
+    return paths
+
+
 def release_task_lease(
     task_id: int, *, reason: str = "released by hand", remove_branch: bool = False
 ) -> dict:
@@ -114,7 +161,8 @@ def release_task_lease(
     A worker that died without finishing leaves its lease `active` forever, and the
     pool fills up until someone reaches into SQLite. This is that, with an event.
     The branch is kept by default: a released slot must never silently destroy
-    commits that were never pushed.
+    commits that were never pushed, and uncommitted edits are committed to it
+    first. ``remove_branch`` asks for both to go.
     """
     conn = init_db()
     task = _task(conn, task_id)
@@ -140,6 +188,7 @@ def release_task_lease(
     )
     repo = conn.execute("SELECT * FROM repos WHERE id = ?", (row["repo_id"],)).fetchone()
     repo_path = repo["local_path"] if repo else ""
+    saved = [] if remove_branch else _save_uncommitted(lease.worktree_path, task_id, reason)
     try:
         LeaseManager(lease.backend).release(lease, repo_path=repo_path, remove_branch=remove_branch)
     except LeaseError as exc:
@@ -155,18 +204,54 @@ def release_task_lease(
             "worktree_path": lease.worktree_path,
             "branch": lease.branch,
             "removed_branch": remove_branch,
+            "saved_uncommitted": saved,
         },
         run_id=task["run_id"],
         task_id=task_id,
     )
+    note = f"released lease {lease.id} ({lease.worktree_path})"
+    if saved:
+        note += f"; committed {len(saved)} uncommitted path(s) to {lease.branch} first"
     return {
         "task_id": task_id,
         "lease": lease.id,
         "released": True,
         "worktree_path": lease.worktree_path,
         "branch": lease.branch,
-        "note": f"released lease {lease.id} ({lease.worktree_path})",
+        "saved_uncommitted": saved,
+        "note": note,
     }
+
+
+def _stop_live_worker(conn: sqlite3.Connection, task_id: int, reason: str) -> dict | None:
+    """Ask the supervisor to stop the task's running worker; refuse if nobody can.
+
+    Closing removes the worktree. A worker left running would keep editing a
+    directory that is gone and, when its turn ended, write its own status over
+    `closed`. Only the supervisor holds the worker process, so it does the stop.
+    """
+    live = store.live_runners_for_task(conn, task_id)
+    if not live:
+        return None
+    from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
+    from middle_manager.supervisor.core import _pid_alive
+
+    try:
+        resp = SupervisorClient().stop_task(task_id, reason)
+    except SupervisorUnavailable:
+        alive = [row["pid"] for row in live if _pid_alive(row["pid"])]
+        if alive:
+            raise LifecycleError(
+                f"task {task_id}'s worker (pid {', '.join(str(p) for p in alive)}) is still "
+                "running and no supervisor is running to stop it; start the supervisor "
+                "and close again"
+            ) from None
+        return None
+    if not resp.get("ok"):
+        raise LifecycleError(f"could not stop task {task_id}'s worker: {resp.get('error')}")
+    if not resp.get("stopped", True):
+        raise LifecycleError(f"task {task_id}'s worker did not stop; the task is unchanged")
+    return resp
 
 
 def close_task(task_id: int, reason: str) -> dict:
@@ -181,6 +266,7 @@ def close_task(task_id: int, reason: str) -> dict:
     conn = init_db()
     task = _task(conn, task_id)
     previous = task["status"]
+    stopped = _stop_live_worker(conn, task_id, f"task closed: {reason.strip()}")
     store.set_task_status(conn, task_id, "closed")
     lease_note = None
     try:
@@ -198,6 +284,7 @@ def close_task(task_id: int, reason: str) -> dict:
             "reason": reason.strip(),
             "previous_status": previous,
             "lease_released": bool(lease_note and lease_note.get("released")),
+            "worker_stopped": bool(stopped and stopped.get("was_running")),
             "compose_project": (torn_down or {}).get("project"),
         },
         run_id=task["run_id"],
@@ -209,6 +296,7 @@ def close_task(task_id: int, reason: str) -> dict:
         "previous_status": previous,
         "reason": reason.strip(),
         "lease": lease_note,
+        "worker": stopped,
         "compose": torn_down,
     }
 

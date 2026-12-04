@@ -208,6 +208,27 @@ This closes the window where a superseded session's late `exit=1` overwrote
 terminal event now also carries the `session_id` it came from, so a late arrival
 is attributable rather than anonymous.
 
+## Closing a task, and statuses the manager sets
+
+`mm task close` ends a task, so it first stops a worker that is still running:
+the supervisor marks the runner superseded, interrupts the worker, and kills its
+process group if it has not exited after 20 seconds. The interrupted turn is
+recorded as `runner_superseded`, never as `failed`. With a worker running and no
+supervisor to stop it, the close is refused and the task is unchanged.
+
+A turn that ends on a task already `closed`, `cancelled` or `delivered` (set
+while it ran) is retired the same way: the runner does not write its status over
+the one the manager chose, commits nothing and pushes nothing. The crash path
+keeps that status too. `mm resume` and `mm steer` refuse a `closed` or
+`cancelled` task; reopen it with `mm task set-status` first if it really has to
+run again.
+
+Releasing a slot (`mm lease release`, or the release inside `mm task close`)
+removes the worktree, so uncommitted edits are first committed to the lease
+branch, which the release keeps. If the repository's hooks refuse that commit,
+the lease is kept and nothing is removed. `mm lease release --remove-branch`
+discards both.
+
 ## Resume
 
 `mm resume <task> [--message ...]` flips the task to `in_progress` **before** the
