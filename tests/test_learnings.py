@@ -67,6 +67,20 @@ def test_a_correction_must_quote_the_user(conn) -> None:
     assert (row["kind"], row["quote"], row["status"]) == ("learning", "no jargon please", "active")
 
 
+def test_a_correction_without_the_users_words_names_where_it_was_recorded(conn) -> None:
+    learning = memory_items.add_learning(
+        conn,
+        "Say it in plain words",
+        scope="installation",
+        source="correction",
+        why="written down before learnings existed",
+        evidence=["recorded in preferences.md line 12 (2026-09-07)"],
+    )
+    row = memory_items.get(conn, learning)
+    assert row["quote"] is None
+    assert json.loads(row["evidence"]) == ["recorded in preferences.md line 12 (2026-09-07)"]
+
+
 def test_a_problem_must_cite_its_evidence(conn) -> None:
     with pytest.raises(memory_items.MemoryItemError, match="--evidence"):
         memory_items.add_learning(conn, "x", scope="installation", source="problem", why="b")

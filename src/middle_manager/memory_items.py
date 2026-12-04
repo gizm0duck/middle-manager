@@ -600,7 +600,8 @@ def add_learning(
     evidence: list[str] | tuple[str, ...] = (),
     replaces: int | None = None,
 ) -> int:
-    """Record a learning. A correction quotes the user; a problem cites its evidence.
+    """Record a learning. A correction quotes the user, or names where it was recorded when
+    their words were not kept; a problem cites its evidence.
 
     ``replaces`` names an active learning this one changes: it is marked superseded
     (it stops loading) and the new one records the link.
@@ -617,8 +618,11 @@ def add_learning(
         )
     if not why:
         raise MemoryItemError("a learning needs --why: what happened that it follows from")
-    if source == "correction" and not quote:
-        raise MemoryItemError("a correction quotes the user: add --quote with their words")
+    if source == "correction" and not quote and not cited:
+        raise MemoryItemError(
+            "a correction quotes the user (--quote with their words) or, when their words "
+            "were not kept, names where it was recorded (--evidence)"
+        )
     if source == "problem" and not cited:
         raise MemoryItemError(
             "a problem cites its evidence: add --evidence with the task, pull request, "
