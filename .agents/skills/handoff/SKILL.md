@@ -6,8 +6,9 @@ description: >-
   Use when the user asks to hand off, wrap up, save state, pause, "give me a pickup
   prompt", or before context gets compacted; also proactively when a session has done
   a lot and the ledger is behind. Mechanics live in `mm handoff`; this skill owns what
-  to flush first and how to deliver the prompt. Always ends by returning the pickup
-  prompt to the user, verbatim.
+  to flush first (learnings, then notes with retire conditions, then the to-do ledger)
+  and how to deliver the prompt. A handoff is single use. Always ends by returning the
+  pickup prompt to the user, verbatim.
 user-invocable: true
 ---
 
@@ -21,22 +22,40 @@ off** — and one deliverable: a short, paste-able pickup prompt. The todo ledge
 state, and memory are the record; `mm handoff` projects them into a snapshot file
 (`.mm/memory/handoff.md`) and the prompt names that file rather than carrying it.
 
+A handoff is single use. `mm handoff` records it as a `once` note, so the next
+session that resumes it consumes it and it retires to the archive; it never loads
+again as if it were a rule. `handoff.md` holds only the latest snapshot, replaced
+on every `mm handoff`, never a pile of old ones.
+
 **Every invocation ends with the pickup prompt returned to the user, verbatim.** No
 exceptions, no "nothing to hand off" — an empty ledger still gets a prompt.
 
 ## Procedure
 
-1. **Record state.** Make the todo ledger true *right now* — it is the only place your
-   intent survives, and it's what the pickup prompt and the session-start hook read:
-   - `mm todo list` — close what landed (`mm todo done <id>`), drop what's moot.
-   - `mm todo add "<next step>" [--run <id>] [--task <id>]` for each thing you intended
-     to do next, in order — include the user's phrasing of the objective and any
-     constraint or decision they gave you verbally, as their own todos if need be.
-   - `--blocked-on user[:what]|review|task:<id>|access` for anything waiting on someone;
-     say what decision is needed.
-   Drop newly durable facts where they belong (`preferences.md`, `relationships.md`,
-   `repos/<name>/notes.md`) — see the `durable-memory` skill. `mm board` shows you the
-   result; `.mm/memory/tasks.md` is generated from it, so don't edit that.
+1. **Record state, in this order.** What you know in your head is lost at the
+   handoff unless it lands somewhere that loads next time (the `durable-memory`
+   skill says which is which):
+   - **Learnings first**, for anything durable you discovered: a correction the
+     user gave you (`mm learn add ... --source correction --quote "..."`) or a
+     problem you solved or uncovered, with its evidence (`--source problem
+     --evidence ...`). Only these two sources; a guess or an unchecked worker
+     claim is not a learning.
+   - **Notes next**, for in-flight intent that is not a step on the ledger: what
+     the user asked for in their own words, a constraint or approval that holds
+     only for this work, what you are waiting to see. Each one gets the retire
+     condition of the work it serves (`mm note add "..." --until
+     task:<id>|run:<id>|plan:<key>|pr:<url>|date:YYYY-MM-DD`). A recurring check
+     is never a note: it is a routine or the heartbeat's job.
+   - **The to-do ledger last**, made true right now. It is what the pickup prompt
+     and the session-start hook read:
+     - `mm todo list`: close what landed (`mm todo done <id>`), drop what's moot.
+     - `mm todo add "<next step>" [--run <id>] [--task <id>]` for each thing you
+       intended to do next, in order. Link it to its task or run, so it retires
+       when that work is over.
+     - `--blocked-on user[:what]|review|task:<id>|access` for anything waiting on
+       someone; say what decision is needed.
+   `mm board` shows you the result; `.mm/memory/tasks.md` is generated from it,
+   so don't edit that.
 2. **Check on the team and build the prompt.** Run `./bin/mm handoff`. It reads state
    and the ledger, pings the supervisor, runs the worker health check, writes the
    snapshot to `.mm/memory/handoff.md` — the ledger, every open run and task, and a
@@ -69,12 +88,14 @@ When a session starts with a pickup prompt, do what it says *before speaking*:
    or resume it.
 2. **Read the snapshot** the prompt names (`.mm/memory/handoff.md`) — the ledger, open
    runs, and known risks as of the handoff.
-3. **Load the ledger and memory** — `mm todo list`, `mm board`, then preferences,
-   relationships, improvements, and each active repo's `notes.md`.
+3. **Load the ledger and memory.** The session start already carries live state,
+   installation learnings, active notes and a bounded to-do list. Add `mm todo
+   list` and `mm board` for the rest of the ledger, `mm note list` for every active
+   note, and `mm learn list --scope repo:NAME` for each repository in the snapshot.
 4. **Reconcile the snapshot against live state** — `mm run <id>` per open run. The
    snapshot is a starting point; live state wins. Workers keep working between
    sessions; `mm task <id>` shows each one's latest progress report.
-4. Greet with where things stand, anything that went wrong in the gap, and the single
+5. Greet with where things stand, anything that went wrong in the gap, and the single
    most actionable thing — described in plain terms (what each piece of work *is*,
    not its plan label; the ledger's shorthand is for you, not for the greeting). The
    ledger stays the living record from here.
@@ -85,6 +106,8 @@ When a session starts with a pickup prompt, do what it says *before speaking*:
   Don't interrupt or wait on them to "clean up" before handing off.
 - Don't invent state. If a task's status surprises you, that's what reconciliation on
   resume is for — record what you *know* in the ledger, not what you assume.
-- Never hand-edit `.mm/memory/handoff.md`; it's regenerated on every `mm handoff`.
+- Never hand-edit `.mm/memory/handoff.md`; it's regenerated on every `mm handoff`
+  and holds only the latest snapshot. Older handoffs are in the archive (`mm memory
+  archive --search`), never loaded.
 - `.mm/` is machine-local and gitignored, but never write secrets, tokens, or
-  credentials into a todo.
+  credentials into a todo, a note or a learning.

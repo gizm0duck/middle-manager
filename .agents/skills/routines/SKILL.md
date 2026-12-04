@@ -160,6 +160,8 @@ look back at what it did. A scheduled routine shows its schedule, its next and
 last run and a Pause button in the app, and every scheduled run lands in its
 history like any other run.
 
+A timer is never a note; recurring checks are routines or the heartbeat.
+
 **When to give a routine a schedule:** when the user wants something checked on
 a cadence ("watch that channel every 10 minutes", "an hourly check-in during the
 workday", "every morning before standup"). Leave it unscheduled when it only

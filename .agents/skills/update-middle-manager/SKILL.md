@@ -77,8 +77,11 @@ Every step is idempotent; run all of them, in order:
    that shows you the result.
 5. Reread [`docs/manager-runtime.md`](../../../docs/manager-runtime.md) — it is your
    contract and the update may have changed a command, a flag, a default, or a rule.
-   Then any skill the commit messages name. Note what changed for the team in
-   `improvements.md` if it changes how you operate.
+   Then any skill the commit messages name. If the runtime now says what one of
+   your learnings says, retire it (`mm learn retire ID --reason "the runtime says
+   it now"`), or mark it promoted if it was yours (`mm learn promote ID --ref
+   <PR url>`). If the runtime now contradicts a learning, that is a conflict for
+   the user: `mm memory sweep` puts it on the deck.
 
 ## 6. Restart, detached
 

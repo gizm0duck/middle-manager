@@ -231,8 +231,10 @@ guess with a way to check it costs five.
   substitute (`chmod`, `unzip` and `rm` have one). Rewrite it, or do that step
   yourself before dispatch.
 - **Repository lessons.** A convention or gotcha you learn about one repository
-  goes in that repo's `notes.md` (the `durable-memory` skill), which workers read,
-  never into this skill.
+  becomes a learning scoped to it, with its evidence (`mm learn add ... --scope
+  repo:NAME --source problem --evidence ...`, the `durable-memory` skill). It
+  loads into that repository's worker preamble, so the brief doesn't repeat it,
+  and it never goes into this skill.
 
 A repo registered with `--sparse` gives the worker only its directories. When the
 task reaches past them, say so; the worker runs `git sparse-checkout add <dir>` in
