@@ -21,7 +21,7 @@ import subprocess
 import pytest
 
 from middle_manager import delivery, gh_stack, repos, stack_merge, stacks
-from middle_manager.config import MMConfig, save_config
+from middle_manager.config import MERGE_OFF, MMConfig, save_config
 from middle_manager.state import init_db, store
 
 SLUG = "acme/widgets"
@@ -493,7 +493,9 @@ def test_merging_without_merge_authority_raises_and_touches_nothing(
     for layer_by_layer in (False, True):
         with pytest.raises(stacks.StackError) as refused:
             stack_merge.merge_stack(ids[0], layer_by_layer=layer_by_layer, sleep=_no_sleep)
-        assert "merge authority is off" in str(refused.value)
+        # C7: one remedy, never a command for the user to run.
+        assert str(refused.value) == MERGE_OFF
+        assert "mm config authority" not in str(refused.value)
     assert fake.stack_calls("merge") == [] and fake.stack_calls("link") == []
     assert not [call for call in fake.calls if call[:2] == ["pr", "merge"]]
 

@@ -15,7 +15,9 @@ from state.
 
 Answering "merge" records the user's consent as a decision, and the next step names
 the command the manager runs (``mm stack merge``, which keeps its own merge-authority
-check). The deck never merges by itself.
+check). While merge authority is off, which is the default, the first option is the
+user merging on the forge instead, and the heartbeat records that merge. The deck
+never merges by itself.
 
 Everything taken from the report is untrusted and escaped.
 """
@@ -56,6 +58,25 @@ MERGE_OPTIONS = (
         "Hold the merge; say what to change in the note.",
     ),
 )
+
+#: The first option while merge authority is off (the default). The manager cannot
+#: merge, so the card never offers "Merge it" as if it would: the user merges on the
+#: forge, and the heartbeat records the merge when the forge reports it.
+MERGE_ON_FORGE = (
+    "merge-on-forge",
+    "I'll merge it on the forge",
+    "Merging is off for the manager. You press merge on the forge; the heartbeat "
+    "notices and records it.",
+)
+
+
+def merge_options() -> tuple[tuple[str, str, str], ...]:
+    """The card's options under the current merge authority."""
+    from middle_manager.config import merge_allowed
+
+    if merge_allowed():
+        return MERGE_OPTIONS
+    return (MERGE_ON_FORGE, *MERGE_OPTIONS[1:])
 
 
 def pr_number(url: str | None) -> int | None:
@@ -134,6 +155,7 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
         "AND (merged_sha IS NULL OR merged_sha = '') ORDER BY id"
     ).fetchall()
     cards = []
+    options = merge_options() if rows else ()
     for task in rows:
         event = _last_delivery(conn, int(task["id"]))
         if event is None:
@@ -187,8 +209,8 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
                 kind="merge",
                 title=task["title"],
                 options=[
-                    deck.Option(value=v, label=label, description=d, recommended=v == "merge")
-                    for v, label, d in MERGE_OPTIONS
+                    deck.Option(value=v, label=label, description=d, recommended=i == 0)
+                    for i, (v, label, d) in enumerate(options)
                 ],
                 repo=repos.get(task["repo_id"]),
                 run_id=task["run_id"],
@@ -452,6 +474,12 @@ def _merge_next(card: deck.Card, outcome: deck.Outcome) -> str:
             f"it; ask what they want done with task {task_id}.{note}"
         )
     choice = outcome.answer if outcome.action == "answer" else None
+    if choice == "merge-on-forge":
+        return (
+            f"The user will merge {pr} on the forge themselves (decision "
+            f"#{outcome.decision_id}). Do not merge it: the heartbeat records the merge when "
+            f"the forge reports it.{note}"
+        )
     if choice == "merge":
         stack = (
             " It is stacked, so this merges the unmerged layers below it too, in order."
@@ -460,9 +488,7 @@ def _merge_next(card: deck.Card, outcome: deck.Outcome) -> str:
         )
         return (
             f"The user consented to merge {pr} (decision #{outcome.decision_id}). Merge it "
-            f"with `mm stack merge {task_id}`.{stack} That command keeps its own merge-"
-            "authority check: if merging is off for you, tell the user to press merge on the "
-            f"forge, then record it with `mm deliver {task_id} --merged <sha>`.{note}"
+            f"with `mm stack merge {task_id}`.{stack}{note}"
         )
     if choice == "independent-review":
         head = str(ctx.get("head_sha") or "")[:8]

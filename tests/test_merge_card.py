@@ -11,6 +11,7 @@ import pytest
 
 from conftest import make_git_repo
 from middle_manager import deck, deck_page, final_report, merge_card
+from middle_manager.config import MERGE_OFF, MMConfig, save_config
 from middle_manager.state import init_db, store
 from test_final_report import GOOD, PNG
 
@@ -70,6 +71,12 @@ def _delivered(conn, tmp_path, *, name="wt", title="Saved searches", report=GOOD
     return task_id
 
 
+def _allow_merge(allowed: bool = True) -> None:
+    cfg = MMConfig()
+    cfg.authority.merge = allowed
+    save_config(cfg)
+
+
 def _merge_keys(conn) -> list[str]:
     return [c.key for c in deck.open_cards(conn) if c.key.startswith("merge:")]
 
@@ -78,6 +85,7 @@ def _merge_keys(conn) -> list[str]:
 
 
 def test_only_delivered_open_unmerged_pull_requests_get_a_merge_card(mm_home, tmp_path) -> None:
+    _allow_merge()
     conn = init_db()
     shown = _delivered(conn, tmp_path, name="a")
     merged = _delivered(conn, tmp_path, name="b")
@@ -96,6 +104,7 @@ def test_only_delivered_open_unmerged_pull_requests_get_a_merge_card(mm_home, tm
 
 
 def test_answering_merge_records_consent_and_names_the_merge_command(mm_home, tmp_path) -> None:
+    _allow_merge()
     conn = init_db()
     task_id = _delivered(conn, tmp_path)
     card, outcome, step = deck.answer(conn, f"merge:{task_id}", action="answer", value="merge")
@@ -109,6 +118,45 @@ def test_answering_merge_records_consent_and_names_the_merge_command(mm_home, tm
     # Nothing merged: the task is still waiting, only the card is answered.
     assert store.get_task(conn, task_id)["merged_sha"] is None
     assert _merge_keys(conn) == []
+
+
+def test_with_merge_authority_off_the_card_offers_the_user_merging_on_the_forge(
+    mm_home, tmp_path
+) -> None:
+    """C7: with merging off (the default) the card never offers "Merge it" as if the
+    manager will merge; the recommended option is the user merging on the forge."""
+    for config in (None, False):
+        if config is not None:
+            _allow_merge(config)
+        conn = init_db()
+        task_id = _delivered(conn, tmp_path, name=f"off-{config}")
+        card = deck.find(conn, f"merge:{task_id}")
+        assert [o.value for o in card.options] == [
+            "merge-on-forge",
+            "independent-review",
+            "send-back",
+        ]
+        assert card.options[0].recommended
+        with pytest.raises(deck.CardError):
+            deck.answer(conn, f"merge:{task_id}", action="answer", value="merge")
+
+
+def test_answering_merge_on_forge_tells_the_manager_not_to_merge(mm_home, tmp_path) -> None:
+    """C7: the next step after the user says they will merge names no merge command,
+    no `mm config authority`, and leaves the recording to the heartbeat."""
+    conn = init_db()
+    task_id = _delivered(conn, tmp_path)
+    _, outcome, step = deck.answer(
+        conn, f"merge:{task_id}", action="answer", value="merge-on-forge"
+    )
+    assert outcome.decision_id is not None
+    assert "Do not merge" in step and "heartbeat records the merge" in step
+    assert "mm stack merge" not in step and "mm config authority" not in step
+
+
+def test_the_merge_off_sentence_names_one_remedy() -> None:
+    """C7: one sentence everywhere; the user is never asked to run a command."""
+    assert "on the forge" in MERGE_OFF and "`" not in MERGE_OFF
 
 
 def test_send_back_and_independent_review_hold_the_merge(mm_home, tmp_path) -> None:

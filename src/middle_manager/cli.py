@@ -159,9 +159,34 @@ def _cmd_config(args: argparse.Namespace) -> int:
             return 0
         if args.config_cmd == "authority":
             overrides: dict = {}
+            quote = (args.quote or "").strip()
+            if args.allow_merge and not quote:
+                # Standing merge authority comes only from the user's own words, never
+                # from the manager's judgment or a card answer, and it stays traceable.
+                print(
+                    "refused: turning merge authority on needs the user's own words that "
+                    'you may merge, as `--quote "..."`; it is never your call or a card '
+                    "answer",
+                    file=sys.stderr,
+                )
+                return 2
             if args.allow_merge is not None:
                 overrides["merge"] = args.allow_merge
             cfg = config_authority(overrides)
+            if args.allow_merge is not None:
+                from middle_manager.decisions import record_decision
+                from middle_manager.state import init_db
+
+                conn = init_db()
+                decision_id = record_decision(
+                    conn,
+                    question="May the manager merge pull requests itself?",
+                    answer="yes" if args.allow_merge else "no",
+                    scope="global",
+                    rationale=quote or None,
+                )
+                conn.close()
+                print(f"recorded as decision #{decision_id}")
             print(f"merge authority: {'on' if cfg.authority.merge else 'off'}")
             return 0
         if args.config_cmd == "claude":
@@ -2532,6 +2557,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="grant standing merge authority (off by default)",
     )
     authority.add_argument("--no-allow-merge", dest="allow_merge", action="store_false")
+    authority.add_argument(
+        "--quote",
+        help="the user's own words granting merge authority (required with --allow-merge; "
+        "recorded as a decision with today's date)",
+    )
     assessments_cfg = csub.add_parser("assessments", help="change review cadence")
     assessments_cfg.add_argument("--enabled", dest="enabled", action="store_true", default=None)
     assessments_cfg.add_argument("--disabled", dest="enabled", action="store_false")

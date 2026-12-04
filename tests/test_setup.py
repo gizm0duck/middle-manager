@@ -125,6 +125,30 @@ def test_config_authority_toggles_merge(mm_home, monkeypatch) -> None:
     assert load_config().authority.merge is True
 
 
+def test_merge_authority_turns_on_only_with_the_users_words(mm_home, capsys) -> None:
+    """C7: the manager turns merge authority on only on the user's explicit words,
+    recorded as a decision with the quote and date; without them it is refused."""
+    from middle_manager.state import init_db
+
+    save_config(MMConfig())
+
+    assert cli.main(["config", "authority", "--allow-merge"]) == 2
+    assert "own words" in capsys.readouterr().err
+    assert load_config().authority.merge is False
+
+    words = "you can merge your own PRs from now on"
+    assert cli.main(["config", "authority", "--allow-merge", "--quote", words]) == 0
+    assert load_config().authority.merge is True
+    conn = init_db()
+    row = conn.execute("SELECT * FROM decisions ORDER BY id DESC LIMIT 1").fetchone()
+    assert (row["answer"], row["rationale"], row["scope"]) == ("yes", words, "global")
+    assert row["created_at"]
+
+    # Turning it off needs no quote.
+    assert cli.main(["config", "authority", "--no-allow-merge"]) == 0
+    assert load_config().authority.merge is False
+
+
 def test_config_models_preserves_every_unrequested_setting(mm_home, monkeypatch) -> None:
     report = _fake_report(["claude", "codex"])
     monkeypatch.setattr(wizard, "discover", lambda: report)
