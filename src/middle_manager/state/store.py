@@ -16,6 +16,11 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def now() -> str:
+    """The timestamp format every row in the database uses."""
+    return _now()
+
+
 # --------------------------------------------------------------------------- #
 # Repositories
 # --------------------------------------------------------------------------- #
@@ -195,6 +200,24 @@ def set_task_status(
             f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ({marks})",
             (status, _now(), task_id, *REOPENED_ONLY_BY_HAND),
         )
+    row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None:
+        sync_run_status(conn, int(row["run_id"]))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def set_task_status_unless_over(conn: sqlite3.Connection, task_id: int, status: str) -> bool:
+    """Write a working status unless the task was delivered, closed or cancelled.
+
+    One statement, so a delivery or close landing between a read and this write
+    is never overwritten.
+    """
+    marks = ",".join("?" for _ in _FINAL_STATUSES)
+    cur = conn.execute(
+        f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ({marks})",
+        (status, _now(), task_id, *_FINAL_STATUSES),
+    )
     row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is not None:
         sync_run_status(conn, int(row["run_id"]))
@@ -453,6 +476,79 @@ def supersede_runners(
         retired.append({"runner": row["id"], "session_id": row["session_id"], "pid": row["pid"]})
     conn.commit()
     return retired
+
+
+#: The phase a runner row is in from the end of its worker's output until the
+#: turn is recorded: committing, pushing, judging it. The process may be gone.
+FINISHING = "finishing"
+#: How long a `finishing` row stays believable with no refresh of `phase_at`.
+#: Its runner thread refreshes it every minute while it works, so a row older
+#: than this lost its thread (the supervisor died) and is recoverable.
+FINISHING_STALE_SECONDS = 600
+
+
+def finishing_since(row, *, now: datetime | None = None) -> datetime | None:
+    """When a live row's turn began being recorded, or None if it is not (or stale)."""
+    if row is None or row["status"] not in ("starting", "running"):
+        return None
+    if row["phase"] != FINISHING or not row["phase_at"]:
+        return None
+    now = now or datetime.now(UTC)
+    refreshed = datetime.fromisoformat(row["phase_at"])
+    if (now - refreshed).total_seconds() > FINISHING_STALE_SECONDS:
+        return None
+    return refreshed
+
+
+def mark_finishing(conn: sqlite3.Connection, runner_id: str) -> None:
+    """Say the runner's worker output ended and its turn is being recorded."""
+    conn.execute(
+        "UPDATE runners SET phase = ?, phase_at = ? WHERE id = ?", (FINISHING, _now(), runner_id)
+    )
+    conn.commit()
+
+
+def refresh_finishing(conn: sqlite3.Connection, runner_id: str) -> None:
+    conn.execute(
+        "UPDATE runners SET phase_at = ? WHERE id = ? AND phase = ?",
+        (_now(), runner_id, FINISHING),
+    )
+    conn.commit()
+
+
+def end_turn(
+    conn: sqlite3.Connection,
+    *,
+    task_id: int,
+    runner_id: str,
+    status: str,
+    exit_code: int,
+) -> bool:
+    """Record a turn's ending status and close its runner row, in one transaction.
+
+    A compare-and-set: the status is written only over the `in_progress` the
+    launch set, and only while this runner is still the task's session. A task
+    closed, cancelled, delivered or resumed meanwhile is left as it is, and
+    False says the turn was superseded. The row is closed in the same write, so
+    no reader sees a finished task with a running row, or the reverse.
+    """
+    cur = conn.execute(
+        "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'in_progress' "
+        "AND NOT EXISTS (SELECT 1 FROM runners WHERE id = ? AND superseded_at IS NOT NULL)",
+        (status, _now(), task_id, runner_id),
+    )
+    if cur.rowcount == 0:
+        conn.commit()
+        return False
+    conn.execute(
+        "UPDATE runners SET status = 'exited', exit_code = ?, result_recorded = 1 WHERE id = ?",
+        (exit_code, runner_id),
+    )
+    row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None:
+        sync_run_status(conn, int(row["run_id"]))
+    conn.commit()
+    return True
 
 
 def is_runner_superseded(conn: sqlite3.Connection, runner_id: str) -> bool:

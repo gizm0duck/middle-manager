@@ -309,6 +309,12 @@ def deliver(
     task = store.get_task(conn, task_id)
     if task is None:
         raise DeliveryError(f"task {task_id} not found")
+    # A turn still running, or still committing and pushing after its worker
+    # exited, would be retired by the delivery: no commit, no push, a worker
+    # nobody can steer. Nothing is delivered until the turn has ended.
+    live = live_worker(conn, task)
+    if live:
+        raise DeliveryError(refusal_for_live_worker(task, live, action="deliver it"))
     forge_remote, forge_slug = _forge_for_task(conn, task)
     remote = remote or forge_remote
     worktree = task["worktree_path"]
@@ -685,6 +691,13 @@ def record_merged(
     )
 
 
+#: What `live_worker` says of a turn whose worker exited and is being recorded.
+FINISHING_TURN = (
+    "finishing its turn: its worker exited and the turn is still being recorded "
+    "(committing, pushing)"
+)
+
+
 def live_worker(conn, task) -> str | None:
     """Why ``task`` still has a worker running, or None when it has none.
 
@@ -693,6 +706,8 @@ def live_worker(conn, task) -> str | None:
     supervisor that owned it is gone.
     """
     live = store.live_runners_for_task(conn, int(task["id"]))
+    if any(store.finishing_since(row) is not None for row in live):
+        return FINISHING_TURN
     if live:
         return f"status {task['status']}, {len(live)} live runner(s)"
     if task["status"] in ("requested", "in_progress"):
@@ -702,9 +717,15 @@ def live_worker(conn, task) -> str | None:
 
 def refusal_for_live_worker(task, live: str, *, action: str) -> str:
     task_id = int(task["id"])
+    if live == FINISHING_TURN:
+        return (
+            f"task {task_id} is {FINISHING_TURN}; refusing to {action} until the turn is "
+            f"recorded. `mm wait {task_id}`, then try again"
+        )
     return (
         f"task {task_id} still has a worker running ({live}); refusing to {action}. Check "
-        "the task id; if it is right, let the turn end first. If no worker is really "
+        f"the task id; if it is right, let the turn end first (`mm wait {task_id}`) or "
+        f'redirect it (`mm steer {task_id} "..."`). If no worker is really '
         f"running: `mm reconcile` clears a dead runner, and when there is no runner at "
         f'all, `mm task set-status {task_id} <status> --note "..."` repairs the status.'
     )

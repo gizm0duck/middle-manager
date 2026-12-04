@@ -20,7 +20,7 @@ _FINISHED = ("worker_done", "worker_stopped", "blocked", "failed", "delivered")
 
 @dataclass(frozen=True)
 class Liveness:
-    #: ``"alive"``, ``"finished"`` or ``"missing"``.
+    #: ``"alive"``, ``"finishing"``, ``"finished"`` or ``"missing"``.
     verdict: str
     task_status: str | None
     pid: int | None
@@ -29,6 +29,11 @@ class Liveness:
     def describe(self, task_id: int) -> str:
         if self.verdict == "alive":
             return f"task {task_id}: worker alive (pid {self.pid})"
+        if self.verdict == "finishing":
+            return (
+                f"task {task_id}: the worker already exited and its turn is being recorded "
+                f"(committing, pushing); `mm wait {task_id}`"
+            )
         if self.verdict == "finished":
             return f"task {task_id}: worker already finished — status {self.task_status}"
         return (
@@ -57,6 +62,8 @@ def verify(task_id: int, *, timeout: float = DEFAULT_VERIFY_SECONDS, poll: float
         runner_status = runner["status"] if runner else None
         if runner is not None and runner_status == "running" and _pid_alive(pid):
             return Liveness("alive", status, pid, runner_status)
+        if store.finishing_since(runner) is not None:
+            return Liveness("finishing", status, pid, runner_status)
         if runner is not None and runner["result_recorded"] and status in _FINISHED:
             return Liveness("finished", status, pid, runner_status)
         last = Liveness("missing", status, pid, runner_status)

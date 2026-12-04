@@ -429,6 +429,76 @@ class RunnerGuardian:
             if on_event:
                 on_event(ev.kind, ev.raw)
 
+        # The worker's output has ended. Before its process is reaped (until then
+        # its pid still answers), the row says the turn is being recorded, so no
+        # other command takes the gone pid for a vanished worker: health, reconcile,
+        # a resume and `mm deliver` read the phase. It is refreshed while the
+        # recording lasts, which a commit hook or a pre-push suite can make long.
+        store.mark_finishing(conn, runner_id)
+        refresher = _FinishingRefresher(runner_id, spec)
+        refresher.start()
+        try:
+            return self._finish_turn(
+                conn, spec, runner_id, events, session_seen, stderr_tail, stderr_reader
+            )
+        finally:
+            refresher.stop()
+
+    def _turn_over(self, conn, task_id: int, runner_id: str) -> str | None:
+        """Why this turn is no longer the task's, or None while it still is.
+
+        The launch set the task `in_progress`; anything else since (a close, a
+        delivery, a cancel, a status set by hand) or a retired runner (a resume, a
+        steer, a stop of the task) means the task has moved on. Asked again before
+        each outward step of recording the turn, not once.
+        """
+        if store.is_runner_superseded(conn, runner_id):
+            return "this turn was retired"
+        task = store.get_task(conn, task_id)
+        status = task["status"] if task is not None else "gone"
+        if status != "in_progress":
+            return f"task {status}"
+        return None
+
+    def _record_superseded(
+        self, conn, spec: TaskSpec, runner_id: str, exit_code, session_id, result, why: str
+    ) -> WorkerResult:
+        """Record a turn that is no longer the task's: one event, no status, no verdict."""
+        self.superseded = True
+        retired = {}
+        if not store.is_runner_superseded(conn, runner_id):
+            retired = {"superseded_at": store.now(), "supersede_reason": why}
+        store.update_runner(
+            conn,
+            runner_id,
+            **retired,
+            status="superseded",
+            exit_code=exit_code if exit_code is not None else -1,
+            result_recorded=1,
+        )
+        store.append_event(
+            conn,
+            kind="runner_superseded",
+            payload={
+                "task_id": spec.task_id,
+                "runner": runner_id,
+                "session_id": session_id,
+                "exit_code": exit_code,
+                "worker_status": result.status,
+                "summary": result.summary,
+                "reason": why,
+            },
+            run_id=spec.run_id,
+            task_id=spec.task_id,
+        )
+        self._proc = None
+        return result
+
+    def _finish_turn(
+        self, conn, spec: TaskSpec, runner_id: str, events, session_seen, stderr_tail, stderr_reader
+    ) -> WorkerResult:
+        """Record a turn whose worker's output has ended: commit, push, judge it."""
+        assert self._proc is not None
         self._proc.wait()
         self.exited_at = time.monotonic()
         stderr_reader.join(timeout=5)
@@ -453,41 +523,15 @@ class RunnerGuardian:
         # that ended it — must not rewrite the task's status or raise an actionable
         # error, or a live resumed worker reads as `failed` (2026-09-01, codex).
         session_id = result.session_id or session_seen
-        # A task that was closed, cancelled or delivered while this turn ran is
-        # over: its ending is recorded against the retired session like a
-        # superseded one, never written over the status the manager chose, and
-        # nothing is committed or pushed into a worktree that may be gone.
-        from middle_manager.lifecycle import TERMINAL_STATUSES
-
-        task_row = store.get_task(conn, spec.task_id)
-        ended_status = task_row["status"] if task_row is not None else None
-        if ended_status in TERMINAL_STATUSES:
-            store.supersede_runners(conn, spec.task_id, reason=f"task {ended_status}")
-        if store.is_runner_superseded(conn, runner_id):
-            self.superseded = True
-            store.update_runner(
-                conn,
-                runner_id,
-                status="superseded",
-                exit_code=exit_code if exit_code is not None else -1,
-                result_recorded=1,
+        # A task closed, cancelled, delivered or resumed while this turn ran is
+        # over: its ending is recorded against the retired session, never written
+        # over the status the manager chose, and nothing is committed or pushed
+        # into a worktree that may be gone. Asked here and again before each step.
+        over = self._turn_over(conn, spec.task_id, runner_id)
+        if over is not None:
+            return self._record_superseded(
+                conn, spec, runner_id, exit_code, session_id, result, over
             )
-            store.append_event(
-                conn,
-                kind="runner_superseded",
-                payload={
-                    "task_id": spec.task_id,
-                    "runner": runner_id,
-                    "session_id": session_id,
-                    "exit_code": exit_code,
-                    "worker_status": result.status,
-                    "summary": result.summary,
-                },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
-            )
-            self._proc = None
-            return result
 
         # A turn ending is not evidence that the gate was finished. Judge it on the
         # evidence *before* the auto-commit below, so the supervisor's own safety
@@ -512,6 +556,11 @@ class RunnerGuardian:
         # For a completed task, guarantee a reviewable commit and record head.
         finalized = None
         if result.status == "completed" and not result.head_sha:
+            over = self._turn_over(conn, spec.task_id, runner_id)
+            if over is not None:
+                return self._record_superseded(
+                    conn, spec, runner_id, exit_code, session_id, result, over
+                )
             finalized = _finalize_worktree(spec, result.summary)
             result.head_sha = finalized.head_sha
             # Say out loud what the auto-commit staged and what it held back, so a
@@ -560,7 +609,16 @@ class RunnerGuardian:
                 f"refused, so that work is not committed:\n{finalized.error}"
             )
         else:
-            verdict, _pushed = turn_end.rescue_unpushed(conn, spec.task_id, verdict)
+            verdict, pushed = turn_end.rescue_unpushed(
+                conn,
+                spec.task_id,
+                verdict,
+                turn_over=lambda: self._turn_over(conn, spec.task_id, runner_id),
+            )
+            if pushed is not None and pushed.over is not None:
+                return self._record_superseded(
+                    conn, spec, runner_id, exit_code, session_id, result, pushed.over
+                )
 
         # A worker that filed a `blocked` note this turn asked a question and
         # stopped. Claude and Codex report only completed or failed, so the note is
@@ -583,7 +641,21 @@ class RunnerGuardian:
         task_status = _TERMINAL_STATUS.get(result.status, "failed")
         if verdict.stopped:
             task_status = turn_end.WORKER_STOPPED
-        store.set_task_status(conn, spec.task_id, task_status)
+        # Only over the `in_progress` this turn's launch set, and only while this
+        # runner is still the task's session; the row closes in the same write.
+        # A merge recorded, a close or a resume in the meantime keeps its status,
+        # and the turn says only that it was superseded.
+        if not store.end_turn(
+            conn,
+            task_id=spec.task_id,
+            runner_id=runner_id,
+            status=task_status,
+            exit_code=exit_code if exit_code is not None else -1,
+        ):
+            why = self._turn_over(conn, spec.task_id, runner_id) or "the task moved on"
+            return self._record_superseded(
+                conn, spec, runner_id, exit_code, session_id, result, why
+            )
 
         # Emit an actionable event for the manager/human loop. Every terminal event
         # carries the session it came from so a late arrival can be attributed.
@@ -670,12 +742,39 @@ class RunnerGuardian:
                 task_id=spec.task_id,
             )
 
-        store.update_runner(
-            conn,
-            runner_id,
-            status="exited",
-            exit_code=exit_code if exit_code is not None else -1,
-            result_recorded=1,
-        )
         self._proc = None
         return result
+
+
+class _FinishingRefresher:
+    """Keeps a finishing runner row's `phase_at` fresh while its turn is recorded.
+
+    Its own connection, on its own thread: a reader judges the row by this
+    timestamp, so it must move even while a hook holds the runner thread.
+    """
+
+    #: How often the timestamp is refreshed; well inside FINISHING_STALE_SECONDS.
+    INTERVAL_SECONDS = 60.0
+
+    def __init__(self, runner_id: str, spec: TaskSpec) -> None:
+        self._runner_id = runner_id
+        self._spec = spec
+        self._done = threading.Event()
+        self._thread = guarded_thread(
+            f"task-{spec.task_id}-finishing",
+            self._run,
+            task_id=spec.task_id,
+            run_id=spec.run_id,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._done.set()
+        self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        conn = init_db()
+        while not self._done.wait(self.INTERVAL_SECONDS):
+            store.refresh_finishing(conn, self._runner_id)

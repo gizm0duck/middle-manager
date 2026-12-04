@@ -272,10 +272,20 @@ again.
   10 seconds for the release and then rebuilds the worktree; past that it is
   refused with reason code `releasing` and a text that says to run it again (a
   continuation refused this way stays queued and is retried).
+- **A turn being recorded is visible.** From the end of the worker's output,
+  before its process is reaped, the runner row's phase is `finishing`, with a
+  timestamp the runner refreshes every minute while it commits, pushes and
+  judges the turn. Every command that asks "is a worker running?" reads it:
+  `mm health` and `mm status` say "finishing its turn" (never DEAD), `mm
+  reconcile` leaves the row alone, a resume is refused as a duplicate with "its
+  turn is still being recorded; `mm wait N`", and `mm deliver` refuses until
+  the turn is recorded. A `finishing` row nobody refreshed for 10 minutes lost
+  its supervisor and is recoverable like any other.
 - **`mm reconcile`** leaves a runner alone while this supervisor's thread is still
-  finishing it. Its process has exited, but the thread is still committing,
-  pushing and judging the turn. Only a runner nobody is finishing, whose process
-  is gone, is marked `needs_recovery`. Every git call at the end of a turn
+  finishing it, or while its row is `finishing` and fresh. Its process has
+  exited, but the thread is still committing, pushing and judging the turn. Only
+  a runner nobody is finishing, whose process is gone, is marked
+  `needs_recovery`. Every git call at the end of a turn
   (commit, add, status, the worktree checks, the shallow clone's fetch before a
   push, the push) gives up after 5 minutes and reads as a failure. The push is
   the exception where a repository's pre-push hook runs the full suite
@@ -338,13 +348,18 @@ is attributable rather than anonymous.
 
 ## Closing a task, and statuses the manager sets
 
-`mm task close` ends a task, so it first stops a worker that is still running:
+`mm task close` ends a task, so it first stops a worker that is still running.
+A turn whose worker has exited and is still being recorded is waited for (up to
+25 seconds) and not cut, so its own ending comes first; if it is still in its
+last step (a commit hook, a push) after that, the close is refused, saying how
+long it has been, and the task and its worktree are unchanged. A running worker
+is stopped:
 the supervisor marks the runner superseded, interrupts the worker, and kills its
 process group if it has not exited after 20 seconds. The interrupted turn is
 recorded as `runner_superseded`, never as `failed`. A worker that outlived a
 supervisor restart has no runner in the new supervisor, only its runner row:
 its process group (a worker runs in its own session, so that is its pid) is
-interrupted and killed the same way, and the row is closed out. Only a process that provably is the worker its row started is ever signalled, and it is proven again before the kill: the runner row keeps the worker's start time from launch, and the pid's start time must match it. A row naming a dead process, or a live one whose start time differs (the pid was reused), is closed without a signal, and a live stranger is said in an `error` event. A live process that cannot be compared (no start time on the row, or `ps` unreadable) is not signalled and the close is refused, naming the pid; `mm task close --not-the-worker <pid>` goes through once a person has checked it. With a worker running and no supervisor to stop it, the close
+interrupted and killed the same way, and the row is closed out. Only a process that provably is the worker its row started is ever signalled, and it is proven again before the kill: the runner row keeps the worker's start time from launch, and the pid's start time must match it. A row naming a dead process, or a live one whose start time differs (the pid was reused), is closed without a signal, and a live stranger is said in an `error` event. A live process that cannot be compared (no start time on the row, or `ps` unreadable) is not signalled and the close is refused, naming the pid; `mm task close --not-the-worker <pid>` goes through once a person has checked it. A row whose process is gone (a worker the person then killed, or one that died with an earlier supervisor), that no runner thread here holds and that is not `finishing`, is closed by the next `mm resume`, `mm answer` or `mm steer`, which carry on; `--not-the-worker` naming such a gone pid says "pid N is gone; run `mm resume N`". With a worker running and no supervisor to stop it, the close
 is refused and the task is unchanged.
 
 A close can land while a launch is still leasing or starting its worker. The
@@ -355,9 +370,17 @@ the slot it took. A close that lands as the worker starts stops it at once.
 
 `closed` and `cancelled` stay put: nothing the runtime writes on its own (a
 launch, a turn ending, a crash, a reconcile) moves a task out of them, checked
-in the same statement as the write. A turn that ends on a `closed`, `cancelled`
-or `delivered` task is retired as a superseded session: it writes no status,
-commits nothing and pushes nothing. `mm resume` and `mm steer` refuse a
+in the same statement as the write. A turn whose task was closed,
+cancelled, delivered or resumed while it was being recorded is retired as a
+superseded session: the task is read again before the auto-commit, before the
+fetch and before the push, and from the first of those that finds it over, the
+turn commits and pushes nothing more. Its status write is a compare-and-set
+from the `in_progress` its launch set, made only while its runner is still the
+task's session, and it closes the runner row in the same write; when it changes
+nothing, the turn records one `runner_superseded` event with the reason and no
+verdict. A delivery, close or cancel that lands while the turn is recorded
+keeps its status (and a recorded merge its commit). A crash in a runner whose
+task is over is recorded the same way, not as an `error`. `mm resume` and `mm steer` refuse a
 `closed` or `cancelled` task; `mm task set-status` reopens one on purpose.
 
 Releasing a slot (`mm lease release`, or the release inside `mm task close`)
