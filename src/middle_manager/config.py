@@ -384,9 +384,16 @@ def load_config(path: Path | None = None) -> MMConfig:
         raise ConfigError(
             f"no config at {p}; run `mm setup` to create the manager profile and worker ceiling"
         )
-    with open(p, "rb") as fh:
-        data = tomllib.load(fh)
-    cfg = _from_dict(data)
+    try:
+        with open(p, "rb") as fh:
+            data = tomllib.load(fh)
+        cfg = _from_dict(data)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{p} is not valid TOML: {exc}") from exc
+    except TypeError as exc:
+        # A dataclass refuses a key it does not know ("unexpected keyword argument
+        # 'x'"). Say which file and why, so `mm doctor` reports it instead of crashing.
+        raise ConfigError(f"{p} has a setting this version does not know: {exc}") from exc
     cfg.validate()
     return cfg
 

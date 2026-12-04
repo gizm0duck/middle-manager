@@ -43,8 +43,11 @@ hands authentication steps back to the user.
 
 - Missing requirement: name it, explain what installs it, and ask before running
   anything that changes the system.
-- Invalid config: `mm doctor` reports the validation error. Re-run `mm setup` or
-  `mm config models` / `mm config authority` to fix the specific field.
+- Invalid config: `mm doctor` reports the validation error. Fix the specific field
+  with `mm config models`, `mm config authority` or `mm config forge`. Re-running
+  `mm setup` keeps an existing config and changes only the flags you pass; only
+  `mm setup --reset` rebuilds it from defaults (the old file is kept as
+  `config.toml.bak`), so reach for it only when no field-level fix applies.
 - A harness that disappeared or lost auth: `mm doctor` shows it as unavailable.
   Guide re-authentication rather than silently switching providers.
 

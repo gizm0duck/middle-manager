@@ -8,6 +8,8 @@ authenticated harnesses.
 
 from __future__ import annotations
 
+import shutil
+
 from middle_manager.config import (
     DEFAULT_WORKER_MODELS,
     FORGES,
@@ -118,11 +120,58 @@ def _default_worker_model(provider: str) -> str:
     return DEFAULT_WORKER_MODELS.get(provider, _default_model(provider))
 
 
-def run_setup(non_interactive: bool = False, overrides: dict | None = None) -> MMConfig:
+#: The flags `mm config models` applies to an existing config.
+_PROFILE_KEYS = (
+    "manager_provider",
+    "manager_model",
+    "manager_reasoning",
+    "worker_provider",
+    "worker_max_model",
+    "worker_max_reasoning",
+    "worker_default_model",
+    "worker_default_reasoning",
+    "worker_max_concurrent",
+    "cost_posture",
+)
+
+
+def run_setup(
+    non_interactive: bool = False, overrides: dict | None = None, reset: bool = False
+) -> MMConfig:
+    """Create the config, or repair an installation without losing its settings.
+
+    On an installation that already has a config, setup keeps it: it re-creates the
+    layout, the database and the memory files, and changes only the fields named in
+    ``overrides`` (as `mm config models` and `mm config forge` do). Rebuilding from
+    defaults would put a Bitbucket installation back on GitHub, turn merge authority
+    off and drop the tool profile, and the setup and update skills prescribe
+    re-running setup as a repair. ``reset`` is the explicit rebuild; it keeps the
+    old file as ``config.toml.bak``.
+    """
     ensure_layout()
     init_db()
     ensure_memory_layout()
     overrides = dict(overrides or {})
+
+    path = config_path()
+    if path.exists() and not reset:
+        try:
+            load_config(path)
+        except ConfigError as exc:
+            raise ConfigError(
+                f"{exc}. The existing config was left as it is: fix the field with "
+                "`mm config models`, `mm config authority` or `mm config forge`, or "
+                "rebuild it from defaults with `mm setup --reset` (the old file is kept "
+                "as config.toml.bak)"
+            ) from exc
+        profile = {k: v for k, v in overrides.items() if k in _PROFILE_KEYS}
+        if profile:
+            config_models(profile)
+        if "forge" in overrides or "twg_path" in overrides:
+            config_forge(overrides.get("forge"), overrides.get("twg_path"))
+        return load_config(path)
+    if path.exists():
+        shutil.copy2(path, path.with_name(path.name + ".bak"))
 
     if not non_interactive:
         report = discover()

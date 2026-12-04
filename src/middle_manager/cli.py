@@ -64,14 +64,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 def _cmd_setup(args: argparse.Namespace) -> int:
     from middle_manager.config import ConfigError
+    from middle_manager.paths import config_path
     from middle_manager.setup.wizard import run_setup
 
     overrides = _collect_overrides(args)
+    kept = config_path().exists() and not args.reset
     try:
-        cfg = run_setup(non_interactive=args.non_interactive, overrides=overrides)
+        cfg = run_setup(non_interactive=args.non_interactive, overrides=overrides, reset=args.reset)
     except ConfigError as exc:
         print(f"setup failed: {exc}", file=sys.stderr)
         return 1
+    if kept:
+        print(
+            "kept the existing config and changed only the flags given "
+            "(`mm setup --reset` rebuilds it from defaults)"
+        )
     print(
         f"configured manager {cfg.manager.provider}/{cfg.manager.model}"
         f"@{cfg.manager.reasoning}; worker ceiling {cfg.worker.provider}/"
@@ -2247,6 +2254,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="skip_tools",
         action="store_true",
         help="do not provision companion tools during setup",
+    )
+    setup.add_argument(
+        "--reset",
+        action="store_true",
+        help="rebuild an existing config from defaults and flags (the old file is kept "
+        "as config.toml.bak); without it, setup keeps the config and changes only the "
+        "flags given",
     )
     _add_profile_flags(setup)
     _add_forge_flags(setup, dest="forge")
