@@ -62,15 +62,21 @@ def _live(task_id: int) -> bool:
 
 
 @pytest.fixture
-def team(mm_home, source_repo):
-    """Capacity 1, and a competitor that takes a slot the moment it is asked to."""
+def team(mm_home, source_repo, gates):
+    """Capacity 1, and a competitor that takes a slot the moment it is asked to.
+
+    The competitor holds its slot until the test releases ``competitor``.
+    """
     _config(1)
     added = repos.add_repo(source_repo)
     supervisor = Supervisor()
 
     def competitor() -> int:
         resp = supervisor.dispatch_task(
-            repo=added.name, title="competitor", instructions="HOLD:0.8", provider="fake"
+            repo=added.name,
+            title="competitor",
+            instructions=gates.hold("competitor"),
+            provider="fake",
         )
         _wait_for(lambda: _live(resp["task_id"]))
         return resp["task_id"]
@@ -84,11 +90,11 @@ def team(mm_home, source_repo):
 
 
 def test_a_checkpoint_steer_refused_by_capacity_stays_queued_and_lands_once_later(
-    team, monkeypatch
+    team, gates, monkeypatch
 ) -> None:
     supervisor, added, competitor = team
     task = supervisor.dispatch_task(
-        repo=added.name, title="long turn", instructions="HOLD:0.4", provider="fake"
+        repo=added.name, title="long turn", instructions=gates.hold("long"), provider="fake"
     )
     task_id = task["task_id"]
     _wait_for(lambda: _live(task_id))
@@ -105,6 +111,7 @@ def test_a_checkpoint_steer_refused_by_capacity_stays_queued_and_lands_once_late
         return real_apply(spec)
 
     monkeypatch.setattr(supervisor, "_apply_pending_steer", steal_then_apply)
+    gates.release("long")
 
     _wait_for(lambda: bool(_events(task_id, "continuation_deferred")))
     deferred = _events(task_id, "continuation_deferred")[-1]
@@ -125,6 +132,7 @@ def test_a_checkpoint_steer_refused_by_capacity_stays_queued_and_lands_once_late
     assert supervisor._pending_checkpoint_steers(init_db(), task_id) != []
 
     # The competitor finishes; its release retries the pending steer.
+    gates.release("competitor")
     _wait_for(lambda: _status(taken[0]) == "worker_done")
     _wait_for(lambda: _events(task_id, "resumed") != [])
     [resumed] = _events(task_id, "resumed")
@@ -144,7 +152,7 @@ def test_a_checkpoint_steer_refused_by_capacity_stays_queued_and_lands_once_late
 
 
 def test_a_stored_answer_refused_by_capacity_stays_pending_and_is_applied_once(
-    team, monkeypatch
+    team, gates, monkeypatch
 ) -> None:
     supervisor, added, competitor = team
     decisions.record_decision(
@@ -174,6 +182,7 @@ def test_a_stored_answer_refused_by_capacity_stays_pending_and_is_applied_once(
     assert _status(task_id) == "blocked"  # still actionable for a human, truthfully
     assert not core._auto_answered_before(init_db(), task_id, "which endpoint?")
 
+    gates.release("competitor")
     _wait_for(lambda: _status(taken[0]) == "worker_done")
     _wait_for(lambda: _events(task_id, "resumed") != [])
     [resumed] = _events(task_id, "resumed")
@@ -191,7 +200,7 @@ def test_a_stored_answer_refused_by_capacity_stays_pending_and_is_applied_once(
 
 
 def test_an_interrupted_worker_whose_resume_is_refused_is_worker_stopped_not_in_progress(
-    team, monkeypatch
+    team, gates, monkeypatch
 ) -> None:
     supervisor, added, competitor = team
     monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
@@ -221,6 +230,7 @@ def test_an_interrupted_worker_whose_resume_is_refused_is_worker_stopped_not_in_
     assert queued["message"] == "turn left" and queued["after"] == "interrupt"
     assert "resume was refused" in _events(task_id, "error")[-1]["summary"]
 
+    gates.release("competitor")
     _wait_for(lambda: _status(taken[0]) == "worker_done")
     _wait_for(lambda: _events(task_id, "resumed") != [])
     [resumed] = _events(task_id, "resumed")
@@ -234,10 +244,10 @@ def test_an_interrupted_worker_whose_resume_is_refused_is_worker_stopped_not_in_
 # --------------------------------------------------------------------------- #
 
 
-def test_a_pending_continuation_survives_a_supervisor_restart(team, monkeypatch) -> None:
+def test_a_pending_continuation_survives_a_supervisor_restart(team, gates, monkeypatch) -> None:
     supervisor, added, competitor = team
     task = supervisor.dispatch_task(
-        repo=added.name, title="long turn", instructions="HOLD:0.4", provider="fake"
+        repo=added.name, title="long turn", instructions=gates.hold("long"), provider="fake"
     )
     task_id = task["task_id"]
     _wait_for(lambda: _live(task_id))
@@ -251,9 +261,11 @@ def test_a_pending_continuation_survives_a_supervisor_restart(team, monkeypatch)
         return real_apply(spec)
 
     monkeypatch.setattr(supervisor, "_apply_pending_steer", steal_then_apply)
+    gates.release("long")
     _wait_for(lambda: bool(_events(task_id, "continuation_deferred")))
     # The old supervisor is gone before its competitor ends: nothing it does counts.
     monkeypatch.setattr(supervisor, "retry_deferred_continuations", lambda: [])
+    gates.release("competitor")
     _wait_for(lambda: _status(taken[0]) == "worker_done")
 
     restarted = Supervisor()
@@ -266,19 +278,20 @@ def test_a_pending_continuation_survives_a_supervisor_restart(team, monkeypatch)
 
 
 def test_a_newly_lowered_ceiling_refuses_the_retry_until_it_is_raised_again(
-    mm_home, source_repo, monkeypatch
+    mm_home, source_repo, gates, monkeypatch
 ) -> None:
     _config(2)
     added = repos.add_repo(source_repo)
     supervisor = Supervisor()
     monkeypatch.setattr(core, "_adapter_for", lambda provider: FakeProvider())
     task = supervisor.dispatch_task(
-        repo=added.name, title="codex profile", instructions="HOLD:0.4", provider="codex"
+        repo=added.name, title="codex profile", instructions=gates.hold("long"), provider="codex"
     )
     task_id = task["task_id"]
     _wait_for(lambda: _live(task_id))
     supervisor.steer_task(task_id, "under the new ceiling")
     _config(2, max_reasoning="medium")  # the task's `high` now exceeds the ceiling
+    gates.release("long")
 
     _wait_for(lambda: bool(_events(task_id, "continuation_deferred")))
     deferred = _events(task_id, "continuation_deferred")[-1]

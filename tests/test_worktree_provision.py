@@ -109,6 +109,7 @@ def test_schema_gains_the_provision_columns_on_fresh_and_existing_databases(mm_h
     conn = init_db()
     assert {"provision_command", "provision_venv"} <= _column_names(conn, "repos")
     conn.execute("ALTER TABLE repos DROP COLUMN provision_command")
+    conn.execute("PRAGMA user_version = 0")  # an older database: it migrates
     conn.commit()
     assert "provision_command" not in _column_names(conn, "repos")
     conn = init_db()

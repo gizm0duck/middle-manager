@@ -73,6 +73,7 @@ class SupervisorClient:
         message: str | None = None,
         ends_at: str | None = None,
         force_unreviewed: str | None = None,
+        not_the_worker: int | None = None,
     ) -> dict:
         return self._call(
             {
@@ -81,6 +82,7 @@ class SupervisorClient:
                 "message": message,
                 "ends_at": ends_at,
                 "force_unreviewed": force_unreviewed,
+                "not_the_worker": not_the_worker,
             }
         )
 
@@ -91,10 +93,12 @@ class SupervisorClient:
         delivery: str = "append",
         force_unreviewed: str | None = None,
         interrupt_reason: str | None = None,
+        not_the_worker: int | None = None,
     ) -> dict:
         return self._call(
             {
                 "cmd": "steer_task",
+                "not_the_worker": not_the_worker,
                 "task_id": task_id,
                 "message": message,
                 "delivery": delivery,
@@ -104,7 +108,12 @@ class SupervisorClient:
         )
 
     def answer_question(
-        self, task_id: int, answer: str, scope: str = "run", rationale: str | None = None
+        self,
+        task_id: int,
+        answer: str,
+        scope: str = "run",
+        rationale: str | None = None,
+        not_the_worker: int | None = None,
     ) -> dict:
         return self._call(
             {
@@ -113,14 +122,24 @@ class SupervisorClient:
                 "answer": answer,
                 "scope": scope,
                 "rationale": rationale,
+                "not_the_worker": not_the_worker,
             }
         )
 
-    def stop_task(self, task_id: int, reason: str) -> dict:
-        return self._call({"cmd": "stop_task", "task_id": task_id, "reason": reason})
+    def stop_task(self, task_id: int, reason: str, not_the_worker: int | None = None) -> dict:
+        return self._call(
+            {
+                "cmd": "stop_task",
+                "task_id": task_id,
+                "reason": reason,
+                "not_the_worker": not_the_worker,
+            }
+        )
 
     def reconcile(self) -> dict:
         return self._call({"cmd": "reconcile"})
 
     def shutdown(self) -> dict:
-        return self._call({"cmd": "shutdown"})
+        # The supervisor drains its workers first: up to 20 s for interrupted
+        # workers to exit, then 5 s after killing the ones that did not.
+        return self._call({"cmd": "shutdown"}, timeout=60.0)

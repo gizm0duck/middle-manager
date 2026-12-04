@@ -13,6 +13,7 @@ def test_schema_gains_the_migrations_glob_on_fresh_and_existing_databases(mm_hom
     conn = init_db()
     assert "migrations_glob" in _column_names(conn, "repos")
     conn.execute("ALTER TABLE repos DROP COLUMN migrations_glob")
+    conn.execute("PRAGMA user_version = 0")  # an older database: it migrates
     conn.commit()
     assert "migrations_glob" not in _column_names(conn, "repos")
     conn = init_db()

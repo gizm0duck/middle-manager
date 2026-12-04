@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -256,7 +256,10 @@ CREATE TABLE IF NOT EXISTS runners (
     exit_code INTEGER,
     result_recorded INTEGER NOT NULL DEFAULT 0,
     superseded_at TEXT,
-    supersede_reason TEXT
+    supersede_reason TEXT,
+    -- The worker process's start time, read at launch: proof, later, that the
+    -- pid is still this worker before anything signals it (supervisor/procs.py).
+    pid_started TEXT
 );
 
 CREATE TABLE IF NOT EXISTS todos (
@@ -685,61 +688,82 @@ def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
+def _add_column(conn: sqlite3.Connection, sql: str) -> None:
+    """Run one ``ALTER TABLE ... ADD COLUMN``; a column already there counts as added.
+
+    The column check and the ALTER are separate statements, so two connections
+    opening an old database at once (two supervisor threads, or the supervisor
+    and a CLI call) can both see the column missing. The loser's ALTER fails with
+    "duplicate column name", which used to kill whatever thread was migrating; the
+    column is there, which is all the migration wanted.
+    """
+    try:
+        conn.execute(sql)
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc):
+            raise
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """Forward-only column additions for databases created by earlier versions.
 
     ``CREATE TABLE IF NOT EXISTS`` never alters an existing table, so new columns
     on a pre-existing DB are added here. Additions are idempotent (guarded by
-    ``PRAGMA table_info``) so this is safe to run on fresh databases too.
+    ``PRAGMA table_info``) so this is safe to run on fresh databases too, and
+    safe when two connections migrate at once (see :func:`_add_column`).
     """
     repo_cols = _column_names(conn, "repos")
     if "forge_url" not in repo_cols:
         # Where pull requests are opened. A repo registered from a local path has
         # a local `origin`, which is no forge at all: delivery could push but had
         # nowhere to open the PR (2026-09-04, acme-infra).
-        conn.execute("ALTER TABLE repos ADD COLUMN forge_url TEXT")
+        _add_column(conn, "ALTER TABLE repos ADD COLUMN forge_url TEXT")
     task_cols = _column_names(conn, "tasks")
     if "stacked_on" not in task_cols:
         # The branch a stacked task started from; delivery targets it by default.
-        conn.execute("ALTER TABLE tasks ADD COLUMN stacked_on TEXT")
+        _add_column(conn, "ALTER TABLE tasks ADD COLUMN stacked_on TEXT")
     if "stacked_on_task" not in task_cols:
         # The task this one is stacked on. A stack is a chain of tasks, not a
         # chain of branch names the manager has to remember.
-        conn.execute("ALTER TABLE tasks ADD COLUMN stacked_on_task INTEGER")
+        _add_column(conn, "ALTER TABLE tasks ADD COLUMN stacked_on_task INTEGER")
     if "prior_attempt_task" not in task_cols:
         # The ended task this one retries (issue #79): the worker is told how it
         # ended, and the assessment can count re-dispatches that carried it.
-        conn.execute("ALTER TABLE tasks ADD COLUMN prior_attempt_task INTEGER")
+        _add_column(conn, "ALTER TABLE tasks ADD COLUMN prior_attempt_task INTEGER")
     if "ends_at" not in task_cols:
         # The phase at which the worker hands control back. Existing tasks retain
         # the historical behaviour: workers finish with a done report.
-        conn.execute("ALTER TABLE tasks ADD COLUMN ends_at TEXT NOT NULL DEFAULT 'done'")
+        _add_column(conn, "ALTER TABLE tasks ADD COLUMN ends_at TEXT NOT NULL DEFAULT 'done'")
     for col in ("merged_sha", "merged_at"):
         # Where the work landed. Set once, terminal: the heartbeat stops asking
         # the forge about a branch whose merge is already on the record.
         if col not in task_cols:
-            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
+            _add_column(conn, f"ALTER TABLE tasks ADD COLUMN {col} TEXT")
     runner_cols = _column_names(conn, "runners")
     for col in ("superseded_at", "supersede_reason"):
         # A runner superseded by a resume must not stamp the task when it finally
         # exits: its late exit code belongs to a session nobody is waiting on.
         if col not in runner_cols:
-            conn.execute(f"ALTER TABLE runners ADD COLUMN {col} TEXT")
+            _add_column(conn, f"ALTER TABLE runners ADD COLUMN {col} TEXT")
+    if "pid_started" not in runner_cols:
+        # A row from before start times were kept proves nothing about its pid,
+        # so nothing is signalled through it.
+        _add_column(conn, "ALTER TABLE runners ADD COLUMN pid_started TEXT")
     repo_cols = _column_names(conn, "repos")
     for col in ("provision_command", "provision_venv"):
         # Opt-in worktree provisioning; a repo with neither set behaves as before.
         if col not in repo_cols:
-            conn.execute(f"ALTER TABLE repos ADD COLUMN {col} TEXT")
+            _add_column(conn, f"ALTER TABLE repos ADD COLUMN {col} TEXT")
     if "migrations_glob" not in repo_cols:
         # Where this repo's migrations live. Unset reads as the default glob, so
         # every already-registered repo gets the collision advisory for free.
-        conn.execute("ALTER TABLE repos ADD COLUMN migrations_glob TEXT")
+        _add_column(conn, "ALTER TABLE repos ADD COLUMN migrations_glob TEXT")
     if "no_ci" not in repo_cols:
         # A repository with no CI; unset keeps "no checks yet" from reading as green.
-        conn.execute("ALTER TABLE repos ADD COLUMN no_ci INTEGER")
+        _add_column(conn, "ALTER TABLE repos ADD COLUMN no_ci INTEGER")
     if "sparse_paths" not in repo_cols:
         # Sparse checkout for a large repository; unset is a full checkout.
-        conn.execute("ALTER TABLE repos ADD COLUMN sparse_paths TEXT")
+        _add_column(conn, "ALTER TABLE repos ADD COLUMN sparse_paths TEXT")
     for col, kind in (
         ("behind_count", "INTEGER"),
         ("fetched_at", "TEXT"),
@@ -748,7 +772,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # How far behind the base clone was at the last fetch, and the commit the
         # rule-file index was built from. Unset until the next sync or rules scan.
         if col not in repo_cols:
-            conn.execute(f"ALTER TABLE repos ADD COLUMN {col} {kind}")
+            _add_column(conn, f"ALTER TABLE repos ADD COLUMN {col} {kind}")
     for col, kind in (
         ("compose_stack", "TEXT"),
         ("db_port_base", "INTEGER"),
@@ -767,39 +791,39 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # every already-registered repo gets the evidence-directory and local/CI
         # lines for free and declares a compose stack or a push hook when it has one.
         if col not in repo_cols:
-            conn.execute(f"ALTER TABLE repos ADD COLUMN {col} {kind}")
+            _add_column(conn, f"ALTER TABLE repos ADD COLUMN {col} {kind}")
     if "closed_reason" not in _column_names(conn, "todos"):
         # Why mm closed a todo itself: the work it was tied to ended (issue #153).
-        conn.execute("ALTER TABLE todos ADD COLUMN closed_reason TEXT")
+        _add_column(conn, "ALTER TABLE todos ADD COLUMN closed_reason TEXT")
     review_cols = _column_names(conn, "reviews")
     if "note" not in review_cols:
         # The reviewer's own words, bound to the SHA they read; delivery quotes them.
-        conn.execute("ALTER TABLE reviews ADD COLUMN note TEXT")
+        _add_column(conn, "ALTER TABLE reviews ADD COLUMN note TEXT")
     if "delivered_at" not in review_cols:
         # When a resume carried a changes-requested review's findings to the worker
         # (issue #102); unset means the worker has not been told yet.
-        conn.execute("ALTER TABLE reviews ADD COLUMN delivered_at TEXT")
+        _add_column(conn, "ALTER TABLE reviews ADD COLUMN delivered_at TEXT")
     doc_cols = _column_names(conn, "docs")
     if "kind" not in doc_cols:
         # Proposals ask for a review; documents are briefs to read. Every write-up
         # stored before the two were told apart was a proposal.
-        conn.execute("ALTER TABLE docs ADD COLUMN kind TEXT NOT NULL DEFAULT 'proposal'")
+        _add_column(conn, "ALTER TABLE docs ADD COLUMN kind TEXT NOT NULL DEFAULT 'proposal'")
     if "styles" not in doc_cols:
         # A full HTML page's own stylesheet, carried into each section's frame.
-        conn.execute("ALTER TABLE docs ADD COLUMN styles TEXT")
+        _add_column(conn, "ALTER TABLE docs ADD COLUMN styles TEXT")
     if "details" not in _column_names(conn, "cards"):
         # Why a question matters now, what waits on it and what it rests on.
-        conn.execute("ALTER TABLE cards ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
+        _add_column(conn, "ALTER TABLE cards ADD COLUMN details TEXT NOT NULL DEFAULT '{}'")
     comment_cols = _column_names(conn, "doc_comments")
     for col in ("anchor", "quote"):
         # A comment on a document is an annotation on one element of the page, not
         # on a section. Comments made before have neither and keep their section.
         if col not in comment_cols:
-            conn.execute(f"ALTER TABLE doc_comments ADD COLUMN {col} TEXT")
+            _add_column(conn, f"ALTER TABLE doc_comments ADD COLUMN {col} TEXT")
     decision_cols = _column_names(conn, "decisions")
     for col in ("context", "invalidated_at"):
         if col not in decision_cols:
-            conn.execute(f"ALTER TABLE decisions ADD COLUMN {col} TEXT")
+            _add_column(conn, f"ALTER TABLE decisions ADD COLUMN {col} TEXT")
     if "improvement_actions" in {
         row[0]
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
@@ -807,7 +831,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         action_cols = _column_names(conn, "improvement_actions")
         for col in ("observation", "likely_cause", "measurement"):
             if col not in action_cols:
-                conn.execute(f"ALTER TABLE improvement_actions ADD COLUMN {col} TEXT")
+                _add_column(conn, f"ALTER TABLE improvement_actions ADD COLUMN {col} TEXT")
     if 0 < schema_version(conn) < 29:
         # Nothing used to change a run's status once it started, so every run read
         # "running" for good. Correct them once; from here each task change does it.
@@ -822,8 +846,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def init_db(path: Path | None = None) -> sqlite3.Connection:
-    """Create the schema idempotently, migrate, and stamp the version."""
+    """Open the state database; create, migrate and stamp it only when it is behind.
+
+    Every call used to run the schema script, the migration and the version
+    stamp, which is a write transaction, including the supervisor's 100 ms
+    waits: a reader queued behind every writer. A database already at
+    :data:`SCHEMA_VERSION` is only read, so every schema change bumps it.
+    """
     conn = connect(path)
+    if schema_version(conn) == SCHEMA_VERSION:
+        return conn
     conn.executescript(_SCHEMA)
     _migrate(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

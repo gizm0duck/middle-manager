@@ -326,6 +326,8 @@ class PushResult:
     stderr: str = ""
     #: The open pull request the push was held back from, when that is why.
     held_for_review: str | None = None
+    #: The push was cut at its time limit and the remote does not show the commit.
+    timed_out: bool = False
 
     @property
     def note(self) -> str:
@@ -374,6 +376,73 @@ def open_pull_request(conn, task) -> str | None:
     if observed.get("pr") is not None:
         return f"PR #{observed['pr']}"
     return None
+
+
+#: The push time limit for a repository whose pre-push hook runs the full suite
+#: (`mm repo set --push-hook-runs-full-suite yes`): its hook is the delivery gate
+#: and takes as long as the suite, so the usual 5 minutes would cut every push.
+FULL_SUITE_PUSH_SECONDS = 3600
+
+
+def push_time_limit(conn, task) -> int:
+    """How long the harness's push may run: the full suite's, where the hook runs it."""
+    from middle_manager import stacks
+
+    row = conn.execute(
+        "SELECT push_hook_runs_full_suite FROM repos WHERE id = ?", (task["repo_id"],)
+    ).fetchone()
+    if row is not None and row["push_hook_runs_full_suite"]:
+        return max(FULL_SUITE_PUSH_SECONDS, stacks.GIT_TIMEOUT_SECONDS)
+    return stacks.GIT_TIMEOUT_SECONDS
+
+
+def _run_push(argv: list[str], limit: float) -> subprocess.CompletedProcess | None:
+    """Run a push in its own process group; None when it was cut at ``limit``.
+
+    A cut push takes its whole group with it: the hooks it started (a pre-push
+    suite, say) would otherwise outlive it.
+    """
+    import os
+    import signal
+
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        proc.communicate()
+        return None
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
+    """The commit ``remote`` has for ``branch``; "" for no such branch; None if unreadable."""
+    from middle_manager import stacks
+
+    try:
+        proc = subprocess.run(
+            ["git", "-C", worktree, "ls-remote", remote, f"refs/heads/{branch}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=stacks.GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if proc.returncode != 0:
+        return None
+    first = proc.stdout.split()
+    return first[0] if first else ""
 
 
 def push_lease_branch(conn, task_id: int) -> PushResult:
@@ -425,10 +494,17 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
             stderr=f"the lease worktree {worktree} is gone, so there is nothing left to push",
         )
     remote = stacks.push_remote(conn, task)
-    head = subprocess.run(
-        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-    )
-    sha = head.stdout.strip() if head.returncode == 0 else None
+    try:
+        head = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=stacks.GIT_TIMEOUT_SECONDS,
+        )
+        sha = head.stdout.strip() if head.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        sha = None
     pull_request = open_pull_request(conn, task)
     if pull_request:
         store.append_event(
@@ -481,13 +557,35 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
             stderr=refused or "the worktree has no head commit to push",
         )
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
-    repos.prepare_shallow_push(worktree, remote, [default_branch, branch])
-    proc = subprocess.run(
-        ["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"],
-        capture_output=True,
-        text=True,
-        check=False,
+    repos.prepare_shallow_push(
+        worktree, remote, [default_branch, branch], timeout=stacks.GIT_TIMEOUT_SECONDS
     )
+    limit = push_time_limit(conn, task)
+    proc = _run_push(["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"], limit)
+    if proc is None:
+        # Cut at the limit: the remote may have taken it all the same (a slow
+        # post-receive hook holds the reply, not the update), so it is asked.
+        landed = _remote_tip(worktree, remote, branch)
+        if sha and landed == sha:
+            proc = subprocess.CompletedProcess([], 0, "", "")
+        else:
+            where = (
+                "could not be read either"
+                if landed is None
+                else (f"is at {landed[:8]}" if landed else "has no such branch")
+            )
+            return PushResult(
+                task_id=task_id,
+                pushed=False,
+                branch=branch,
+                remote=remote,
+                sha=sha,
+                stderr=(
+                    f"git push did not finish in {limit} s, and {remote}/{branch} {where}, "
+                    f"not {(sha or '')[:8]}"
+                ),
+                timed_out=True,
+            )
     if proc.returncode != 0:
         return PushResult(
             task_id=task_id,
@@ -560,7 +658,8 @@ def rescue_unpushed(
     verdict.stopped = True
     verdict.reasons.append(
         f"the branch has {unpushed} commit(s) no remote holds, and pushing it to "
-        f"{pushed.remote}/{pushed.branch} on the worker's behalf was refused too:\n{pushed.stderr}"
+        f"{pushed.remote}/{pushed.branch} on the worker's behalf "
+        f"{'did not finish' if pushed.timed_out else 'was refused too'}:\n{pushed.stderr}"
     )
     return verdict, pushed
 

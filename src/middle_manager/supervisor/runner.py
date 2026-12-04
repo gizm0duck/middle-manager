@@ -13,6 +13,7 @@ import contextlib
 import os
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,12 +22,24 @@ from pathlib import Path
 from middle_manager import worker_process
 from middle_manager.providers.base import ProviderAdapter, TaskSpec, WorkerResult
 from middle_manager.state import init_db, store
-from middle_manager.supervisor import autocommit
+from middle_manager.supervisor import autocommit, procs
+from middle_manager.supervisor.autocommit import GIT_TIMEOUT_SECONDS
 from middle_manager.supervisor.spool import EventSpool
+from middle_manager.supervisor.threads import guarded_thread
 
 
 def _git(args: list[str], cwd: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
@@ -100,22 +113,29 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
     refused: list[str] = []
     error = ""
     if committed:
-        proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=Middle Manager",
-                "-c",
-                "user.email=manager@mm.local",
-                "commit",
-                "-qm",
-                f"task {spec.task_id}: {summary or spec.title}",
-            ],
-            cwd=spec.worktree_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Middle Manager",
+                    "-c",
+                    "user.email=manager@mm.local",  # hygiene: allow
+                    "commit",
+                    "-qm",
+                    f"task {spec.task_id}: {summary or spec.title}",
+                ],
+                cwd=spec.worktree_path,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GIT_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            # A commit hook that never returns must not hold the turn open for good.
+            proc = subprocess.CompletedProcess(
+                [], 124, "", f"git commit did not finish in {GIT_TIMEOUT_SECONDS} s"
+            )
         if proc.returncode != 0:
             lines = [
                 line for line in (proc.stderr or proc.stdout or "").splitlines() if line.strip()
@@ -189,6 +209,13 @@ def worker_env(
     return env
 
 
+#: The statuses of a task whose launch is under way (dispatch, then resume).
+_LAUNCHING = ("requested", "in_progress")
+
+#: Why a launch admitted before a supervisor stop is not started.
+SUPERVISOR_STOPPING = "the supervisor is stopping"
+
+
 class RunnerGuardian:
     def __init__(self, adapter: ProviderAdapter) -> None:
         self.adapter = adapter
@@ -198,6 +225,10 @@ class RunnerGuardian:
         # Set when this runner's session was retired mid-flight (a resume or a
         # steer's interrupt started a newer session for the same task).
         self.superseded = False
+        #: When the worker process exited (monotonic), while the turn is recorded.
+        self.exited_at: float | None = None
+        #: The supervisor's stopping flag: once it is up, no worker is started.
+        self.stopping: threading.Event | None = None
 
     def interrupt(self) -> None:
         """Request a cooperative stop of the running worker."""
@@ -221,9 +252,8 @@ class RunnerGuardian:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
 
-    @staticmethod
-    def _ended(conn, task_id: int, runner_id: str) -> str | None:
-        """Why this launch must not run: the task's terminal status, or a stop."""
+    def _ended(self, conn, task_id: int, runner_id: str) -> str | None:
+        """Why this launch must not run: the task's terminal status, a stop, or shutdown."""
         from middle_manager.lifecycle import TERMINAL_STATUSES
 
         task = store.get_task(conn, task_id)
@@ -231,6 +261,8 @@ class RunnerGuardian:
             return f"task {task['status']}"
         if store.is_runner_superseded(conn, runner_id):
             return "stopped before it started"
+        if self.stopping is not None and self.stopping.is_set():
+            return SUPERVISOR_STOPPING
         return None
 
     def _not_started(self, conn, spec: TaskSpec, runner_id: str, why: str) -> WorkerResult:
@@ -259,6 +291,31 @@ class RunnerGuardian:
             run_id=spec.run_id,
             task_id=spec.task_id,
         )
+        if why == SUPERVISOR_STOPPING and task is not None and task["status"] in _LAUNCHING:
+            # Admitted before the stop, so the task says it is starting; say what
+            # happened instead, as an interrupted turn is recorded.
+            from middle_manager import turn_end
+
+            summary = (
+                "the supervisor stopped before this worker started, so nothing ran; "
+                f"`mm resume {spec.task_id}` starts it once the supervisor is running"
+            )
+            store.set_task_status(conn, spec.task_id, turn_end.WORKER_STOPPED)
+            store.append_event(
+                conn,
+                kind=turn_end.WORKER_STOPPED,
+                payload={
+                    "task_id": spec.task_id,
+                    "head_sha": None,
+                    "session_id": spec.resume_session_id,
+                    "summary": summary,
+                    "reasons": [summary],
+                    "unpushed": 0,
+                    "phase": "not_started",
+                },
+                run_id=spec.run_id,
+                task_id=spec.task_id,
+            )
         return WorkerResult(status="failed", summary=f"not started: {why}")
 
     def run(
@@ -301,13 +358,26 @@ class RunnerGuardian:
             bufsize=1,
             start_new_session=True,
         )
-        store.update_runner(conn, runner_id, pid=self._proc.pid, status="running")
+        # The start time proves, later, that a pid is still this worker: a
+        # supervisor that outlives it signals nothing it cannot prove (procs.py).
+        store.update_runner(
+            conn,
+            runner_id,
+            pid=self._proc.pid,
+            pid_started=procs.process_started(self._proc.pid),
+            status="running",
+        )
         # The close (or a recorded merge) may also land between that check and the
         # process starting. Then the worker is stopped at once, its runner retired so
         # the turn is recorded as superseded when it ends, and no status is written:
         # the task keeps the one it was given.
         ended = self._ended(conn, spec.task_id, runner_id)
-        if ended is not None:
+        if ended == SUPERVISOR_STOPPING:
+            # A shutdown that began meanwhile: interrupted like every other turn
+            # it finds, and recorded the same way (`worker_stopped`).
+            store.set_task_status(conn, spec.task_id, "in_progress")
+            self.interrupt()
+        elif ended is not None:
             self.kill()
             store.supersede_runners(conn, spec.task_id, reason=ended)
         else:
@@ -326,7 +396,9 @@ class RunnerGuardian:
                 for line in stderr_pipe:
                     stderr_tail.append(line)
 
-        stderr_reader = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_reader = guarded_thread(
+            f"task-{spec.task_id}-stderr", _drain_stderr, task_id=spec.task_id, run_id=spec.run_id
+        )
         stderr_reader.start()
 
         events = []
@@ -358,6 +430,7 @@ class RunnerGuardian:
                 on_event(ev.kind, ev.raw)
 
         self._proc.wait()
+        self.exited_at = time.monotonic()
         stderr_reader.join(timeout=5)
         stderr = "".join(stderr_tail)
         exit_code = self._proc.returncode
@@ -424,6 +497,17 @@ class RunnerGuardian:
         verdict = turn_end.StopVerdict()
         if result.status == "completed":
             verdict = turn_end.why_stopped(conn, spec.task_id)
+        elif self._interrupt.is_set():
+            # Only a supervisor stop interrupts a runner it has not retired first (a
+            # steer and a close supersede it), so this turn was cut short by the
+            # stop, not failed: it is resumable, and says so.
+            task_row = store.get_task(conn, spec.task_id)
+            ends_at = task_row["ends_at"] if task_row is not None else None
+            verdict = turn_end.StopVerdict(
+                stopped=True,
+                reasons=["the supervisor was stopped and interrupted this turn"],
+                expected_phase=ends_at or "done",
+            )
 
         # For a completed task, guarantee a reviewable commit and record head.
         finalized = None

@@ -328,6 +328,70 @@ def check(
     return out
 
 
+def supervisor_thread_deaths(
+    conn: sqlite3.Connection | None = None, *, within: timedelta = timedelta(days=1)
+) -> list[dict[str, Any]]:
+    """Supervisor threads that died with no run to report to, newest first.
+
+    A plan tick, a request handler or the serve loop belongs to no run, so its
+    death event reaches no run's actionable events; this is where it is read.
+    """
+    conn = conn or init_db()
+    since = (datetime.now(UTC) - within).isoformat()
+    rows = conn.execute(
+        "SELECT payload, created_at FROM events WHERE kind = 'error' AND run_id IS NULL "
+        "AND json_extract(payload, '$.thread') IS NOT NULL AND created_at >= ? "
+        "ORDER BY id DESC",
+        (since,),
+    ).fetchall()
+    out = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        out.append({**payload, "at": row["created_at"]})
+    return out
+
+
+def unproven_workers(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """Live runner rows whose pid is alive but cannot be proven to be the worker.
+
+    The supervisor neither signals such a process nor runs anything beside it,
+    so its task waits until a person has checked the pid.
+    """
+    from middle_manager.supervisor import procs
+
+    conn = conn or init_db()
+    rows = conn.execute(
+        "SELECT * FROM runners WHERE status IN ('starting', 'running') AND pid IS NOT NULL "
+        "ORDER BY task_id, started_at"
+    ).fetchall()
+    return [
+        {"task_id": row["task_id"], "runner": row["id"], "pid": row["pid"]}
+        for row in rows
+        if procs.row_identity(row) == procs.UNKNOWN
+    ]
+
+
+def describe_unproven_worker(entry: dict[str, Any]) -> str:
+    from middle_manager.supervisor import procs
+
+    return (
+        f"task {entry['task_id']}: pid {entry['pid']} on its runner row is alive but cannot be "
+        "proven to be its worker, so nothing signals it or runs beside it; "
+        f"{procs.how_to_check(entry['pid'])}"
+    )
+
+
+def describe_thread_death(entry: dict[str, Any]) -> str:
+    return (
+        f"supervisor thread {entry.get('thread')} died at {entry.get('at')}: "
+        f"{entry.get('error')} ({entry.get('site') or 'site unknown'}); the supervisor log "
+        "has the traceback"
+    )
+
+
 def _providers_in_use() -> list[str]:
     """The harnesses this installation runs: its manager and its workers."""
     from middle_manager.config import ConfigError, load_config

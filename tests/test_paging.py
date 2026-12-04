@@ -83,6 +83,9 @@ def test_looking_up_a_tasks_events_never_reads_the_whole_table(conn) -> None:
 
 def test_a_database_from_before_the_index_gets_it(conn) -> None:
     conn.execute("DROP INDEX idx_events_task_kind")
+    # A database from before the index also says it is from an older schema;
+    # init_db() leaves a database already at the current version alone.
+    conn.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION - 1}")
     conn.commit()
     names = {r["name"] for r in init_db().execute("PRAGMA index_list(events)").fetchall()}
     assert "idx_events_task_kind" in names

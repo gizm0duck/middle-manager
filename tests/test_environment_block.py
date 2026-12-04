@@ -39,6 +39,7 @@ def test_schema_gains_the_environment_columns_on_fresh_and_existing_databases(mm
     assert set(environment.REPO_COLUMNS) <= _column_names(conn, "repos")
     for col in environment.REPO_COLUMNS:
         conn.execute(f"ALTER TABLE repos DROP COLUMN {col}")
+    conn.execute("PRAGMA user_version = 0")  # an older database: it migrates
     conn.commit()
     conn = init_db()
     assert set(environment.REPO_COLUMNS) <= _column_names(conn, "repos")

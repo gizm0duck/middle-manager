@@ -14,10 +14,13 @@ user-invocable: true
 # update-middle-manager
 
 Updating the harness is the one maintenance act that touches every worker at once:
-the supervisor is the parent of every runner thread, and a supervisor that restarts
-loses the event stream of any worker still running, which `mm reconcile` then marks
-`needs_recovery`. So the order is fixed — **settle, save, stop, pull, reconfigure,
-restart, resume** — and nothing is skipped because "nothing is running". An update
+the supervisor is the parent of every runner thread, and stopping it interrupts
+every worker still running (waiting up to 20 s, then killing one that ignores the
+interrupt) and records each cut-short turn as `worker_stopped`, to be resumed after
+the update. A turn it could not finish recording is named by `mm supervisor stop`
+and marked `needs_recovery` by `mm reconcile`. So the order is fixed — **settle,
+save, stop, pull, reconfigure, restart, resume** — and nothing is skipped because
+"nothing is running". An update
 that ends with the manager unable to say where the team stands is a failed update.
 
 Two repositories are involved and must not be confused: the **harness repo** (this
@@ -54,11 +57,15 @@ prompt; step 7 follows it. Note the harness commit you are on:
 
 `mm watch --stop`, then `mm supervisor stop`. Confirm with `mm supervisor status`
 (it must say no supervisor). `mm supervisor stop` interrupts every worker still
-running a turn, which is why step 1 lets live turns finish first. An interrupted
-turn is not recorded: the task stays `in_progress` with a dead process until
-`mm reconcile` (step 7) marks it `needs_recovery`, and `mm resume` picks it up;
-its uncommitted edits stay in the worktree. Do not
-kill workers by hand.
+running a turn, which is why step 1 lets live turns finish first. It waits up to
+20 seconds for each interrupted worker to exit (then kills it, so it does not keep
+its slot) and records the turn: the task lands `worker_stopped`, saying the
+supervisor stop cut it short, and `mm resume` picks it up; its uncommitted edits
+stay in the worktree, and no worktree is removed. While it stops it starts no
+worker: a queued steer or answer stays queued and is delivered after the restart.
+It prints the tasks it interrupted, the ones it had to kill, and any turn still
+being recorded when it exited (that one is `mm reconcile`'s after the restart).
+Do not kill workers by hand.
 
 ## 4. Pull the latest main
 
@@ -100,8 +107,12 @@ names the log — and `mm status`, whose heartbeat line says the listener is arm
 ## 7. Pick back up where the work was paused
 
 Follow the pickup prompt from step 2 exactly as a new session would (the `handoff`
-skill's "On resume"): `mm reconcile` (workers that outlived the old supervisor land
-in `needs_recovery`), `mm health`, then `mm resume <id>` for each — every resume
+skill's "On resume"): `mm reconcile` (a turn the old supervisor could not finish
+recording lands in `needs_recovery`), `mm health` (it names any live pid it cannot
+prove is a worker, such as one that outlived the old supervisor from before start
+times were kept: check it with `ps -p <pid>`, kill it if it is the worker, or pass
+`--not-the-worker <pid>` once you know it is not), then `mm resume <id>` for each
+`worker_stopped` or `needs_recovery` task — every resume
 verifies liveness and says `worker alive` or reports an incident; a resumed Codex
 worker gets its queued messages, a Claude worker its session. Read the snapshot,
 load the ledger and memory, reconcile against live state, and greet the user with:

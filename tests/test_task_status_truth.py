@@ -60,11 +60,17 @@ def _events(task_id, kind):
 
 
 def _wait_live_runner(task_id, timeout=20.0):
+    """Wait until the worker is running and has named its session.
+
+    A pid alone is not enough: a steer in the ~20 ms before the worker names its
+    session finds nothing to resume, so the resume starts afresh from the brief
+    (``HOLD:30``) and outlasts the test's wait.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         conn = init_db()
         rows = store.live_runners_for_task(conn, task_id)
-        if rows and rows[0]["pid"]:
+        if rows and rows[0]["pid"] and rows[0]["session_id"]:
             return rows[0]
         time.sleep(0.05)
     raise AssertionError(f"task {task_id} never got a live runner")
@@ -108,6 +114,36 @@ def test_steer_on_a_live_worker_stays_in_progress_and_delivers(server, source_re
     assert resumed and resumed[-1]["message"] == "do it the other way"
 
 
+def test_a_steer_resumes_after_the_retired_turn_gives_up_its_slot(server, source_repo, monkeypatch):
+    """The interrupted worker is dead and its row closed before its slot is free.
+
+    The resume used to go as soon as the pid was gone or the result recorded, and
+    was refused as a duplicate of the turn it replaces: the task showed
+    `worker_stopped` with an error until something retried the steer.
+    """
+    from middle_manager.supervisor.runner import RunnerGuardian
+
+    monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
+    original_run = RunnerGuardian.run
+
+    def run_then_linger(self, spec):
+        result = original_run(self, spec)
+        if self.superseded:
+            time.sleep(0.4)  # the row is closed; the slot is not yet released
+        return result
+
+    monkeypatch.setattr(RunnerGuardian, "run", run_then_linger)
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = client.dispatch_task(repo=added.name, title="hold", instructions="HOLD:30")["task_id"]
+    _wait_live_runner(task_id)
+    client.steer_task(task_id, "do it the other way")
+    _wait_status(client, task_id, {"worker_done"})
+    assert not _events(task_id, "error")
+    assert not _events(task_id, "continuation_deferred")
+    assert _events(task_id, "resumed")[-1]["message"] == "do it the other way"
+
+
 def test_steer_records_the_interrupt_mode_and_not_a_bare_interrupt(
     server, source_repo, monkeypatch
 ):
@@ -118,7 +154,9 @@ def test_steer_records_the_interrupt_mode_and_not_a_bare_interrupt(
     _wait_live_runner(task_id)
     client.steer_task(task_id, "pivot")
     steers = _events(task_id, "steer")
-    assert [s["mode"] for s in steers] == ["interrupt_resume"]
+    # The resume's own queued steer may already follow it; the first is the record.
+    assert steers[0]["mode"] == "interrupt_resume"
+    assert "interrupt" not in [s["mode"] for s in steers]
     assert steers[0]["status"] == "in_progress"
     _wait_status(client, task_id, {"worker_done"})
 

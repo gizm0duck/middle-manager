@@ -486,6 +486,8 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         try:
             server._serve_loop()
         except KeyboardInterrupt:
+            # Ctrl-C drains like `mm supervisor stop`: each running turn is recorded.
+            print(_drained(server.supervisor.shutdown()))
             server.stop()
             print("supervisor stopped")
         return 0
@@ -501,8 +503,8 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
                 print(f"log: {daemon.log_path('supervisor')}")
             return 0
         if args.supervisor_cmd == "stop":
-            client.shutdown()
-            print("supervisor shutdown requested")
+            resp = client.shutdown()
+            print(_drained(resp))
             return 0
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -950,7 +952,7 @@ def _cmd_task(args: argparse.Namespace) -> int:
         if args.task_cmd == "env":
             return _cmd_task_env(args)
         if args.task_cmd == "close":
-            res = close_task(args.task_id, args.reason)
+            res = close_task(args.task_id, args.reason, not_the_worker=args.not_the_worker)
             lease = res.get("lease") or {}
             worker = res.get("worker") or {}
             if worker.get("was_running"):
@@ -1189,6 +1191,41 @@ def _floor_gb(raw: str) -> float:
     return value
 
 
+_NOT_THE_WORKER_HELP = (
+    "a live pid on the task's runner row that could not be proven to be its worker, which "
+    "you have checked (ps -p PID) and is not; its row is closed, nothing is signalled, and "
+    "this is recorded"
+)
+
+
+def _drained(resp: dict) -> str:
+    """What a supervisor stop did to the workers it found running."""
+
+    def tasks(ids) -> str:
+        return ", ".join(f"task {i}" for i in ids) or "none"
+
+    if "interrupted" not in resp:
+        return "supervisor shutdown requested"
+    line = (
+        f"supervisor stopped; interrupted: {tasks(resp['interrupted'])} (each recorded "
+        f"worker_stopped, for `mm resume`); killed after ignoring the interrupt: "
+        f"{tasks(resp.get('killed') or [])}"
+    )
+    if resp.get("launching"):
+        line += (
+            f"; still preparing a launch when the drain ran out, so no worker started: "
+            f"{tasks(resp['launching'])} (each recorded worker_stopped; "
+            + ", ".join(f"`mm resume {i}`" for i in resp["launching"])
+            + " once the supervisor is running)"
+        )
+    if resp.get("unfinished"):
+        line += (
+            f"; still recording its turn when the supervisor exited: "
+            f"{tasks(resp['unfinished'])} (run `mm reconcile` after the next start)"
+        )
+    return line
+
+
 def _cmd_resume(args: argparse.Namespace) -> int:
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
 
@@ -1199,6 +1236,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
             message=args.message,
             ends_at=args.ends_at,
             force_unreviewed=args.force_unreviewed,
+            not_the_worker=args.not_the_worker,
         )
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -1237,6 +1275,7 @@ def _cmd_steer(args: argparse.Namespace) -> int:
             delivery="replace" if args.replace else "append",
             force_unreviewed=args.force_unreviewed,
             interrupt_reason=args.reason if args.interrupt else None,
+            not_the_worker=args.not_the_worker,
         )
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -1267,7 +1306,11 @@ def _cmd_answer(args: argparse.Namespace) -> int:
     client = SupervisorClient()
     try:
         resp = client.answer_question(
-            args.task_id, args.answer, scope=args.scope, rationale=args.rationale
+            args.task_id,
+            args.answer,
+            scope=args.scope,
+            rationale=args.rationale,
+            not_the_worker=args.not_the_worker,
         )
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -1775,6 +1818,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
     dispatch = health.dispatch_snapshot()
     plans = plan_review.all_awaiting()
     drift = health.capability_drift()
+    deaths = health.supervisor_thread_deaths()
+    unproven = health.unproven_workers()
     if args.json:
         print(
             json.dumps(
@@ -1785,6 +1830,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "dispatch": dispatch,
                     "plans_awaiting_review": plans,
                     "capability_drift": drift,
+                    "supervisor_thread_deaths": deaths,
+                    "unproven_workers": unproven,
                 },
                 indent=2,
             )
@@ -1795,6 +1842,10 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_drift(entry))
     for plan in plans:
         print(f"plan awaiting review: {plan_review.describe_awaiting(plan)}")
+    for death in deaths:
+        print(health.describe_thread_death(death))
+    for entry in unproven:
+        print(health.describe_unproven_worker(entry))
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")
@@ -3166,6 +3217,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tkclose.add_argument("task_id", type=int)
     tkclose.add_argument("--reason", required=True, help="why this task is over")
+    tkclose.add_argument(
+        "--not-the-worker",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=_NOT_THE_WORKER_HELP,
+    )
     tkpush = tksub.add_parser(
         "push",
         help="push a task's lease worktree onto its own branch (what the harness does itself)",
@@ -3259,6 +3317,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REASON",
         help=_FORCE_UNREVIEWED_HELP,
     )
+    resume.add_argument(
+        "--not-the-worker",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=_NOT_THE_WORKER_HELP,
+    )
     resume.set_defaults(func=_cmd_resume)
 
     steer = sub.add_parser("steer", help="steer a task (checkpoint or capability-gated interrupt)")
@@ -3288,6 +3353,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     steer.add_argument("--reason", default=None, help="why interrupting is worth the risk")
+    steer.add_argument(
+        "--not-the-worker",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=_NOT_THE_WORKER_HELP,
+    )
     steer.set_defaults(func=_cmd_steer)
 
     answer = sub.add_parser("answer", help="answer a blocked task and record a durable decision")
@@ -3300,6 +3372,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="how widely the decision applies (default: run)",
     )
     answer.add_argument("--rationale", default=None, help="why this answer was chosen")
+    answer.add_argument(
+        "--not-the-worker", type=int, default=None, metavar="PID", help=_NOT_THE_WORKER_HELP
+    )
     answer.set_defaults(func=_cmd_answer)
 
     review = sub.add_parser("review", help="review a task's work (exact-HEAD gate)")

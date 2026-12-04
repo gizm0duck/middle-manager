@@ -50,13 +50,13 @@ def _event_count(task_id: int, kind: str) -> int:
 
 
 def test_full_capacity_refuses_dispatch_before_task_lease_or_runner_creation(
-    mm_home, source_repo
+    mm_home, source_repo, gates
 ) -> None:
     _bounded_config()
     added = repos.add_repo(source_repo)
     supervisor = Supervisor()
     first = supervisor.dispatch_task(
-        repo=added.name, title="hold the slot", instructions="HOLD:0.5", provider="fake"
+        repo=added.name, title="hold the slot", instructions=gates.hold("first"), provider="fake"
     )
     _wait_for(lambda: _live(first["task_id"]))
     conn = init_db()
@@ -75,13 +75,14 @@ def test_full_capacity_refuses_dispatch_before_task_lease_or_runner_creation(
         conn.execute("SELECT COUNT(*) FROM runners").fetchone()[0],
     )
     assert after == before
+    gates.release("first")
     _wait_for(lambda: not _live(first["task_id"]))
     admitted = supervisor.dispatch_task(repo=added.name, title="now admitted", provider="fake")
     _wait_for(lambda: _status(admitted["task_id"]) == "worker_done")
 
 
 def test_two_simultaneous_requests_for_the_last_slot_admit_at_most_one(
-    mm_home, source_repo
+    mm_home, source_repo, gates
 ) -> None:
     _bounded_config()
     added = repos.add_repo(source_repo)
@@ -95,7 +96,7 @@ def test_two_simultaneous_requests_for_the_last_slot_admit_at_most_one(
         try:
             results.append(
                 supervisor.dispatch_task(
-                    repo=added.name, title=title, instructions="HOLD:0.5", provider="fake"
+                    repo=added.name, title=title, instructions=gates.hold("slot"), provider="fake"
                 )
             )
         except SupervisorError as exc:
@@ -111,11 +112,12 @@ def test_two_simultaneous_requests_for_the_last_slot_admit_at_most_one(
     assert len(results) == 1
     assert len(errors) == 1 and "capacity is full" in errors[0]
     assert init_db().execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+    gates.release("slot")
     _wait_for(lambda: not _live(results[0]["task_id"]))
 
 
 def test_resume_at_capacity_and_duplicate_live_resume_have_no_side_effects(
-    mm_home, source_repo
+    mm_home, source_repo, gates
 ) -> None:
     _bounded_config()
     added = repos.add_repo(source_repo)
@@ -125,7 +127,10 @@ def test_resume_at_capacity_and_duplicate_live_resume_have_no_side_effects(
     )
     _wait_for(lambda: _status(stopped["task_id"]) == "blocked")
     blocker = supervisor.dispatch_task(
-        repo=added.name, title="occupy capacity", instructions="HOLD:0.5", provider="fake"
+        repo=added.name,
+        title="occupy capacity",
+        instructions=gates.hold("blocker"),
+        provider="fake",
     )
     _wait_for(lambda: _live(blocker["task_id"]))
 
@@ -141,21 +146,25 @@ def test_resume_at_capacity_and_duplicate_live_resume_have_no_side_effects(
         supervisor.resume_task(blocker["task_id"], "duplicate")
     assert _event_count(blocker["task_id"], "resumed") == blocker_events
     assert len(store.live_runners_for_task(init_db(), blocker["task_id"])) == 1
+    gates.release("blocker")
     _wait_for(lambda: not _live(blocker["task_id"]))
 
 
-def test_new_supervisor_counts_persisted_live_runner_until_reconciled(mm_home, source_repo) -> None:
+def test_new_supervisor_counts_persisted_live_runner_until_reconciled(
+    mm_home, source_repo, gates
+) -> None:
     _bounded_config()
     added = repos.add_repo(source_repo)
     first_supervisor = Supervisor()
     first = first_supervisor.dispatch_task(
-        repo=added.name, title="survive restart", instructions="HOLD:0.5", provider="fake"
+        repo=added.name, title="survive restart", instructions=gates.hold("first"), provider="fake"
     )
     _wait_for(lambda: _live(first["task_id"]))
 
     restarted = Supervisor()
     with pytest.raises(SupervisorError, match="capacity is full"):
         restarted.dispatch_task(repo=added.name, title="not yet", provider="fake")
+    gates.release("first")
     _wait_for(lambda: not _live(first["task_id"]))
 
 
@@ -204,16 +213,17 @@ def test_slot_releases_after_worker_error_and_launch_failure(
     _wait_for(lambda: _status(admitted["task_id"]) == "worker_done")
 
 
-def test_checkpoint_auto_resume_reacquires_a_released_slot(mm_home, source_repo) -> None:
+def test_checkpoint_auto_resume_reacquires_a_released_slot(mm_home, source_repo, gates) -> None:
     _bounded_config()
     added = repos.add_repo(source_repo)
     supervisor = Supervisor()
     task = supervisor.dispatch_task(
-        repo=added.name, title="checkpoint", instructions="HOLD:0.3", provider="fake"
+        repo=added.name, title="checkpoint", instructions=gates.hold("turn"), provider="fake"
     )
     _wait_for(lambda: _live(task["task_id"]))
     response = supervisor.steer_task(task["task_id"], "apply after checkpoint")
     assert response["mode"] == "checkpoint_pending"
+    gates.release("turn")
     _wait_for(lambda: _event_count(task["task_id"], "resumed") == 1)
     _wait_for(lambda: _status(task["task_id"]) == "worker_done")
 
@@ -347,7 +357,9 @@ def test_every_pre_run_failure_releases_the_slot_and_keeps_the_traceback(
     _wait_for(lambda: _status(admitted["task_id"]) == "worker_done")
 
 
-def test_an_old_finalizer_never_releases_a_newer_executions_slot(mm_home, source_repo) -> None:
+def test_an_old_finalizer_never_releases_a_newer_executions_slot(
+    mm_home, source_repo, gates
+) -> None:
     _bounded_config(1)
     added = repos.add_repo(source_repo)
     supervisor = Supervisor()
@@ -357,7 +369,7 @@ def test_an_old_finalizer_never_releases_a_newer_executions_slot(mm_home, source
 
     stale = _Execution(token="stale-token", task_id=task_id, bound=True)
 
-    supervisor.resume_task(task_id, "HOLD:0.6")
+    supervisor.resume_task(task_id, gates.hold("resumed"))
     _wait_for(lambda: _live(task_id))
     [current] = supervisor._active_executions()
     assert current["task_id"] == task_id
@@ -366,6 +378,7 @@ def test_an_old_finalizer_never_releases_a_newer_executions_slot(mm_home, source
     assert supervisor._active_executions() == [current]
     with pytest.raises(SupervisorError, match="capacity is full"):
         supervisor.dispatch_task(repo=added.name, title="must wait", provider="fake")
+    gates.release("resumed")
     _wait_for(lambda: not _live(task_id))
     assert supervisor._active_executions() == []
 

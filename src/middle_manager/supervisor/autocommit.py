@@ -161,6 +161,11 @@ def held_back_by_mm(
     return any(_within(resolved, root) for root in scratch_roots())
 
 
+#: How long one git call at the end of a turn may take. A commit or push hook
+#: that never returns used to hold the runner thread, and the task, for good.
+GIT_TIMEOUT_SECONDS = 300
+
+
 def held_back(
     worktree: str,
     entries: list[tuple[str, str]],
@@ -198,12 +203,16 @@ def _status(worktree: str) -> list[tuple[str, str]] | None:
     ``-uall`` expands untracked directories so an exclusion can name a single file;
     ``-z`` avoids git's quoting so a path with a space or a newline survives intact.
     """
-    proc = subprocess.run(
-        ["git", "-C", worktree, "status", "--porcelain", "-z", "--untracked-files=all"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", worktree, "status", "--porcelain", "-z", "--untracked-files=all"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None  # a status that hangs is one git cannot read
     if proc.returncode != 0:
         return None
     records = [r for r in proc.stdout.split("\0") if r]
@@ -258,12 +267,16 @@ class StageError(RuntimeError):
 
 
 def _tracked(worktree: str, paths: list[str]) -> set[str]:
-    proc = subprocess.run(
-        ["git", "-C", worktree, "ls-files", "-z", "--", *paths],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", worktree, "ls-files", "-z", "--", *paths],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return set()
     return {p for p in proc.stdout.split("\0") if p} if proc.returncode == 0 else set()
 
 
@@ -357,12 +370,18 @@ def stage(
         if path in held and (code[0] not in (" ", "?") or code[1] == "A")
     ]
     if in_index:
-        proc = subprocess.run(
-            ["git", "-C", worktree, "restore", "--staged", "--", *in_index],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                ["git", "-C", worktree, "restore", "--staged", "--", *in_index],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GIT_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            proc = subprocess.CompletedProcess(
+                [], 124, "", f"git restore --staged did not finish in {GIT_TIMEOUT_SECONDS} s"
+            )
         if proc.returncode != 0:
             lines = [ln for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
             raise StageError(
@@ -378,12 +397,18 @@ def stage(
         tracked = _tracked(worktree, staged)
         to_add = [p for p in staged if os.path.lexists(os.path.join(worktree, p)) or p in tracked]
         if to_add:
-            proc = subprocess.run(
-                ["git", "-C", worktree, "add", "--", *to_add],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", worktree, "add", "--", *to_add],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=GIT_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise StageError(
+                    staged, excluded, f"git add did not finish in {GIT_TIMEOUT_SECONDS} s"
+                ) from exc
             if proc.returncode != 0:
                 lines = [ln for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
                 raise StageError(

@@ -32,6 +32,7 @@ import time
 from middle_manager.paths import ensure_layout, mm_home, run_dir
 from middle_manager.supervisor.core import Supervisor, SupervisorError
 from middle_manager.supervisor.protocol import encode, read_request
+from middle_manager.supervisor.threads import guarded_thread, record_thread_death
 
 
 class SupervisorOwned(RuntimeError):
@@ -49,6 +50,10 @@ def default_socket_path() -> str:
     key = hashlib.sha1(str(mm_home().resolve()).encode()).hexdigest()[:10]
     base = "/tmp" if os.path.isdir("/tmp") else tempfile.gettempdir()
     return os.path.join(base, f"mm-{key}.sock")
+
+
+def _pid_or_none(value) -> int | None:
+    return None if value is None else int(value)
 
 
 class SupervisorServer:
@@ -78,7 +83,7 @@ class SupervisorServer:
 
     def start_background(self) -> None:
         self._bind()
-        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread = guarded_thread("serve-loop", self._serve_loop)
         self._thread.start()
 
     def serve_forever(self) -> None:
@@ -188,6 +193,18 @@ class SupervisorServer:
                 os.close(fd)  # closing drops the flock
 
     def _serve_loop(self) -> None:
+        """Serve until stopped; a death is recorded, whichever thread runs the loop.
+
+        `mm supervisor start` and `serve` run it on the main thread, not through
+        :func:`guarded_thread`, so it records its own death before re-raising.
+        """
+        try:
+            self._serve()
+        except Exception as exc:
+            record_thread_death("serve-loop", exc)
+            raise
+
+    def _serve(self) -> None:
         assert self._sock is not None
         while not self._stop.is_set():
             self._tick_assessments()
@@ -200,7 +217,7 @@ class SupervisorServer:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            guarded_thread("request", self._handle, conn).start()
         self._cleanup()
 
     def _tick_assessments(self) -> None:
@@ -275,17 +292,16 @@ class SupervisorServer:
         self._last_plan_tick = now
 
         def work() -> None:
-            try:
-                from middle_manager import plan_parts
-                from middle_manager.state import init_db
+            # A failure here never takes down dispatch: it ends this tick's thread,
+            # which records it (once per distinct error), and the next tick tries again.
+            from middle_manager import plan_parts
+            from middle_manager.state import init_db
 
-                conn = init_db()
-                if conn.execute("SELECT 1 FROM plans WHERE status = 'approved' LIMIT 1").fetchone():
-                    plan_parts.advance(conn)
-            except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
-                return
+            conn = init_db()
+            if conn.execute("SELECT 1 FROM plans WHERE status = 'approved' LIMIT 1").fetchone():
+                plan_parts.advance(conn)
 
-        self._plan_thread = threading.Thread(target=work, daemon=True)
+        self._plan_thread = guarded_thread("plan-tick", work)
         self._plan_thread.start()
 
     def _handle(self, conn: socket.socket) -> None:
@@ -354,6 +370,7 @@ class SupervisorServer:
                         ends_at=request.get("ends_at"),
                         force_unreviewed=request.get("force_unreviewed"),
                         min_free_gb=request.get("min_free_gb"),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
                     ),
                 }
             if cmd == "steer_task":
@@ -366,6 +383,7 @@ class SupervisorServer:
                         force_unreviewed=request.get("force_unreviewed"),
                         interrupt_reason=request.get("interrupt_reason"),
                         min_free_gb=request.get("min_free_gb"),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
                     ),
                 }
             if cmd == "answer_question":
@@ -377,19 +395,24 @@ class SupervisorServer:
                         scope=request.get("scope", "run"),
                         rationale=request.get("rationale"),
                         min_free_gb=request.get("min_free_gb"),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
                     ),
                 }
             if cmd == "stop_task":
                 return {
                     "ok": True,
-                    **sup.stop_task(int(request["task_id"]), reason=str(request["reason"])),
+                    **sup.stop_task(
+                        int(request["task_id"]),
+                        reason=str(request["reason"]),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
+                    ),
                 }
             if cmd == "reconcile":
                 return {"ok": True, **sup.reconcile()}
             if cmd == "shutdown":
-                sup.shutdown()
+                drained = sup.shutdown()
                 self._stop.set()
-                return {"ok": True, "shutdown": True}
+                return {"ok": True, "shutdown": True, **drained}
             return {"ok": False, "error": f"unknown command {cmd!r}"}
         except (SupervisorError, KeyError, ValueError) as exc:
             refused = {"ok": False, "error": str(exc)}
