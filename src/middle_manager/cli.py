@@ -1468,8 +1468,12 @@ def _cmd_memory(args: argparse.Namespace) -> int:
             memory.relationships_path(),
             memory.improvements_path(),
         ):
-            print(f"# ---- {path} ----")
-            print(path.read_text())
+            if path.exists():  # older installations only have the rule files
+                print(f"# ---- {path} ----")
+                print(path.read_text())
+        print(
+            "# Learnings and notes load from the state database: `mm learn list`, `mm note list`."
+        )
         return 0
     if args.memory_cmd == "archive":
         from middle_manager import memory_items
@@ -3053,9 +3057,7 @@ def build_parser() -> argparse.ArgumentParser:
     msub.add_parser("init", help="scaffold instance memory + seed a dir per registered repo")
     mpath = msub.add_parser("path", help="print the memory dir, or a repo's memory dir")
     mpath.add_argument("--repo", default=None, help="print this repo's memory directory")
-    mshow = msub.add_parser(
-        "show", help="print instance preferences+relationships, or a repo's memory"
-    )
+    mshow = msub.add_parser("show", help="print the instance memory files, or a repo's memory")
     mshow.add_argument("--repo", default=None, help="show this repo's notes + tasks instead")
     march = msub.add_parser(
         "archive",

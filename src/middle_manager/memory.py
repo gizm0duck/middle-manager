@@ -100,32 +100,35 @@ def repo_tasks_path(name: str) -> Path:
 _INDEX = """\
 # Middle Manager memory
 
-Machine-local, durable memory for this Middle Manager instance (gitignored). The
-manager reads this at the start of a session and updates it as it learns, so it does
-not relearn repositories, their relationships, or your preferences.
+Machine-local, durable memory for this Middle Manager instance (gitignored).
 
-Two tiers, split by who owns them:
+What loads at the start of every session lives in mm's state database, not here:
+- **Learnings** (`mm learn add|list`): how to work for this installation, a repository
+  or a workflow, until replaced. A correction from the user or a problem with its
+  evidence.
+- **Notes** (`mm note add|list`): reminders for work under way, each retiring itself
+  when its work ends.
+- **The to-do ledger** (`mm todo add|done|list`).
 
-**Per-instance (this `mm`) — the manager's layer, spanning every repo.**
-- `preferences.md` — how you like things done, across all repos.
-- `relationships.md` — how the registered repositories relate.
+The files here:
 - `tasks.md` — the manager's work board, *generated* by `mm board` from the todo
-  ledger + live task state (`mm todo add|done|...` to change it; never hand-edit).
-- `improvements.md` — aligned performance experiments and their outcomes.
-- `handoff.md` — the last handoff snapshot (open work, ledger, known risks), *generated*
-  by `mm handoff`; the pickup prompt points here instead of carrying it. Never hand-edit.
+  ledger + live task state. Never hand-edit.
+- `improvements.md` — aligned performance reviews and their experiments.
+- `handoff.md` — the last handoff snapshot, *generated* by `mm handoff`. Never
+  hand-edit.
+- `repos/<name>/notes.md` — that repository's reference sheet (what it is,
+  build/test/run, conventions, key areas). Workers read and extend it.
+- `repos/<name>/tasks.md` — repo work and a live progress log.
 
-**Per-repo — the shared worker workspace, under `repos/<name>/`.**
-- `notes.md` — durable repo learnings (what it is, build/test/run, conventions,
-  gotchas). Workers consult and extend it.
-- `tasks.md` — repo work and a live progress log. Workers record status here as they
-  go, so the manager can check in without interrupting them.
+An installation from before learnings and notes may also have `preferences.md` and
+`relationships.md`. Nothing loads them: `mm memory triage` sorts their entries into
+learnings and notes. Add nothing new to them.
 
-Authoritative lifecycle state (dispatched/running/blocked/done) is in `.mm/state.db`
-(surfaced via `mm status`). These files are the human-readable layer on top: the
-manager's board, durable learnings, and worker progress narrative.
+Authoritative lifecycle state is in `.mm/state.db` (surfaced via `mm status`).
 """
 
+# The seeds older installations started with. They are no longer written; triage
+# reads them to skip a file's untouched template text.
 _PREFERENCES = """\
 # Preferences (per-instance, all repos)
 
@@ -333,12 +336,15 @@ def _write_if_absent(path: Path, content: str) -> None:
 
 
 def ensure_memory_layout() -> Path:
-    """Create the memory tree and seed the per-instance notes if missing (idempotent)."""
+    """Create the memory tree and seed the per-instance files if missing (idempotent).
+
+    ``preferences.md`` and ``relationships.md`` are not seeded: nothing loads them any
+    more (learnings and notes do), so an empty template would only invite rules that
+    are never read.
+    """
     memory_dir().mkdir(parents=True, exist_ok=True)
     repos_root().mkdir(parents=True, exist_ok=True)
     _write_if_absent(index_path(), _INDEX)
-    _write_if_absent(preferences_path(), _PREFERENCES)
-    _write_if_absent(relationships_path(), _RELATIONSHIPS)
     _write_if_absent(board_path(), _BOARD)
     _write_if_absent(improvements_path(), _IMPROVEMENTS)
     return memory_dir()

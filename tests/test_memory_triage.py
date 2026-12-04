@@ -181,7 +181,6 @@ def test_applying_moves_text_to_an_archive_and_never_deletes(mm_home) -> None:
     assert {p.name for p in memory.memory_dir().iterdir()} >= {
         "preferences.md",
         "preferences.archive.md",
-        "relationships.md",
         "improvements.md",
     }
     learnings = memory_items.list_items(conn, "learning")
@@ -280,3 +279,62 @@ def test_a_quote_after_bold_attribution_is_the_users_words() -> None:
     )
     s = memory_triage.classify(entry, today=TODAY)
     assert (s.cls, s.quote) == ("learning", "why did you stop, keep working")
+
+
+def test_todos_suggested_as_learnings_or_notes_are_recorded_when_applied(mm_home) -> None:
+    """Review finding: the document promised them, but applying only handled retirements."""
+    memory.ensure_memory_layout()
+    conn = init_db()
+    rule = store.add_todo(conn, 'The user said: "never squash merges" (2026-09-16).')
+    dated = store.add_todo(conn, "Hold the billing release until 2027-01-15 while the freeze lasts")
+    by_label = {s.label: s.cls for s in memory_triage.suggestions(conn, today=TODAY)}
+    assert (by_label[f"todo:{rule}"], by_label[f"todo:{dated}"]) == ("learning", "note")
+
+    result = memory_triage.apply(conn, today=TODAY)
+
+    assert sorted(result.todos_moved) == sorted([rule, dated])
+    [learning] = memory_items.list_items(conn, "learning")
+    [note] = memory_items.list_items(conn, "note")
+    assert learning["quote"] == "never squash merges"
+    assert note["retire_when"] == "date:2027-01-15"
+    assert (
+        store.get_todo(conn, rule)["closed_reason"] == f"triage: became learning #{learning['id']}"
+    )
+    assert store.get_todo(conn, dated)["closed_reason"] == f"triage: became note #{note['id']}"
+    assert "2 to-do(s) moved" in result.summary()
+
+
+def test_a_triaged_learning_keeps_the_date_its_entry_gives(mm_home) -> None:
+    """Review finding: learnings were dated the triage day, so the sweep misjudged "newer"."""
+    _install(mm_home)
+    conn = init_db()
+    memory_triage.apply(conn, today=TODAY)
+    dated = {
+        item["text"][:20]: item["created_at"][:10]
+        for item in memory_items.list_items(conn, "learning")
+    }
+    assert dated["Pull requests merge "] == "2026-09-16"
+    assert dated["Never stack on an em"] == "2026-09-17"
+    # An entry with no date is dated when it was recorded.
+    assert dated['The user said: "no e'] not in ("2026-09-16", "2026-09-17")
+
+
+def test_session_start_says_when_older_memory_files_were_never_triaged(mm_home) -> None:
+    """Review finding: an updated installation silently stopped loading its old rules."""
+    from middle_manager import hooks
+
+    memory.ensure_memory_layout()
+    conn = init_db()
+    # A fresh installation has no rule files, so nothing to say.
+    assert memory_triage.untriaged_reminder(conn) is None
+
+    memory.preferences_path().write_text(PREFERENCES, encoding="utf-8")
+    reminder = memory_triage.untriaged_reminder(conn)
+    assert reminder is not None and "preferences.md" in reminder
+    assert "`mm memory triage`" in reminder
+    assert reminder in (hooks.session_start_context(conn) or "")
+
+    # Once a triage has been raised, whatever the answer, it stops.
+    memory_triage.triage(conn, today=TODAY)
+    deck.answer(conn, "memory-triage:apply", action="answer", value="keep")
+    assert memory_triage.untriaged_reminder(conn) is None

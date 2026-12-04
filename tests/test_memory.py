@@ -32,13 +32,23 @@ def _make_source_repo(path) -> str:
 
 def test_ensure_layout_seeds_instance_tier(mm_home) -> None:
     memory.ensure_memory_layout()
-    assert memory.preferences_path().exists()
-    assert memory.relationships_path().exists()
     assert memory.index_path().exists()
     assert memory.board_path().exists()
     assert memory.repos_root().is_dir()
-    assert "# Preferences" in memory.preferences_path().read_text()
     assert "# Work board" in memory.board_path().read_text()
+    # Nothing loads the old rule files, so a new installation is not invited to fill them.
+    assert not memory.preferences_path().exists()
+    assert not memory.relationships_path().exists()
+    index = memory.index_path().read_text()
+    assert "mm learn" in index and "mm note" in index and "mm memory triage" in index
+
+
+def test_memory_show_works_without_the_old_rule_files(mm_home, capsys) -> None:
+    from middle_manager.cli import main
+
+    assert main(["memory", "show"]) == 0
+    out = capsys.readouterr().out
+    assert "preferences.md" not in out and "mm learn list" in out
 
 
 def test_worker_context_points_at_absolute_repo_memory(mm_home) -> None:
@@ -115,8 +125,11 @@ def test_cli_memory_show_instance_tier(tmp_path, mm_home, capsys) -> None:
     assert main(["memory", "show"]) == 0
     out = capsys.readouterr().out
     assert "tasks.md" in out  # the manager's work board
-    assert "preferences.md" in out
-    assert "relationships.md" in out
+    assert "improvements.md" in out
+    # An older installation's rule files are still shown while they exist.
+    memory.preferences_path().write_text("# Preferences\n\n- likes terse updates\n")
+    assert main(["memory", "show"]) == 0
+    assert "likes terse updates" in capsys.readouterr().out
 
 
 def test_cli_memory_init_seeds_registered_repos(tmp_path, mm_home, capsys) -> None:
