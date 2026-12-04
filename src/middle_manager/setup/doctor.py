@@ -187,7 +187,7 @@ def collect() -> dict:
         "usable_harnesses": usable_harnesses(report),
         "capability_drift": _capability_drift(report),
         "repos": _repo_forges(),
-        "supervisor_outdated": _supervisor_outdated(),
+        **_supervisor_checks(),
         "context_handoff": _context_handoff(),
     }
     if cfg_status.get("forge") == "bitbucket":
@@ -197,21 +197,38 @@ def collect() -> dict:
     return data
 
 
-def _supervisor_outdated() -> str | None:
-    """The restart sentence when the running supervisor serves older code (see version.py)."""
+def _supervisor_checks() -> dict:
+    """Is a supervisor running, and does it serve this code? From one ping.
+
+    ``supervisor_not_running`` is the first-line sentence when none answers (a failed
+    check: nothing launches, resumes or records a turn without one);
+    ``supervisor_outdated`` the restart sentence when it serves other code.
+    """
     try:
         from middle_manager.supervisor import version
 
-        return version.running_mismatch()
+        ping, down = version.probe()
+        outdated = version.mismatch(ping) if ping is not None else None
     except Exception:  # noqa: BLE001 - doctor reports; it never fails on this check
-        return None
+        down, outdated = None, None
+    return {"supervisor_not_running": down, "supervisor_outdated": outdated}
+
+
+def failed(data: dict) -> bool:
+    """Does the report hold a failed check that makes `mm doctor` exit non-zero?"""
+    return bool(data.get("supervisor_not_running"))
 
 
 def render_text(data: dict) -> str:
     lines: list[str] = []
-    if data.get("supervisor_outdated"):
-        lines.append(data["supervisor_outdated"])
+    first = data.get("supervisor_not_running") or data.get("supervisor_outdated")
+    if first:
+        lines.append(first)
     lines.append(f"mm home:   {data['mm_home']}")
+    if data.get("supervisor_not_running"):
+        lines.append("supervisor: [FAILED] not running — `mm supervisor start`")
+    elif "supervisor_not_running" in data:
+        lines.append("supervisor: [ok] answering")
     cfg = data["config"]
     if cfg["present"]:
         state = "valid" if cfg.get("valid") else f"INVALID ({cfg.get('error')})"
@@ -351,5 +368,11 @@ def _render_context_handoff(ctx: dict) -> list[str]:
 
 
 def run_doctor(as_json: bool = False) -> str:
+    return report(as_json=as_json)[0]
+
+
+def report(as_json: bool = False) -> tuple[str, bool]:
+    """The doctor's report, and whether a check in it failed."""
     data = collect()
-    return json.dumps(data, indent=2) if as_json else render_text(data)
+    text = json.dumps(data, indent=2) if as_json else render_text(data)
+    return text, failed(data)

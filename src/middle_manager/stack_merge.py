@@ -292,6 +292,95 @@ def _approved_head(conn, task_id: int) -> tuple[str | None, int, str | None]:
     return head, int(event["id"]), None
 
 
+#: The event a merge call leaves *before* it runs: the pull request and the head
+#: checked for it. A process killed between the call and the comparison after it
+#: would otherwise leave nothing to compare the merge with; the heartbeat compares
+#: the head that merged with this one when it records the merge.
+MERGE_INTENT_EVENT = "merge_intent"
+
+
+def record_intent(conn, layer, head: str, *, how: str) -> None:
+    """Write down, before the merge call, which head this merge was checked at."""
+    task = store.get_task(conn, layer.task_id)
+    store.append_event(
+        conn,
+        kind=MERGE_INTENT_EVENT,
+        payload={
+            "task_id": layer.task_id,
+            "pr": layer.pr_number,
+            "checked_head": head,
+            "how": how,
+        },
+        run_id=task["run_id"] if task is not None else None,
+        task_id=layer.task_id,
+    )
+
+
+def accepted_heads(conn, task_id: int) -> set[str]:
+    """Every head a merge of this task's pull request may land at without a new look.
+
+    The head the newest review approved (pinned or not: the deliver gate bound it
+    to the head it delivered), each head mm's own update-branch made from it, and
+    the head the newest merge intent was checked at. Empty when the newest review
+    is not an approval, or there is none: then nothing that merges was reviewed.
+    """
+    heads: set[str] = set()
+    review = conn.execute(
+        "SELECT verdict, head_sha FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    reviewed = _full(review["head_sha"]) if review is not None else None
+    if reviewed and review["verdict"] == "approved":
+        event = conn.execute(
+            "SELECT id FROM events WHERE task_id = ? AND kind = 'reviewed' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        heads |= _updated_heads(conn, task_id, reviewed, int(event["id"]) if event else 0)
+    intent = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+        (task_id, MERGE_INTENT_EVENT),
+    ).fetchone()
+    if intent is not None:
+        try:
+            checked = _full((json.loads(intent["payload"] or "{}") or {}).get("checked_head"))
+        except (TypeError, ValueError):
+            checked = None
+        if checked:
+            heads.add(checked)
+    return heads
+
+
+def expected_head(conn, task_id: int) -> str | None:
+    """The head a merge of this task was expected at, to name it: the intent's, or the review's."""
+    for kind, key in ((MERGE_INTENT_EVENT, "checked_head"), ("reviewed", "head_sha")):
+        row = conn.execute(
+            "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+            (task_id, kind),
+        ).fetchone()
+        if row is None:
+            continue
+        try:
+            head = _full((json.loads(row["payload"] or "{}") or {}).get(key))
+        except (TypeError, ValueError):
+            head = None
+        if head:
+            return head
+    return None
+
+
+def landed_on_accepted(landed: object, accepted: set[str]) -> bool:
+    """Did the pull request merge at one of ``accepted``, by the head the forge reports?
+
+    GitHub reports a full head. Bitbucket reports 12 characters, compared as the
+    prefix it is; anything shorter, or nothing at all, proves nothing.
+    """
+    value = str(landed or "").strip().lower()
+    if _full(value):
+        return value in accepted
+    return len(value) >= 12 and any(head.startswith(value) for head in accepted)
+
+
 def _updated_heads(conn, task_id: int, reviewed: str, after_event: int) -> set[str]:
     """The reviewed head and every head mm's own `gh pr update-branch` made from it.
 
@@ -1017,6 +1106,10 @@ def _merge_atomically(
     if moved:
         result.stopped = "nothing was merged: " + "; ".join(moved)
         return result
+    # Written before the call: if this process dies before the comparison below,
+    # the heartbeat compares what merged with these heads when it records it.
+    for layer in pending:
+        record_intent(conn, layer, checked[layer.task_id], how="gh stack merge")
     call = gh_stack.merge(pending[-1].pr_number, cwd=ctx.cwd, slug=ctx.slug)
     if not call.ok:
         if _OUT_OF_ORDER.search(call.detail):
@@ -1038,6 +1131,7 @@ def _merge_atomically(
 
     confirmed: dict[int, str] = {}
     unchecked: list[str] = []
+    wrong: set[int] = set()
     for attempt in range(confirm_attempts):
         for layer in pending:
             if layer.task_id not in confirmed:
@@ -1047,13 +1141,20 @@ def _merge_atomically(
                     confirmed[layer.task_id] = merged_sha
                     landed = _full((pr or {}).get("headRefOid"))
                     if landed != checked[layer.task_id]:
-                        unchecked.append(_unchecked_merge(layer, checked, landed))
+                        # Compared before it is recorded: a merge of a head nobody
+                        # checked is said, and the task is not marked delivered.
+                        wrong.add(layer.task_id)
+                        unchecked.append(
+                            _unchecked_merge(layer, checked, landed, merge_commit=merged_sha)
+                        )
         if len(confirmed) == len(pending):
             break
         if attempt + 1 < confirm_attempts:
             sleep(0.5)
     tops = pending[-1].pr_number
     for layer in pending:
+        if layer.task_id in wrong:
+            continue
         if layer.task_id in confirmed and not _record(
             result,
             layer,
@@ -1067,7 +1168,9 @@ def _merge_atomically(
         result.stopped = (
             "`gh stack merge` succeeded but the forge has not returned a merge commit for "
             + ", ".join(f"task {layer.task_id} PR #{layer.pr_number}" for layer in missing)
-            + "; check them, then record each with `mm deliver <task> --merged <sha>`"
+            + "; the heartbeat compares each with its checked head and records it when the "
+            "forge reports the merge (or check them and record each with `mm deliver <task> "
+            "--merged <sha>`)"
         )
     if unchecked:
         result.stopped = "; ".join([*unchecked, *([result.stopped] if result.stopped else [])])
@@ -1078,35 +1181,71 @@ def _merge_atomically(
 UNCHECKED_MERGE_EVENT = "merged_unchecked_head"
 
 
-def _unchecked_merge(layer, checked: dict[int, str], landed: str | None) -> str:
+def _unchecked_merge(
+    layer, checked: dict[int, str], landed: str | None, *, merge_commit: str | None = None
+) -> str:
     """The loud line for a pull request that merged at a head the check never saw.
 
-    It is also recorded, as an event and a to-do, so the heartbeat and the next
-    session say it; a line on one terminal is easily lost.
+    The merge is not recorded: the task is not marked delivered on a commit nobody
+    reviewed. The line is recorded instead, as an actionable event and a to-do, so
+    the heartbeat, `mm wait` and the next session say it; a line on one terminal is
+    easily lost. Said once per pull request and merged head.
     """
+    return unchecked_merge(
+        layer.task_id,
+        layer.pr_number,
+        checked.get(layer.task_id),
+        landed,
+        merge_commit=merge_commit,
+    )
+
+
+def unchecked_merge(
+    task_id: int,
+    pr: int | None,
+    checked: str | None,
+    landed: str | None,
+    *,
+    merge_commit: str | None = None,
+    seen_by: str = "the merge",
+) -> str:
+    """:func:`_unchecked_merge` by ids, for the heartbeat as well as `mm stack merge`."""
+    expected = f"the reviewed head {checked[:12]}" if checked else "any head mm reviewed"
+    record = f"`mm deliver {task_id} --merged {merge_commit or '<merge sha>'}`"
     said = (
-        f"ALREADY MERGED AT AN UNCHECKED HEAD: task {layer.task_id} PR #{layer.pr_number} "
-        f"merged at {_sha_words(landed)}, not the reviewed head "
-        f"{checked[layer.task_id][:12]}; a commit landed between the check and the merge. "
-        "Review what merged now and tell the user"
+        f"ALREADY MERGED AT AN UNCHECKED HEAD: task {task_id} PR #{pr} "
+        f"merged at {_sha_words(landed)}, not {expected}; {seen_by} did not record it. "
+        f"Review what merged now and tell the user; {record} records it once you have"
     )
     try:
         from middle_manager import board
 
         conn = init_db()
-        task = store.get_task(conn, layer.task_id)
+        for row in conn.execute(
+            "SELECT payload FROM events WHERE task_id = ? AND kind = ?",
+            (task_id, UNCHECKED_MERGE_EVENT),
+        ).fetchall():
+            try:
+                before = json.loads(row["payload"] or "{}") or {}
+            except ValueError:
+                continue
+            if before.get("pr") == pr and before.get("merged_head") == landed:
+                return said  # already said and on the ledger
+        task = store.get_task(conn, task_id)
         store.append_event(
             conn,
             kind=UNCHECKED_MERGE_EVENT,
             payload={
-                "task_id": layer.task_id,
-                "pr": layer.pr_number,
-                "checked": checked[layer.task_id],
+                "task_id": task_id,
+                "pr": pr,
+                "checked": checked,
                 "merged_head": landed,
+                "merge_commit": merge_commit,
                 "said": said,
+                "summary": said,
             },
             run_id=task["run_id"] if task is not None else None,
-            task_id=layer.task_id,
+            task_id=task_id,
         )
         board.add(said, conn=conn)
     except Exception:  # noqa: BLE001 - the line is still said if the record fails
@@ -1150,16 +1289,27 @@ def _retarget_children(conn, task, *, new_base: str) -> list[dict]:
     return changed
 
 
-def _merge_one(pr_number: int, head: str, *, cwd: str | None, slug: str | None) -> str | None:
+def _merge_one(
+    pr_number: int, head: str, *, cwd: str | None, slug: str | None, branch: str | None = None
+) -> str | None:
     """Merge one pull request at ``head`` with a merge commit; why not, or None.
 
     GitHub refuses the merge if the head moved (``--match-head-commit``). Bitbucket's
     merge has no such pin, so the head is checked again just before it and after it.
+
+    A merge call that times out may have merged all the same: the forge took the
+    request and answered late. So the pull request is read again before anything is
+    said; a merged one carries on to the confirmation, as if the call had answered.
     """
     from middle_manager import forge
 
     if forge.is_bitbucket():
         failed = forge.merge(pr_number, cwd=cwd, slug=slug)
+        if failed and branch:
+            # A slow or cut-off `twg` call can fail after Bitbucket merged it.
+            pr = stacks.pull_request_for(branch, cwd=cwd, slug=slug)
+            if str((pr or {}).get("state") or "").upper() == "MERGED":
+                return None
         return f"forge refused PR #{pr_number}: {failed}" if failed else None
     tool = stacks._pr_tool()
     if tool is None:
@@ -1174,10 +1324,34 @@ def _merge_one(pr_number: int, head: str, *, cwd: str | None, slug: str | None) 
         head,
     ] + _repo_flag(slug)
     proc = stacks._run_forge(argv, cwd=cwd)
+    if proc.returncode == stacks.FORGE_TIMEOUT_CODE:
+        return _after_timeout(pr_number, branch, cwd=cwd, slug=slug)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "forge refused").strip()[:240]
         return f"forge refused PR #{pr_number}: {detail}"
     return None
+
+
+def _after_timeout(pr_number: int, branch: str | None, *, cwd, slug) -> str | None:
+    """What a merge call that timed out did, read from the pull request itself."""
+    pr = stacks.pull_request_for(branch or "", cwd=cwd, slug=slug) if branch else None
+    state = str((pr or {}).get("state") or "").upper()
+    if state == "MERGED" or _merge_sha(pr):
+        return None  # it landed; the confirmation compares and records it
+    waited = f"{stacks.FORGE_TIMEOUT_SECONDS}s"
+    if state == "OPEN":
+        return (
+            f"the merge call for PR #{pr_number} did not answer within {waited} and the pull "
+            "request is still open, so nothing is recorded; the forge may still merge it. "
+            "The heartbeat compares and records a merge when the forge reports one; look at "
+            "the pull request before you run `mm stack merge` again"
+        )
+    return (
+        f"the merge call for PR #{pr_number} did not answer within {waited} and the pull "
+        f"request could not be read back ({state.lower() or 'no answer'}), so nothing is "
+        "recorded and it may have merged. The heartbeat compares and records a merge when "
+        "the forge reports one; look at the pull request before anything else"
+    )
 
 
 def _targets_a_merged_parent(conn, layer, default_branch: str) -> bool:
@@ -1290,7 +1464,10 @@ def _merge_layer_by_layer(
                 f"{head[:12]} to {_sha_words(now)}. Nothing{more} was merged"
             )
             return result
-        refused = _merge_one(layer.pr_number, head, cwd=cwd, slug=slug)
+        # Written before the call: if this process dies before the comparison below,
+        # the heartbeat compares what merged with this head when it records it.
+        record_intent(conn, layer, head, how="merge")
+        refused = _merge_one(layer.pr_number, head, cwd=cwd, slug=slug, branch=layer.branch)
         if refused:
             result.stopped = refused
             return result
@@ -1309,13 +1486,17 @@ def _merge_layer_by_layer(
                 "return a typed merge commit"
             )
             return result
+        # Compared before it is recorded: a merge of a head nobody checked is said,
+        # and the task is not marked delivered.
+        landed = str((pr or {}).get("headRefOid") or "").lower()
+        if not _merged_at(head, landed):
+            result.stopped = _unchecked_merge(
+                layer, {layer.task_id: head}, landed or None, merge_commit=merged_sha
+            )
+            return result
         if not _record(
             result, layer, merged_sha, f"mm stack merge merged pull request #{layer.pr_number}"
         ):
-            return result
-        landed = str((pr or {}).get("headRefOid") or "").lower()
-        if not _merged_at(head, landed):
-            result.stopped = _unchecked_merge(layer, {layer.task_id: head}, landed or None)
             return result
         try:
             result.retargeted.extend(_retarget_children(conn, task, new_base=default_branch))

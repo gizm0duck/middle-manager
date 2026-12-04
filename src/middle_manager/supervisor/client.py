@@ -39,7 +39,8 @@ class SupervisorClient:
             sock.connect(self.socket_path)
         except (FileNotFoundError, ConnectionRefusedError, OSError) as exc:
             raise SupervisorUnavailable(
-                f"no supervisor at {self.socket_path} (start with `mm supervisor serve`)"
+                # `start`, not `serve`: serve blocks the terminal it runs in.
+                f"no supervisor at {self.socket_path} (start it with `mm supervisor start`)"
             ) from exc
         with sock:
             response = send_request(sock, request)

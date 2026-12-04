@@ -9,6 +9,7 @@ from itertools import count
 
 import pytest
 
+from conftest import approve_pinned
 from middle_manager import board, cli, compose, delivery, watch
 from middle_manager.config import MMConfig, save_config
 from middle_manager.state import init_db, store
@@ -22,12 +23,18 @@ def no_real_forge(monkeypatch):
     also the honest answer for every test that is not about pull requests.
     """
     monkeypatch.setattr(watch, "_run_gh", lambda args, cwd=None: (127, ""))
+    # No test here has a supervisor; whether one runs is tested on its own below.
+    monkeypatch.setattr(watch, "supervisor_down", lambda: None)
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("MM_HOME", str(tmp_path / ".mm"))
     return init_db()
+
+
+#: The head a test's pull request was reviewed and merged at.
+REVIEWED = "1" * 40
 
 
 def delivered_task(conn, tmp_path, branch: str, *, status: str = "delivered") -> int:
@@ -281,6 +288,7 @@ def test_watch_records_the_forge_merge_commit_tears_down_and_retires_the_pr(
 ) -> None:
     conn = home
     task_id = delivered_task(conn, tmp_path, "harness/landing")
+    approve_pinned(conn, task_id, REVIEWED)
     compose.record_project(task_id, f"task_{task_id}", conn=conn)
     monkeypatch.setattr(
         compose,
@@ -301,6 +309,7 @@ def test_watch_records_the_forge_merge_commit_tears_down_and_retires_the_pr(
             "state": "MERGED",
             "mergedAt": "2026-09-11T18:00:00Z",
             "mergeCommit": {"oid": merge_sha},
+            "headRefOid": REVIEWED,
         },
     )
 
@@ -619,6 +628,7 @@ def test_a_once_look_beside_the_heartbeat_does_not_take_its_merge_line(
     wakes the manager, never said `merged:`. A look does none of the tick-driven work."""
     conn = home
     task_id = delivered_task(conn, tmp_path, "harness/landing")
+    approve_pinned(conn, task_id, REVIEWED)
     merge_sha = "b" * 40
     fake_forge(
         monkeypatch,
@@ -627,6 +637,7 @@ def test_a_once_look_beside_the_heartbeat_does_not_take_its_merge_line(
             "state": "MERGED",
             "mergedAt": "2026-12-04T18:00:00Z",
             "mergeCommit": {"oid": merge_sha},
+            "headRefOid": REVIEWED,
         },
     )
 

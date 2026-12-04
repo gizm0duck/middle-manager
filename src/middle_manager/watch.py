@@ -52,6 +52,23 @@ NEEDS_ME = ("worker_done", "worker_stopped", "blocked", "needs_recovery", "faile
 # Statuses whose work has left the worktree, so a pull request may exist for it.
 PR_TRACKED = ("worker_done", "delivered")
 
+# A task in one of these is over: its pull request is no longer the heartbeat's.
+PR_ABANDONED = ("closed", "cancelled")
+
+#: The tasks whose branch the heartbeat asks the forge about: any task with a
+#: recorded pull request (a `delivered` event that opened or found one), whatever
+#: its status now, and a finished task's branch, until a merge is on the record. A
+#: delivered task resumed for a follow-up turn ends `worker_stopped` or `blocked`
+#: as easily as `worker_done`, and its pull request can merge on the forge
+#: meanwhile; tracking by status alone dropped it, so the merge was never recorded.
+TRACKED_SQL = (
+    "(t.status IN ({tracked}) OR EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id "
+    "AND e.kind = 'delivered' AND (json_extract(e.payload, '$.pr_url') IS NOT NULL "
+    "OR json_extract(e.payload, '$.pr_exists') = 1))) AND t.status NOT IN ({abandoned}) "
+    "AND t.branch IS NOT NULL AND t.branch != '' "
+    "AND (t.merged_sha IS NULL OR t.merged_sha = '')"
+).format(tracked=",".join("?" for _ in PR_TRACKED), abandoned=",".join("?" for _ in PR_ABANDONED))
+
 # Event kinds that are provider chatter, not news the manager relays.
 NOISE_PREFIXES = ("worker_item.", "worker_thread.", "worker_turn.", "hook_")
 
@@ -157,7 +174,7 @@ def _lookup_pr(branch: str, cwd: str | None) -> dict[str, Any]:
             "--state",
             "all",
             "--json",
-            "number,state,mergeable,mergeStateStatus,baseRefName,mergedAt,mergeCommit",
+            "number,state,mergeable,mergeStateStatus,baseRefName,mergedAt,mergeCommit,headRefOid",
         ],
         cwd=cwd,
     )
@@ -191,6 +208,9 @@ def _lookup_pr(branch: str, cwd: str | None) -> dict[str, Any]:
             and _SHA_RE.fullmatch(merge_oid)
         ),
         "merge_commit": merge_oid if isinstance(merge_oid, str) else None,
+        # The head the pull request is at, or merged at: compared with the reviewed
+        # head before a merge is recorded.
+        "head": row.get("headRefOid") if isinstance(row.get("headRefOid"), str) else None,
     }
     if found["state"] != "OPEN":
         return found  # a merged or closed pull request has nothing left to run
@@ -239,13 +259,10 @@ def pr_states(
     - within a tick, results are cached per branch, so two tasks stacked on one
       branch cost one lookup pair.
     """
-    marks = ",".join("?" for _ in PR_TRACKED)
     rows = conn.execute(
         "SELECT t.id AS task_id, t.status, t.branch, t.worktree_path, r.local_path "
-        f"FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id WHERE t.status IN ({marks}) "
-        "AND t.branch IS NOT NULL AND t.branch != '' "
-        "AND (t.merged_sha IS NULL OR t.merged_sha = '') ORDER BY t.id",
-        PR_TRACKED,
+        f"FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id WHERE {TRACKED_SQL} ORDER BY t.id",
+        (*PR_TRACKED, *PR_ABANDONED),
     ).fetchall()
     cache: dict[str, dict[str, Any]] = dict(settled or {})
     states: list[dict[str, Any]] = []
@@ -404,17 +421,41 @@ def tick(
     # and whether it has merged or closed) from state, never from the forge.
     from middle_manager import merge_card
 
-    for entry in prs:
-        # A served-from-cache entry is not a new look; recording it would write an
-        # old CLOSED over a newer observation another process made.
+    for entry in prs if announce else []:
+        # A look (`--once`) writes nothing: what it saw is said, and the heartbeat's
+        # own tick is what records it. A served-from-cache entry is not a new look;
+        # recording it would write an old CLOSED over a newer observation another
+        # process made.
         if entry.get("known") and entry.get("pr") is not None and not entry.get("cached"):
             merge_card.record_observation(conn, int(entry["task_id"]), entry)
     recorded_merges: list[dict[str, Any]] = []
-    for entry in prs if announce else []:
+    unrecorded: list[dict[str, Any]] = []
+    for entry in prs:
         if entry.get("state") != "MERGED" or entry.get("merged") is not True:
             continue
         merged_sha = entry.get("merge_commit")
         if not isinstance(merged_sha, str) or not _SHA_RE.fullmatch(merged_sha):
+            continue
+        if not announce:
+            # Merged on the forge and not on the record: a duty until it is recorded.
+            unrecorded.append(
+                {"task_id": int(entry["task_id"]), "pr": entry.get("pr"), "unchecked": False}
+            )
+            continue
+        # Compared before it is recorded: the head that merged must be one that was
+        # reviewed (or checked by the merge call's intent). A merge of anything else
+        # is said loudly, once, and the task is not marked delivered.
+        unchecked = _unchecked(conn, entry, merged_sha)
+        if unchecked is not None:
+            unrecorded.append(
+                {
+                    "task_id": int(entry["task_id"]),
+                    "pr": entry.get("pr"),
+                    "unchecked": True,
+                    "merged_head": entry.get("head"),
+                    "merge_commit": merged_sha,
+                }
+            )
             continue
         from middle_manager.delivery import DeliveryError, record_merged
 
@@ -478,6 +519,15 @@ def tick(
             capability_news = [health.describe_drift(e) for e in health.capability_drift()]
     except Exception:  # noqa: BLE001 - a version probe must never take the heartbeat down
         capability_news = []
+    # A worktree removed under a task is noted once, before the events are read, so
+    # this tick says it; a look says each one that stands.
+    missing: list[dict[str, Any]] = []
+    try:
+        missing = missing_worktrees(conn)
+        if announce:
+            note_missing_worktrees(conn, missing)
+    except Exception:  # noqa: BLE001 - a missing folder must never take the heartbeat down
+        missing = []
     marks = ",".join("?" for _ in NEEDS_ME)
     needs_me = [
         dict(r)
@@ -495,8 +545,8 @@ def tick(
     ).fetchall():
         last_id = int(row["id"])
         kind = str(row["kind"])
-        if kind.startswith(NOISE_PREFIXES) or kind == health.DRIFT_EVENT:
-            continue  # drift has its own line, so it isn't counted twice
+        if kind.startswith(NOISE_PREFIXES) or kind in (health.DRIFT_EVENT, WORKTREE_MISSING_EVENT):
+            continue  # each has its own line, so it isn't counted twice
         if kind == "runner_superseded" and row["reason_code"] == "task_over":
             # The close, delivery or cancel that ended the task was the news.
             continue
@@ -527,6 +577,13 @@ def tick(
             capability_news = health.drift_news_since(conn, since_event_id, upto=last_id)
         except Exception:  # noqa: BLE001 - drift news must never take the heartbeat down
             capability_news = []
+    if announce:
+        try:
+            gone = _worktree_news(conn, since_event_id, upto=last_id)
+        except Exception:  # noqa: BLE001 - a news line must never take the heartbeat down
+            gone = []
+    else:
+        gone = [describe_missing_worktree(item) for item in missing]
     snapshot = {
         "at": now.isoformat(timespec="seconds"),
         "in_flight": in_flight,
@@ -536,6 +593,9 @@ def tick(
         "open_todos": len(board.open_todos(conn)),
         "prs": prs,
         "recorded_merges": recorded_merges,
+        "unrecorded_merges": unrecorded,
+        "worktrees_gone": gone,
+        "supervisor": supervisor_down(),
         "plans": plan_news,
         "over_limit": over_limit,
         "retired": retired,
@@ -549,6 +609,107 @@ def tick(
     }
     snapshot["idle"] = is_idle(snapshot)
     return snapshot
+
+
+def _unchecked(conn: sqlite3.Connection, entry: dict[str, Any], merged_sha: str) -> str | None:
+    """Why the head this pull request merged at was never checked, or None when it was.
+
+    The head that merged is the forge's head for the merged pull request. It must
+    be a head mm accepted: the one the newest review approved (or one mm's own
+    update-branch made from it), or the one a merge call wrote down before it ran.
+    That catches a commit that landed during a merge queue's wait, Bitbucket's
+    unpinned merge, and a merge whose own comparison never ran because the process
+    was killed. A mismatch, or a head the forge did not report, is recorded once as
+    an actionable event and a to-do, and the merge is not recorded.
+    """
+    from middle_manager import stack_merge
+
+    task_id = int(entry["task_id"])
+    accepted = stack_merge.accepted_heads(conn, task_id)
+    if stack_merge.landed_on_accepted(entry.get("head"), accepted):
+        return None
+    return stack_merge.unchecked_merge(
+        task_id,
+        entry.get("pr"),
+        stack_merge.expected_head(conn, task_id),
+        entry.get("head"),
+        merge_commit=merged_sha,
+        seen_by="the heartbeat",
+    )
+
+
+#: The event the heartbeat leaves, once, for a task whose worktree was removed under it.
+WORKTREE_MISSING_EVENT = "worktree_missing"
+
+
+def missing_worktrees(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Tasks still being worked whose leased worktree directory no longer exists.
+
+    Someone removed it outside mm (by hand, a cleanup script, a disk tidy). Nothing
+    mm runs crashes on it, but nothing says it either, until a review or a resume
+    meets it. A delivered, closed or cancelled task's worktree is prune's business.
+    """
+    rows = conn.execute(
+        "SELECT t.id, t.status, t.title, t.worktree_path FROM tasks t "
+        "JOIN leases l ON l.id = t.lease_id WHERE l.status = 'active' AND l.task_id = t.id "
+        "AND t.worktree_path IS NOT NULL AND t.worktree_path != '' "
+        "AND t.status NOT IN ('delivered', 'closed', 'cancelled') ORDER BY t.id"
+    ).fetchall()
+    return [
+        {"task_id": int(r["id"]), "status": r["status"], "path": r["worktree_path"]}
+        for r in rows
+        if not os.path.isdir(r["worktree_path"])
+    ]
+
+
+def describe_missing_worktree(item: dict[str, Any]) -> str:
+    task_id = item["task_id"]
+    return (
+        f"task {task_id}'s worktree {item['path']} is gone (removed outside mm): "
+        f"`mm resume {task_id}` rebuilds it from its branch and starts the worker, or "
+        f'`mm task close {task_id} --reason "..."` lets the task go'
+    )
+
+
+def note_missing_worktrees(conn: sqlite3.Connection, missing: list[dict[str, Any]]) -> None:
+    """Record each missing worktree once (per task and path), for the heartbeat to say."""
+    from middle_manager.state import store
+
+    for item in missing:
+        said = conn.execute(
+            "SELECT 1 FROM events WHERE task_id = ? AND kind = ? "
+            "AND json_extract(payload, '$.path') = ? LIMIT 1",
+            (item["task_id"], WORKTREE_MISSING_EVENT, item["path"]),
+        ).fetchone()
+        if said is not None:
+            continue
+        task = store.get_task(conn, item["task_id"])
+        store.append_event(
+            conn,
+            kind=WORKTREE_MISSING_EVENT,
+            payload={**item, "summary": describe_missing_worktree(item)},
+            run_id=task["run_id"] if task is not None else None,
+            task_id=item["task_id"],
+        )
+
+
+def _worktree_news(conn: sqlite3.Connection, since: int, *, upto: int) -> list[str]:
+    rows = conn.execute(
+        "SELECT json_extract(payload, '$.summary') AS summary FROM events "
+        "WHERE id > ? AND id <= ? AND kind = ? ORDER BY id",
+        (since, upto, WORKTREE_MISSING_EVENT),
+    ).fetchall()
+    return [str(row["summary"]) for row in rows if row["summary"]]
+
+
+def supervisor_down() -> str | None:
+    """The first-line sentence when no supervisor answers for this home, else None."""
+    try:
+        from middle_manager.supervisor import version
+
+        return version.supervisor_down()
+    except Exception:  # noqa: BLE001 - this check must never take the heartbeat down
+        return None
 
 
 def _over_limit_news(conn: sqlite3.Connection, since: int, *, upto: int) -> list[str]:
@@ -607,6 +768,10 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
         return False
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
         return False
+    if snapshot.get("unrecorded_merges") or snapshot.get("worktrees_gone"):
+        return False  # named on every tick until it is recorded or seen to
+    if snapshot.get("supervisor_news"):
+        return False
     if snapshot.get("plans") or snapshot.get("notes_expired") or snapshot.get("memory"):
         return False
     if snapshot.get("capability"):
@@ -628,6 +793,7 @@ def _when(snapshot: dict[str, Any]) -> str:
 def render(snapshot: dict[str, Any]) -> str:
     """The one line a harness monitor relays: what is running, what is owed, what is new."""
     when = _when(snapshot)
+    first = f"{snapshot['supervisor_news']} | " if snapshot.get("supervisor_news") else ""
     if snapshot["in_flight"]:
         parts = []
         for e in snapshot["in_flight"]:
@@ -640,7 +806,7 @@ def render(snapshot: dict[str, Any]) -> str:
         in_flight = "no workers in flight"
     needs = ", ".join(f"t{r['id']} {r['status']}" for r in snapshot["needs_me"]) or "none"
     new = ", ".join(f"{k}×{v}" for k, v in sorted(snapshot["new_events"].items())) or "none"
-    line = f"TEAM {when} — {in_flight} | needs me: {needs}"
+    line = f"TEAM {when} — {first}{in_flight} | needs me: {needs}"
     segments = [s for s in (describe_pr(e) for e in snapshot.get("prs", [])) if s]
     if segments:
         line += " | prs: " + "; ".join(segments)
@@ -653,6 +819,23 @@ def render(snapshot: dict[str, Any]) -> str:
             for m in snapshot["recorded_merges"]
         )
         line += " | merged: " + landed
+    for item in snapshot.get("unrecorded_merges") or []:
+        if item.get("unchecked"):
+            commit = item.get("merge_commit") or "<merge sha>"
+            line += (
+                f" | NOT RECORDED: task {item['task_id']} PR #{item['pr']} merged at "
+                f"{str(item.get('merged_head') or 'a head the forge did not report')[:12]}, "
+                f"not a reviewed head; review what merged, then `mm deliver {item['task_id']} "
+                f"--merged {commit}`"
+            )
+        else:
+            line += (
+                f" | merged on the forge, not recorded in mm: task {item['task_id']} "
+                f"PR #{item['pr']} (the heartbeat compares it with the reviewed head and "
+                "records it)"
+            )
+    if snapshot.get("worktrees_gone"):
+        line += " | " + "; ".join(snapshot["worktrees_gone"])
     if snapshot.get("plans"):
         line += " | plans: " + "; ".join(snapshot["plans"])
     if snapshot.get("over_limit"):
@@ -805,21 +988,23 @@ def duties(conn: sqlite3.Connection) -> list[str]:
     stall, just as it is with a worker in flight.
     """
     found: list[str] = []
-    marks = ",".join("?" for _ in PR_TRACKED)
     from middle_manager import merge_card
 
     rows = conn.execute(
-        f"SELECT id FROM tasks WHERE status IN ({marks}) AND branch IS NOT NULL "
-        "AND branch != '' AND (merged_sha IS NULL OR merged_sha = '')",
-        PR_TRACKED,
+        f"SELECT t.id FROM tasks t WHERE {TRACKED_SQL}", (*PR_TRACKED, *PR_ABANDONED)
     ).fetchall()
-    # A pull request last seen merged or closed has nothing left for a tick to record.
-    waiting_merge = sum(
-        1
+    seen = {
+        int(row["id"]): str(merge_card.observed(conn, int(row["id"])).get("state") or "").upper()
         for row in rows
-        if str(merge_card.observed(conn, int(row["id"])).get("state") or "").upper()
-        not in ("MERGED", "CLOSED")
-    )
+    }
+    # A pull request last seen closed has nothing left for a tick to record. One seen
+    # merged but not on the record is the most important thing waiting: a tick
+    # records it (after comparing it with the reviewed head), or a person does.
+    waiting_merge = sum(1 for state in seen.values() if state not in ("MERGED", "CLOSED"))
+    unrecorded = sorted(task_id for task_id, state in seen.items() if state == "MERGED")
+    if unrecorded:
+        named = ", ".join(f"task {task_id}" for task_id in unrecorded)
+        found.append(f"merged on the forge, not recorded in mm: {named}")
     if waiting_merge:
         found.append(f"{waiting_merge} branch(es) waiting to merge")
     with contextlib.suppress(sqlite3.Error):
@@ -928,6 +1113,7 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
     previous: dict[str, dict[str, Any]] | None = None
     settled: dict[str, dict[str, Any]] = {}
     idle_ticks = 0
+    down_said = False
 
     def emit(snapshot: dict[str, Any], text: str) -> None:
         line = json.dumps(snapshot, default=str) if as_json else text
@@ -948,6 +1134,14 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         since = snapshot["last_event_id"]
         previous = pr_index(snapshot["prs"])
         settled = settled_index(settled, snapshot["prs"])
+        # A supervisor that is not running is said first: by a look every time, by
+        # the heartbeat once each time it goes down (said again if it comes back and
+        # goes down again).
+        down = snapshot.get("supervisor")
+        if down and (once or not down_said):
+            snapshot["supervisor_news"] = down
+            snapshot["idle"] = False
+        down_said = bool(down)
         if once:  # a single tick is always spoken, idle or not
             line = render(snapshot)
             if not heartbeat_running():

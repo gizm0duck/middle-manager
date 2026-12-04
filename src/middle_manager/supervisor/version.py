@@ -85,6 +85,50 @@ def running_mismatch(timeout: float = PING_TIMEOUT_SECONDS) -> str | None:
     return mismatch(ping)
 
 
+#: What every status surface says first while no supervisor runs for this home.
+#: Nothing launches, resumes or records a turn until one does, so it comes before
+#: anything else they say.
+NOT_RUNNING = "supervisor: not running — start it with `mm supervisor start`"
+
+
+def supervisor_down(timeout: float = PING_TIMEOUT_SECONDS) -> str | None:
+    """The first-line sentence when no supervisor answers for this home; None when one does."""
+    return supervisor_line(timeout, only_down=True)
+
+
+def supervisor_line(
+    timeout: float = PING_TIMEOUT_SECONDS, *, only_down: bool = False
+) -> str | None:
+    """What a status surface says first about the supervisor, from one ping.
+
+    Not running (nothing listens on this home's socket), not answering (it holds the
+    socket but did not reply in ``timeout`` seconds), running other code than this
+    `mm` (the restart sentence), or None when it is up and current. Never raises.
+    """
+    ping, down = probe(timeout)
+    if down or only_down or ping is None:
+        return down
+    return mismatch(ping)
+
+
+def probe(timeout: float = PING_TIMEOUT_SECONDS) -> tuple[dict | None, str | None]:
+    """One ping: the supervisor's answer, or None and the sentence that says why not."""
+    from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
+
+    try:
+        ping = SupervisorClient().ping(timeout=timeout)
+    except SupervisorUnavailable:
+        return None, NOT_RUNNING
+    except (OSError, ValueError):
+        return None, (
+            f"supervisor: did not answer within {timeout:g}s — it may be busy or hung; "
+            "`mm supervisor status` checks it again"
+        )
+    if not ping or not ping.get("ok", True):
+        return None, None
+    return ping, None
+
+
 def outdated_reply(cmd: object) -> str:
     """The error for a command an older supervisor does not know."""
     return f"{RESTART} (it does not know `{cmd}`)"

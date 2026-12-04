@@ -96,6 +96,24 @@ def _pid_alive(pid: int | None) -> bool:
     return True
 
 
+def _provably_gone(row) -> bool:
+    """True when the worker a runner row names is gone, as the per-minute mark sees it.
+
+    No process on the pid at all (what `mm reconcile` checks), or a live process
+    whose start time reads and differs from the one the row recorded (the pid was
+    reused). A live process the row cannot be compared with (an older row with no
+    start time, or `ps` unreadable) is not proven gone, so nothing is marked.
+    """
+    pid = row["pid"]
+    if not _pid_alive(pid):
+        return True
+    recorded = row["pid_started"] if "pid_started" in row.keys() else None  # noqa: SIM118
+    if not recorded:
+        return False
+    current = procs.process_started(pid)
+    return current is not None and current != recorded
+
+
 def _worker_group_alive(pid: int | None) -> bool:
     """True while ``pid`` is alive and still leads its own process group.
 
@@ -1742,6 +1760,22 @@ class Supervisor:
                     "retried when a slot frees, on reconcile, and every minute"
                 ),
             }
+        if not self._turn_watched_here(conn, task_id):
+            # No runner thread here watches this worker (an earlier supervisor started
+            # it): its turn's end delivers nothing. Say what is true.
+            what = (
+                "queued; no runner of this supervisor watches this worker, so its turn "
+                "ending delivers nothing: it travels when the task is next resumed "
+                f"(`mm resume {task_id}`)"
+            )
+            return {
+                "mode": "checkpoint_pending",
+                "task_id": task_id,
+                "steer_event": event_id,
+                "delivery": delivery,
+                "queue": queue,
+                "note": f"{why}; {what}",
+            }
         if delivery == "replace":
             what = (
                 f"queued as a replacement: it supersedes the {len(superseded)} message(s) "
@@ -2166,6 +2200,24 @@ class Supervisor:
             (task["id"], ignore_runner),
         ).fetchone()
         return bool(runner) and runner["status"] in ("starting", "running")
+
+    def _turn_watched_here(self, conn, task_id: int) -> bool:
+        """Will a runner thread of this supervisor see the task's current turn end?
+
+        True when no worker is live for it at all (the steer is then sent by the
+        next resume, which this supervisor makes), or when a thread or a launch here
+        holds it. False for a worker only a runner row knows about.
+        """
+        rows = store.live_runners_for_task(conn, task_id)
+        if not rows:
+            return True
+        with self._lock:
+            thread = self._threads.get(task_id)
+            if thread is not None and thread.is_alive():
+                return True
+            if any(e.task_id == task_id for e in self._executions.values()):
+                return True
+            return any(self._finishing_for_locked(row) is not None for row in rows)
 
     def _pending_checkpoint_steers(self, conn, task_id: int) -> list[tuple[int, dict]]:
         """Queued checkpoint steers not yet carried by a launch, oldest first.
@@ -2728,7 +2780,26 @@ class Supervisor:
             return False
         # Settled for now: no worker is on any task, so nothing more arrives until
         # the manager acts. A stopped or recovering task waits on it too.
-        return all(t["status"] not in store.RUNNING_STATUSES for t in tasks)
+        if any(t["status"] in store.RUNNING_STATUSES for t in tasks):
+            return False
+        # Not settled while a task is about to start again by itself: a queued steer
+        # its runner thread here is about to deliver (the turn just ended, the resume
+        # is next), or a continuation a refusal deferred, retried every minute. A
+        # manager told "all terminal" reviews a head that is about to move.
+        return not any(self._restarts_by_itself(conn, t) for t in tasks)
+
+    def _restarts_by_itself(self, conn, task) -> bool:
+        if task["status"] in lifecycle.TERMINAL_STATUSES:
+            return False
+        task_id = int(task["id"])
+        with self._lock:
+            thread = self._threads.get(task_id)
+            here = (thread is not None and thread.is_alive()) or any(
+                e.task_id == task_id for e in self._executions.values()
+            )
+        if here and self._pending_checkpoint_steers(conn, task_id):
+            return True
+        return any(pending == task_id for pending, _ in _pending_deferred(conn))
 
     def wait_actionable(self, run_id: int, timeout: float = 30.0, after_seq: int = 0) -> dict:
         """Block until the run has actionable events newer than ``after_seq`` (a cursor).
@@ -2739,6 +2810,11 @@ class Supervisor:
         """
         from middle_manager.command_center import wake
 
+        if store.get_run(init_db(), run_id) is None:
+            # Nothing would ever arrive for it: refuse at once, never wait it out.
+            raise SupervisorError(
+                f"run {run_id} not found; `mm board` lists the runs and their tasks"
+            )
         deadline = time.monotonic() + timeout
         while True:
             conn = init_db()
@@ -2780,6 +2856,86 @@ class Supervisor:
     # ------------------------------------------------------------------ #
     # Reconcile
     # ------------------------------------------------------------------ #
+    def mark_orphans(self) -> list[dict]:
+        """The marking half of reconcile, for the supervisor's per-minute tick.
+
+        A runner row no thread of this supervisor holds belongs to a worker nobody
+        watches: one an earlier supervisor started, or a `finishing` row whose
+        recording supervisor is gone. When that worker is provably gone (no process
+        runs on the pid, or one with another start time than the row recorded
+        does: see `_provably_gone`) its turn can never be recorded, so the task is marked
+        `needs_recovery` and an `error` event says so: the event wakes `mm wait`,
+        and the heartbeat names the task under "needs me". A live process that
+        cannot be proven either way is left alone (`mm health` names it).
+
+        It never relaunches anything: no continuation is retried and no queued steer
+        is sent; the task moves only when a person resumes or closes it. A stopping
+        supervisor marks nothing (its drain records every turn it interrupts), and
+        two marks at once write one status and one event: the status is the same
+        compare-and-set a turn's end uses.
+        """
+        if self._stopping.is_set():
+            return []
+        conn = init_db()
+        marked: list[dict] = []
+        for row in store.live_runners(conn):
+            task_id = int(row["task_id"])
+            with self._lock:
+                thread = self._threads.get(task_id)
+                held = (
+                    self._finishing_for_locked(row) is not None
+                    or (thread is not None and thread.is_alive())
+                    or any(e.task_id == task_id for e in self._executions.values())
+                )
+            if held or self._stopping.is_set():
+                continue
+            if not _provably_gone(row):
+                continue
+            finishing = row["phase"] == store.FINISHING
+            recovered = store.end_turn(
+                conn,
+                task_id=task_id,
+                runner_id=row["id"],
+                status="needs_recovery",
+                exit_code=-1,
+                over=store.RUNNING_STATUSES,
+                row_status="orphaned",
+            )
+            if not recovered:
+                # The task moved on (closed, delivered, resumed) or another mark won:
+                # close the row, write nothing.
+                conn.execute(
+                    "UPDATE runners SET status = 'orphaned' WHERE id = ? "
+                    "AND status IN ('starting', 'running')",
+                    (row["id"],),
+                )
+                conn.commit()
+                continue
+            task = store.get_task(conn, task_id)
+            what = (
+                "its turn was being recorded by a supervisor that is gone"
+                if finishing
+                else "its worker process is gone and no supervisor recorded its turn"
+            )
+            store.append_event(
+                conn,
+                kind="error",
+                payload={
+                    "task_id": task_id,
+                    "runner": row["id"],
+                    "reason_code": "orphan_gone",
+                    "summary": (
+                        f"task {task_id}: {what}; marked needs_recovery. Nothing restarts "
+                        f"it by itself: `mm resume {task_id}` carries on (with any steer "
+                        f"queued for it), or `mm task close {task_id}` lets it go"
+                    ),
+                },
+                run_id=task["run_id"] if task else None,
+                task_id=task_id,
+            )
+            marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
+        return marked
+
     def reconcile(self) -> dict:
         """Find half-alive runners and mark them for recovery (fail-closed)."""
         conn = init_db()
