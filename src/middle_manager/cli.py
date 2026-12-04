@@ -492,13 +492,20 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
             print("supervisor stopped")
         return 0
 
+    from middle_manager.supervisor import version
+
     client = SupervisorClient()
     try:
         if args.supervisor_cmd == "status":
-            resp = client.ping()
+            resp = client.ping(timeout=version.PING_TIMEOUT_SECONDS)
+            outdated = version.mismatch(resp)
+            if outdated:
+                print(outdated)
             found = daemon.recorded("supervisor")
             how = " (detached)" if found.pid is not None and found.pid == resp.get("pid") else ""
-            print(f"supervisor up (pid {resp.get('pid')}){how} at {default_socket_path()}")
+            code = resp.get("code_version")
+            served = f"; code {code}, schema {resp.get('schema_version')}" if code else ""
+            print(f"supervisor up (pid {resp.get('pid')}){how} at {default_socket_path()}{served}")
             if how:
                 print(f"log: {daemon.log_path('supervisor')}")
             if found.note():
@@ -1817,7 +1824,14 @@ def _cmd_health(args: argparse.Namespace) -> int:
         else health.quiet_threshold()
     )
     from middle_manager import compose, plan_review
+    from middle_manager.supervisor import version
 
+    try:
+        outdated = version.running_mismatch()
+    except Exception:  # noqa: BLE001 - health must report even when the check fails
+        outdated = None
+    if outdated and not args.json:
+        print(outdated)
     entries = health.check(quiet_after=quiet_after)
     tools = health.claude_tool_profile()
     stacks = compose.prunable_stacks()
@@ -1838,6 +1852,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "capability_drift": drift,
                     "supervisor_thread_deaths": deaths,
                     "unproven_workers": unproven,
+                    "supervisor_outdated": outdated,
                 },
                 indent=2,
             )
@@ -1851,7 +1866,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     for death in deaths:
         print(health.describe_thread_death(death))
     for entry in unproven:
-        print(health.describe_unproven_worker(entry))
+        print(health.describe_unproven_worker(entry, supervisor_outdated=bool(outdated)))
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")
@@ -2465,6 +2480,23 @@ def _cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
+def _say_if_supervisor_outdated() -> str | None:
+    """Print, as the first line, that the supervisor runs other code than this `mm`.
+
+    Between an update and the restart, the new CLI talks to the old supervisor; every
+    status surface says so before anything else. Never fails the command.
+    """
+    try:
+        from middle_manager.supervisor import version
+
+        outdated = version.running_mismatch()
+    except Exception:  # noqa: BLE001 - a status surface must never crash on this check
+        return None
+    if outdated:
+        print(outdated)
+    return outdated
+
+
 def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
     """Is the heartbeat running, and is anything listening to it? Loud only when it matters.
 
@@ -2499,6 +2531,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     from middle_manager.paths import config_path, mm_home
     from middle_manager.repos import list_repos
 
+    _say_if_supervisor_outdated()
     print(f"mm home: {mm_home()}")
     print(f"config:  {'present' if config_path().exists() else 'missing (run mm setup)'}")
     try:

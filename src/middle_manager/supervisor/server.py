@@ -30,6 +30,7 @@ import threading
 import time
 
 from middle_manager.paths import ensure_layout, mm_home, run_dir
+from middle_manager.supervisor import version
 from middle_manager.supervisor.core import Supervisor, SupervisorError
 from middle_manager.supervisor.protocol import encode, read_request
 from middle_manager.supervisor.threads import guarded_thread, record_thread_death
@@ -61,6 +62,8 @@ class SupervisorServer:
         """``app``: also run the Command Center (the real ``mm supervisor`` paths do;
         tests that start a supervisor leave it off so they never bind a fixed port)."""
         ensure_layout()
+        #: The code this supervisor loaded, read once at start; its ping reports it.
+        self.code_version = version.code_version()
         self.socket_path = socket_path or default_socket_path()
         self.supervisor = Supervisor()
         self._sock: socket.socket | None = None
@@ -323,7 +326,14 @@ class SupervisorServer:
         sup = self.supervisor
         try:
             if cmd == "ping":
-                return {"ok": True, "pid": os.getpid()}
+                # The code and schema it serves, so a CLI updated since this
+                # supervisor started can say to restart it (supervisor/version.py).
+                return {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "code_version": self.code_version,
+                    "schema_version": version.schema_version(),
+                }
             if cmd == "dispatch_task":
                 return {
                     "ok": True,

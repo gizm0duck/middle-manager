@@ -67,6 +67,13 @@ It prints the tasks it interrupted, the ones it had to kill, and any turn still
 being recorded when it exited (that one is `mm reconcile`'s after the restart).
 Do not kill workers by hand.
 
+This stop comes before the pull, never after: a supervisor keeps running the code
+it started with, so pulling under a live one leaves the new CLI talking to old
+code. If `mm status`, `mm health`, `mm doctor` or `mm supervisor status` ever says
+"the supervisor is running older code; restart it", this step was missed: go back
+to step 1 for the workers it runs, then stop it and start it again. Until then
+`mm health` withholds its kill advice; follow it, and kill nothing.
+
 ## 4. Pull the latest main
 
 In the harness root: `git status --porcelain` must be empty. A dirty harness checkout
@@ -101,8 +108,9 @@ Every step is idempotent; run all of them, in order:
 `mm supervisor start` (never `serve` in a harness background task) and
 `mm watch --detach`, then re-arm `mm watch --follow` as your harness background
 monitor (stopping the watch in step 3 left the old listener saying `HEARTBEAT
-STOPPED`; stop it). Confirm with `mm supervisor status` — it says `(detached)` and
-names the log — and `mm status`, whose heartbeat line says the listener is armed.
+STOPPED`; stop it). Confirm with `mm supervisor status` — it says `(detached)`,
+names the log and the code it serves, and no line says to restart it — and
+`mm status`, whose heartbeat line says the listener is armed.
 
 ## 7. Pick back up where the work was paused
 
