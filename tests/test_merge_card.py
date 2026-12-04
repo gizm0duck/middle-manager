@@ -6,6 +6,7 @@ import json
 import math
 import re
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 
@@ -168,7 +169,15 @@ def test_a_merge_the_user_promised_comes_back_a_day_later_while_still_open(
 
     conn.execute("UPDATE cards SET updated_at = '2020-01-01T00:00:00+00:00' WHERE key = ?", (key,))
     conn.commit()
+    # The forge was last asked before the promise, so the card cannot claim it is open.
+    before = datetime(2019, 12, 31, tzinfo=UTC)
+    merge_card.record_observation(conn, task_id, {"pr": 41, "state": "OPEN"}, now=before)
     assert _merge_keys(conn) == [key]
+    card = deck.find(conn, key)
+    assert card.title.startswith("You said you would merge it, and I have not seen it merge")
+
+    # Once the forge has been asked since, an open pull request is "still open".
+    merge_card.record_observation(conn, task_id, {"pr": 41, "state": "OPEN", "ci": "pass"})
     card = deck.find(conn, key)
     assert card.title.startswith("Still open, and you said you would merge it")
 

@@ -84,6 +84,18 @@ def _said_merge_on_forge(conn: sqlite3.Connection, key: str) -> datetime | None:
     return deck._parse(row["updated_at"])
 
 
+def _promise_words(said: datetime, checked_at: Any) -> str:
+    """How a returned card says the promised merge has not happened.
+
+    "Still open" is only true when the forge was asked after the promise; an older
+    observation could miss a merge the user already made.
+    """
+    checked = deck._parse(checked_at) if isinstance(checked_at, str) else None
+    if checked is not None and checked > said:
+        return "Still open, and you said you would merge it"
+    return "You said you would merge it, and I have not seen it merge"
+
+
 def merge_options() -> tuple[tuple[str, str, str], ...]:
     """The card's options under the current merge authority."""
     from middle_manager.config import merge_allowed
@@ -197,7 +209,7 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
         said = _said_merge_on_forge(conn, f"{PREFIX}{task['id']}")
         if said is not None and datetime.now(UTC) >= said + MERGE_ON_FORGE_REMINDER:
             stamp = max(stamp, (said + MERGE_ON_FORGE_REMINDER).isoformat())
-            title = f"Still open, and you said you would merge it: {title}"
+            title = f"{_promise_words(said, seen.get('checked_at'))}: {title}"
         number = pr_number(delivered.get("pr_url"))
         if number is None and isinstance(seen.get("pr"), int):
             number = seen["pr"]

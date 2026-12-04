@@ -170,28 +170,26 @@ def _cmd_config(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
+            if args.allow_merge:
+                # Turning it on: record first, so a database error never leaves merging
+                # on with nothing saying who allowed it.
+                print(f"recorded as decision #{_record_merge_authority(True, quote)}")
             if args.allow_merge is not None:
                 overrides["merge"] = args.allow_merge
-                # Record before saving: a database error must never leave merging on
-                # with nothing saying who allowed it.
-                from middle_manager import decisions
-                from middle_manager.state import init_db
-
-                conn = init_db()
-                live = decisions.merge_authority(conn)
-                decision_id = decisions.record_decision(
-                    conn,
-                    question=decisions.MERGE_AUTHORITY_QUESTION,
-                    answer="yes" if args.allow_merge else "no",
-                    scope="global",
-                    rationale=quote or None,
-                )
-                if live is not None:
-                    decisions.supersede(conn, int(live["id"]), decision_id)
-                conn.close()
-                print(f"recorded as decision #{decision_id}")
             cfg = config_authority(overrides)
             print(f"merge authority: {'on' if cfg.authority.merge else 'off'}")
+            if args.allow_merge is False:
+                # Turning it off: save first, so a database error never leaves merging
+                # on; a failed record is said, not fatal.
+                try:
+                    print(f"recorded as decision #{_record_merge_authority(False, quote)}")
+                except Exception as exc:  # noqa: BLE001 - merging is already off
+                    print(
+                        f"merging is off, but recording that decision failed ({exc}); "
+                        "the handoff may still show the old grant until it is recorded "
+                        "with `mm config authority --no-allow-merge`",
+                        file=sys.stderr,
+                    )
             return 0
         if args.config_cmd == "claude":
             from middle_manager.config import default_claude_allowed_tools, save_config
@@ -3640,6 +3638,28 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     if len(argv) >= 2 and argv[0] == "plan" and argv[1].isdigit():
         return [argv[0], "rollout", *argv[1:]]
     return argv
+
+
+def _record_merge_authority(allow: bool, quote: str) -> int:
+    """Record the user's merge-authority decision, superseding the live one."""
+    from middle_manager import decisions
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    try:
+        live = decisions.merge_authority(conn)
+        decision_id = decisions.record_decision(
+            conn,
+            question=decisions.MERGE_AUTHORITY_QUESTION,
+            answer="yes" if allow else "no",
+            scope="global",
+            rationale=quote or None,
+        )
+        if live is not None:
+            decisions.supersede(conn, int(live["id"]), decision_id)
+        return decision_id
+    finally:
+        conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:

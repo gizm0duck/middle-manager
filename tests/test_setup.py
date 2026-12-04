@@ -184,6 +184,29 @@ def test_the_merge_grant_is_recorded_before_the_config_is_saved(mm_home, monkeyp
     assert load_config().authority.merge is False
 
 
+def test_turning_merging_off_is_saved_even_if_the_record_fails(
+    mm_home, monkeypatch, capsys
+) -> None:
+    """C7 re-review: turning merging off saves first, so a database error can never
+    leave it on, and the command still succeeds and says the record failed."""
+    from middle_manager import decisions
+
+    save_config(MMConfig())
+    assert cli.main(["config", "authority", "--allow-merge", "--quote", "merge away"]) == 0
+    assert load_config().authority.merge is True
+    capsys.readouterr()
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(decisions, "record_decision", broken)
+    assert cli.main(["config", "authority", "--no-allow-merge"]) == 0
+    assert load_config().authority.merge is False
+    out = capsys.readouterr()
+    assert "merge authority: off" in out.out
+    assert "recording that decision failed" in out.err and "database is locked" in out.err
+
+
 def test_config_models_preserves_every_unrequested_setting(mm_home, monkeypatch) -> None:
     report = _fake_report(["claude", "codex"])
     monkeypatch.setattr(wizard, "discover", lambda: report)

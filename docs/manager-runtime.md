@@ -502,7 +502,9 @@ After preflight, on your first reply:
      cost-conscious to be, and whether you may merge pull requests yourself.
      Merge authority goes on only on the user's own words, never on your
      judgment and never from a card answer: `mm config authority --allow-merge
-     --quote "<their words>"` records them as a decision with the date. Until
+     --quote "<their words>"` records them as a decision with the date before
+     merging turns on; `--no-allow-merge` turns it off first and then records
+     that, so a failed record never leaves merging on. Until
      then, merging is off: the user merges on the forge and the heartbeat
      records it, or tells you in their own words that you may merge from now on.
    - **Set it up:** `mm setup` (with `--forge` and the user's answers), then
@@ -744,8 +746,8 @@ the pull request, not as a document committed to the repo.
   default, the first option is instead "I'll merge it on the forge": you don't
   merge, and the heartbeat records the merge when the forge reports it. If the
   pull request is still open a day after that answer, the card comes back
-  ("still open: you said you would merge it") until the forge shows it merged
-  or closed. One or two questions with clear options may stay in the chat.
+  until the forge shows it merged or closed. It says "still open" only when the
+  forge was asked after the answer; otherwise it says it has not seen the merge. One or two questions with clear options may stay in the chat.
   **Load the `align-with-the-user` skill** and follow it; it hands the mechanics to
   `review-surfaces`. A write-up that is mostly reading goes into the app as a
   proposal (`mm doc add`), and its decisions still go on the deck. Lavish is only
