@@ -31,6 +31,7 @@ So the facts live on the repository (``mm repo set <name> --compose-stack ...
 
 from __future__ import annotations
 
+import posixpath
 import shlex
 import sqlite3
 import string
@@ -52,6 +53,10 @@ DEFAULT_EVIDENCE_DIR = ".mm-evidence"
 DEFAULT_FULL_SUITE_OWNER = "ci"
 #: The task-scoped key holding the database host port assigned at dispatch.
 DB_PORT_KEY = "db_port"
+# The evidence directory a task was dispatched with, recorded on the task so the
+# auto-commit and `mm worktree prune` read the same value even if the repository's
+# setting changes later.
+EVIDENCE_DIR_KEY = "evidence_dir"
 #: The default variable name the recipe uses for that port. Compose files read it
 #: from the environment or the root ``.env``; Makefiles take it as a variable
 #: override. A repository whose Makefile spells it differently (acme-backend
@@ -138,6 +143,84 @@ def parse_port_base(value: str | int | None) -> int | None:
             f"--db-port-base must be between {MIN_PORT_BASE} and {MAX_PORT - 1}, got {port}"
         )
     return port
+
+
+def parse_evidence_dir(value: str | None, *, repo_path: str | None = None) -> str | None:
+    """A worktree-relative receipt directory, or None (empty) for the default.
+
+    The auto-commit holds back every untracked file under it and prune deletes
+    them with the slot, so it must name a directory of mm's own: relative, inside
+    the worktree, not the worktree itself, no ``..``, written in normal form, and
+    not a directory the repository tracks files in.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    candidate = raw.rstrip("/")
+    normal = posixpath.normpath(candidate) if candidate else ""
+    problem = ""
+    if raw.startswith("/") or "\\" in raw:
+        problem = "it must be a path relative to the worktree"
+    elif normal in ("", ".") or ".." in normal.split("/"):
+        problem = "it must name a directory inside the worktree, not the worktree or above it"
+    elif normal != candidate:
+        problem = f"write it in normal form ({normal!r})"
+    if not problem and repo_path:
+        proc = subprocess.run(
+            ["git", "-C", repo_path, "ls-files", "-z", "--", normal],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip("\0"):
+            problem = "the repository tracks files there, and those are work, not receipts"
+    if problem:
+        raise RepoEnvironmentError(f"--evidence-dir {raw!r} refused: {problem}")
+    return normal
+
+
+def evidence_dir_problem(value: str | None, *, checkout: str | None = None) -> str | None:
+    """Why a stored evidence directory is not usable, or None when it is (or unset)."""
+    try:
+        parse_evidence_dir(value, repo_path=checkout)
+    except RepoEnvironmentError as exc:
+        return str(exc)
+    return None
+
+
+def usable_evidence_dir(value: str | None, *, checkout: str | None = None) -> str:
+    """A stored evidence directory, checked again on read.
+
+    ``mm repo set`` refuses a bad one, but a row written before that check (or a
+    directory the repository has since started tracking) is still a stored value.
+    Trusting it held back real work and let prune delete it, so an unusable value
+    reads as unset: the default ``.mm-evidence``, which is mm's own. ``mm doctor``
+    names the stored value so it can be fixed.
+    """
+    if evidence_dir_problem(value, checkout=checkout):
+        return DEFAULT_EVIDENCE_DIR
+    return parse_evidence_dir(value) or DEFAULT_EVIDENCE_DIR
+
+
+def task_evidence_dir(
+    conn: sqlite3.Connection,
+    task_id: int | None,
+    repo_row=None,
+    *,
+    checkout: str | None = None,
+) -> str:
+    """The evidence directory a task was dispatched with; the repository's otherwise.
+
+    Every reader goes through here — the auto-commit, prune, ``mm receipt`` and
+    ``mm review show`` — so a later change to the repository's setting never moves
+    an existing task's receipts. The value is checked on read against ``checkout``
+    (the task's worktree; the base clone when omitted).
+    """
+    recorded = store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY) if task_id is not None else None
+    value = recorded or (_cell(repo_row, "evidence_dir") if repo_row is not None else None)
+    if checkout is None and repo_row is not None:
+        checkout = _cell(repo_row, "local_path") or None
+    return usable_evidence_dir(value, checkout=checkout)
 
 
 def parse_source_line_ceiling(value: str | int | None) -> int | None:
@@ -290,7 +373,10 @@ def set_fields(conn: sqlite3.Connection, name: str, **values) -> None:
         elif key in ("db_url_template", "test_db_url_template"):
             fields[key] = parse_url_template(value, "--" + key.replace("_", "-"))
         elif key == "evidence_dir":
-            fields[key] = str(value).strip().strip("/") or None
+            row = store.get_repo(conn, name)
+            fields[key] = parse_evidence_dir(
+                value, repo_path=_cell(row, "local_path") if row is not None else None
+            )
         else:
             fields[key] = str(value).strip() or None
     if fields:
@@ -446,8 +532,13 @@ def prepare(
         port = derive_port(env.db_port_base, task_id)
         if port is not None:
             store.set_task_env(conn, task_id, DB_PORT_KEY, str(port), source="dispatch")
-    ensure_excluded(worktree, env.evidence_dir)
-    evidence_path = str(Path(worktree) / env.evidence_dir)
+    # The first dispatch fixes the task's evidence directory; a later fresh start
+    # keeps it, so the receipts, the auto-commit and prune all agree on one place.
+    own = task_evidence_dir(conn, task_id, repo_row, checkout=_existing(worktree))
+    if store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY) != own:
+        store.set_task_env(conn, task_id, EVIDENCE_DIR_KEY, own, source="dispatch")
+    ensure_excluded(worktree, own)
+    evidence_path = str(Path(worktree) / own)
     process_env = _resolved_variables(env, task_id=task_id, compose_project=project, db_port=port)
     rules_line = None
     try:
@@ -646,8 +737,20 @@ def _exact_gate_line(gate: str, resolved: dict[str, str]) -> str:
     return line + "."
 
 
-def evidence_path_for(repo_row, worktree: str | None) -> str | None:
-    """Where this task's receipts are, for the reviewer. None without a worktree."""
+def _existing(worktree) -> str | None:
+    return str(worktree) if worktree and Path(worktree).is_dir() else None
+
+
+def evidence_path_for(
+    conn: sqlite3.Connection, task_id: int, repo_row, worktree: str | None
+) -> str | None:
+    """Where this task's receipts are. None without a worktree.
+
+    The task's recorded directory, never the repository's current setting: a
+    receipt filed after the setting changed must land where the auto-commit
+    holds it back.
+    """
     if not worktree:
         return None
-    return str(Path(worktree) / for_repo(repo_row).evidence_dir)
+    own = task_evidence_dir(conn, task_id, repo_row, checkout=_existing(worktree))
+    return str(Path(worktree) / own)

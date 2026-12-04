@@ -230,8 +230,8 @@ def _work(spec: dict, session_id: str) -> int:
     if "NOCOMMIT" in instructions:
         # A worker that left review evidence behind and never committed: the
         # supervisor's end-of-task auto-commit decides what belongs on the branch.
-        os.makedirs(f"{worktree}/evidence", exist_ok=True)
-        with open(f"{worktree}/evidence/after.png", "w", encoding="utf-8") as fh:
+        os.makedirs(f"{worktree}/.mm-evidence", exist_ok=True)
+        with open(f"{worktree}/.mm-evidence/after.png", "w", encoding="utf-8") as fh:
             fh.write("pretend screenshot\n")
         _emit({"type": "progress", "session_id": session_id, "text": "left work uncommitted"})
         _finish_the_gate(spec, session_id)

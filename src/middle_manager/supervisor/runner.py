@@ -48,15 +48,15 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
 
     Workers may or may not commit. The manager owns the reviewable commit, so a
     completed task with a dirty worktree is committed here with a generated
-    message — but only for the paths that belong on the branch. Evidence and
-    receipt directories a worker wrote for the review are held back (see
+    message — but only for the paths that belong on the branch. The task's
+    evidence directory, where a worker writes receipts for the review, is held back (see
     ``supervisor.autocommit``); they stay in the worktree and are named in the
     task's event, never silently swept into the commit.
     """
     if not spec.worktree_path:
         return Finalized()
     try:
-        committed, excluded = autocommit.stage(spec.worktree_path)
+        committed, excluded = autocommit.stage(spec.worktree_path, evidence_dir=spec.evidence_dir)
     except autocommit.StageError as exc:
         head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
         return Finalized(
@@ -64,6 +64,15 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
             excluded=exc.excluded,
             refused=exc.staged,
             error=exc.error,
+        )
+    except OSError as exc:
+        # Anything else that stops the staging is a refused safety commit too:
+        # the turn stops with the reason instead of escaping the runner.
+        head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
+        return Finalized(
+            head_sha=head or None,
+            refused=autocommit.changed_paths(spec.worktree_path),
+            error=f"the auto-commit could not run: {exc}",
         )
     refused: list[str] = []
     error = ""

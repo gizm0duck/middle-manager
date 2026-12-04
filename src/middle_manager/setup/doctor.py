@@ -85,11 +85,28 @@ def _repo_forges() -> list[dict]:
                 "forge_url": r.get("forge_url"),
                 "origin": r.get("origin"),
                 "stale_heads": _stale_heads(r),
+                "evidence_dir_problem": _evidence_dir_problem(r),
             }
             for r in list_repos()
         ]
     except Exception:  # noqa: BLE001 - diagnostics must not crash
         return []
+
+
+def _evidence_dir_problem(repo: dict) -> str | None:
+    """Why the stored ``--evidence-dir`` is not used, if it is not.
+
+    A value stored before ``mm repo set`` checked it (or a directory the repository
+    has since started tracking) reads as the default, so nothing is lost; this
+    line is how the user learns to fix it.
+    """
+    from middle_manager import environment
+
+    value = repo.get("evidence_dir")
+    if not value:
+        return None
+    path = repo.get("local_path")
+    return environment.evidence_dir_problem(value, checkout=path if path else None)
 
 
 def _stale_heads(repo: dict) -> dict:
@@ -220,6 +237,12 @@ def render_text(data: dict) -> str:
                 lines.append(
                     f"  {r['name']:<24} NO FORGE — deliver cannot open pull requests; "
                     "re-register it with `mm repo add <path> --forge-url <url>`"
+                )
+            problem = r.get("evidence_dir_problem")
+            if problem:
+                lines.append(
+                    f"  {r['name']:<24} {problem}; using .mm-evidence until "
+                    f"`mm repo set {r['name']} --evidence-dir <dir>` stores a usable one"
                 )
             for remote, head in (r.get("stale_heads") or {}).items():
                 lines.append(

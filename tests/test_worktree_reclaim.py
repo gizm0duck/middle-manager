@@ -171,6 +171,131 @@ def test_prune_skips_a_dirty_worktree_and_says_why(repo):
     assert Path(lease.worktree_path).exists()
 
 
+@pytest.mark.parametrize("evidence_dir", [None, "qa/receipts"])
+def test_held_back_receipts_do_not_keep_a_finished_slot(repo, evidence_dir):
+    """Finding A9: the auto-commit leaves mm's receipts untracked in the slot, and
+    prune read them as uncommitted work, so the slot was never reclaimed."""
+    if evidence_dir:
+        repos.set_settings(repo.name, evidence_dir=evidence_dir)
+    receipts = Path(evidence_dir or ".mm-evidence")
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    Path(lease.worktree_path, receipts).mkdir(parents=True)
+    Path(lease.worktree_path, receipts, "after.png").write_text("screenshot\n")
+    Path(lease.worktree_path, receipts, "gate.txt").write_text("ok\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+    assert entry.dirty is False and entry.reclaimable is True
+    assert f"2 receipt file(s) in {receipts}/" in entry.reason
+
+    res = prune()
+
+    assert [r["task_id"] for r in res["removed"]] == [task_id]
+    assert not Path(lease.worktree_path).exists()
+
+
+def test_a_file_a_user_rule_held_back_keeps_the_slot(repo, monkeypatch):
+    """Only the evidence directory is ignored: a user who excludes `notes/` has the
+    only copy of those files in the worktree."""
+    monkeypatch.setenv("MM_AUTOCOMMIT_EXCLUDE", "notes/,*.log")
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    Path(lease.worktree_path, "notes").mkdir()
+    Path(lease.worktree_path, "notes", "todo.md").write_text("only copy\n")
+    Path(lease.worktree_path, "run.log").write_text("only copy\n")
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert res["skipped"][0]["task_id"] == task_id
+    assert res["skipped"][0]["dirty"] is True
+    assert Path(lease.worktree_path, "notes", "todo.md").exists()
+    assert Path(lease.worktree_path, "run.log").exists()
+
+
+def test_prune_ignores_the_evidence_dir_the_task_was_dispatched_with(repo):
+    """The repository's setting can change after dispatch; the auto-commit used the
+    task's value, so prune must too."""
+    from middle_manager import environment
+
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    store.set_task_env(
+        init_db(), task_id, environment.EVIDENCE_DIR_KEY, "qa/receipts", source="dispatch"
+    )
+    repos.set_settings(repo.name, evidence_dir="later")
+    Path(lease.worktree_path, "qa", "receipts").mkdir(parents=True)
+    Path(lease.worktree_path, "qa", "receipts", "gate.txt").write_text("ok\n")
+    Path(lease.worktree_path, "later").mkdir()
+    Path(lease.worktree_path, "later", "unsaved.md").write_text("only copy\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+
+    assert entry.evidence_dir == "qa/receipts"
+    assert entry.dirty is True and entry.held_back == 1
+
+
+def test_an_evidence_dir_stored_before_it_was_checked_is_not_trusted(mm_home, source_repo):
+    """With `src` already in the repository row, prune removed a worktree holding
+    an untracked `src/new_module.py`: the stored value was never checked again."""
+    from middle_manager import environment
+
+    Path(source_repo, "src").mkdir()
+    Path(source_repo, "src", "app.py").write_text("tracked\n")
+    _git(source_repo, "add", "src/app.py")
+    _git(source_repo, "commit", "-qm", "src")
+    repo = repos.add_repo(source_repo)
+    store.update_repo_fields(init_db(), repo.name, evidence_dir="src")
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    assert Path(lease.worktree_path, "src", "app.py").exists()
+    Path(lease.worktree_path, "src", "new_module.py").write_text("only copy\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+    assert entry.evidence_dir == environment.DEFAULT_EVIDENCE_DIR
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert Path(lease.worktree_path, "src", "new_module.py").exists()
+
+
+@pytest.mark.parametrize("value", ["/", ".", "./", "..", "../x", "/abs", "a//b"])
+def test_an_unusable_recorded_evidence_dir_reads_as_the_default(repo, value):
+    from middle_manager import environment
+
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    store.set_task_env(init_db(), task_id, environment.EVIDENCE_DIR_KEY, value, source="dispatch")
+    Path(lease.worktree_path, "top.txt").write_text("only copy\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+
+    assert entry.evidence_dir == environment.DEFAULT_EVIDENCE_DIR
+    assert entry.dirty is True
+
+
+def test_a_link_into_scratch_that_keeps_a_slot_is_named(repo, tmp_path):
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    Path(lease.worktree_path, "scratchlink").symlink_to(outside)
+
+    res = prune()
+
+    assert res["removed"] == []
+    reason = res["skipped"][0]["reason"]
+    assert "uncommitted changes" in reason and "scratchlink" in reason
+    assert "link(s) into scratch space" in reason
+
+
+def test_a_user_file_named_like_evidence_still_keeps_the_slot(repo):
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    Path(lease.worktree_path, "src", "receipts").mkdir(parents=True)
+    Path(lease.worktree_path, "src", "receipts", "model.py").write_text("work\n")
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert res["skipped"][0]["dirty"] is True
+    assert Path(lease.worktree_path).exists()
+
+
 def test_prune_skips_a_worktree_holding_commits_no_remote_has(repo):
     task_id, lease = _lease_a_task(repo, status="delivered")
     _commit_in(lease.worktree_path)

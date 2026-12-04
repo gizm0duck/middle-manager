@@ -7,71 +7,192 @@ worktree: on 2026-09-02 a task's evidence directory — screenshots and receipts
 written for the review, never meant for the branch — landed in the commit and the
 commit had to be rebuilt clean before it could ship.
 
-Two filters now decide what is staged:
+Three filters now decide what is staged:
 
 1. anything ``.gitignore`` ignores is never a candidate (``git status`` does not
-   offer ignored paths, and we never use ``add -f``); and
-2. an ordered exclusion list, last match wins, with ``!`` negating — so ``*.png``
-   can be excluded while ``docs/`` keeps its diagrams.
+   offer ignored paths, and we never use ``add -f``);
+2. the user's own rules, ``MM_AUTOCOMMIT_EXCLUDE`` (comma-separated, read from
+   the supervisor's environment), with exactly ``.gitignore`` meaning because git
+   itself applies them (``git ls-files --exclude-from``). mm ships no rules of its
+   own in that list; and
+3. mm's built-ins, which no user rule can undo (:func:`held_back_by_mm`): an
+   untracked file in the task's evidence directory at the worktree root, and a
+   path whose real location is scratch space outside the worktree.
+
+The old defaults matched by name anywhere — any ``evidence/`` or ``receipts/``
+directory and every ``*.png`` outside ``docs/`` — which held back a user's
+``src/receipts/model.py`` and ``static/logo.png`` as if they were screenshots. A
+file of the user's is work whatever it is called.
 
 Whatever is held back is reported, not silently dropped: it stays in the worktree
-and is named in the task's ``autocommit`` event.
+and is named in the task's ``autocommit`` event. ``mm worktree prune`` ignores
+only untracked files in the task's evidence directory (:func:`work_left_behind`);
+anything else held back, a user's rule included, still keeps the slot, because the
+worktree may hold the only copy.
 """
 
 from __future__ import annotations
 
-import fnmatch
+import contextlib
 import os
 import subprocess
-from pathlib import Path
+import tempfile
 
 EXCLUDE_ENV = "MM_AUTOCOMMIT_EXCLUDE"
 
-# Ordered; later rules win. A leading "!" keeps a path the earlier rules excluded.
-DEFAULT_EXCLUDES: tuple[str, ...] = (
-    "evidence/",  # review evidence: captures, receipts, gate output
-    ".mm-evidence/",  # the in-worktree receipt directory the environment block pins
-    "receipts/",
-    "*.png",  # screenshots a worker took to prove its work
-    "!docs/",  # …except the diagrams and images that belong to the repo
-    "/private/tmp/",  # anything actually living in scratch space
-)
+# The same value as environment.DEFAULT_EVIDENCE_DIR (a test holds them equal).
+DEFAULT_EVIDENCE_DIR = ".mm-evidence"
+
+UNTRACKED = "??"
+
+# Long enough for a large repository's ls-files; short enough that a hung git
+# cannot stall the turn end.
+RULES_TIMEOUT_SECONDS = 120
+
+
+class RulesError(RuntimeError):
+    """The user's rules could not be applied, so nobody knows what they hold back."""
 
 
 def exclude_rules() -> list[str]:
-    """The active exclusion rules. ``MM_AUTOCOMMIT_EXCLUDE`` replaces the defaults."""
-    raw = os.environ.get(EXCLUDE_ENV)
-    if raw is None:
-        return list(DEFAULT_EXCLUDES)
+    """The user's exclusion rules from ``MM_AUTOCOMMIT_EXCLUDE``; none by default."""
+    raw = os.environ.get(EXCLUDE_ENV) or ""
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def _matches(path: str, resolved: str, pattern: str) -> bool:
-    if pattern.startswith("/"):
-        # A location rule: where the path really lives, symlinks resolved.
-        root = pattern.rstrip("/")
-        return resolved == root or resolved.startswith(root + os.sep)
-    if pattern.endswith("/"):
-        directory = pattern.rstrip("/")
-        return directory in Path(path).parts[:-1]
-    return fnmatch.fnmatch(path, pattern) or fnmatch.fnmatch(os.path.basename(path), pattern)
+def _held_by_rules(worktree: str, paths: list[str], rules: list[str]) -> set[str]:
+    """Which of ``paths`` the gitignore-style ``rules`` exclude, as git decides it.
+
+    Only these rules count — not the repository's ``.gitignore`` — and they apply to
+    tracked changes (``-c``) as well as untracked files (``-o``).
+    """
+    if not rules or not paths:
+        return set()
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".exclude", delete=False) as fh:
+            fh.write("\n".join(rules) + "\n")
+            exclude_file = fh.name
+    except OSError as exc:
+        raise RulesError(f"could not write the exclusion rules for git: {exc}") from exc
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--literal-pathspecs",
+                "-C",
+                worktree,
+                "ls-files",
+                "-z",
+                "--ignored",
+                "--others",
+                "--cached",
+                f"--exclude-from={exclude_file}",
+                "--",
+                *paths,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=RULES_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RulesError(f"git could not apply {EXCLUDE_ENV}: {exc}") from exc
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(exclude_file)
+    if proc.returncode != 0:
+        # Treating a failure as "nothing matched" committed every file the user's
+        # rules exist to keep off the branch, and said nothing.
+        said = (proc.stderr or proc.stdout or "").strip().splitlines()[-5:]
+        raise RulesError(
+            f"git could not apply {EXCLUDE_ENV} (exit {proc.returncode})"
+            + (": " + " ".join(said) if said else "")
+        )
+    return {p for p in proc.stdout.split("\0") if p} & set(paths)
 
 
-def is_excluded(path: str, *, worktree: str, rules: list[str] | None = None) -> bool:
-    """Should ``path`` (repo-relative) be held back from the auto-commit?"""
-    rules = exclude_rules() if rules is None else rules
+def scratch_roots() -> list[str]:
+    """Where scratch space really lives: ``/private/tmp`` (``/tmp`` on macOS) and the
+    platform temp directory (``tempfile.gettempdir()``, ``/private/var/folders/…``
+    on macOS), each with symlinks resolved."""
+    roots: list[str] = []
+    for root in ("/private/tmp", "/tmp", tempfile.gettempdir()):
+        real = os.path.realpath(root)
+        if real not in roots:
+            roots.append(real)
+    return roots
+
+
+def _within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _evidence_root(evidence_dir: str | None) -> str:
+    return (evidence_dir or DEFAULT_EVIDENCE_DIR).strip().strip("/")
+
+
+def in_evidence_dir(path: str, code: str, *, evidence_dir: str | None = None) -> bool:
+    """An untracked file in the task's evidence directory at the worktree root.
+
+    A tracked file there is the repository's own and is work like any other.
+    """
+    own = _evidence_root(evidence_dir)
+    return code == UNTRACKED and bool(own) and (path == own or path.startswith(own + "/"))
+
+
+def held_back_by_mm(
+    path: str, *, worktree: str, evidence_dir: str | None = None, code: str = UNTRACKED
+) -> bool:
+    """Is ``path`` held back by mm's own built-ins, whatever the user's rules say?
+
+    Two things are: an untracked file in the task's evidence directory at the
+    worktree root (``evidence_dir``, default ``.mm-evidence``), and a path whose real
+    location, symlinks followed, is outside the worktree and under one of
+    :func:`scratch_roots`. The worktree's own files are never scratch, even when the
+    worktree itself lives under the temp directory (tests, a scratch MM_HOME).
+    """
+    if in_evidence_dir(path, code, evidence_dir=evidence_dir):
+        return True
+    home = os.path.realpath(worktree)
     resolved = os.path.realpath(os.path.join(worktree, path))
-    excluded = False
-    for rule in rules:
-        negated = rule.startswith("!")
-        pattern = rule[1:] if negated else rule
-        if pattern and _matches(path, resolved, pattern):
-            excluded = not negated
-    return excluded
+    if _within(resolved, home):
+        return False
+    return any(_within(resolved, root) for root in scratch_roots())
 
 
-def changed_paths(worktree: str) -> list[str]:
-    """Every path git would offer to a commit, one file per entry, ignored files absent.
+def held_back(
+    worktree: str,
+    entries: list[tuple[str, str]],
+    *,
+    rules: list[str] | None = None,
+    evidence_dir: str | None = None,
+) -> set[str]:
+    """Which ``(code, path)`` entries the auto-commit holds back."""
+    rules = exclude_rules() if rules is None else rules
+    held = _held_by_rules(worktree, [path for _code, path in entries], rules)
+    held.update(
+        path
+        for code, path in entries
+        if held_back_by_mm(path, worktree=worktree, evidence_dir=evidence_dir, code=code)
+    )
+    return held
+
+
+def is_excluded(
+    path: str,
+    *,
+    worktree: str,
+    rules: list[str] | None = None,
+    evidence_dir: str | None = None,
+) -> bool:
+    """Should ``path`` (repo-relative) be held back from the auto-commit?"""
+    codes = dict((p, c) for c, p in _status(worktree) or [])
+    entry = (codes.get(path, UNTRACKED), path)
+    return path in held_back(worktree, [entry], rules=rules, evidence_dir=evidence_dir)
+
+
+def _status(worktree: str) -> list[tuple[str, str]] | None:
+    """``(code, path)`` for every path git would offer to a commit; None if git cannot read.
 
     ``-uall`` expands untracked directories so an exclusion can name a single file;
     ``-z`` avoids git's quoting so a path with a space or a newline survives intact.
@@ -83,9 +204,9 @@ def changed_paths(worktree: str) -> list[str]:
         check=False,
     )
     if proc.returncode != 0:
-        return []
+        return None
     records = [r for r in proc.stdout.split("\0") if r]
-    paths: list[str] = []
+    entries: list[tuple[str, str]] = []
     index = 0
     while index < len(records):
         record = records[index]
@@ -93,13 +214,36 @@ def changed_paths(worktree: str) -> list[str]:
         if len(record) < 4:
             continue
         code, path = record[:2], record[3:]
-        paths.append(path)
+        entries.append((code, path))
         if code[0] in ("R", "C") and index < len(records):
             # A rename/copy record is followed by its source path; both belong to
             # the same change and must be staged together.
-            paths.append(records[index])
+            entries.append((code, records[index]))
             index += 1
-    return paths
+    return entries
+
+
+def changed_paths(worktree: str) -> list[str]:
+    """Every path git would offer to a commit, one file per entry, ignored files absent."""
+    return [path for _code, path in _status(worktree) or []]
+
+
+def work_left_behind(worktree: str, *, evidence_dir: str | None = None) -> list[str] | None:
+    """What in ``worktree`` is uncommitted work; None when git cannot read it.
+
+    Everything git reports counts except an untracked file in the task's evidence
+    directory at the worktree root: that is mm's receipt, which never belongs on the
+    branch, so it must not keep a finished task's slot "dirty" for ever. Nothing
+    else is ignored — not a file the user's own rule held back (the worktree may
+    hold its only copy), and not ``MM_AUTOCOMMIT_EXCLUDE`` at all, which is the
+    supervisor's to read, not the CLI's.
+    """
+    entries = _status(worktree)
+    if entries is None:
+        return None
+    return [
+        path for code, path in entries if not in_evidence_dir(path, code, evidence_dir=evidence_dir)
+    ]
 
 
 class StageError(RuntimeError):
@@ -122,19 +266,54 @@ def _tracked(worktree: str, paths: list[str]) -> set[str]:
     return {p for p in proc.stdout.split("\0") if p} if proc.returncode == 0 else set()
 
 
-def stage(worktree: str, *, rules: list[str] | None = None) -> tuple[list[str], list[str]]:
+def stage(
+    worktree: str, *, rules: list[str] | None = None, evidence_dir: str | None = None
+) -> tuple[list[str], list[str]]:
     """Stage everything eligible; return ``(staged, excluded)``, both repo-relative.
 
-    Raises :class:`StageError` when ``git add`` refuses: a commit made anyway would
-    hold only part of the work and read as all of it.
+    Raises :class:`StageError` when the user's rules cannot be applied or git
+    refuses to stage: a commit made anyway would hold only part of the work, or
+    files the rules exist to keep out, and read as all of it.
+
+    A held path the worker had already staged is unstaged here, so the commit
+    really leaves it out, as the report says.
     """
+    entries = _status(worktree) or []
+    try:
+        held = held_back(worktree, entries, rules=rules, evidence_dir=evidence_dir)
+    except RulesError as exc:
+        raise StageError([path for _code, path in entries], [], str(exc)) from exc
+    # A rename or copy is one change: hold both its paths or neither. Its record is
+    # the destination followed by the source, both carrying the same code.
+    index = 0
+    while index < len(entries):
+        code, path = entries[index]
+        if code[0] in ("R", "C") and index + 1 < len(entries):
+            source = entries[index + 1][1]
+            if path in held or source in held:
+                held.update((path, source))
+            index += 2
+            continue
+        index += 1
     staged: list[str] = []
     excluded: list[str] = []
-    for path in changed_paths(worktree):
-        if is_excluded(path, worktree=worktree, rules=rules):
-            excluded.append(path)
-        else:
-            staged.append(path)
+    for _code, path in entries:
+        (excluded if path in held else staged).append(path)
+    in_index = [path for code, path in entries if path in held and code[0] not in (" ", "?")]
+    if in_index:
+        proc = subprocess.run(
+            ["git", "-C", worktree, "restore", "--staged", "--", *in_index],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            lines = [ln for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+            raise StageError(
+                staged,
+                excluded,
+                "\n".join(lines[-20:]) or f"git restore --staged exited {proc.returncode}",
+            )
     if staged:
         # `add --` also stages deletions, so a removed tracked file is still
         # committed. A path that is neither on disk nor in the index — the source
