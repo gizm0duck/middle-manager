@@ -550,7 +550,8 @@ def test_deliver_merged_does_not_need_an_approved_review(server, source_repo):
 
 
 def test_a_runner_crash_after_the_task_was_closed_keeps_closed(mm_home):
-    """The crash path records the error but never stamps `failed` over a closed task."""
+    """The crash path never stamps `failed` over a closed task, nor raises an
+    actionable error for it: the crash is recorded against the session only."""
     from middle_manager.providers.base import TaskSpec
     from middle_manager.supervisor.core import Supervisor
 
@@ -581,4 +582,5 @@ def test_a_runner_crash_after_the_task_was_closed_keeps_closed(mm_home):
     Supervisor()._run_task(Crashing(), spec)
 
     assert _status(task_id) == "closed"
-    assert "runner crashed" in _events(task_id, "error")[-1]["summary"]
+    assert _events(task_id, "error") == []
+    assert "runner then crashed" in _events(task_id, "runner_superseded")[-1]["reason"]

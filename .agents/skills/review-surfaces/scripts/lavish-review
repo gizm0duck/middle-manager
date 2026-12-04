@@ -51,7 +51,22 @@ ready_attempts="${LAVISH_REVIEW_READY_ATTEMPTS:-10}"
 poll_attempts="${LAVISH_REVIEW_POLL_ATTEMPTS:-3}"
 retry_delay="${LAVISH_REVIEW_RETRY_DELAY:-0.25}"
 
-poller_alive() { [ -f "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null; }
+# The pid file holds the poller's pid and, on its second line, its start time. A
+# pid alone proves nothing once its process is gone (a crash or a reboot leaves the
+# file, and the pid is reused), so nothing is signalled unless the live process on
+# that pid still has the start time recorded beside it.
+started_of() { LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null | awk '{$1=$1; print}'; }
+recorded_pid() { sed -n 1p "$pidf" 2>/dev/null; }
+poller_alive() {
+  [ -f "$pidf" ] || return 1
+  local pid want now
+  pid="$(sed -n 1p "$pidf")"
+  want="$(sed -n 2p "$pidf")"
+  [ -n "$pid" ] && [ -n "$want" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  now="$(started_of "$pid")"
+  [ -n "$now" ] && [ "$now" = "$want" ]
+}
 
 session_ready() {
   local attempt=1 output
@@ -188,7 +203,8 @@ PY
       # Poller: detached (nohup survives the end of your turn), appends to sidecar.
       # The wrapper re-establishes a vanished session and retries NOT_FOUND only.
       nohup bash "$script" __poll "$file" "$bin" >/dev/null 2>&1 </dev/null &
-      echo "$!" >"$pidf"
+      poller=$!
+      printf '%s\n%s\n' "$poller" "$(started_of "$poller")" >"$pidf"
       echo "surface open; annotations collecting in the background at $fb"
     fi
     echo "hand the turn back to the user; run 'lavish-review drain \"$file\"' later to read notes"
@@ -216,11 +232,14 @@ PY
     ;;
   stop)
     if poller_alive; then
-      kill "$(cat "$pidf")" 2>/dev/null || true
+      kill "$(recorded_pid)" 2>/dev/null || true
       rm -f "$pidf"
       echo "poller stopped"
-    else
+    elif [ -f "$pidf" ]; then
+      stale="$(recorded_pid)"
       rm -f "$pidf"
+      echo "no poller was running; removed a stale pid file: pid ${stale:-?} is not the poller, so nothing was signalled"
+    else
       echo "no poller was running"
     fi
     ;;

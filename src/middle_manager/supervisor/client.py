@@ -42,10 +42,23 @@ class SupervisorClient:
                 f"no supervisor at {self.socket_path} (start with `mm supervisor serve`)"
             ) from exc
         with sock:
-            return send_request(sock, request)
+            response = send_request(sock, request)
+        if not response.get("ok", True) and str(response.get("error") or "").startswith(
+            "unknown command"
+        ):
+            # A supervisor started before an update does not know a newer command;
+            # the fix is a restart, not the protocol error.
+            from middle_manager.supervisor import version
 
-    def ping(self) -> dict:
-        return self._call({"cmd": "ping"})
+            return {
+                **response,
+                "error": version.outdated_reply(request.get("cmd")),
+                "code": "supervisor_outdated",
+            }
+        return response
+
+    def ping(self, timeout: float = 60.0) -> dict:
+        return self._call({"cmd": "ping"}, timeout=timeout)
 
     def dispatch_task(self, **kwargs) -> dict:
         return self._call({"cmd": "dispatch_task", **kwargs})

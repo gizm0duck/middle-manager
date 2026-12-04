@@ -37,6 +37,18 @@ hands authentication steps back to the user.
    `--twg-path` when `twg` is not on `PATH` or in `~/.local/bin`); then `mm doctor`
    shows whether Bitbucket access is ready, and if not, hand the user `twg login`
    and `twg setup bitbucket`. Never handle their tokens.
+   Setup also wires the low-context handoff: it adds any `mm hook` entry the
+   harness settings lack (merged in, never replacing the user's own hooks). With no
+   status line at any level it sets mm's own in `.claude/settings.local.json`. A
+   status line the user has is left alone, and the context figure is estimated from
+   the transcript; `mm doctor` shows the one line that would record it exactly,
+   under "Low-context handoff". Add it with `mm setup --statusline` (it edits the
+   user's script and keeps the original as `<script>.mm-backup`) only when the user
+   agrees: that script is theirs and serves every project. Without an exact figure,
+   setting the window (`mm config context --window-tokens N`) makes the estimate's
+   notices exact too. Setup writes these settings only into this checkout (where
+   `bin/mm` is), names each file it changes, and refuses when that folder is the
+   user's home folder; a file it cannot write is named and left alone.
 5. Register work with `mm repo add <url-or-path>`, then confirm with
    `mm repo list` and `mm status`.
 

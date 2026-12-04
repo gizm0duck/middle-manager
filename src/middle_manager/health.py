@@ -303,7 +303,12 @@ def check(
         alive = _pid_alive(pid)
         heard = last_heard(conn, task["id"])
         silent = (now - heard) if heard else None
-        if not alive:
+        finishing = store.finishing_since(runner, now=now)
+        if finishing is not None:
+            # The worker exited and its runner is recording the turn (commit,
+            # push, verdict). The pid is gone by design; nothing is dead.
+            verdict = "finishing"
+        elif not alive:
             verdict = "dead"
         elif silent is not None and silent > quiet_after:
             verdict = "quiet"
@@ -321,6 +326,9 @@ def check(
                 "process_alive": alive,
                 "last_heard": heard.isoformat(timespec="seconds") if heard else None,
                 "silent_seconds": int(silent.total_seconds()) if silent else None,
+                "finishing_since": (
+                    runner["phase_at"] if finishing is not None and runner is not None else None
+                ),
                 "verdict": verdict,
             }
         )
@@ -374,14 +382,26 @@ def unproven_workers(conn: sqlite3.Connection | None = None) -> list[dict[str, A
     ]
 
 
-def describe_unproven_worker(entry: dict[str, Any]) -> str:
+def describe_unproven_worker(entry: dict[str, Any], *, supervisor_outdated: bool = False) -> str:
+    """One line per unproven worker; no kill advice while the supervisor runs older code.
+
+    A supervisor started before an update keeps no start time on the rows it
+    writes, so every worker it runs reads as unproven to the new code, although
+    it is tracking them correctly. Killing them then would cut short healthy
+    turns; restarting the supervisor records each one for `mm resume`.
+    """
     from middle_manager.supervisor import procs
 
-    return (
+    head = (
         f"task {entry['task_id']}: pid {entry['pid']} on its runner row is alive but cannot be "
         "proven to be its worker, so nothing signals it or runs beside it; "
-        f"{procs.how_to_check(entry['pid'])}"
     )
+    if supervisor_outdated:
+        return (
+            head + "the running supervisor is older code and may be tracking it: do not kill "
+            "it; restart the supervisor first, then check again"
+        )
+    return head + procs.how_to_check(entry["pid"])
 
 
 def describe_thread_death(entry: dict[str, Any]) -> str:
@@ -521,6 +541,11 @@ def describe(entry: dict[str, Any]) -> str:
     where = f" ({entry['repo']})" if entry.get("repo") else ""
     silence = humanize(entry["silent_seconds"])
     head = f'task {entry["task_id"]} "{entry["title"]}"{where}'
+    if entry["verdict"] == "finishing":
+        return (
+            f"{head}: finishing its turn — the worker exited and its runner is committing, "
+            f"pushing and recording it; `mm wait {entry['run_id']}` (its run)"
+        )
     if entry["verdict"] == "dead":
         return f"{head}: DEAD — no runner process; run `mm reconcile`, then `mm resume`"
     if entry["verdict"] == "quiet":

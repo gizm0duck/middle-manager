@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -259,7 +259,19 @@ CREATE TABLE IF NOT EXISTS runners (
     supersede_reason TEXT,
     -- The worker process's start time, read at launch: proof, later, that the
     -- pid is still this worker before anything signals it (supervisor/procs.py).
-    pid_started TEXT
+    pid_started TEXT,
+    -- `finishing` from the moment the worker's output ends until the turn is
+    -- recorded (commit, push, verdict); `phase_at` is refreshed while it lasts,
+    -- so a reader without the runner thread can tell finishing from vanished.
+    phase TEXT,
+    phase_at TEXT,
+    -- The supervisor process recording a `finishing` turn (its pid and start
+    -- time). A row whose owner is not running is an orphan, not finishing.
+    phase_owner_pid INTEGER,
+    phase_owner_started TEXT,
+    -- The status a stop retired this runner for (`closed`): its turn's ending
+    -- is then "the task is over", not "a newer session took it over".
+    supersede_ending TEXT
 );
 
 CREATE TABLE IF NOT EXISTS todos (
@@ -749,6 +761,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # A row from before start times were kept proves nothing about its pid,
         # so nothing is signalled through it.
         _add_column(conn, "ALTER TABLE runners ADD COLUMN pid_started TEXT")
+    for col, kind in (
+        ("phase", "TEXT"),
+        ("phase_at", "TEXT"),
+        ("phase_owner_pid", "INTEGER"),
+        ("phase_owner_started", "TEXT"),
+        ("supersede_ending", "TEXT"),
+    ):
+        # A turn being recorded after its worker exited is not a vanished runner,
+        # as long as the supervisor recording it is the one running now.
+        if col not in runner_cols:
+            _add_column(conn, f"ALTER TABLE runners ADD COLUMN {col} {kind}")
     repo_cols = _column_names(conn, "repos")
     for col in ("provision_command", "provision_venv"):
         # Opt-in worktree provisioning; a repo with neither set behaves as before.

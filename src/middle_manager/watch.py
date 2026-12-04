@@ -489,12 +489,17 @@ def tick(
     new_events: dict[str, int] = {}
     last_id = since_event_id
     for row in conn.execute(
-        "SELECT id, kind FROM events WHERE id > ? ORDER BY id", (since_event_id,)
+        "SELECT id, kind, json_extract(payload, '$.reason_code') AS reason_code "
+        "FROM events WHERE id > ? ORDER BY id",
+        (since_event_id,),
     ).fetchall():
         last_id = int(row["id"])
         kind = str(row["kind"])
         if kind.startswith(NOISE_PREFIXES) or kind == health.DRIFT_EVENT:
             continue  # drift has its own line, so it isn't counted twice
+        if kind == "runner_superseded" and row["reason_code"] == "task_over":
+            # The close, delivery or cancel that ended the task was the news.
+            continue
         new_events[kind] = new_events.get(kind, 0) + 1
     # Plan news and what retired are read over exactly the events this tick counted,
     # so a line that lands mid-tick is said on the next tick rather than passed by
@@ -811,18 +816,16 @@ def duties(conn: sqlite3.Connection) -> list[str]:
 def heartbeat_running() -> bool:
     """Does a long-running watch hold this ``MM_HOME``'s lock right now?
 
-    Asked of the lock, which the kernel keeps honest, not of a pid file.
+    Asked of the lock, which the kernel keeps honest, not of a pid file; the
+    question writes nothing into the lock, so the pid its holder wrote there stays.
     """
-    try:
-        fd = acquire_owner_lock()
-    except WatchOwned:
-        return True
-    os.close(fd)
-    return False
+    from middle_manager import daemon
+
+    return daemon.lock_held(owner_lock_path())
 
 
 def listening() -> bool:
-    """Is a listener (`mm watch --follow`) alive to wake the manager on a tick?"""
+    """Is a listener (`mm watch --follow`) proven alive to wake the manager on a tick?"""
     from middle_manager import daemon
 
     return daemon.running_pid(FOLLOWER) is not None
@@ -864,11 +867,17 @@ def run(
         return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, None)
     from middle_manager import daemon
 
+    if not detached:
+        # A heartbeat from older code holds no lock, so the lock cannot refuse a
+        # second one beside it; the pid file it left can.
+        found = daemon.recorded("watch")
+        if found.unproven is not None:
+            raise WatchOwned(found.note() or "a heartbeat may already be running")
     lock_fd = None if detached else acquire_owner_lock()
     me = os.getpid()
     tee: TextIO | None = None
     try:
-        daemon.pid_path("watch").write_text(str(me), encoding="utf-8")
+        daemon.write_pid_file("watch")
         if not detached:
             tee = open(daemon.log_path("watch"), "a", encoding="utf-8")  # noqa: SIM115
         return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee)

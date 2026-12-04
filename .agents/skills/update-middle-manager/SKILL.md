@@ -55,8 +55,22 @@ prompt; step 7 follows it. Note the harness commit you are on:
 
 ## 3. Stop the team's daemons cleanly
 
-`mm watch --stop`, then `mm supervisor stop`. Confirm with `mm supervisor status`
-(it must say no supervisor). `mm supervisor stop` interrupts every worker still
+Stop all three, with the code you are about to replace:
+
+1. The listener: end the `mm watch --follow` you armed as your harness background
+   monitor (its harness task). `mm status` must no longer say "listener armed".
+2. The heartbeat: `mm watch --stop`. `mm status` must say `heartbeat: not running`.
+3. The supervisor: `mm supervisor stop`. `mm supervisor status` must say no
+   supervisor.
+
+All three keep running the code they started with, and a heartbeat or listener
+from older code holds no lock, so the new code cannot prove it is still running.
+If one was missed, the new `mm status` says "a heartbeat (or listener) from older
+code may be running as pid N" and `mm watch --detach` refuses to start a second
+one: the advice prints what pid N is running; `mm watch --stop --pid N` stops it
+only when that command line is a Middle Manager watch, and refuses anything else.
+
+`mm supervisor stop` interrupts every worker still
 running a turn, which is why step 1 lets live turns finish first. It waits up to
 20 seconds for each interrupted worker to exit (then kills it, so it does not keep
 its slot) and records the turn: the task lands `worker_stopped`, saying the
@@ -66,6 +80,13 @@ worker: a queued steer or answer stays queued and is delivered after the restart
 It prints the tasks it interrupted, the ones it had to kill, and any turn still
 being recorded when it exited (that one is `mm reconcile`'s after the restart).
 Do not kill workers by hand.
+
+These stops come before the pull, never after: a supervisor keeps running the code
+it started with, so pulling under a live one leaves the new CLI talking to old
+code. If `mm status`, `mm health`, `mm doctor` or `mm supervisor status` ever says
+"the supervisor is running older code; restart it", this step was missed: go back
+to step 1 for the workers it runs, then stop it and start it again. Until then
+`mm health` withholds its kill advice; follow it, and kill nothing.
 
 ## 4. Pull the latest main
 
@@ -100,9 +121,9 @@ Every step is idempotent; run all of them, in order:
 
 `mm supervisor start` (never `serve` in a harness background task) and
 `mm watch --detach`, then re-arm `mm watch --follow` as your harness background
-monitor (stopping the watch in step 3 left the old listener saying `HEARTBEAT
-STOPPED`; stop it). Confirm with `mm supervisor status` — it says `(detached)` and
-names the log — and `mm status`, whose heartbeat line says the listener is armed.
+monitor (the old one ended in step 3). Confirm with `mm supervisor status` — it says `(detached)`,
+names the log and the code it serves, and no line says to restart it — and
+`mm status`, whose heartbeat line says the listener is armed.
 
 ## 7. Pick back up where the work was paused
 
