@@ -11,6 +11,11 @@ task is over **and** the checkout holds nothing that exists nowhere else:
 - no uncommitted changes (``git status --porcelain`` is empty), and
 - no commits missing from a remote (``git rev-list HEAD --not --remotes`` is 0).
 
+A ``delivered`` task is over only once its pull request is: merged (recorded on
+the task) or last seen closed on the forge. Until then the review, stack and merge
+commands still run in its checkout, and its git-ignored evidence (receipts,
+captures) exists nowhere else, so the slot stays.
+
 Anything else is skipped and listed with the reason, so a full disk never costs
 work that was never pushed.
 
@@ -39,6 +44,7 @@ not ours to reclaim, and being tidy is not consent.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import shutil
 import sqlite3
@@ -77,6 +83,15 @@ class WorktreeEntry:
     #: Whether this instance created the slot — i.e. its checkout belongs to one of
     #: our base clones. False means somebody else's worktree; never reclaimable.
     managed: bool = True
+    #: Why a delivered task still needs this slot ("" when it does not): its pull
+    #: request has neither merged nor closed, or it has none and no merge is recorded.
+    awaiting_merge: str = ""
+    #: Every unmerged delivered task that names this slot. A reused slot can name
+    #: several, and the slot stays while any of their pull requests might be open.
+    deliveries: tuple[int, ...] = ()
+    #: Heads ``mm deliver`` pushed for a task whose merge is recorded. Their commits
+    #: are held by that merge even after a squash and the branch's deletion.
+    merged_heads: tuple[str, ...] = ()
 
     @property
     def slot(self) -> str:
@@ -142,7 +157,12 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
         return entry
     entry.dirty = bool(out.strip())
 
-    rc, out = _git(["rev-list", "--count", "HEAD", "--not", "--remotes"], entry.checkout)
+    held = [
+        sha
+        for sha in entry.merged_heads
+        if _git(["cat-file", "-e", f"{sha}^{{commit}}"], entry.checkout)[0] == 0
+    ]
+    rc, out = _git(["rev-list", "--count", "HEAD", "--not", "--remotes", *held], entry.checkout)
     entry.unpushed_commits = int(out) if rc == 0 and out.isdigit() else -1
 
     if (
@@ -154,6 +174,9 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
                 f"no active lease, but task {entry.task_id} ({entry.task_status}) still names "
                 "this slot as its worktree and can be resumed into it"
             )
+        return entry
+    if entry.awaiting_merge:
+        entry.reason = entry.awaiting_merge
         return entry
     if entry.dirty:
         entry.reason = "uncommitted changes in the worktree"
@@ -169,6 +192,93 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
         else f"task {entry.task_status}, clean, every commit is on a remote"
     )
     return entry
+
+
+def merged_heads(conn: sqlite3.Connection, task_id: int | None) -> tuple[str, ...]:
+    """The heads ``mm deliver`` pushed for a task whose merge is recorded.
+
+    A squash merge lands the work under a new commit and the forge then deletes the
+    branch, so the branch's own commits are on no remote any more and prune's
+    "every commit is on a remote" test failed for that slot forever. Once the merge
+    is recorded, what was delivered is held by it; anything committed after the
+    last delivery still counts as unique. Only heads ``mm deliver`` pushed count:
+    an event's ``pushed`` field says so, and an older event without the field
+    counts when it records a pull request and is not ``merged_outside_mm``.
+    """
+    if task_id is None:
+        return ()
+    task = store.get_task(conn, task_id)
+    if task is None or not (task["merged_sha"] or task["merged_at"]):
+        return ()
+    heads: list[str] = []
+    for row in conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'delivered' ORDER BY id",
+        (task_id,),
+    ).fetchall():
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except ValueError:
+            continue
+        # Only a head this harness actually pushed. A SHA typed into `mm deliver
+        # --merged` is checked for shape alone, and `--no-push` pushed nothing, so
+        # neither is proof the commits exist anywhere but here. A delivery recorded
+        # before the event carried `pushed` counts when it records a pull request:
+        # a pull request cannot exist without a push.
+        if not isinstance(payload, dict) or payload.get("merged_outside_mm"):
+            continue
+        pushed = payload.get("pushed")
+        if pushed is None:
+            pushed = bool(payload.get("pr_url") or payload.get("pr_exists"))
+        if pushed is not True:
+            continue
+        head = payload.get("head_sha")
+        if isinstance(head, str) and head and head not in heads:
+            heads.append(head)
+    return tuple(heads)
+
+
+def awaiting_merge(conn: sqlite3.Connection, task_id: int | None) -> str:
+    """Why a delivered task still needs its slot, or "" when it does not.
+
+    A delivery is over once the task records its merge (the heartbeat records one
+    it sees on the forge; `mm deliver <id> --merged <sha>` records one by hand), or
+    the heartbeat last saw its pull request closed without one. A delivery made
+    without a pull request has nothing to watch, so only a recorded merge or
+    `mm task close` ends it.
+    """
+    if task_id is None:
+        return ""
+    task = store.get_task(conn, task_id)
+    if task is None or task["status"] != "delivered":
+        return ""
+    if task["merged_sha"] or task["merged_at"]:
+        return ""
+    from middle_manager import merge_card
+
+    if merge_card.closed_unmerged(conn, int(task_id)):
+        return ""
+    ways_out = (
+        f"the heartbeat records the merge when it sees it, `mm deliver {task_id} --merged "
+        f"<sha>` records one by hand, and `mm task close {task_id}` gives the slot back"
+    )
+    last = merge_card._last_delivery(conn, int(task_id))
+    try:
+        had_pr = (
+            json.loads(last["payload"] or "{}").get("pr_exists", True) is not False
+            if last
+            else True
+        )
+    except ValueError:
+        had_pr = True
+    if not had_pr:
+        return (
+            f"task {task_id} was delivered without a pull request and no merge is recorded; "
+            f"{ways_out}"
+        )
+    return (
+        f"task {task_id} is delivered but its pull request has not merged or closed; the "
+        f"review, stack and merge commands still use this checkout ({ways_out})"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -310,6 +420,38 @@ def orphan_slots(
     ).fetchall():
         for key in (_resolved(row["worktree_path"]), _resolved(Path(row["worktree_path"]).parent)):
             resumable.setdefault(key, (int(row["id"]), row["status"]))
+    # A delivered task's slot stays with it until its pull request merges or closes,
+    # even when its lease was handed back early. Every unmerged delivery is named,
+    # not only the ones still waiting: one last seen closed is reclaimable, but prune
+    # asks the forge about it first, and that needs the task. A reused slot can be
+    # named by several deliveries; each of them is asked about.
+    deliveries: dict[str, list[int]] = {}
+    for row in conn.execute(
+        "SELECT id, status, worktree_path FROM tasks WHERE worktree_path IS NOT NULL "
+        "AND status = 'delivered' AND (merged_sha IS NULL OR merged_sha = '') "
+        "AND merged_at IS NULL ORDER BY id"
+    ).fetchall():
+        for key in (
+            _resolved(row["worktree_path"]),
+            _resolved(Path(row["worktree_path"]).parent),
+        ):
+            resumable.setdefault(key, (int(row["id"]), row["status"]))
+            deliveries.setdefault(key, []).append(int(row["id"]))
+    # A merged task's slot, handed back to its pool (a treehouse return keeps the
+    # directory), still has its delivered heads held by the merge.
+    held_heads: dict[str, tuple[str, ...]] = {}
+    for row in conn.execute(
+        "SELECT id, worktree_path FROM tasks WHERE worktree_path IS NOT NULL "
+        "AND (merged_sha IS NOT NULL OR merged_at IS NOT NULL)"
+    ).fetchall():
+        heads = merged_heads(conn, int(row["id"]))
+        if heads:
+            # A reused slot can have held several merged tasks; all their heads count.
+            for key in (
+                _resolved(row["worktree_path"]),
+                _resolved(Path(row["worktree_path"]).parent),
+            ):
+                held_heads[key] = (*held_heads.get(key, ()), *heads)
     repos_by_path = managed_base_clones(conn)
 
     entries: list[WorktreeEntry] = []
@@ -328,6 +470,17 @@ def orphan_slots(
             if repo is not None and owner != repo:
                 continue
             named_by = resumable.get(_resolved(slot)) or resumable.get(_resolved(checkout))
+            delivered_here = tuple(
+                dict.fromkeys(
+                    [
+                        *deliveries.get(_resolved(slot), []),
+                        *deliveries.get(_resolved(checkout), []),
+                    ]
+                )
+            )
+            waiting = next(
+                (why for why in (awaiting_merge(conn, t) for t in delivered_here) if why), ""
+            )
             entry = WorktreeEntry(
                 lease_id="",
                 path=str(slot),
@@ -338,6 +491,11 @@ def orphan_slots(
                 orphaned=True,
                 checkout_path=str(checkout),
                 managed=owner is not None,
+                awaiting_merge=waiting,
+                deliveries=delivered_here,
+                merged_heads=(
+                    held_heads.get(_resolved(slot)) or held_heads.get(_resolved(checkout)) or ()
+                ),
             )
             entries.append(_inspect(entry))
     return entries
@@ -404,6 +562,8 @@ def list_worktrees(repo: str | None = None, *, include_orphans: bool = True) -> 
                     branch=row["branch"],
                     backend=row["backend"],
                     repo_path=row["repo_path"] or "",
+                    awaiting_merge=awaiting_merge(conn, row["task_id"]),
+                    merged_heads=merged_heads(conn, row["task_id"]),
                 )
             )
         )
@@ -421,6 +581,64 @@ def reclaimable_bytes(repo: str | None = None) -> int:
         return sum(e.size_bytes for e in list_worktrees(repo) if e.reclaimable)
     except Exception:  # noqa: BLE001 - an inventory failure must not break a caller
         return 0
+
+
+def _reopened(conn: sqlite3.Connection, entry: WorktreeEntry, *, record: bool) -> str:
+    """Why a delivered slot freed by a *closed* pull request must stay after all, or "".
+
+    The heartbeat looks at a closed pull request again only now and then, so a
+    reopened one (or a new one on the same branch) can still read as closed here.
+    Prune asks the forge once more about every unmerged delivery that names the
+    slot before it takes it, and records what it saw (not on a dry run). The slot
+    stays if any of them is open, or if the forge does not answer (offline, signed
+    out, no `gh`, or too slow): a pull request nobody could check might be open.
+    """
+    for task_id in entry.deliveries or ((entry.task_id,) if entry.task_id else ()):
+        why = _reopened_one(conn, entry, int(task_id), record=record)
+        if why:
+            return why
+    return ""
+
+
+def _reopened_one(
+    conn: sqlite3.Connection, entry: WorktreeEntry, task_id: int, *, record: bool
+) -> str:
+    task = store.get_task(conn, task_id)
+    if task is None or task["status"] != "delivered" or task["merged_sha"] or task["merged_at"]:
+        return ""
+    if not task["branch"]:
+        return ""
+    from middle_manager import merge_card, repos, stacks
+
+    slug = None
+    repo_row = (
+        conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+        if task["repo_id"]
+        else None
+    )
+    if repo_row is not None:
+        slug = repos.forge_slug(repo_row["forge_url"])
+    cwd = stacks.existing_dir(entry.checkout, repo_row["local_path"] if repo_row else None)
+    unanswered = (
+        f"the forge did not answer about task {task_id}'s pull request (offline, signed "
+        "out, or no `gh`), so prune cannot confirm it is still closed; the slot stays and "
+        f"the next prune asks again (`mm task close {task_id}` gives it back now)"
+    )
+    try:
+        pr = stacks.pull_request_for(task["branch"], cwd=cwd, slug=slug)
+    except Exception:  # noqa: BLE001 - a forge hiccup must not take prune down
+        return unanswered
+    if not pr:
+        return unanswered
+    state = str(pr.get("state") or "").upper()
+    if record:
+        merge_card.record_observation(conn, task_id, {"pr": pr.get("number"), "state": state})
+    if state in ("CLOSED", "MERGED"):
+        return ""
+    return (
+        f"task {task_id}'s pull request #{pr.get('number')} is open on the forge "
+        "again; the slot stays until it merges or closes"
+    )
 
 
 def prune(repo: str | None = None, *, dry_run: bool = False) -> dict:
@@ -448,6 +666,10 @@ def prune(repo: str | None = None, *, dry_run: bool = False) -> dict:
             "reason": entry.reason,
             "orphaned": entry.orphaned,
         }
+        reopened = _reopened(conn, entry, record=not dry_run) if entry.reclaimable else ""
+        if reopened:
+            entry.reclaimable = False
+            record["reason"] = reopened
         if not entry.reclaimable:
             record["dirty"] = entry.dirty
             record["unpushed_commits"] = entry.unpushed_commits

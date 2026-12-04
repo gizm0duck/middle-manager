@@ -514,7 +514,7 @@ def test_deliver_targets_main_when_the_layer_below_has_already_merged(mm_home, m
 
     conn = init_db()
     run_id, bottom, top = _two_layer_stack(conn)
-    store.update_task_fields(conn, top, worktree_path="/tmp/wt")
+    store.update_task_fields(conn, top, worktree_path=str(mm_home))
     calls: list[list[str]] = []
 
     monkeypatch.setattr(
@@ -585,7 +585,7 @@ def test_deliver_refuses_an_upper_layer_against_main_while_its_parent_is_unmerge
     _run_id, bottom, top = _two_layer_stack(conn)
     # The recorded starting branch is main — the shape a hand-repaired row takes —
     # while the chain still says this layer sits on the bottom one.
-    store.update_task_fields(conn, top, worktree_path="/tmp/wt", stacked_on="main")
+    store.update_task_fields(conn, top, worktree_path=str(mm_home), stacked_on="main")
     calls: list[list[str]] = []
     _deliverable(monkeypatch, calls)
     monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
@@ -617,7 +617,7 @@ def test_deliver_refuses_an_upper_layer_whose_parent_branch_is_not_on_the_forge(
     """The case #57 makes common: layer 2 finishes before layer 1 has pushed."""
     conn = init_db()
     _run_id, bottom, top = _two_layer_stack(conn)
-    store.update_task_fields(conn, top, worktree_path="/tmp/wt")
+    store.update_task_fields(conn, top, worktree_path=str(mm_home))
     calls: list[list[str]] = []
     _deliverable(monkeypatch, calls)
     monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
@@ -637,3 +637,48 @@ def test_deliver_refuses_an_upper_layer_whose_parent_branch_is_not_on_the_forge(
     delivery.deliver(top)
     pr_argv = next(a for a in calls if a[:3] == ["gh", "pr", "create"])
     assert pr_argv[pr_argv.index("--base") + 1] == "mm/task-1-aaa"
+
+
+# --------------------------------------------------------------------------- #
+# A finished layer whose worktree was pruned
+# --------------------------------------------------------------------------- #
+
+
+def test_stack_view_and_merge_context_use_the_base_clone_once_a_worktree_is_gone(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """`mm worktree prune` takes a merged layer's slot; the stack must still render."""
+    added = repos.add_repo(source_repo)
+    conn = init_db()
+    repo = store.get_repo(conn, added.name)
+    run_id, bottom, top = _two_layer_stack(conn)
+    gone = str(mm_home / "pruned-slot")
+    for task_id in (bottom, top):
+        store.update_task_fields(conn, task_id, repo_id=repo["id"], worktree_path=gone)
+    cwds: list[str | None] = []
+
+    def fake_pr(branch, *, cwd=None, slug=None):
+        cwds.append(cwd)
+        return None
+
+    monkeypatch.setattr(stacks, "pull_request_for", fake_pr)
+
+    stacks.stack_layers(top)
+    _slug, _default, cwd = stacks._repo_context(conn, store.get_task(conn, top))
+
+    assert cwds == [repo["local_path"], repo["local_path"]]
+    assert cwd == repo["local_path"]
+
+
+def test_review_and_deliver_name_a_missing_worktree_instead_of_crashing(mm_home) -> None:
+    from middle_manager import review
+
+    conn = init_db()
+    _run_id, _bottom, top = _two_layer_stack(conn)
+    gone = str(mm_home / "pruned-slot")
+    store.update_task_fields(conn, top, worktree_path=gone, base_sha="1" * 40)
+
+    with pytest.raises(review.ReviewError, match="is gone"):
+        review.head_sha(gone)
+    with pytest.raises(delivery.DeliveryError, match=f"mm resume {top}"):
+        delivery.deliver(top)

@@ -276,7 +276,7 @@ def test_task_close_takes_the_stack_down(repo, fake_docker):
 
 
 def test_worktree_prune_takes_the_stack_of_the_slot_it_reclaims_down(repo, fake_docker):
-    task_id, lease = _leased_task(repo, status="delivered")
+    task_id, lease = _leased_task(repo, status="closed")
     compose.record_project(task_id, "task_3")
 
     res = prune()
@@ -288,7 +288,7 @@ def test_worktree_prune_takes_the_stack_of_the_slot_it_reclaims_down(repo, fake_
 
 
 def test_a_slot_that_is_kept_keeps_its_stack(repo, fake_docker):
-    task_id, lease = _leased_task(repo, status="delivered")
+    task_id, lease = _leased_task(repo, status="closed")
     compose.record_project(task_id, "task_4")
     Path(lease.worktree_path, "unsaved.txt").write_text("not committed anywhere\n")
 
@@ -300,7 +300,7 @@ def test_a_slot_that_is_kept_keeps_its_stack(repo, fake_docker):
 
 
 def test_a_dry_run_takes_nothing_down(repo, fake_docker):
-    task_id, _lease = _leased_task(repo, status="delivered")
+    task_id, _lease = _leased_task(repo, status="closed")
     compose.record_project(task_id, "task_5")
 
     prune(dry_run=True)
@@ -398,9 +398,12 @@ def docker_ls(monkeypatch):
 
 def test_health_lists_stacks_whose_task_is_over(repo, docker_ls, capsys):
     done = _task(repo, status="delivered", title="delivered work")
+    store.update_task_fields(init_db(), done, merged_sha="a" * 40, merged_at="2026-12-01")
+    in_review = _task(repo, status="delivered", title="delivered, pull request still open")
     live = _task(repo, status="in_progress", title="live work")
     docker_ls["projects"] = [
         {"Name": f"task_{done}", "Status": "running(1)"},
+        {"Name": f"task_{in_review}", "Status": "running(1)"},
         {"Name": f"acme_task_{live}", "Status": "running(2)"},
         {"Name": "someone-elses-app", "Status": "running(3)"},
     ]
@@ -449,3 +452,28 @@ def test_a_broken_docker_compose_ls_is_treated_as_no_stacks(repo, docker_ls):
 )
 def test_task_id_of_reads_the_project_naming_convention(project, task_id):
     assert compose.task_id_of(project) == task_id
+
+
+def test_open_deliveries_do_not_fill_the_stale_stack_ceiling(repo, docker_ls, monkeypatch):
+    """Prune keeps a delivery in review, so counting its stack stale was a dead end."""
+    from middle_manager import health
+    from middle_manager.config import MMConfig, save_config
+
+    cfg = MMConfig()
+    cfg.health.max_stale_stacks = 4
+    save_config(cfg)
+    monkeypatch.setattr(
+        health,
+        "pool_capacity",
+        lambda repo=None, conn=None: {"backend": "git", "known": False, "free_slots": None},
+    )
+    in_review = [_task(repo, status="delivered", title=f"in review {n}") for n in range(5)]
+    docker_ls["projects"] = [{"Name": f"task_{t}", "Status": "running(1)"} for t in in_review]
+
+    assert health.require_dispatch_capacity()["stale_stacks"] == 0
+
+    conn = init_db()
+    for task_id in in_review:
+        store.update_task_fields(conn, task_id, merged_sha="a" * 40, merged_at="2026-12-01")
+    with pytest.raises(health.DispatchHealthError, match="mm worktree prune"):
+        health.require_dispatch_capacity()
