@@ -251,12 +251,18 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 cfg.health.max_stale_stacks = args.max_stale_stacks
             if getattr(args, "min_free_gb", None) is not None:
                 cfg.health.min_free_gb = args.min_free_gb
+            if getattr(args, "turn_limit", None) is not None:
+                cfg.health.turn_limit = args.turn_limit
             save_config(cfg)
+            from middle_manager.config import describe_duration, parse_turn_limit
+
+            limit = parse_turn_limit(cfg.health.turn_limit)
             print(
                 f"worker health: flag a worker after {cfg.health.quiet_minutes}m of silence, "
                 f"or {cfg.health.plan_minutes}m without a plan; refuse dispatch above "
                 f"{cfg.health.max_stale_stacks} stale compose stack(s); a new worktree needs "
-                f"{cfg.health.min_free_gb:g} GB free"
+                f"{cfg.health.min_free_gb:g} GB free; stop a worker turn after "
+                + (describe_duration(limit) if limit is not None else "no limit (none)")
             )
             return 0
         if args.config_cmd == "context":
@@ -482,6 +488,29 @@ def _app_line(server) -> str:
     return f"Command Center not started: {server.app_error or 'unknown reason'}"
 
 
+def _serve_and_say(server) -> None:
+    """Run the serve loop, then say what its drain did, also when the loop failed.
+
+    A loop that raises drains before it re-raises (``SupervisorServer._serve_loop``);
+    the summary is printed here first, so a detached supervisor's log names the
+    tasks it interrupted even when it is going down with an error.
+    """
+    try:
+        server._serve_loop()
+    except Exception as exc:
+        if server.drained is not None:
+            print(_drained(server.drained), flush=True)
+        print(
+            f"supervisor stopped: its serve loop failed ({type(exc).__name__}: {exc}), "
+            "after stopping and recording every running turn",
+            flush=True,
+        )
+        raise
+    if server.drained is not None:
+        print(_drained(server.drained), flush=True)
+    print("supervisor stopped", flush=True)
+
+
 def _cmd_supervisor(args: argparse.Namespace) -> int:
     from middle_manager import daemon
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
@@ -498,19 +527,19 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         # under memory pressure (issue #80). The parent returns once the child
         # holds the owner lock and is listening.
         def body(ready) -> None:
-            import signal as _signal
-
             server = SupervisorServer(app=True)
             try:
                 server._bind()
             except SupervisorOwned as exc:
                 ready(f"refused: {exc}")
                 return
-            _signal.signal(_signal.SIGTERM, lambda *_: server._stop.set())
+            # SIGTERM (how a detached supervisor is usually ended) drains like
+            # `mm supervisor stop`; what it did goes to the log.
+            server.stop_on_signals()
             print(f"supervisor listening on {server.socket_path} (detached)", flush=True)
             print(_app_line(server), flush=True)
             ready("ok")
-            server._serve_loop()
+            _serve_and_say(server)
 
         try:
             pid, log = daemon.detach("supervisor", body)
@@ -527,15 +556,12 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         except SupervisorOwned as exc:
             print(f"refusing to start: {exc}", file=sys.stderr)
             return 1
-        print(f"supervisor listening on {server.socket_path} (Ctrl-C to stop)")
-        print(_app_line(server))
-        try:
-            server._serve_loop()
-        except KeyboardInterrupt:
-            # Ctrl-C drains like `mm supervisor stop`: each running turn is recorded.
-            print(_drained(server.supervisor.shutdown()))
-            server.stop()
-            print("supervisor stopped")
+        # Ctrl-C and SIGTERM drain like `mm supervisor stop`: each running turn is
+        # recorded, and a second press while that runs does not cut it short.
+        server.stop_on_signals()
+        print(f"supervisor listening on {server.socket_path} (Ctrl-C to stop)", flush=True)
+        print(_app_line(server), flush=True)
+        _serve_and_say(server)
         return 0
 
     from middle_manager.supervisor import version
@@ -790,6 +816,7 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
             prior_attempt=args.prior_attempt,
             brief_path=str(Path(args.brief).expanduser().resolve()) if args.brief else None,
             ends_at=args.ends_at,
+            time_limit=args.time_limit,
             expect_base=trust.expect_base,
             starting_sha=trust.starting_sha,
             accepted_preflight=trust.accepted(),
@@ -1129,6 +1156,10 @@ def _cmd_task_show(args: argparse.Namespace) -> int:
         verdict = turn_end.latest_stop_verdict(conn, args.task_id)
         if verdict is not None:
             print(f"stopped: {verdict.summary}")
+        uncommitted = turn_end.uncommitted_count(conn, task)
+        if uncommitted:
+            print(turn_end.uncommitted_line(uncommitted))
+        if verdict is not None:
             if blocked is None and verdict.phase == "plan":
                 print(
                     f"it waits on its plan review: `mm review plan {args.task_id} ...`, then "
@@ -1257,6 +1288,17 @@ _NOT_THE_WORKER_HELP = (
 )
 
 
+def _turn_limit_arg(value: str) -> str:
+    """A `--time-limit` / `--turn-limit` value, checked here and kept as written."""
+    from middle_manager.config import ConfigError, parse_turn_limit
+
+    try:
+        parse_turn_limit(value)
+    except ConfigError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return value.strip()
+
+
 def _drained(resp: dict) -> str:
     """What a supervisor stop did to the workers it found running."""
 
@@ -1265,11 +1307,21 @@ def _drained(resp: dict) -> str:
 
     if "interrupted" not in resp:
         return "supervisor shutdown requested"
-    line = (
-        f"supervisor stopped; interrupted: {tasks(resp['interrupted'])} (each recorded "
-        f"worker_stopped, for `mm resume`); killed after ignoring the interrupt: "
-        f"{tasks(resp.get('killed') or [])}"
-    )
+    if resp["interrupted"]:
+        line = (
+            f"supervisor stopped; interrupted: {tasks(resp['interrupted'])} (each recorded "
+            "worker_stopped, for `mm resume`)"
+        )
+    else:
+        line = "supervisor stopped; no worker was running"
+    line += f"; killed after ignoring the interrupt: {tasks(resp.get('killed') or [])}"
+    for held in resp.get("held_open") or []:
+        holders = ", ".join(str(pid) for pid in held.get("holders") or []) or "not found"
+        line += (
+            f"; task {held['task_id']}'s output was still held by a process outside its "
+            f"worker's process group (pid {holders}), which the stop did not end: "
+            "the turn was recorded without it"
+        )
     if resp.get("launching"):
         line += (
             f"; still preparing a launch when the drain ran out, so no worker started: "
@@ -1944,6 +1996,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     drift = health.capability_drift()
     deaths = health.supervisor_thread_deaths()
     unproven = health.unproven_workers()
+    stopped_work = health.stopped_with_uncommitted_work()
     from middle_manager import daemon, watch
 
     # A heartbeat or listener left by older code: neither proven nor provably gone.
@@ -1962,6 +2015,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "capability_drift": drift,
                     "supervisor_thread_deaths": deaths,
                     "unproven_workers": unproven,
+                    "stopped_with_uncommitted_work": stopped_work,
                     "supervisor_outdated": outdated,
                     "heartbeat_unproven": heartbeat,
                 },
@@ -1980,6 +2034,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_unproven_worker(entry, supervisor_outdated=bool(outdated)))
     for line in heartbeat:
         print(line)
+    for entry in stopped_work:
+        print(health.describe_stopped_work(entry))
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")
@@ -3001,6 +3057,17 @@ def build_parser() -> argparse.ArgumentParser:
     health_cfg.add_argument("--plan-minutes", dest="plan_minutes", type=int, default=None)
     health_cfg.add_argument("--max-stale-stacks", dest="max_stale_stacks", type=int, default=None)
     health_cfg.add_argument(
+        "--turn-limit",
+        dest="turn_limit",
+        type=_turn_limit_arg,
+        default=None,
+        help=(
+            "how long one worker turn may run, from its launch, before the supervisor "
+            "stops it (resumable): '4h' (the default), '90m', '45s'; 0 is the default; "
+            "'none' for no limit"
+        ),
+    )
+    health_cfg.add_argument(
         "--min-free-gb",
         dest="min_free_gb",
         type=_floor_gb,
@@ -3301,6 +3368,17 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["review", "done"],
         default="done",
         help="worker terminal progress phase (default: done)",
+    )
+    dispatch.add_argument(
+        "--time-limit",
+        dest="time_limit",
+        type=_turn_limit_arg,
+        default=None,
+        help=(
+            "how long each of this task's worker turns may run before the supervisor "
+            "stops it (resumable): '6h', '90m', '45s'; 0 or unset is the configured limit "
+            "(`mm config health --turn-limit`, default 4h); 'none' for no limit"
+        ),
     )
     dispatch.add_argument(
         "--brief",

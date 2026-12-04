@@ -77,6 +77,7 @@ def detach(
             os._exit(0)
         _redirect_stdio(log)
         owns_pid_file = False
+        pipe = _ReadyPipe(write_end)
         try:
 
             def ready(message: str) -> None:
@@ -86,16 +87,24 @@ def detach(
                     # file; one that was refused must not touch the owner's.
                     write_pid_file(name)
                     owns_pid_file = True
-                with contextlib.suppress(OSError):
-                    os.write(write_end, f"{message}\n".encode())
-                    os.close(write_end)
+                pipe.say(message)
 
             body(ready)
-        except BaseException as exc:  # noqa: BLE001 - the parent reads the reason
-            with contextlib.suppress(OSError):
-                os.write(write_end, f"refused: {exc}\n".encode())
+        except BaseException as exc:  # noqa: BLE001 - the parent or the log gets the reason
+            if pipe.is_open:
+                pipe.say(f"refused: {exc}")
+            else:
+                # Serving had begun, so nobody reads the pipe any more; the reason
+                # goes to the log, the one place that outlives this process.
+                import traceback
+
+                with contextlib.suppress(Exception):
+                    print(f"{name} stopped: {type(exc).__name__}: {exc}", file=sys.stderr)
+                    traceback.print_exc()
+                    sys.stderr.flush()
             _release_pid_file(name, owns_pid_file)
             os._exit(1)
+        pipe.close()
         _release_pid_file(name, owns_pid_file)
         os._exit(0)
 
@@ -113,6 +122,43 @@ def detach(
     if started is None:
         raise DetachError(f"{name} reported ready but wrote no pid file; see {log}")
     return started, log
+
+
+class _ReadyPipe:
+    """The child's end of the ready pipe, written at most once and never after it is closed.
+
+    A closed descriptor's number is handed to the next file the process opens. On
+    2026-12-04 a detached supervisor whose serve loop raised after it had reported
+    ready wrote "refused: ..." to the number `ready` had closed, which by then was
+    the state database's: its header was overwritten and every task's state was
+    lost. So the number is forgotten the moment it is closed, and :meth:`say` and
+    :meth:`close` do nothing once it is.
+    """
+
+    def __init__(self, fd: int) -> None:
+        self._fd: int | None = fd
+
+    @property
+    def is_open(self) -> bool:
+        return self._fd is not None
+
+    def say(self, message: str) -> None:
+        """Write one line for the parent, then close: the parent reads only the first."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            with contextlib.suppress(OSError):
+                os.write(fd, f"{message}\n".encode())
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def close(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _release_pid_file(name: str, owned: bool) -> None:

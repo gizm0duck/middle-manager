@@ -24,6 +24,7 @@ import contextlib
 import fcntl
 import hashlib
 import os
+import signal
 import socket
 import tempfile
 import threading
@@ -83,6 +84,11 @@ class SupervisorServer:
         #: Where the Command Center answers once started, or why it could not start.
         self.app_url: str | None = None
         self.app_error: str | None = None
+        #: What the one drain of this supervisor did (see :meth:`drain`), once it ran.
+        self.drained: dict | None = None
+        self._drain_lock = threading.Lock()
+        #: A stop signal arrived: drain before the socket and the lock are let go.
+        self._drain_on_exit = False
 
     def start_background(self) -> None:
         self._bind()
@@ -196,16 +202,76 @@ class SupervisorServer:
             with contextlib.suppress(OSError):
                 os.close(fd)  # closing drops the flock
 
+    def drain(self) -> dict:
+        """Stop the supervisor's workers once, as `mm supervisor stop` does.
+
+        A stop request, a stop signal and a crash of the serve loop can overlap;
+        the first runs :meth:`Supervisor.shutdown` and every other caller waits for
+        it and gets the same answer, so no turn is interrupted twice.
+        """
+        with self._drain_lock:
+            if self.drained is None:
+                self.drained = self.supervisor.shutdown()
+            return self.drained
+
+    def stop_on_signals(self) -> None:
+        """Make SIGTERM, SIGINT and SIGHUP drain like `mm supervisor stop`.
+
+        Main thread only (a Python rule for signal handlers). A detached supervisor
+        used to take SIGTERM as "leave the loop": the socket and pid file went, the
+        runner threads died with the process, and every worker was left running
+        with no supervisor and a runner row nobody would close. Now the signal asks
+        the serve loop to drain first, exactly as Ctrl-C and `mm supervisor stop`
+        do. SIGHUP is what a foreground supervisor gets when its terminal closes,
+        and what `kill -HUP` sends. A SIGINT or SIGHUP that was ignored when the
+        supervisor started (`nohup` ignores SIGHUP) stays ignored. SIGKILL and
+        SIGSTOP cannot be caught by any process: SIGKILL leaves the workers running
+        and their rows open, for the next supervisor's reconcile.
+
+        A second signal while the drain runs is said and otherwise ignored: the
+        drain is bounded (an interrupt, 20 seconds, then a kill), and cutting it
+        short is what would leave turns unrecorded.
+        """
+        handled = [signal.SIGTERM]
+        for sig in (signal.SIGINT, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                handled.append(sig)
+
+        def again(signum, _frame) -> None:
+            # os.write, not print: a handler that prints while the main thread is
+            # inside a print of its own raises "reentrant call".
+            said = (
+                f"{signal.Signals(signum).name}: already stopping; every running turn "
+                "is being recorded, and a worker that ignores its interrupt is killed\n"
+            )
+            with contextlib.suppress(OSError):
+                os.write(2, said.encode())
+
+        def first(signum, _frame) -> None:
+            self._drain_on_exit = True
+            self._stop.set()
+            for sig in handled:
+                signal.signal(sig, again)
+
+        for sig in handled:
+            signal.signal(sig, first)
+
     def _serve_loop(self) -> None:
         """Serve until stopped; a death is recorded, whichever thread runs the loop.
 
         `mm supervisor start` and `serve` run it on the main thread, not through
         :func:`guarded_thread`, so it records its own death before re-raising.
+        A loop that dies drains its workers first: nothing else would ever record
+        their turns, and a worker must never be left running with no supervisor.
         """
         try:
             self._serve()
         except Exception as exc:
             record_thread_death("serve-loop", exc)
+            with contextlib.suppress(Exception):
+                self.drain()
+            with contextlib.suppress(Exception):
+                self._cleanup()
             raise
 
     def _serve(self) -> None:
@@ -222,6 +288,10 @@ class SupervisorServer:
             except OSError:
                 break
             guarded_thread("request", self._handle, conn).start()
+        if self._drain_on_exit:
+            # Still holding the owner lock and the socket, so no second supervisor
+            # can start beside the workers this one is still stopping.
+            self.drain()
         self._cleanup()
 
     def _tick_assessments(self) -> None:
@@ -352,6 +422,7 @@ class SupervisorServer:
                         prior_attempt=request.get("prior_attempt"),
                         brief_path=request.get("brief_path"),
                         ends_at=request.get("ends_at") or "done",
+                        time_limit=request.get("time_limit"),
                         expect_base=request.get("expect_base"),
                         starting_sha=request.get("starting_sha"),
                         accepted_preflight=request.get("accepted_preflight"),
@@ -421,7 +492,7 @@ class SupervisorServer:
             if cmd == "reconcile":
                 return {"ok": True, **sup.reconcile()}
             if cmd == "shutdown":
-                drained = sup.shutdown()
+                drained = self.drain()
                 self._stop.set()
                 return {"ok": True, "shutdown": True, **drained}
             return {"ok": False, "error": f"unknown command {cmd!r}"}

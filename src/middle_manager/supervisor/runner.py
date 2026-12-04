@@ -8,10 +8,15 @@ without a result event is a failure to be reconciled, not a silent success.
 
 from __future__ import annotations
 
+import codecs
 import collections
 import contextlib
 import os
+import selectors
+import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -212,6 +217,165 @@ def worker_env(
 #: The statuses of a task whose launch is under way (dispatch, then resume).
 _LAUNCHING = ("requested", "in_progress")
 
+#: The task fact (`mm task env`) holding one task's own turn limit, set by
+#: `mm dispatch --time-limit`; absent, the configured limit applies.
+TURN_LIMIT_KEY = "turn_limit"
+
+#: How long a worker over its turn limit has to stop after the interrupt before
+#: its process group is killed: the same 20 seconds a supervisor stop gives.
+TURN_LIMIT_GRACE_SECONDS = 20.0
+
+#: How long the output may stay open after the worker's group was killed before
+#: the runner stops waiting for it: then only a process outside the group can be
+#: holding it (a server the worker started with `setsid` or `nohup`).
+ABANDON_OUTPUT_SECONDS = 2.0
+
+#: Runs first in a worker launched while SIGINT is ignored: puts SIGINT back to
+#: its default, then becomes the worker (same pid, same process group).
+_DEFAULT_SIGINT = (
+    "import os,signal,sys;signal.signal(signal.SIGINT,signal.SIG_DFL);"
+    "os.execvp(sys.argv[1],sys.argv[1:])"
+)
+
+
+def interruptible_argv(argv: list[str], env: dict[str, str]) -> list[str]:
+    """``argv``, started so the worker can be interrupted whatever the supervisor ignores.
+
+    Exec resets a signal the parent *handles* to its default, but keeps one it
+    *ignores*. A supervisor started with SIGINT ignored (from a non-interactive
+    shell's background job, say) passed that to every worker, so the interrupt
+    a stop, a steer or a time limit sends did nothing and each worker died only
+    at the kill 20 seconds later. Then the worker is started through a two-line
+    Python step that resets SIGINT and execs it. ``-I -S`` keep that step from
+    importing anything from the worktree it starts in. A program that is not on
+    the worker's ``PATH`` still fails here, as it would without the step. A
+    program named by a path is passed as it is: a relative one is the worktree's,
+    where the step runs, not the supervisor's.
+    """
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        return argv
+    if argv and os.sep in argv[0]:
+        program = argv[0]
+    else:
+        program = shutil.which(argv[0], path=env.get("PATH")) if argv else None
+    if program is None:
+        raise FileNotFoundError(f"no such worker program on PATH: {argv[0] if argv else ''!r}")
+    return [sys.executable, "-I", "-S", "-c", _DEFAULT_SIGINT, program, *argv[1:]]
+
+
+def turn_limit_for(conn, task_id: int) -> float | None:
+    """Seconds this task's turns may run, or None for no limit (asked for by name).
+
+    The task's own limit (`mm dispatch --time-limit`) wins; zero or nothing there
+    means the configured one, and the configuration's own zero or nothing means
+    4 hours. A stored value that no longer parses falls back the same way rather
+    than leaving the turn unlimited.
+    """
+    from middle_manager import config
+
+    configured = config.turn_limit_seconds()
+    try:
+        return config.parse_turn_limit(
+            store.get_task_env(conn, task_id, TURN_LIMIT_KEY), default=configured
+        )
+    except config.ConfigError:
+        return configured
+
+
+#: The kinds of event that carry a worker's result, by provider: once one has been
+#: read, the result decides how the turn ended, whatever the limit does after it.
+RESULT_KINDS = frozenset({"result", "turn.completed"})
+
+#: A git operation a worker can be cut in the middle of, by the file that marks it:
+#: what it is called, and how the worker finishes or abandons it.
+_OPERATIONS = (
+    ("MERGE_HEAD", "a merge", "`git merge --continue` or `git merge --abort`"),
+    ("CHERRY_PICK_HEAD", "a cherry-pick", "`git cherry-pick --continue` or `--abort`"),
+    ("REVERT_HEAD", "a revert", "`git revert --continue` or `--abort`"),
+    ("rebase-merge", "a rebase", "`git rebase --continue` or `git rebase --abort`"),
+    ("rebase-apply", "a rebase or `git am`", "`git rebase --continue`/`--abort` or `git am`"),
+)
+
+
+def operation_in_progress(worktree: str | None) -> tuple[str, str, str] | None:
+    """The git operation ``worktree`` is in the middle of: (what, marker, how to end it).
+
+    A commit made then would conclude a merge with its conflict markers, or land
+    in the middle of a rebase; such a worktree is left exactly as it is.
+    """
+    if not worktree or not os.path.isdir(worktree):
+        return None
+    for marker, what, how in _OPERATIONS:
+        path = _git(["rev-parse", "--git-path", marker], worktree)
+        if not path:
+            continue
+        full = path if os.path.isabs(path) else os.path.join(worktree, path)
+        if os.path.exists(full):
+            return what, marker, how
+    return None
+
+
+def output_holders(fd: int) -> list[int]:
+    """The pids, other than this process, holding the other end of the pipe on ``fd``.
+
+    Best effort, through ``lsof``: an empty list when it is missing or says nothing.
+    On macOS each end of a pipe names the other's address; on Linux both ends share
+    an inode.
+    """
+    if shutil.which("lsof") is None:
+        return []
+    me = os.getpid()
+
+    def entries(*args: str) -> list[dict]:
+        try:
+            done = subprocess.run(
+                ["lsof", "-nP", "-F", "pfdin", *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        found: list[dict] = []
+        pid: int | None = None
+        current: dict | None = None
+        for line in done.stdout.splitlines():
+            if not line:
+                continue
+            tag, value = line[0], line[1:]
+            if tag == "p":
+                pid = int(value) if value.isdigit() else None
+                current = None
+            elif tag == "f":
+                current = {"pid": pid, "f": value}
+                found.append(current)
+            elif current is not None:
+                current[tag] = value
+        return found
+
+    own = entries("-a", "-p", str(me), "-d", str(fd))
+    if not own:
+        return []
+    peer = own[0].get("n", "")
+    if peer.startswith("->"):
+        address = peer[2:]
+        wanted = [e for e in entries() if e.get("d") == address]
+    elif own[0].get("i"):
+        inode = own[0]["i"]
+        wanted = [e for e in entries() if e.get("i") == inode]
+    else:
+        return []
+    return sorted({e["pid"] for e in wanted if e["pid"] and e["pid"] != me})
+
+
+def over_limit_reason(seconds: float) -> str:
+    """The stop reason for a turn that hit its limit: "ran 4 h, over the limit"."""
+    from middle_manager.config import describe_duration
+
+    return f"ran {describe_duration(seconds)}, over the limit"
+
+
 #: Why a launch admitted before a supervisor stop is not started.
 SUPERVISOR_STOPPING = "the supervisor is stopping"
 
@@ -229,28 +393,184 @@ class RunnerGuardian:
         self.exited_at: float | None = None
         #: The supervisor's stopping flag: once it is up, no worker is started.
         self.stopping: threading.Event | None = None
+        #: Set when the worker's output has ended, or its read gave up, or the
+        #: runner thread left `run` for any reason: from then on the turn limit no
+        #: longer applies to it, and its watchdog ends.
+        self._output_ended = threading.Event()
+        self._limit_lock = threading.Lock()
+        #: The limit, in seconds, this turn ran over, once it did.
+        self.over_limit: float | None = None
+        #: The worker's start time, read at launch: part of the proof a signal needs.
+        self._pid_started: str | None = None
+        #: Set to stop reading output that a process outside the group holds open.
+        self._abandon = threading.Event()
+        #: Why the output was given up on, said with the turn's ending.
+        self.output_abandoned: str | None = None
+        #: The pids found holding the output when it was given up on.
+        self.output_holders: list[int] = []
+        #: Set once an event carrying the worker's result has been read.
+        self._result_in = False
+        #: The limit, in seconds, at which a worker that had already given its
+        #: result was ended because its process had not exited yet.
+        self.ended_after_result: float | None = None
+        #: Held while the leader is checked and signalled, and while it is reaped,
+        #: so no signal can reach a pid freed between the proof and the kill.
+        self._reap_lock = threading.Lock()
+
+    def _unreaped(self) -> bool:
+        """True while the worker's leader is this process's child and not yet reaped.
+
+        Only this runner reaps it (:meth:`_reap`, and the abandon path), always
+        under ``_reap_lock``, and ``returncode`` is set by that reap. So, read under
+        the lock, an unset ``returncode`` proves the pid, and with it the process
+        group's id, has not been given to any other process: the kernel keeps an
+        unreaped child's pid, a zombie's included. Nothing here reaps, and nothing
+        needs a call missing from a supported Python (``os.waitid`` is absent on
+        macOS before 3.13).
+        """
+        proc = self._proc
+        return proc is not None and proc.returncode is None
+
+    def _leader_exited(self) -> bool:
+        """Whether the unreaped leader has exited (a zombie), read without reaping it."""
+        proc = self._proc
+        if proc is None:
+            return True
+        try:
+            done = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False  # unreadable: believed running, as procs.py believes a live pid
+        state = done.stdout.strip()
+        return not state or state.startswith("Z")
+
+    def _signal_group(self, sig: int) -> bool:
+        """Signal the worker's process group, only with proof it is still this turn's.
+
+        The proof: the group's leader is this process's own child, not yet reaped
+        (:meth:`_unreaped`, checked under the lock every reap takes), so its pid,
+        the group's id, cannot have been reused; and its start time still reads as
+        it did at launch when both can be read (the proof ``procs`` gives
+        everywhere else). The group is signalled even when its leader has exited:
+        a child left in the group is still this turn's worker. Returns whether the
+        signal was sent.
+        """
+        proc = self._proc
+        if proc is None:
+            return False
+        with self._reap_lock:
+            if not self._unreaped():
+                return False
+            if self._pid_started is not None:
+                now = procs.process_started(proc.pid)
+                if now is not None and now != self._pid_started:
+                    return False
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                return False
+            return True
+
+    def _reap(self) -> None:
+        """Wait for the worker's leader to exit and reap it, never while it is signalled.
+
+        Each look is a non-blocking reap under the lock every signal takes, so no
+        signal can fall between a proof and the pid being freed.
+        """
+        proc = self._proc
+        assert proc is not None
+        pause = 0.01
+        while True:
+            with self._reap_lock:
+                if proc.poll() is not None:
+                    return
+            time.sleep(pause)
+            pause = min(pause * 2, 0.2)
 
     def interrupt(self) -> None:
         """Request a cooperative stop of the running worker."""
         self._interrupt.set()
-        proc = self._proc
-        if proc and proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(os.getpgid(proc.pid), self.adapter.interrupt_signal())
+        self._signal_group(self.adapter.interrupt_signal())
 
     def is_running(self) -> bool:
-        """True while this runner's worker process has not exited."""
-        proc = self._proc
-        return proc is not None and proc.poll() is None
+        """True while this turn's worker is live: its leader runs, or its output is open.
+
+        A leader that exited while a child in its group still holds the output
+        has not ended its turn; that child is what a stop has to reach.
+        """
+        if not self._unreaped():
+            return False
+        if not self._output_ended.is_set():
+            return True
+        return not self._leader_exited()
 
     def kill(self) -> None:
         """Stop the worker's whole process group now, for a worker that ignored the interrupt."""
-        import signal
+        self._signal_group(signal.SIGKILL)
 
+    def output_still_open(self) -> bool:
+        """True while this turn's output has neither ended nor been given up on."""
+        return self._proc is not None and not self._output_ended.is_set()
+
+    def abandon_output(self) -> None:
+        """Stop waiting for output a process outside the worker's group holds open.
+
+        Called once the group has been killed and the output is still open: only
+        a process the group's kill cannot reach (one in a session of its own) can
+        be holding it. The read ends, the runner closes its end, and the turn is
+        recorded saying so, with the holder's pid when it can be found.
+        """
+        if self._abandon.is_set() or self._output_ended.is_set():
+            return
         proc = self._proc
-        if proc and proc.poll() is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        holders: list[int] = []
+        with contextlib.suppress(OSError, ValueError):
+            holders = output_holders(proc.stdout.fileno()) if proc and proc.stdout else []
+        self.output_holders = holders
+        named = (
+            f" (pid {', '.join(str(pid) for pid in holders)})"
+            if holders
+            else " (its pid could not be found)"
+        )
+        self.output_abandoned = (
+            "a process outside the worker's process group still holds its output"
+            f"{named}, so the turn was recorded without waiting for it"
+        )
+        self._abandon.set()
+
+    def _output_lines(self, stream):
+        """The worker's output, line by line, until it ends or is given up on.
+
+        Read from the descriptor with a timeout rather than by a blocking read, so
+        output a process outside the worker's group holds open can be given up on
+        (:meth:`abandon_output`) instead of holding the turn forever.
+        """
+        fd = stream.fileno()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending = ""
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            while not self._abandon.is_set():
+                if not selector.select(timeout=0.5):
+                    continue
+                try:
+                    chunk = os.read(fd, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                pending += decoder.decode(chunk)
+                *lines, pending = pending.split("\n")
+                for line in lines:
+                    yield line + "\n"
+        pending += decoder.decode(b"", final=True)
+        if pending:
+            yield pending
 
     def _ended(self, conn, task_id: int, runner_id: str) -> str | None:
         """Why this launch must not run: the task's terminal status, a stop, or shutdown."""
@@ -346,7 +666,7 @@ class RunnerGuardian:
             return self._not_started(conn, spec, runner_id, ended)
 
         self._proc = subprocess.Popen(
-            argv,
+            interruptible_argv(argv, env),
             cwd=spec.worktree_path,
             env=env,
             stdout=subprocess.PIPE,
@@ -360,11 +680,12 @@ class RunnerGuardian:
         )
         # The start time proves, later, that a pid is still this worker: a
         # supervisor that outlives it signals nothing it cannot prove (procs.py).
+        self._pid_started = procs.process_started(self._proc.pid)
         store.update_runner(
             conn,
             runner_id,
             pid=self._proc.pid,
-            pid_started=procs.process_started(self._proc.pid),
+            pid_started=self._pid_started,
             status="running",
         )
         # The close (or a recorded merge) may also land between that check and the
@@ -384,53 +705,76 @@ class RunnerGuardian:
             )
         else:
             store.set_task_status(conn, spec.task_id, "in_progress")
+        try:
+            # Each turn has its own clock, started at its launch: a resume is a new turn.
+            self._watch_turn_limit(spec, turn_limit_for(conn, spec.task_id))
 
-        # Drain stderr while stdout is read. Reading stdout to EOF first left a
-        # worker that filled the stderr pipe blocked on its write, and the runner
-        # blocked on its read, holding the slot forever. Only the tail is kept.
-        stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
-        stderr_pipe = self._proc.stderr
+            # Drain stderr while stdout is read. Reading stdout to EOF first left a
+            # worker that filled the stderr pipe blocked on its write, and the runner
+            # blocked on its read, holding the slot forever. Only the tail is kept.
+            stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
+            stderr_pipe = self._proc.stderr
 
-        def _drain_stderr() -> None:
-            if stderr_pipe is None:
-                return
-            with contextlib.suppress(OSError, ValueError):
-                for line in stderr_pipe:
-                    stderr_tail.append(line)
+            def _drain_stderr() -> None:
+                if stderr_pipe is None:
+                    return
+                with contextlib.suppress(OSError, ValueError):
+                    for line in stderr_pipe:
+                        stderr_tail.append(line)
 
-        stderr_reader = guarded_thread(
-            f"task-{spec.task_id}-stderr", _drain_stderr, task_id=spec.task_id, run_id=spec.run_id
-        )
-        stderr_reader.start()
-
-        events = []
-        session_seen: str | None = spec.resume_session_id
-        assert self._proc.stdout is not None
-        for raw in self._proc.stdout:
-            ev = self.adapter.parse_event(raw)
-            if ev is None:
-                continue
-            events.append(ev)
-            spool.append(ev.kind, ev.raw)
-            store.append_event(
-                conn,
-                kind=f"worker_{ev.kind}",
-                payload=ev.raw,
-                run_id=spec.run_id,
+            stderr_reader = guarded_thread(
+                f"task-{spec.task_id}-stderr",
+                _drain_stderr,
                 task_id=spec.task_id,
+                run_id=spec.run_id,
             )
-            if ev.session_id:
-                session_seen = ev.session_id
-                store.upsert_session(
-                    conn,
-                    task_id=spec.task_id,
-                    provider=self.adapter.name,
-                    provider_session_id=ev.session_id,
-                )
-                store.update_runner(conn, runner_id, session_id=ev.session_id)
-            if on_event:
-                on_event(ev.kind, ev.raw)
+            stderr_reader.start()
 
+            events = []
+            session_seen: str | None = spec.resume_session_id
+            assert self._proc.stdout is not None
+            for raw in self._output_lines(self._proc.stdout):
+                ev = self.adapter.parse_event(raw)
+                if ev is None:
+                    continue
+                events.append(ev)
+                if ev.kind in RESULT_KINDS:
+                    with self._limit_lock:
+                        self._result_in = True
+                spool.append(ev.kind, ev.raw)
+                store.append_event(
+                    conn,
+                    kind=f"worker_{ev.kind}",
+                    payload=ev.raw,
+                    run_id=spec.run_id,
+                    task_id=spec.task_id,
+                )
+                if ev.session_id:
+                    session_seen = ev.session_id
+                    store.upsert_session(
+                        conn,
+                        task_id=spec.task_id,
+                        provider=self.adapter.name,
+                        provider_session_id=ev.session_id,
+                    )
+                    store.update_runner(conn, runner_id, session_id=ev.session_id)
+                if on_event:
+                    on_event(ev.kind, ev.raw)
+        finally:
+            # Set however the read ended, a crash in it included: the limit never
+            # cuts short a turn being recorded, and its watchdog never outlives
+            # the turn (see _limit_reached).
+            with self._limit_lock:
+                self._output_ended.set()
+        if self._abandon.is_set():
+            # A process outside the group holds the output; this end is let go, and
+            # the leader, if the group's kill could not be proven, is ended directly
+            # (its own Popen still holds it unreaped, so that pid is still the worker).
+            with contextlib.suppress(OSError, ValueError):
+                self._proc.stdout.close()
+            with contextlib.suppress(OSError), self._reap_lock:
+                if self._proc.poll() is None:
+                    self._proc.kill()
         # The worker's output has ended. Before its process is reaped (until then
         # its pid still answers), the row says the turn is being recorded, so no
         # other command takes the gone pid for a vanished worker: health, reconcile,
@@ -446,6 +790,50 @@ class RunnerGuardian:
             )
         finally:
             refresher.stop()
+
+    def _watch_turn_limit(self, spec: TaskSpec, limit: float | None) -> None:
+        """Stop this turn if its worker is still working ``limit`` seconds after launch."""
+        if limit is None:
+            return
+        guarded_thread(
+            f"task-{spec.task_id}-turn-limit",
+            self._limit_reached,
+            limit,
+            task_id=spec.task_id,
+            run_id=spec.run_id,
+        ).start()
+
+    def _limit_reached(self, limit: float) -> None:
+        """Wait out the limit; then interrupt the worker, and kill it if it will not stop.
+
+        A worker whose output has already ended is finishing its turn (committing,
+        pushing, being judged), which the limit never cuts short. The stop goes
+        through the same interrupt a supervisor stop sends, so the turn is
+        recorded by the ordinary end of turn: auto-commit, push gate and verdict.
+        """
+        if self._output_ended.wait(limit):
+            return
+        with self._limit_lock:
+            if self._output_ended.is_set():
+                return
+            if self._result_in:
+                # The worker gave its result inside the limit; only its process is
+                # still running. The result decides how the turn ended: the process
+                # is ended, and the turn is recorded as the result says.
+                self.ended_after_result = limit
+            else:
+                self.over_limit = limit
+        self.interrupt()
+        if self._output_ended.wait(TURN_LIMIT_GRACE_SECONDS):
+            return
+        # The whole group, even when its leader has exited: a child still holding
+        # the output open is a hang too. Signalled only with proof (_signal_group).
+        self.kill()
+        if self._output_ended.wait(ABANDON_OUTPUT_SECONDS):
+            return
+        # Nothing in the group is left to hold the output, so something outside it
+        # does. The limit always ends the turn's bookkeeping: stop waiting for it.
+        self.abandon_output()
 
     def _turn_over(self, conn, task_id: int, runner_id: str) -> TurnOver | None:
         """Why this turn is no longer the task's, or None while it still is (`turn_over`)."""
@@ -490,13 +878,18 @@ class RunnerGuardian:
     ) -> WorkerResult:
         """Record a turn whose worker's output has ended: commit, push, judge it."""
         assert self._proc is not None
-        self._proc.wait()
+        self._reap()
         self.exited_at = time.monotonic()
-        stderr_reader.join(timeout=5)
+        # Output given up on is held by a process outside the group, which holds its
+        # stderr too as often as not: the tail read so far is all there will be.
+        stderr_reader.join(timeout=0.5 if self._abandon.is_set() else 5)
         stderr = "".join(stderr_tail)
         exit_code = self._proc.returncode
 
-        result = self.adapter.result(events, exit_code)
+        # A process this runner ended after its result exited because it was
+        # ended; that exit code says nothing about the turn, so it is not read.
+        ended_by_us = self.ended_after_result is not None or self.over_limit is not None
+        result = self.adapter.result(events, None if ended_by_us and self._result_in else exit_code)
         if result.usage is not None:
             store.record_usage(
                 conn,
@@ -530,12 +923,37 @@ class RunnerGuardian:
         from middle_manager import turn_end
 
         verdict = turn_end.StopVerdict()
-        if result.status == "completed":
+        from middle_manager.config import describe_duration
+
+        # The result decides: a turn that gave a completed result is never recorded
+        # as over its limit, even when the limit ended its process after the result.
+        over_limit = None
+        ended_note = ""
+        limit_hit = self.over_limit if self.over_limit is not None else self.ended_after_result
+        if result.status == "completed" and limit_hit is not None:
+            ended_note = (
+                f" Its process was still running at the {describe_duration(limit_hit)} "
+                "limit, after it had given its result, and was ended."
+            )
+        elif self.over_limit is not None:
+            over_limit = over_limit_reason(self.over_limit)
+        # A worker cut in the middle of a merge or a rebase: committing its worktree
+        # would conclude the merge with conflict markers in it. Left as it is.
+        in_operation = operation_in_progress(spec.worktree_path) if over_limit else None
+        held_operation = None
+        if in_operation is not None:
+            what, marker, how = in_operation
+            held_operation = (
+                f"{what} was in progress in the worktree ({marker} exists), so nothing was "
+                f"auto-committed or pushed; finish it or abandon it ({how}) before you commit"
+            )
+        if result.status == "completed" or over_limit:
             verdict = turn_end.why_stopped(conn, spec.task_id)
         elif self._interrupt.is_set():
             # Only a supervisor stop interrupts a runner it has not retired first (a
             # steer and a close supersede it), so this turn was cut short by the
-            # stop, not failed: it is resumable, and says so.
+            # stop, not failed: it is resumable, and says so. Nothing is committed
+            # on a stop; what the worktree holds is said instead (read from git).
             task_row = store.get_task(conn, spec.task_id)
             ends_at = task_row["ends_at"] if task_row is not None else None
             verdict = turn_end.StopVerdict(
@@ -543,16 +961,32 @@ class RunnerGuardian:
                 reasons=["the supervisor was stopped and interrupted this turn"],
                 expected_phase=ends_at or "done",
             )
+            left = turn_end.left_in_worktree(conn, task_row)
+            verdict.unpushed = left.unpushed
+            if left.unpushed:
+                verdict.reasons.append(turn_end.unpushed_reason(left.unpushed))
+            if left.uncommitted:
+                verdict.reasons.append(turn_end.uncommitted_line(left.uncommitted))
+            result.head_sha = result.head_sha or left.head_sha
 
         # For a completed task, guarantee a reviewable commit and record head.
+        # A turn stopped at its limit gets the same pass: its work is committed to
+        # its own branch, and pushed when its newest note is the done note.
         finalized = None
-        if result.status == "completed" and not result.head_sha:
+        if held_operation is not None:
+            verdict.stopped = True
+            verdict.reasons.append(held_operation)
+            result.head_sha = result.head_sha or _git(["rev-parse", "HEAD"], spec.worktree_path)
+        elif (result.status == "completed" or over_limit) and not result.head_sha:
             over = self._turn_over(conn, spec.task_id, runner_id)
             if over is not None:
                 return self._record_superseded(
                     conn, spec, runner_id, exit_code, session_id, result, over
                 )
-            finalized = _finalize_worktree(spec, result.summary)
+            finalized = _finalize_worktree(
+                spec,
+                result.summary if result.status == "completed" else f"work so far ({over_limit})",
+            )
             result.head_sha = finalized.head_sha
             # Say out loud what the auto-commit staged and what it held back, so a
             # missing file is a recorded decision rather than a surprise at review.
@@ -593,7 +1027,9 @@ class RunnerGuardian:
         # Work the safety commit could not commit is in nobody's history: the turn
         # is not done, whatever the worker's note says, and the branch is not
         # pushed, because it holds only part of the work.
-        if finalized is not None and finalized.refused:
+        if held_operation is not None:
+            pass  # nothing is pushed from the middle of a merge or a rebase
+        elif finalized is not None and finalized.refused:
             verdict.stopped = True
             verdict.reasons.append(
                 f"the supervisor's safety commit of {len(finalized.refused)} path(s) was "
@@ -620,8 +1056,21 @@ class RunnerGuardian:
         # A turn that failed or stopped after its blocked note keeps that status,
         # which is how it ended, but its question is still recorded and quoted, so
         # `mm answer` can answer it and a bare resume is not sent back with nothing.
+        # Over its limit, the turn is a stop whatever else it says; first among the
+        # reasons, and again after a push that judged the turn afresh.
+        if over_limit:
+            verdict.stopped = True
+            if over_limit not in verdict.reasons:
+                verdict.reasons.insert(0, over_limit)
+        if self.output_abandoned and result.status != "completed":
+            verdict.stopped = True
+            if self.output_abandoned not in verdict.reasons:
+                verdict.reasons.append(self.output_abandoned)
+        elif self.output_abandoned:
+            ended_note += f" {self.output_abandoned[0].upper()}{self.output_abandoned[1:]}."
+
         unanswered: str | None = None
-        if result.status == "completed":
+        if result.status == "completed" and not over_limit:
             question = turn_end.turn_question(conn, spec.task_id)
             if question is not None:
                 result.status = "blocked"
@@ -633,8 +1082,15 @@ class RunnerGuardian:
         held_line = finalized.held_sentence() if finalized is not None else ""
 
         task_status = _TERMINAL_STATUS.get(result.status, "failed")
+        uncommitted_files = None
         if verdict.stopped:
             task_status = turn_end.WORKER_STOPPED
+            # Read now, not between the status and its event: a reader that sees
+            # the status must find the event beside it.
+            with contextlib.suppress(Exception):
+                uncommitted_files = turn_end.uncommitted_count(
+                    conn, store.get_task(conn, spec.task_id)
+                )
         # Only over the `in_progress` this turn's launch set, and only while this
         # runner is still the task's session; the row closes in the same write.
         # A merge recorded, a close or a resume in the meantime keeps its status,
@@ -667,6 +1123,10 @@ class RunnerGuardian:
                     "phase": verdict.phase,
                     "background_command": verdict.background_command,
                     "expected_phase": verdict.expected_phase,
+                    "over_limit": over_limit,
+                    "operation_in_progress": in_operation[0] if in_operation else None,
+                    "output_abandoned": self.output_abandoned,
+                    "uncommitted_files": uncommitted_files,
                     "resume_message": verdict.resume_message(
                         pull_request=turn_end.open_pull_request(
                             conn, store.get_task(conn, spec.task_id)
@@ -684,8 +1144,11 @@ class RunnerGuardian:
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
                     "summary": (
-                        f"{result.summary or ''}{held_line}" if held_line else result.summary
+                        f"{result.summary or ''}{held_line}{ended_note}"
+                        if held_line or ended_note
+                        else result.summary
                     ),
+                    "ended_at_limit": ended_note.strip() or None,
                     "session_id": session_id,
                     "excluded_from_commit": finalized.excluded if finalized else [],
                     "held_from_commit": [

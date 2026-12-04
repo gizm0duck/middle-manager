@@ -22,6 +22,14 @@ hooks:
 # and TESTS="tests/a.py tests/b.py" names them.
 BASE ?= origin/main
 TESTS ?= changed
+# The lowest Python mm supports (pyproject's requires-python), and the tests that
+# must also pass on it when `uv run` resolves a newer one: the supervisor's
+# signal and process handling, where the os module differs by version and
+# platform (os.waitid, say, is missing on macOS before 3.13). Its environment is
+# kept apart, so the default .venv is untouched.
+MIN_PYTHON ?= 3.12
+MIN_PYTHON_ENV ?= .venv$(subst .,,$(MIN_PYTHON))
+MIN_PYTHON_TESTS ?= tests/test_supervisor_signals.py tests/test_turn_time_limit.py tests/test_turn_endings.py
 contribution-check:
 	@command -v gitleaks >/dev/null 2>&1 || { echo "gitleaks is required to contribute (brew install gitleaks)"; exit 1; }
 	uv run ruff check .
@@ -36,6 +44,10 @@ contribution-check:
 		fi; \
 		if [ -n "$$files" ]; then echo "uv run pytest -q $$files"; uv run pytest -q $$files; \
 		else echo "contribution-check: no test files changed; name them with TESTS=... or run TESTS=all"; fi; \
+	fi
+	@if uv run python -c 'import sys; sys.exit(0 if sys.version_info[:2] > tuple(int(p) for p in "$(MIN_PYTHON)".split(".")) else 1)'; then \
+		echo "UV_PROJECT_ENVIRONMENT=$(MIN_PYTHON_ENV) uv run --python $(MIN_PYTHON) pytest -q $(MIN_PYTHON_TESTS)"; \
+		UV_PROJECT_ENVIRONMENT=$(MIN_PYTHON_ENV) uv run --python $(MIN_PYTHON) pytest -q $(MIN_PYTHON_TESTS); \
 	fi
 	./bin/mm hygiene check --range $(BASE)..HEAD
 	gitleaks git --log-opts="$(BASE)..HEAD" --redact --no-banner

@@ -518,6 +518,10 @@ def tick(
         retired = memory_items.retirement_news_since(conn, since_event_id, upto=last_id)
     except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
         retired = []
+    try:
+        over_limit = _over_limit_news(conn, since_event_id, upto=last_id)
+    except Exception:  # noqa: BLE001 - a news line must never take the heartbeat down
+        over_limit = []
     if announce:
         try:
             capability_news = health.drift_news_since(conn, since_event_id, upto=last_id)
@@ -533,6 +537,7 @@ def tick(
         "prs": prs,
         "recorded_merges": recorded_merges,
         "plans": plan_news,
+        "over_limit": over_limit,
         "retired": retired,
         "notes_expired": expired,
         "memory": memory_news,
@@ -544,6 +549,25 @@ def tick(
     }
     snapshot["idle"] = is_idle(snapshot)
     return snapshot
+
+
+def _over_limit_news(conn: sqlite3.Connection, since: int, *, upto: int) -> list[str]:
+    """Turns the supervisor stopped at their time limit, read over this tick's events.
+
+    One ``worker_stopped`` event is written per stopped turn, so each is said on
+    exactly one tick, never again while the task waits for its resume.
+    """
+    rows = conn.execute(
+        "SELECT task_id, json_extract(payload, '$.over_limit') AS reason FROM events "
+        "WHERE id > ? AND id <= ? AND kind = 'worker_stopped' "
+        "AND json_extract(payload, '$.over_limit') IS NOT NULL ORDER BY id",
+        (since, upto),
+    ).fetchall()
+    return [
+        f"task {row['task_id']} {row['reason']}, so its turn was stopped "
+        f"(`mm resume {row['task_id']}`)"
+        for row in rows
+    ]
 
 
 def _browser_pending(conn: sqlite3.Connection) -> int:
@@ -631,6 +655,8 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | merged: " + landed
     if snapshot.get("plans"):
         line += " | plans: " + "; ".join(snapshot["plans"])
+    if snapshot.get("over_limit"):
+        line += " | over time: " + "; ".join(snapshot["over_limit"])
     if snapshot.get("notes_expired"):
         named = "; ".join(f'#{n["id"]} "{_short(n["text"])}"' for n in snapshot["notes_expired"])
         line += f" | notes expired: {named} (`mm note renew ID` keeps one)"
