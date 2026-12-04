@@ -153,3 +153,34 @@ def test_a_close_landing_as_the_worker_starts_stops_it_at_once(
     assert "started" not in retired  # it did start, and was retired when it ended
     kinds = [e["kind"] for e in store.actionable_events(init_db(), run_id)]
     assert "worker_done" not in kinds and "error" not in kinds
+
+
+def test_a_merge_recorded_as_the_worker_starts_keeps_delivered(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """`delivered` is not kept by the status write itself, so the launch must not write."""
+    import subprocess as sp
+    import time
+
+    from middle_manager.supervisor import runner as runner_mod
+
+    spec, run_id, task_id = _dispatch_spec(source_repo, instructions="HOLD:30")
+    real_popen = sp.Popen
+
+    def popen_then_deliver(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if kwargs.get("start_new_session"):  # the worker itself, not a git call
+            store.set_task_status(init_db(), task_id, "delivered")
+        return proc
+
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", popen_then_deliver)
+    started = time.monotonic()
+    guardian = RunnerGuardian(FakeProvider())
+    guardian.run(spec)
+
+    assert time.monotonic() - started < 10
+    assert _status(task_id) == "delivered"
+    assert guardian.superseded
+    assert _superseded_events(task_id)
+    kinds = [e["kind"] for e in store.actionable_events(init_db(), run_id)]
+    assert "worker_done" not in kinds and "error" not in kinds

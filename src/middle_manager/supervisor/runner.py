@@ -169,7 +169,7 @@ class RunnerGuardian:
         store.update_runner(conn, runner_id, status="superseded", exit_code=-1, result_recorded=1)
         released = None
         task = store.get_task(conn, spec.task_id)
-        if task is not None and task["status"] in store.ENDED_STATUSES:
+        if task is not None and task["status"] in store.REOPENED_ONLY_BY_HAND:
             with contextlib.suppress(lifecycle.LifecycleError):
                 released = lifecycle.release_task_lease(
                     spec.task_id, reason=f"{why} before its worker started"
@@ -226,11 +226,16 @@ class RunnerGuardian:
             start_new_session=True,
         )
         store.update_runner(conn, runner_id, pid=self._proc.pid, status="running")
-        # The close may also land between that check and the process starting.
-        # Then the worker is stopped at once, and its turn is retired at the end.
-        if self._ended(conn, spec.task_id, runner_id) is not None:
+        # The close (or a recorded merge) may also land between that check and the
+        # process starting. Then the worker is stopped at once, its runner retired so
+        # the turn is recorded as superseded when it ends, and no status is written:
+        # the task keeps the one it was given.
+        ended = self._ended(conn, spec.task_id, runner_id)
+        if ended is not None:
             self.kill()
-        store.set_task_status(conn, spec.task_id, "in_progress")
+            store.supersede_runners(conn, spec.task_id, reason=ended)
+        else:
+            store.set_task_status(conn, spec.task_id, "in_progress")
 
         events = []
         session_seen: str | None = spec.resume_session_id

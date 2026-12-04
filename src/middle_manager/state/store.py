@@ -166,11 +166,12 @@ def list_tasks(conn: sqlite3.Connection, run_id: int) -> list[sqlite3.Row]:
     )
 
 
-#: Statuses that mean the manager ended the task. Nothing the runtime writes on its
-#: own moves a task out of them; only `mm task set-status` (``reopen=True``) does.
-ENDED_STATUSES = ("closed", "cancelled")
+#: Statuses the manager ended a task with, which only a reopen by hand leaves:
+#: nothing the runtime writes on its own moves a task out of them; only
+#: `mm task set-status` (``reopen=True``) does.
+REOPENED_ONLY_BY_HAND = ("closed", "cancelled")
 #: The statuses a task ends in; an ended task may still be recorded as one of these.
-_FINAL_STATUSES = ("delivered", *ENDED_STATUSES)
+_FINAL_STATUSES = ("delivered", *REOPENED_ONLY_BY_HAND)
 
 
 def set_task_status(
@@ -189,10 +190,10 @@ def set_task_status(
             (status, _now(), task_id),
         )
     else:
-        marks = ",".join("?" for _ in ENDED_STATUSES)
+        marks = ",".join("?" for _ in REOPENED_ONLY_BY_HAND)
         cur = conn.execute(
             f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ({marks})",
-            (status, _now(), task_id, *ENDED_STATUSES),
+            (status, _now(), task_id, *REOPENED_ONLY_BY_HAND),
         )
     row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is not None:
