@@ -482,22 +482,20 @@ def memory_files() -> list[tuple[str, Path]]:
 
 
 def untriaged_reminder(conn: sqlite3.Connection) -> str | None:
-    """One line for session start while older memory files hold entries nothing loads.
+    """One line for every session start while older memory files hold entries nothing loads.
 
     Session start loads only learnings and notes, so an installation updated from the
-    Markdown layout silently stops seeing its old rules. Until a triage has been raised
-    (the card exists, whatever its answer), say so once per session.
+    Markdown layout would silently stop seeing its old rules. Applying the triage moves
+    out everything it can sort, so what is still found is what needs the user's call.
     """
-    if conn.execute("SELECT 1 FROM cards WHERE key = ?", (CARD_KEY,)).fetchone():
-        return None
     files = [(label, path.read_text(encoding="utf-8")) for label, path in memory_files()]
     found = triage_suggestions(files) if files else []
     if not found:
         return None
     names = ", ".join(sorted({s.label for s in found}))
     return (
-        f"Older memory files ({names}) hold {len(found)} entries that no longer load at "
-        "session start: run `mm memory triage` to sort them into learnings and notes."
+        f"{len(found)} entries in {names} still need your call: nothing loads them at "
+        "session start. `mm memory triage` sorts them into learnings and notes."
     )
 
 
@@ -578,6 +576,7 @@ def document(found: list[Suggestion], *, today: date) -> str:
         "a one-line pointer left behind. Entries that need your call stay where they are. "
         "Nothing is deleted. To-dos marked to retire are dropped, a to-do that becomes a "
         "learning or a note is closed with a pointer to it, and the rest stay on the list. "
+        "A to-do waiting on someone is never closed (a learning in it is still recorded). "
         "Comment on anything I got wrong before you apply it.",
         "",
         "Kept as they are, not triaged: " + "; ".join(KEPT_AS_IS) + ".",
@@ -819,10 +818,23 @@ def apply(conn: sqlite3.Connection, *, today: date | None = None) -> ApplyResult
         )
         if found:
             _apply_file(conn, label, path, found, result, today)
-    todos = [(f"todo:{r['id']}", r["text"]) for r in store.list_todos(conn, status="open")]
+    open_todos = store.list_todos(conn, status="open")
+    waiting = {int(r["id"]) for r in open_todos if r["blocked_on"]}
+    todos = [(f"todo:{r['id']}", r["text"]) for r in open_todos]
     found = triage_suggestions(todos, facts=facts, repos=repos, today=today)
     for s in _age_todos(conn, found, today):
         todo_id = int(s.label[5:])
+        if todo_id in waiting:
+            # A to-do waiting on someone is closed by that answer, never by triage. A
+            # lasting rule in its text is still recorded; the to-do stays open.
+            if s.cls == "learning":
+                try:
+                    _, item_id = _record(conn, s, today)
+                except Exception as exc:  # noqa: BLE001 - one entry that won't record stays put
+                    result.kept.append(f"{s.where}: {exc}")
+                    continue
+                result.learnings.append(int(item_id))
+            continue
         if s.cls == "retire":
             store.update_todo(conn, todo_id, status="dropped", closed_reason=f"triage: {s.reason}")
             result.todos_dropped.append(todo_id)

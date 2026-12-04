@@ -243,10 +243,11 @@ that is over, a timer, a one-off approval, a handoff, or a to-do untouched for 3
 days that isn't waiting on the user), or ask (the user's call). The suggestions go
 in front of the user once, as the `memory-triage` document and one card asking to
 apply them. Applying records the learnings and notes (a learning keeps the date
-its entry gives, and a to-do that becomes one is closed with a pointer to it), moves
-their original text and the retired entries' into an archive file next to each
-memory file, and leaves the "ask" entries where they are. Nothing is deleted. Until
-a triage has been raised, session start says when those files still hold entries.
+its entry gives, and a to-do that becomes one is closed with a pointer to it, unless
+it waits on someone: that to-do stays open), moves their original text and the
+retired entries' into an archive file next to each memory file, and leaves the "ask"
+entries where they are. Nothing is deleted. While those files still hold entries
+nothing loads, session start says how many still need your call.
 
 ## The files under `.mm/memory/`
 
