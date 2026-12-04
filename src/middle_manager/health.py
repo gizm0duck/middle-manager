@@ -328,6 +328,24 @@ def check(
     return out
 
 
+def capability_drift() -> list[dict[str, Any]]:
+    """Providers whose installed CLI differs from the recorded capability probe.
+
+    The same comparison `mm doctor` prints as DRIFT, here so the health check
+    the manager runs while work is in flight says it too.
+    """
+    from middle_manager.providers.capability import drift
+
+    return [d for d in (drift(p) for p in ("claude", "codex")) if d is not None]
+
+
+def describe_drift(entry: dict[str, Any]) -> str:
+    return (
+        f"capability drift: {entry['provider']} is {entry['installed']}, the recorded probe "
+        f"is {entry['recorded']}; steering falls back to checkpoint mode until it is re-probed"
+    )
+
+
 def claude_tool_profile() -> dict[str, Any]:
     """The tool profile a Claude worker would be launched with right now.
 

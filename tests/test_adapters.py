@@ -117,6 +117,18 @@ def test_codex_resume_keeps_explicit_model_and_reasoning() -> None:
     assert 'model_reasoning_effort="high"' in argv
 
 
+def test_codex_resume_keeps_the_sandbox_start_chose() -> None:
+    """C4: resume passes the same sandbox as start. `codex exec resume` has no
+    -s/--sandbox or -C/--cd, so the sandbox rides the -c override it accepts."""
+    start = CodexAdapter().start(_spec("codex"))
+    resume = CodexAdapter().resume(_spec("codex", resume_session_id="thread-9"))
+    assert start[start.index("-s") + 1] == "workspace-write"
+    overrides = [resume[i + 1] for i, a in enumerate(resume) if a == "-c"]
+    assert 'sandbox_mode="workspace-write"' in overrides
+    assert "-s" not in resume and "--sandbox" not in resume
+    assert "-C" not in resume and "--cd" not in resume
+
+
 def test_codex_start_prepends_memory_preamble() -> None:
     spec = _spec("codex", memory_preamble="Shared repo memory: read notes.md, log tasks.md")
     prompt = CodexAdapter().start(spec)[2]

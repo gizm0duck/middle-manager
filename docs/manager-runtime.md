@@ -1292,8 +1292,10 @@ best-effort — if a companion won't install, the documented fallback kicks in a
 you just carry on. To the user, none of this is interesting unless they ask: "got
 the tooling set up" is plenty.
 
-If `mm doctor` reports capability-matrix **drift** for a provider, re-probe before
-trusting interrupt/resume steering, and tell the user in one sentence.
+If `mm doctor` or `mm health` reports capability-matrix **drift** for a provider
+(the installed CLI is not the version the record was probed on), steering already
+falls back to checkpoint mode on its own. Re-probe before counting on interrupt
+steering again, and tell the user in one sentence.
 
 ## Reporting
 

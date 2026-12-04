@@ -17,8 +17,11 @@ from middle_manager.providers.base import (
     UsageInfo,
     WorkerResult,
 )
-from middle_manager.providers.capability import allows_interrupt_steer, capabilities_for
+from middle_manager.providers.capability import capabilities_for, interrupt_steer_allowed
 from middle_manager.providers.command_rules import command_rules
+
+#: The sandbox every Codex worker runs in, on start (`-s`) and on resume (`-c`).
+SANDBOX_MODE = "workspace-write"
 
 
 class CodexAdapter(ProviderAdapter):
@@ -48,7 +51,7 @@ class CodexAdapter(ProviderAdapter):
             "-C",
             spec.worktree_path,
             "-s",
-            "workspace-write",
+            SANDBOX_MODE,
         ]
         if spec.model:
             argv += ["--model", spec.model]
@@ -66,6 +69,11 @@ class CodexAdapter(ProviderAdapter):
             prompt,
             "--json",
             "--skip-git-repo-check",
+            # `codex exec resume` takes no -s/--sandbox, so the sandbox start chose is
+            # carried by the config override it does accept. The working directory
+            # needs no flag: the runner starts the process in the worktree.
+            "-c",
+            f'sandbox_mode="{SANDBOX_MODE}"',
         ]
         if spec.model:
             argv += ["--model", spec.model]
@@ -76,7 +84,7 @@ class CodexAdapter(ProviderAdapter):
     def supports_interrupt_steer(self) -> bool:
         # Even if resume-after-interrupt is proven, exec cannot accept mid-run
         # input, so mid-flight steering is never offered for Codex.
-        return allows_interrupt_steer("codex") and capabilities_for("codex")["mid_process_steer"]
+        return interrupt_steer_allowed("codex") and capabilities_for("codex")["mid_process_steer"]
 
     def reconcile(self, spec: TaskSpec) -> dict:
         caps = capabilities_for("codex")

@@ -19,8 +19,8 @@ from middle_manager.providers.base import (
     WorkerResult,
 )
 from middle_manager.providers.capability import (
-    allows_interrupt_steer,
     capabilities_for,
+    interrupt_steer_allowed,
 )
 from middle_manager.providers.command_rules import GATE_TIMEOUT_MS, command_rules
 
@@ -152,7 +152,9 @@ class ClaudeAdapter(ProviderAdapter):
         return self._common(argv, spec)
 
     def supports_interrupt_steer(self) -> bool:
-        return allows_interrupt_steer("claude")
+        # Checked against the installed CLI: a record probed on another version
+        # falls back to checkpoint steering, as docs/provider-capabilities.md says.
+        return interrupt_steer_allowed("claude")
 
     def reconcile(self, spec: TaskSpec) -> dict:
         caps = capabilities_for("claude")

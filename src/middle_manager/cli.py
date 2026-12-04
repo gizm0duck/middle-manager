@@ -1668,6 +1668,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     stacks = compose.prunable_stacks()
     dispatch = health.dispatch_snapshot()
     plans = plan_review.all_awaiting()
+    drift = health.capability_drift()
     if args.json:
         print(
             json.dumps(
@@ -1677,12 +1678,15 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "prunable_compose_stacks": stacks,
                     "dispatch": dispatch,
                     "plans_awaiting_review": plans,
+                    "capability_drift": drift,
                 },
                 indent=2,
             )
         )
         return 0
     print(health.describe_claude_tools(tools))
+    for entry in drift:
+        print(health.describe_drift(entry))
     for plan in plans:
         print(f"plan awaiting review: {plan_review.describe_awaiting(plan)}")
     pool = dispatch["pool"]

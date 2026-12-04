@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import subprocess
 from functools import lru_cache
 
 import middle_manager
@@ -129,6 +132,47 @@ def record_source(provider: str, path: str | None = None) -> str | None:
     """
     _, source = _resolve(provider, path)
     return source
+
+
+_SEMVER = re.compile(r"\d+\.\d+\.\d+")
+
+
+def installed_version(provider: str) -> str | None:
+    """The installed CLI's ``x.y.z`` version, or ``None`` when it can't be read."""
+    if provider not in ("claude", "codex") or shutil.which(provider) is None:
+        return None
+    try:
+        out = subprocess.run(
+            [provider, "--version"], capture_output=True, text=True, timeout=10, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = _SEMVER.search(out or "")
+    return match.group(0) if match else None
+
+
+def drift(provider: str) -> dict | None:
+    """The recorded probe and the installed CLI, when they disagree; else ``None``.
+
+    The same comparison `mm doctor` prints. The runtime acts on it too: steering
+    falls back to checkpoint mode and `mm health` names it, because the recorded
+    interrupt and resume proofs belong to a different CLI version.
+    """
+    recorded = recorded_version(provider)
+    installed = installed_version(provider)
+    if recorded is None or installed is None or recorded == installed:
+        return None
+    return {
+        "provider": provider,
+        "recorded": recorded,
+        "installed": installed,
+        "source": record_source(provider),
+    }
+
+
+def interrupt_steer_allowed(provider: str) -> bool:
+    """Interrupt steering for the CLI actually installed, never for an older probe."""
+    return allows_interrupt_steer(provider, cli_version=installed_version(provider))
 
 
 def clear_cache() -> None:

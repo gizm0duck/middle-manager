@@ -148,3 +148,73 @@ def test_unknown_provider_has_no_source(tmp_path, monkeypatch) -> None:
     capability.clear_cache()
     assert capability.record_source("nope") is None
     assert capability.recorded_version("nope") is None
+
+
+def _proven(tmp_path, monkeypatch, version: str) -> None:
+    """A local record proving interrupt steering for claude at ``version``."""
+    local = tmp_path / "local.json"
+    local.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "claude": {
+                        "cli_version": version,
+                        "capabilities": {
+                            "resume_after_sigint_tool": True,
+                            "resume_after_sigkill": True,
+                            "session_survives_process_exit": True,
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(capability, "local_capabilities_path", lambda: local)
+    capability._load.cache_clear()
+
+
+def test_steering_falls_back_to_checkpoint_when_the_installed_cli_drifted(
+    tmp_path, monkeypatch
+) -> None:
+    """C3: the adapter checks the record against the installed CLI. A probe made on
+    another version no longer allows interrupt steering, as the docs promise."""
+    from middle_manager.providers.claude import ClaudeAdapter
+
+    _proven(tmp_path, monkeypatch, "2.1.251")
+    monkeypatch.setattr(capability, "installed_version", lambda provider: "2.1.251")
+    assert ClaudeAdapter().supports_interrupt_steer() is True
+
+    monkeypatch.setattr(capability, "installed_version", lambda provider: "2.1.336")
+    assert ClaudeAdapter().supports_interrupt_steer() is False
+    assert capability.drift("claude") == {
+        "provider": "claude",
+        "recorded": "2.1.251",
+        "installed": "2.1.336",
+        "source": capability.LOCAL,
+    }
+
+
+def test_an_unreadable_version_is_not_reported_as_drift(tmp_path, monkeypatch) -> None:
+    _proven(tmp_path, monkeypatch, "2.1.251")
+    monkeypatch.setattr(capability, "installed_version", lambda provider: None)
+    assert capability.drift("claude") is None
+
+
+def test_health_names_capability_drift(tmp_path, monkeypatch, capsys) -> None:
+    """C3: `mm health` shows the DRIFT that only `mm doctor` used to show."""
+    from middle_manager import health
+    from middle_manager.cli import main
+
+    monkeypatch.setenv("MM_HOME", str(tmp_path / ".mm"))
+    _proven(tmp_path, monkeypatch, "2.1.251")
+    monkeypatch.setattr(
+        capability,
+        "installed_version",
+        lambda provider: "2.1.336" if provider == "claude" else None,
+    )
+    assert health.capability_drift()[0]["installed"] == "2.1.336"
+    main(["health"])
+    out = capsys.readouterr().out
+    assert "capability drift: claude is 2.1.336" in out
+    assert "checkpoint mode" in out
