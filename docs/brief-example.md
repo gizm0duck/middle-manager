@@ -3,8 +3,13 @@
 This is a complete brief in the shape `mm brief lint` accepts, kept short. The
 four outcome sections come first because they are what the worker plans
 against, what steering is checked against, and what every continuation packet
-carries (see below). The blocks after them are the ones every brief carries —
-see the `brief-a-worker` skill for why each exists.
+carries (see below). The sections after them say what is already known: the
+starting commit, checked facts, sibling work and the repo rules that apply.
+
+A brief says what and why, not how. Which tests to run, where evidence goes and
+what to do when a gate fails are not here: the worker preamble and the repo's own
+rules cover them, and the worker's plan note says which checks it will use. See
+the `brief-a-worker` skill for why each section exists.
 
 ## Goals
 
@@ -13,7 +18,8 @@ see the `brief-a-worker` skill for why each exists.
   nothing new. Acceptance: the three fixture orders in `tests/fixtures/orders/`
   render the three lines exactly as the copy file has them.
 - The authoritative contract is `docs/contracts/orders.md` §3 (frozen 2026-09-01).
-- `make test` green at the delivered head; the collection-only run has no errors.
+- The report's Verified section shows the three fixture orders as rendered, as
+  after captures.
 
 ## Intent
 
@@ -45,47 +51,32 @@ done" rather than inventing a second source.
 `git fetch origin main` then `git reset --hard origin/main`; you must see
 `4a37e1a9`. The PR opens against `main`.
 
-## Verification
+## Known facts
 
-- Authoritative: `make test` (subsumes the page tests and the copy pin).
-- Faster subset while iterating: `uv run pytest tests/web/orders -q`.
-- `uv run pytest --collect-only -q` has zero errors (a test module is added).
+Read at `4a37e1a9`, the remote tip after `mm repo sync shop` on 2026-12-03.
 
-## Evidence contract
+- `delivery_events.state` holds `packed`, `out_for_delivery` and `delivered`
+  (`db/schema.sql:212`).
+- The copy file has no delivery strings yet: `git grep -n "Out for delivery"
+  docs/copy/` prints nothing.
+- The summary card is `web/orders/templates/order.html:40-58`.
 
-- `.mm-evidence/order-page-delivered.png`, `-packed.png`, `-out.png`: the three
-  fixture orders as rendered, 1280 px wide.
-- `.mm-evidence/make-test.txt`: the full `make test` output at the final head.
+## Sibling work
 
-## Standing gate policy
+- The refund email task changes `web/emails/` only. Nothing else in flight
+  touches `web/orders/`.
 
-`make test` is the gate. A flaky failure is re-run once, then reported with both
-outputs; never loosened, never skipped, never called unrelated without checking
-main's own runs. After two identical failures with a fix between them, stop and
-file it under "Flagged, not done" — the third attempt is the user's call.
+## Rules that apply
 
-## Scope-change protocol
+The environment block lists the repo's rule files as `path@shortblob`. These
+govern this change:
 
-If the brief turns out to be wrong — the table lacks a state, the copy file lacks
-a string — stop at the checkpoint, and under "Flagged, not done" state the
-conflict, its effect on the Goals and on the timeline, and the smallest correct
-alternative. Never widen scope silently; never implement something the Out of
-scope section excludes; never invent a substitute requirement.
+- `AGENTS.md@3f2c1d0`: a page change ships with a snapshot test.
+- `web/AGENTS.md@9b8e7a6`: user-facing strings come only from `docs/copy/`.
 
 ## Plan note
 
 blocking: stop after posting and wait for the manager's reply.
-
-Before any code, `mm progress <task> --phase plan --note …` (≤ 16 lines) mapping
-each Goal to the files that deliver it and naming anything you would need that
-Out of scope excludes.
-
-## Closeout checklist
-
-- [ ] Three fixture orders render the exact copy strings; orders without a state unchanged.
-- [ ] `make test` green at the final head; collection-only run clean.
-- [ ] Evidence files named above exist under `.mm-evidence/` and are named in the done note.
-- [ ] Done note has "Outside scope, required to build" and "Flagged, not done", even if empty.
 
 <!-- brief ends -->
 
@@ -111,7 +102,8 @@ Also handle orders whose latest event is a return; render it as 'Returned'
   nothing new. Acceptance: the three fixture orders in `tests/fixtures/orders/`
   render the three lines exactly as the copy file has them.
 - The authoritative contract is `docs/contracts/orders.md` §3 (frozen 2026-09-01).
-- `make test` green at the delivered head; the collection-only run has no errors.
+- The report's Verified section shows the three fixture orders as rendered, as
+  after captures.
 
 ## Intent
 Support agents answer "where is my order" by opening the order page; today they

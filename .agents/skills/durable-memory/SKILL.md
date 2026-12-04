@@ -68,6 +68,16 @@ init` scaffolds the instance tier and seeds a directory per registered repo.
   anything on it. Don't re-derive or re-ask what's already written, but a note can
   be out of date: re-check one against live state before it drives an action (the
   runtime contract's "Step back before you answer"), and fix it when it's wrong.
+- **Before work on a repo, read its own rules first.** The repo's rule files
+  (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING`, review checklists, CI workflows) are
+  its own memory, and they win over yours. mm keeps a reference index of them,
+  never a copy. Before research, planning, a brief or a plan review, run
+  `mm repo rules <name>`, read the files listed as new or changed plus the
+  unchanged ones that cover the paths the work touches, and mark them read with
+  `mm repo rules <name> --read PATH ...`. Add a one-line note on what a file
+  governs with `--note PATH "TEXT"`, so next time you know which files matter
+  without opening each one. Name the rules that apply in the brief. A conflict
+  with the user's request is a decision for the user.
 - **Before asking the user**, check memory (and durable decisions, `mm decision
   list`). If the answer is on file, use it; don't make them repeat themselves.
 
@@ -79,6 +89,9 @@ Write it down the moment it's durable, not at the end. Keep entries short and fa
   rendered from it.
 - **Repo facts** → `repos/<name>/notes.md`: the real build/test/lint/run commands,
   the architecture in a line, conventions, and the gotchas that bit you this session.
+  Conventions and lessons about one repo go here, never into a base skill: the
+  skills are shared by every installation, and one repo's habits don't hold in
+  another. Don't copy the repo's own rules into notes either; point at the file.
 - **Repo follow-ups** → `repos/<name>/tasks.md`: durable backlog and tech debt for
   that repo. Progress itself is `mm progress` (state), not this file.
 - **Cross-repo facts** → `relationships.md`: a dependency you discovered, a shared

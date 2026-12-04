@@ -66,7 +66,9 @@ Each slice returns:
   what it skipped, with why (no access, over budget, out of scope).
 
 Merge the topics yourself: the same topic from two slices is one topic, and
-links are deduped as `chat-research` says.
+links are deduped as `chat-research` says. A claim about a registered
+repository's code is checked at its latest remote (`mm repo sync <name>`), with
+the commit named.
 
 ## 4. Audit coverage before showing anything
 
