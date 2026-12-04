@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 
 from middle_manager.supervisor.protocol import send_request
@@ -12,11 +13,20 @@ class SupervisorUnavailable(Exception):
     pass
 
 
+#: Requests that may launch a worker. Each carries the caller's MM_MIN_FREE_GB,
+#: because the disk floor is checked in the supervisor's process, where the
+#: person's own environment would otherwise never reach.
+_LAUNCHES = ("dispatch_task", "resume_task", "steer_task", "answer_question")
+
+
 class SupervisorClient:
     def __init__(self, socket_path: str | None = None) -> None:
         self.socket_path = socket_path or default_socket_path()
 
     def _call(self, request: dict, timeout: float = 60.0) -> dict:
+        floor = os.environ.get("MM_MIN_FREE_GB")
+        if floor and request.get("cmd") in _LAUNCHES:
+            request = {**request, "min_free_gb": floor}
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(timeout)

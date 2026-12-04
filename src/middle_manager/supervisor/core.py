@@ -37,6 +37,19 @@ class SupervisorError(Exception):
     pass
 
 
+class LaunchRefused(SupervisorError):
+    """A launch refused before anything changed; ``code`` says which check.
+
+    ``tools``, ``disk``, ``pool``, ``capacity`` or ``duplicate``. A deferred
+    continuation is said once per code rather than once per message text, since
+    the disk refusal carries live figures that drift on every retry.
+    """
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass
 class _Execution:
     """One admitted worker execution, from admission to the provider process's exit.
@@ -180,17 +193,44 @@ def _sparse_paths(repo_row) -> list[str] | None:
     return sparse_paths_of(repo_row)
 
 
-def _launch_gates(conn, *, provider: str, repo: str | None, new_worktree: bool, verb: str) -> None:
+#: Where the disk floor in force came from, as a refusal says it.
+_FLOOR_SOURCES = {
+    "command": "MM_MIN_FREE_GB on this command",
+    "environment": "MM_MIN_FREE_GB in the supervisor's environment",
+    "config": "config health.min_free_gb",
+    "default": "the default floor",
+}
+
+
+def _launch_gates(
+    conn,
+    *,
+    provider: str,
+    repo: str | None,
+    new_worktree: bool,
+    verb: str,
+    min_free_gb: object = None,
+    by_person: bool = True,
+) -> None:
     """Refuse a worker launch that would start broken or starve the machine.
 
     One function for every launch: a dispatch, `mm resume`, a steer that
-    resumes, and the supervisor's automatic continuations. These checks used to
-    run on dispatch only, so a resume could start a Claude worker with no
-    allowed tools, on a full disk, or into a pool with no slot to rebuild its
-    worktree in. A refusal happens before any task state changes and names its
-    remedy; a refused automatic continuation stays queued and says why.
+    resumes or interrupts, and the supervisor's automatic continuations. These
+    checks used to run on dispatch only, so a resume could start a Claude worker
+    with no allowed tools, on a full disk, or into a pool with no slot to
+    rebuild its worktree in. A refusal happens before any task state changes and
+    names a remedy that works from where the launch came; a refused automatic
+    continuation stays queued and says why.
+
+    The full disk floor applies only when a worktree must be created or rebuilt.
+    A launch into a worktree that exists checks nothing out, so it needs only
+    ``preflight.HARD_FLOOR_GB``: a nearly full disk must not stop the manager
+    answering a blocked worker. ``min_free_gb`` is the person's own
+    ``MM_MIN_FREE_GB``, carried with the request. ``by_person`` is False for the
+    supervisor's own continuations, which no command line can override.
     """
     from middle_manager import health, preflight
+    from middle_manager.providers.claude import ALLOWED_TOOLS_ENV
 
     if provider == "claude":
         # A Claude worker with no allowed tools has no shell: it cannot run the
@@ -198,23 +238,73 @@ def _launch_gates(conn, *, provider: str, repo: str | None, new_worktree: bool, 
         # whenever the supervisor was started without MM_CLAUDE_ALLOWED_TOOLS.
         allowed, source = effective_allowed_tools()
         if not allowed:
-            raise SupervisorError(
-                f"{verb} refused: claude worker would have no tools at all ({source} is "
-                "empty) — it could not run a command, commit, or report progress. Restore the "
-                "profile with `mm config claude --reset`, or set one with "
-                "`mm config claude --allowed-tools 'Read,Edit,Bash(git:*),...'`."
+            if source == ALLOWED_TOOLS_ENV:
+                remedy = (
+                    f"{ALLOWED_TOOLS_ENV} is set to an empty list in the supervisor's "
+                    "environment, and it wins over the config: restart the supervisor from a "
+                    "shell where it is unset or names tools (`mm supervisor stop`, then "
+                    "`mm supervisor serve --detach`)"
+                )
+            else:
+                remedy = (
+                    "restore the profile with `mm config claude --reset`, or set one with "
+                    "`mm config claude --allowed-tools 'Read,Edit,Bash(git:*),...'`"
+                )
+            raise LaunchRefused(
+                f"{verb} refused: a claude worker would have no tools at all ({source} is "
+                f"empty), so it could not run a command, commit, or report progress; {remedy}",
+                code="tools",
             )
-    try:
-        preflight.check_disk()
-    except preflight.PreflightError as exc:
-        raise SupervisorError(f"{verb} refused: {exc}") from exc
+    full, source = preflight.disk_floor(min_free_gb)
+    floor = full if new_worktree else min(full, preflight.HARD_FLOOR_GB)
+    free, probe = preflight.free_space()
+    if free < floor:
+        need = (
+            f"a new worktree checkout and dependency install need {floor:g} GB "
+            f"({_FLOOR_SOURCES[source]})"
+            if new_worktree
+            else f"even a launch into the existing worktree needs {floor:g} GB"
+        )
+        lower = []
+        if by_person:
+            lower.append(
+                f"`{preflight.MIN_FREE_GB_ENV}=<gb>` in front of the same command lowers the "
+                "floor for that launch"
+            )
+        if source == "environment":
+            lower.append(
+                f"{preflight.MIN_FREE_GB_ENV} is set in the supervisor's environment and wins "
+                "over the config; restart the supervisor without it to change the standing floor"
+            )
+        else:
+            lower.append("`mm config health --min-free-gb <gb>` lowers it for every launch")
+        raise LaunchRefused(
+            f"{verb} refused: only {free:.1f} GB free on the volume holding {probe}; {need}. "
+            "Free space with `mm worktree prune`, which reclaims finished tasks' worktrees "
+            "(`mm worktree list` shows what each slot holds); or " + "; or ".join(lower),
+            code="disk",
+        )
     if new_worktree:
         pool = health.pool_capacity(repo, conn=conn)
         if pool["known"] and pool["free_slots"] == 0:
-            raise SupervisorError(
+            raise LaunchRefused(
                 f"{verb} refused: the worktree pool has no free slot for this worker's "
-                "checkout; run `mm worktree prune` to reclaim finished or orphaned worktrees"
+                "checkout; run `mm worktree prune` to reclaim finished or orphaned worktrees",
+                code="pool",
             )
+
+
+def _needs_new_worktree(task) -> bool:
+    """True when a launch must create or rebuild the task's worktree (as `_ensure_worktree`)."""
+    from pathlib import Path
+
+    path = task["worktree_path"]
+    return not (path and Path(path).is_dir())
+
+
+def _repo_name(conn, task) -> str | None:
+    row = conn.execute("SELECT name FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+    return row["name"] if row is not None else None
 
 
 class Supervisor:
@@ -248,6 +338,7 @@ class Supervisor:
         starting_sha: str | None = None,
         accepted_preflight: list[dict] | None = None,
         preflight_reason: str | None = None,
+        min_free_gb: object = None,
     ) -> dict:
         # A caller that names no provider gets the configured worker provider. It
         # used to get `fake`, which on 2026-09-04 sent a real task to a stub worker
@@ -326,7 +417,14 @@ class Supervisor:
             model, reasoning, routing = self._route_and_enforce(
                 provider, model, reasoning, instructions
             )
-        _launch_gates(conn, provider=provider, repo=repo, new_worktree=True, verb="dispatch")
+        _launch_gates(
+            conn,
+            provider=provider,
+            repo=repo,
+            new_worktree=True,
+            verb="dispatch",
+            min_free_gb=min_free_gb,
+        )
 
         execution = self._admit(conn, limit=self._max_concurrent(provider), task_id=None)
         try:
@@ -807,6 +905,17 @@ class Supervisor:
                 return WorkerCeiling().max_concurrent
             raise SupervisorError(f"run `mm setup` first: {exc}") from exc
 
+    def _duplicate_refusal(self, task_id: int, live) -> str | None:
+        """Why a resume of ``task_id`` would duplicate an execution, or None."""
+        if any(e.task_id == task_id for e in self._executions.values()):
+            return (
+                f"task {task_id} already has a pending or live execution; refusing a duplicate "
+                "resume"
+            )
+        if any(row["task_id"] == task_id for row in live):
+            return f"task {task_id} already has a live execution; refusing a duplicate resume"
+        return None
+
     def _admit(self, conn, *, limit: int, task_id: int | None) -> _Execution:
         """Atomically admit one execution, or refuse with nothing changed.
 
@@ -821,15 +930,9 @@ class Supervisor:
         with self._lock:
             live = store.live_runners(conn)
             if task_id is not None:
-                if any(e.task_id == task_id for e in self._executions.values()):
-                    raise SupervisorError(
-                        f"task {task_id} already has a pending or live execution; "
-                        "refusing a duplicate resume"
-                    )
-                if any(row["task_id"] == task_id for row in live):
-                    raise SupervisorError(
-                        f"task {task_id} already has a live execution; refusing a duplicate resume"
-                    )
+                refused = self._duplicate_refusal(task_id, live)
+                if refused is not None:
+                    raise LaunchRefused(refused, code="duplicate")
 
             # A bound execution and its runner row describe the same process, so
             # count that pair once. Extra live rows for the same task remain
@@ -841,8 +944,10 @@ class Supervisor:
                     persisted -= 1
             active = len(self._executions) + persisted
             if active >= limit:
-                raise SupervisorError(
-                    f"worker capacity is full ({active}/{limit} active); retry after a worker exits"
+                raise LaunchRefused(
+                    f"worker capacity is full ({active}/{limit} active); retry after a worker "
+                    "exits",
+                    code="capacity",
                 )
             execution = _Execution(token=uuid.uuid4().hex[:12], task_id=task_id)
             self._executions[execution.token] = execution
@@ -880,6 +985,8 @@ class Supervisor:
         ends_at: str | None = None,
         force_unreviewed: str | None = None,
         plan_gate: bool = True,
+        plan_via: str = "resume",
+        min_free_gb: object = None,
     ) -> dict:
         """Resume a task's provider session (blocked-worker resume / checkpoint steer).
 
@@ -891,7 +998,9 @@ class Supervisor:
 
         ``plan_gate`` refuses a resume while the newest note is an unreviewed plan
         (see :mod:`middle_manager.plan_review`); the supervisor's own continuations,
-        which deliver something already accepted, pass it off.
+        which deliver something already accepted, pass it off. A refusal, for any
+        reason, changes nothing: ``--force-unreviewed`` is recorded only once the
+        launch is admitted.
         """
         conn = init_db()
         task = store.get_task(conn, task_id)
@@ -905,18 +1014,11 @@ class Supervisor:
                 "Dispatch a new task, or reopen this one first with "
                 f'`mm task set-status {task_id} worker_stopped --note "..."`'
             )
-        if plan_gate:
-            from middle_manager import plan_review
-
-            unreviewed = plan_review.refusal(conn, task_id) is not None
-            _require_plan_reviewed(conn, task_id, force_unreviewed, via="resume")
-            # Past an unreviewed plan there is no review to carry, and the worker was
-            # told to wait for one: say it goes ahead, rather than send it nothing.
-            if unreviewed and not (message or "").strip():
-                message = (
-                    "Your plan was not reviewed "
-                    f"({(force_unreviewed or '').strip()}); go ahead with it as planned."
-                )
+        forced = _plan_gate(conn, task_id, force_unreviewed) if plan_gate else None
+        # Past an unreviewed plan there is no review to carry, and the worker was
+        # told to wait for one: say it goes ahead, rather than send it nothing.
+        if forced is not None and not (message or "").strip():
+            message = f"Your plan was not reviewed ({forced}); go ahead with it as planned."
         from middle_manager import environment
 
         resolved_ends_at = ends_at or (
@@ -951,25 +1053,28 @@ class Supervisor:
         model, reasoning = task["model"], task["reasoning"]
         if provider in ("claude", "codex"):
             model, reasoning = self._resolve_and_enforce(provider, model, reasoning)
+        # A live execution is the truest answer to a duplicate resume, and costs
+        # nothing, so it comes before the gates. `_admit` checks it again, atomically.
+        duplicate = self._duplicate_refusal(task_id, store.live_runners(conn))
+        if duplicate is not None:
+            raise LaunchRefused(duplicate, code="duplicate")
         # Every launch passes the gates a dispatch does: a resume, a steer and the
         # supervisor's own continuations all come through here.
-        from pathlib import Path
-
-        repo_row = conn.execute(
-            "SELECT name FROM repos WHERE id = ?", (task["repo_id"],)
-        ).fetchone()
-        path = task["worktree_path"]
         _launch_gates(
             conn,
             provider=provider,
-            repo=repo_row["name"] if repo_row is not None else None,
-            new_worktree=not (path and Path(path).is_dir()),
+            repo=_repo_name(conn, task),
+            new_worktree=_needs_new_worktree(task),
             verb="resume",
+            min_free_gb=min_free_gb,
+            by_person=continuation is None,
         )
         # Admission names the task: a second resume of this task is refused right
         # here, before the worktree is rebuilt or synced, before any status write.
         execution = self._admit(conn, limit=self._max_concurrent(provider), task_id=task_id)
         try:
+            if forced is not None:
+                _record_forced(conn, task_id, forced, via=plan_via)
             return self._launch_resumed(
                 conn,
                 execution,
@@ -1284,6 +1389,7 @@ class Supervisor:
         delivery: str = "append",
         force_unreviewed: str | None = None,
         interrupt_reason: str | None = None,
+        min_free_gb: object = None,
     ) -> dict:
         """Steer a task.
 
@@ -1307,7 +1413,7 @@ class Supervisor:
         task = store.get_task(conn, task_id)
         if task is None:
             raise SupervisorError(f"task {task_id} not found")
-        _require_plan_reviewed(conn, task_id, force_unreviewed, via="steer")
+        forced = _plan_gate(conn, task_id, force_unreviewed)
         provider = task["provider"] or "fake"
         if provider in ("claude", "codex"):
             # A steer that interrupts a turn promises to resume it. Revalidate
@@ -1343,11 +1449,30 @@ class Supervisor:
             return {
                 "mode": "resume",
                 "note": "no live worker turn; resumed the session with the steer",
-                **self.resume_task(task_id, message, plan_gate=False),
+                **self.resume_task(
+                    task_id,
+                    message,
+                    force_unreviewed=force_unreviewed,
+                    plan_via="steer",
+                    min_free_gb=min_free_gb,
+                ),
             }
 
+        if can_interrupt or reason:
+            # An interrupt steer promises to resume the turn it kills, so that
+            # resume's gates are checked before anything is interrupted.
+            _launch_gates(
+                conn,
+                provider=provider,
+                repo=_repo_name(conn, task),
+                new_worktree=_needs_new_worktree(task),
+                verb="steer",
+                min_free_gb=min_free_gb,
+            )
+        if forced is not None:
+            _record_forced(conn, task_id, forced, via="steer")
         if can_interrupt:
-            return self._interrupt_steer(conn, task, message)
+            return self._interrupt_steer(conn, task, message, min_free_gb=min_free_gb)
         if reason:
             store.append_event(
                 conn,
@@ -1362,7 +1487,7 @@ class Supervisor:
                 run_id=task["run_id"],
                 task_id=task_id,
             )
-            return self._interrupt_steer(conn, task, message)
+            return self._interrupt_steer(conn, task, message, min_free_gb=min_free_gb)
 
         # Checkpoint steering: queue the message; the checkpoint delivers the queue.
         event_id = store.append_event(
@@ -1409,9 +1534,10 @@ class Supervisor:
             "delivery": delivery,
             "queue": queue,
             "note": (
-                f"{_why_checkpoint(provider, drifted, task_id)}; {what}. If capacity or the "
-                "ceiling refuses that resume, the queue stays and is retried when a slot "
-                "frees or on reconcile"
+                f"{_why_checkpoint(provider, drifted, task_id)}; {what}. If that resume is "
+                "refused (capacity, the model ceiling, or a launch gate: tools, disk, worktree "
+                "pool), the queue stays and is retried when a slot frees, on reconcile, and "
+                "every minute"
             ),
         }
 
@@ -1419,7 +1545,7 @@ class Supervisor:
     # before resuming anyway (the resume is by session id, so it is safe either way).
     INTERRUPT_DRAIN_SECONDS = 60.0
 
-    def _interrupt_steer(self, conn, task, message: str) -> dict:
+    def _interrupt_steer(self, conn, task, message: str, *, min_free_gb: object = None) -> dict:
         """Interrupt the live turn and resume it with the steer, staying in_progress.
 
         The interrupted process exits nonzero and its adapter reports ``failed``.
@@ -1450,7 +1576,7 @@ class Supervisor:
         )
         thread = threading.Thread(
             target=self._resume_after_interrupt,
-            args=(task_id, message, [r["runner"] for r in superseded]),
+            args=(task_id, message, [r["runner"] for r in superseded], min_free_gb),
             daemon=True,
         )
         thread.start()
@@ -1465,7 +1591,9 @@ class Supervisor:
             ),
         }
 
-    def _resume_after_interrupt(self, task_id: int, message: str, runner_ids: list[str]) -> None:
+    def _resume_after_interrupt(
+        self, task_id: int, message: str, runner_ids: list[str], min_free_gb: object = None
+    ) -> None:
         """Wait for the interrupted worker process to die, then resume with the steer."""
         deadline = time.monotonic() + self.INTERRUPT_DRAIN_SECONDS
         while time.monotonic() < deadline:
@@ -1504,6 +1632,7 @@ class Supervisor:
                 message,
                 continuation={"steer_events": [int(queued or 0)]},
                 plan_gate=False,
+                min_free_gb=min_free_gb,
             )
         except Exception as exc:  # noqa: BLE001 - a failed resume is visible in events
             # No worker is running now, and saying `in_progress` would claim one
@@ -1515,6 +1644,7 @@ class Supervisor:
                 run_id=run_id,
                 kind="steer",
                 reason=str(exc),
+                reason_code=getattr(exc, "code", None),
                 steer_events=[int(queued or 0)],
             )
             store.append_event(
@@ -1525,7 +1655,7 @@ class Supervisor:
                     "summary": (
                         f"steer interrupt landed but the resume was refused: {exc}. The task "
                         "is worker_stopped with the steer queued; it is retried when a slot "
-                        "frees, or resume it by hand"
+                        "frees, on reconcile, and every minute, or resume it by hand"
                     ),
                 },
                 run_id=run_id,
@@ -1614,6 +1744,7 @@ class Supervisor:
                 run_id=run_id,
                 kind="steer",
                 reason=str(exc),
+                reason_code=getattr(exc, "code", None),
                 steer_events=ids,
                 superseded_steer_events=dropped,
             )
@@ -1636,15 +1767,26 @@ class Supervisor:
 
         Recorded once per distinct reason: a retry that fails the same way
         appends nothing, so a full pool does not fill the log, while a newly
-        lowered ceiling shows up the first time it refuses.
+        lowered ceiling shows up the first time it refuses. A launch refusal is
+        compared by its code (``disk``, ``pool``, ``tools``, ``capacity``), not
+        its text: the disk text carries free-space figures that drift between
+        retries.
         """
         last = _latest_deferred(conn, task_id)
+        code = details.pop("reason_code", None)
         payload = {"task_id": task_id, "kind": kind, "reason": reason, **details}
-        if last is not None and last.get("kind") == kind and last.get("reason") == reason:
+        if code:
+            payload["reason_code"] = code
+        if (
+            last is not None
+            and last.get("kind") == kind
+            and (last.get("reason_code") or last.get("reason")) == (code or reason)
+        ):
             return payload
         payload["summary"] = (
-            f"{kind} for task {task_id} could not be delivered ({reason}); it stays pending "
-            "and is retried when a worker slot frees or on reconcile"
+            f"{kind} for task {task_id} could not be delivered ({reason}); it stays queued "
+            "and is retried when a worker slot frees, on reconcile, and every minute; fix "
+            "what refused it, or resume the task by hand"
         )
         store.append_event(
             conn, kind="continuation_deferred", payload=payload, run_id=run_id, task_id=task_id
@@ -1706,6 +1848,7 @@ class Supervisor:
                 run_id=run_id,
                 kind="answer",
                 reason=str(exc),
+                reason_code=getattr(exc, "code", None),
                 question=question,
                 answer=answer,
                 decision_id=decision_id,
@@ -1893,6 +2036,7 @@ class Supervisor:
         *,
         scope: str = "run",
         rationale: str | None = None,
+        min_free_gb: object = None,
     ) -> dict:
         """Resume the task with the user's answer, then record it as a durable decision.
 
@@ -1923,7 +2067,7 @@ class Supervisor:
                 f"newest turn (it is {status}). Nothing was recorded"
             )
         message = f'{answer}\n\nThis answers what you were blocked on: "{question}"'
-        resumed = self.resume_task(task_id, message, plan_gate=False)
+        resumed = self.resume_task(task_id, message, plan_gate=False, min_free_gb=min_free_gb)
         decision_id = None
         # mm's own placeholder for an empty note would match every other empty note
         # in every task, so it is never stored as a decision.
@@ -2240,11 +2384,28 @@ def _fresh_start(conn, task, repo_row, message: str | None, ends_at: str) -> dic
     }
 
 
-def _require_plan_reviewed(conn, task_id: int, force_reason: str | None, *, via: str) -> None:
+def _plan_gate(conn, task_id: int, force_reason: str | None) -> str | None:
+    """Refuse an unreviewed plan; return the --force-unreviewed reason to record, or None.
+
+    The reason is recorded by :func:`_record_forced` only once the launch is
+    admitted, so a launch the gates then refuse leaves nothing behind.
+    """
+    from middle_manager import plan_review
+
+    refused = plan_review.refusal(conn, task_id)
+    if refused is None:
+        return None
+    reason = (force_reason or "").strip()
+    if not reason:
+        raise SupervisorError(refused)
+    return reason
+
+
+def _record_forced(conn, task_id: int, reason: str, *, via: str) -> None:
     from middle_manager import plan_review
 
     try:
-        plan_review.require_reviewed(conn, task_id, force_reason=force_reason, via=via)
+        plan_review.require_reviewed(conn, task_id, force_reason=reason, via=via)
     except plan_review.PlanReviewError as exc:
         raise SupervisorError(str(exc)) from exc
 
