@@ -108,6 +108,47 @@ def test_a_dispatch_that_died_while_leasing_resumes_with_its_brief_and_can_be_ap
     assert stored["base_sha"] == after["base_sha"]
 
 
+def test_a_first_launch_that_died_before_a_session_resumes_with_its_brief(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """A rejected model or a logged-out CLI leaves a runner row and no session.
+
+    The resume starts a new session either way, so it needs what a dispatch gives:
+    the whole brief, the repo memory and the environment block.
+    """
+    specs: list = []
+
+    class DiesFirst(FakeProvider):
+        def start(self, spec):
+            specs.append(spec)
+            if len(specs) == 1:
+                return ["sh", "-c", "echo 'unknown model' >&2; exit 1"]
+            return super().start(spec)
+
+        def resume(self, spec):
+            specs.append(spec)
+            return super().resume(spec)
+
+    monkeypatch.setattr(core, "_adapter_for", lambda _provider: DiesFirst())
+    added = repos.add_repo(source_repo)
+    task_id = Supervisor().dispatch_task(
+        repo=added.name, title="Add the widget", instructions=BRIEF, provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _status(task_id) == "failed")
+    conn = init_db()
+    assert conn.execute("SELECT 1 FROM runners WHERE task_id = ?", (task_id,)).fetchone()
+    assert not conn.execute("SELECT 1 FROM sessions WHERE task_id = ?", (task_id,)).fetchone()
+
+    Supervisor().resume_task(task_id, "try again")
+    _wait_for(lambda: len(specs) == 2)
+    spec = specs[-1]
+    assert spec.resume_session_id is None
+    assert "Write the widget behind the flag." in spec.instructions
+    assert "try again" in spec.instructions
+    assert spec.memory_preamble and spec.environment
+    _wait_for(lambda: _status(task_id) == "worker_done")
+
+
 def _git(path, *args: str) -> str:
     identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
     argv = ["git", "-C", str(path), *identity, *args]

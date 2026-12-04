@@ -191,6 +191,23 @@ def test_paths_with_spaces_survive_intact(worktree):
     assert "src/a file.py" in _git(worktree, "ls-files").splitlines()
 
 
+def test_a_commit_git_refuses_is_reported_as_refused_not_committed(worktree):
+    """A pre-commit hook that says no leaves the work staged, and the result says so."""
+    before = _git(worktree, "rev-parse", "HEAD")
+    hook = worktree / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("#!/bin/sh\necho 'lint failed on src/app.py' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    _write(worktree, "src/app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == []
+    assert finalized.refused == ["src/app.py"]
+    assert "lint failed on src/app.py" in finalized.error
+    assert finalized.head_sha == before
+
+
 # --------------------------------------------------------------------------- #
 # End to end: the exclusion is recorded in the task's event
 # --------------------------------------------------------------------------- #
@@ -241,3 +258,34 @@ def test_the_task_event_names_what_the_autocommit_left_out(server, source_repo):
     worktree = store.get_task(init_db(), task_id)["worktree_path"]
     assert _committed_paths(worktree) == {f"mm-fake-{task_id}.txt"}
     assert Path(worktree, "evidence/after.png").exists()
+
+
+def test_a_refused_safety_commit_stops_the_turn_instead_of_finishing_it(
+    server, source_repo, monkeypatch
+):
+    """Staged-but-uncommitted work is in nobody's history, so the task is not done."""
+    from middle_manager import turn_end
+    from middle_manager.supervisor import runner
+
+    def refused(spec, summary):
+        return runner.Finalized(
+            head_sha=None, refused=["src/app.py"], error="lint failed on src/app.py"
+        )
+
+    monkeypatch.setattr(runner, "_finalize_worktree", refused)
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = client.dispatch_task(repo=added.name, title="ship", instructions="NOCOMMIT")[
+        "task_id"
+    ]
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not _events(task_id, turn_end.WORKER_STOPPED):
+        time.sleep(0.05)
+
+    recorded = _events(task_id, "autocommit")[-1]
+    assert recorded["refused"] == ["src/app.py"]
+    assert "was refused" in recorded["summary"] and "auto-committed" not in recorded["summary"]
+    stopped = _events(task_id, turn_end.WORKER_STOPPED)
+    assert stopped, "a refused safety commit must not land as worker_done"
+    assert "lint failed on src/app.py" in stopped[-1]["summary"]
+    assert not _events(task_id, "worker_done")
