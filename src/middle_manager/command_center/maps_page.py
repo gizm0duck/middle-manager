@@ -47,7 +47,7 @@ _TONE_TOKEN = {
     "neutral": "--ads-color-text-subtle",
 }
 
-MAP_CSS = (
+MAP_CSS = shell.rooms(
     "\n".join(f".mp-tone-{t} {{ --mp-tone: var({v}); }}" for t, v in _TONE_TOKEN.items())
     + """
 .ads-page > .ads-section:has(.mp-stage) { max-width: 1500px; }
@@ -152,7 +152,7 @@ MAP_CSS = (
 .cc-side .mp-panel h4 { font-size: 15px; color: var(--ads-color-text); margin-top: 22px; }
 .cc-side .mp-close { right: 34px; top: -8px; }
 .cc-side .mp-panel .mp-summary p:first-child { font-size: 17px; line-height: 25px; }
-@media (min-width: 821px) { .mp-summary--narrow { display: none; } }
+@media not all and (max-width: room(820)) { .mp-summary--narrow { display: none; } }
 .mp-answer { margin-top: var(--ads-space-100); }
 .mp-answer fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .mp-answer label.mp-pick { display: grid; grid-template-columns: 16px 1fr; gap: 0 12px;
@@ -179,10 +179,10 @@ MAP_CSS = (
 .mp-details[open] > summary { margin-bottom: var(--ads-space-150); }
 .mp-sources { font-size: 13px; color: var(--ads-color-text-subtle); }
 .mp-sources a + a::before, .mp-sources span + span::before { content: ""; }
-@media (max-width: 820px) {
+@media (max-width: room(820)) {
   .cc-side .mp-close { display: none; }
 }
-@media (max-width: 980px) {
+@media (max-width: room(980)) {
   .mp-stage.mp-open { grid-template-columns: minmax(0, 1fr); }
   .mp-stage.mp-open .mp-mapwrap { border-radius: var(--ads-radius-medium); }
   .mp-stage.mp-open .mp-panel { border-left: 1px solid var(--ads-border);
@@ -599,8 +599,8 @@ _MAP_SCRIPT = r"""
   }
   // With the panel open beside it, the map may shrink further before it scrolls, so
   // the first lane stays in view where the width allows; the panel is never taller
-  // than the map, so no empty space opens under it.
-  var wide = window.matchMedia('(min-width: 981px)');
+  // than the map, so no empty space opens under it. (The width is MAP_CSS's 980px of room.)
+  var wide = window.matchMedia('(min-width: __MAP_BESIDE__px)');
   function fitOpen() {
     var beside = !!selected && wide.matches;
     svg.style.minWidth = Math.round(width * (side || beside ? 0.72 : 0.85)) + 'px';
@@ -757,7 +757,7 @@ _MAP_SCRIPT = r"""
   paint();
   fromHash();
 })();
-"""
+""".replace("__MAP_BESIDE__", str(shell.window_at(980) + 1))
 
 
 # --------------------------------------------------------------------------- helpers

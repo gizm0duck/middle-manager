@@ -1080,7 +1080,8 @@ the user's browser with a link that signs it in, works once and expires after tw
 minutes (30 days signed in, then `mm app` again). When no browser opens,
 `mm app link` prints such a link for them. Workers are refused both, and
 `mm deck answer`. Point the user there,
-never at a file path or a Lavish page: *Your desk* (the deck, at the top of the home
+never at a file path or a Lavish page. Its sections are the sidebar down the left of
+every page (icons only in a narrow window): *Your desk* (the deck, at the top of the home
 page, above the plan and Live operations), *Tasks* (every task you are still
 tracking, newest activity first: in flight, waiting on you, blocked or needing
 recovery, or delivered with its pull request still open; opening one shows its
@@ -1103,7 +1104,7 @@ follows the `status-update` skill, and one for a manager or stakeholder the
 time, with the rest behind *Next*. The app shows when you last
 ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
-check intervals, so keep checking in. The title bar says the state in words: *Supervisor is
+check intervals, so keep checking in. The foot of the sidebar says the state in words: *Supervisor is
 off* when it is not running, *Manager is away* when you are stale, otherwise *Running*
 and how many workers are active. Opening it shows both facts and what to do.
 
@@ -1144,8 +1145,8 @@ quiet banner such as "3 new since you loaded this page: 1 card, 2 mentions" with
 the list, a Refresh button and a dismiss, updates the nav badges in place and puts
 the count in the tab title. It never reloads by itself, so the user loses nothing
 they were typing, and what they did in that tab (an answer, a comment, a run they
-started) is not counted. Desktop notifications are a toggle in the title bar's
-menu, off until the user turns them on. So anything you put in front of the user
+started) is not counted. Desktop notifications are a toggle in the status menu at the
+foot of the sidebar, off until the user turns them on. So anything you put in front of the user
 reaches an open tab within a poll; you don't need to tell them to refresh.
 
 What the user does there is an event that wakes you the way a finished worker

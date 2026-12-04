@@ -65,7 +65,7 @@ TREND_RUNS = 20
 SLOWER = 1.2
 TAIL = 4000
 
-ROUTINE_CSS = (
+ROUTINE_CSS = shell.rooms(
     "\n".join(f".rt-tone-{t} {{ --rt-tone: var({v}); }}" for t, v in maps_page._TONE_TOKEN.items())
     + """
 .rt-pill { display: inline-flex; align-items: center; gap: 6px; font-weight: 600;
@@ -113,7 +113,7 @@ ROUTINE_CSS = (
 .rt-listed > .rt-schedule { padding: 4px var(--ads-space-200) var(--ads-space-150); }
 .rt-skill h2 { font-size: 18px; margin: var(--ads-space-300) 0 var(--ads-space-100); }
 .rt-skill h3 { font-size: 15px; margin: var(--ads-space-200) 0 var(--ads-space-100); }
-@media (max-width: 720px) {
+@media (max-width: room(720)) {
   .rt-routine { grid-template-columns: minmax(0, 1fr); }
 }
 """

@@ -4,14 +4,15 @@ Extending: a new section (Maps, Routines, ...)
 ----------------------------------------------
 A later section touches neither this file's logic nor the other pages:
 
-- :func:`register_nav` adds a :class:`NavItem` to the title bar: a ``key`` (the
+- :func:`register_nav` adds a :class:`NavItem` to the sidebar: a ``key`` (the
   page passes it as ``active``), the ``label``, the ``path`` it links to, an
   ``order`` (Your desk is 10, Tasks 12, Maps 15, Replies 20, Routines 25, Proposals 30,
-  Documents 35, History 40; leave gaps), and optionally ``badge(conn) -> int`` for a
-  count shown beside it.
+  Documents 35, History 40; leave gaps), optionally ``badge(conn) -> int`` for a
+  count shown beside it, and optionally an ``icon``: the ``d`` of a 16 by 16 stroked
+  SVG path, drawn the way :data:`ICONS` are (a section without one gets a plain dot).
 - :func:`register_route` maps a method and a path regex to a handler,
   ``handler(req: Request) -> Response``. Use :func:`page` to wrap a body in the
-  frame (title bar, house stylesheet, theme) and :func:`json_response` for a small
+  frame (sidebar, house stylesheet, theme) and :func:`json_response` for a small
   JSON endpoint. A ``POST`` route is only ever reached after the server has
   checked the Host, the Origin and the token, so a handler never re-checks them.
 - Everything shown that did not come from the manager is escaped (``esc``).
@@ -41,8 +42,8 @@ from middle_manager.command_center import changes, shell, wake
 
 esc = html.escape
 
-#: The accent, the one color the brand uses: the wordmark's second word, the active nav
-#: item's underline, badges, and the favicon.
+#: The accent, the one color the brand uses: the wordmark's second word, the current
+#: section's icon in the sidebar, and the favicon.
 ACCENT = "#E4502B"
 
 LOGO_SVG = (
@@ -97,6 +98,36 @@ class NavItem:
     path: str
     order: int
     badge: Callable[[sqlite3.Connection], int] | None = None
+    #: The ``d`` of the section's 16x16 stroked icon; empty means :data:`ICONS` has it.
+    icon: str = ""
+
+
+#: Each built-in section's icon: one 16x16 grid, a 1.5 stroke, round ends, no fill.
+ICONS = {
+    "deck": "M1.75 9.25h3.5l1 1.75h3.5l1-1.75h3.5M1.75 9.25 3.4 3.6a1 1 0 0 1 .96-.72h7.28"
+    "a1 1 0 0 1 .96.72l1.65 5.65v3.4a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1z",
+    "tasks": "M2 4.25 3.25 5.5 5.5 3M2 10.25l1.25 1.25L5.5 9M8 4.25h6M8 10.25h6",
+    "maps": "M3.75 2a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 1 0 0-3.5zM12.25 2a1.75 1.75 0 1 0 0 "
+    "3.5 1.75 1.75 0 1 0 0-3.5zM8 10.5a1.75 1.75 0 1 0 0 3.5 1.75 1.75 0 1 0 0-3.5zM5.5 "
+    "3.75h5M4.6 5.3l2.55 5.3M11.4 5.3l-2.55 5.3",
+    "replies": "M2.75 2.75h10.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H7.5l-3.25 2.5v-2.5h-1.5a1 1 0 "
+    "0 1-1-1v-6.5a1 1 0 0 1 1-1z",
+    "routines": "M2.5 7.25A5.5 5.5 0 0 1 12.4 4.1M12.75 1.5v2.75H10M13.5 8.75A5.5 5.5 0 0 1 "
+    "3.6 11.9M3.25 14.5v-2.75H6",
+    "proposals": "M10.5 2.25 13.75 5.5 6 13.25H2.75V10zM8.75 4l3.25 3.25M9 14h4.25",
+    "documents": "M9.25 1.75H4a1 1 0 0 0-1 1v10.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5zM9.25 "
+    "1.75V5.5H13M5.5 8.5h5M5.5 11h5",
+    "history": "M2.6 8.75A5.5 5.5 0 1 0 3.9 4.3M2.5 1.75V4.5h2.75M8 5v3.25l2.25 1.5",
+}
+_DOT = "M8 6.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 1 0 0-3z"
+
+
+def icon_svg(path: str, cls: str = "cc-icon") -> str:
+    """A stroked 16x16 icon, hidden from assistive tech: the text beside it names it."""
+    return (
+        f'<svg class="{cls}" viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
+        f'<path d="{esc(path)}"/></svg>'
+    )
 
 
 @dataclass(frozen=True)
@@ -187,7 +218,7 @@ APP_CSS = """
 }
 :root[data-theme="dark"] { --mm-hue-1: #E9C46A; --mm-hue-2: #F2A0AE; --mm-hue-3: #AEB8F5;
   --mm-hue-4: #F4A183; --mm-hue-5: #9CCFEA; --mm-hue-6: #86CFC0; }
-body { margin: 0; --cc-bar-h: 56px; }
+body { margin: 0; --cc-bar-h: 0px; }
 [hidden] { display: none !important; }
 /* Shared rules for every page: quiet facts instead of all-caps tags, one set of control
    sizes, one focus ring, one page width, and no colored stripes. */
@@ -227,8 +258,9 @@ body { margin: 0; --cc-bar-h: 56px; }
 .ads-empty { text-align: left; border: 0; padding: var(--ads-space-200) 0; max-width: 60ch; }
 .ads-empty h2 { font-size: 16px; line-height: 22px; margin: 0 0 4px; }
 .ads-empty p { margin: 0; }
+.ads-page:focus { outline: none; }
 .ads-page :is(a, button, input, select, textarea, summary):focus-visible,
-.cc-bar :is(a, button, input, summary):focus-visible {
+.cc-sidebar :is(a, button, input, summary):focus-visible, .cc-skip:focus-visible {
   outline: 2px solid var(--ads-border-focused); outline-offset: 2px; }
 ::selection { background: var(--ads-bg-brand-bold); color: var(--ads-color-text-inverse); }
 :root { --ads-radius-small: 2px; --ads-radius-medium: 2px; --ads-radius-large: 2px; }
@@ -243,32 +275,61 @@ body { margin: 0; --cc-bar-h: 56px; }
   color: var(--ads-color-text-subtle); font-variant-numeric: tabular-nums; }
 .cc-pages [aria-disabled] { color: var(--ads-color-text-subtlest); opacity: .5; }
 .cc-side .cc-pages { padding: 14px 24px 14px 32px; gap: 14px; font-size: 13px; }
-.cc-bar { position: sticky; top: 0; z-index: 10; background: var(--ads-surface);
-  color: var(--ads-color-text); border-bottom: 1px solid var(--ads-border); }
-.cc-bar__inner { box-sizing: border-box; height: 55px; padding: 0 32px; display: flex;
-  align-items: center; gap: 36px; }
-.cc-brand { color: inherit; text-decoration: none; flex: none; }
+/* The app: a source list of the sections down the left, the page beside it. */
+.cc-app { display: grid; grid-template-columns: var(--cc-nav-w) minmax(0, 1fr);
+  --cc-nav-w: __NAV_W__px; }
+.cc-content { min-width: 0; }
+.cc-skip { position: fixed; left: 8px; top: 8px; z-index: 30; padding: 8px 12px;
+  background: var(--ads-surface-raised); color: var(--ads-color-text);
+  border: 1px solid var(--ads-border); transform: translateY(-200%); }
+.cc-skip:focus { transform: none; }
+.cc-sidebar { position: sticky; top: 0; z-index: 10; height: 100vh; height: 100dvh;
+  box-sizing: border-box; display: flex; flex-direction: column;
+  background: var(--ads-surface-sunken); color: var(--ads-color-text);
+  border-right: 1px solid var(--ads-border); }
+.cc-sidebar__head { flex: none; height: 64px; box-sizing: border-box;
+  padding: 0 18px 0 20px; display: flex; align-items: center; }
+.cc-brand { color: inherit; text-decoration: none; flex: none; display: block; }
 .cc-mark { display: block; font-weight: 900; font-size: 15px; line-height: .94;
   letter-spacing: -.01em; }
 .cc-mark > span { display: block; }
 .cc-mark__second { color: var(--mm-accent); }
-.cc-nav { display: flex; gap: 24px; min-width: 0; height: 100%; overflow-x: auto;
-  scrollbar-width: none; }
-.cc-nav::-webkit-scrollbar { display: none; }
-.cc-nav a { color: var(--ads-color-text-subtle); text-decoration: none; padding: 0;
-  min-height: 36px; font-weight: 500; font-size: 15px; display: inline-flex;
-  align-items: center; gap: 6px; white-space: nowrap; }
-.cc-nav a:hover { color: var(--ads-color-text); }
-.cc-nav a[aria-current="page"] { color: var(--ads-color-text);
-  box-shadow: inset 0 -2px 0 var(--ads-bg-brand-bold); }
+.cc-logo { display: none; }
+.cc-logo svg { display: block; width: 28px; height: 28px; }
+.cc-nav { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 4px 10px 12px; }
+.cc-nav ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
+.cc-nav a { position: relative; display: flex; align-items: center; gap: 10px;
+  min-height: 32px; padding: 0 10px; border-radius: var(--ads-radius-medium);
+  color: var(--ads-color-text-subtle); text-decoration: none; font-size: 14px;
+  line-height: 18px; font-weight: 500; }
+.cc-nav a:hover { background: var(--ads-bg-neutral); color: var(--ads-color-text); }
+.cc-nav a[aria-current="page"] {
+  background: color-mix(in srgb, var(--mm-accent) 14%, transparent);
+  color: var(--ads-color-text); font-weight: 600; }
+.cc-nav a[aria-current="page"] .cc-icon { color: var(--mm-accent); }
+.cc-icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
+  stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.cc-nav__label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
 .cc-badge { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums;
   color: var(--ads-color-text); }
-.cc-status { margin-left: auto; flex: none; display: flex; align-items: center; gap: 12px;
-  font-size: 13px; }
+.cc-nav .cc-badge { margin-left: auto; font-size: 12px; color: var(--ads-color-text-subtle); }
+.cc-nav a[aria-current="page"] .cc-badge { color: var(--ads-color-text); }
+.cc-status { flex: none; display: grid; gap: 4px; padding: 10px; font-size: 13px;
+  border-top: 1px solid var(--ads-border); }
+.cc-offline { display: flex; align-items: center; gap: 8px; padding: 4px 10px;
+  color: var(--mm-warn); font-weight: 600; }
+.cc-offline[hidden] { display: none; }
 .cc-health { color: var(--ads-color-text-subtle); }
 .cc-health--amber { color: var(--mm-warn); font-weight: 600; }
 .cc-health--red { color: var(--mm-stop); font-weight: 600; }
-.cc-checkin--stale, .cc-offline { color: var(--mm-warn); }
+.cc-health__icon { color: var(--mm-go); }
+.cc-health--amber .cc-health__icon, .cc-health--red .cc-health__icon { color: currentColor; }
+.cc-health__words { flex: 1 1 auto; min-width: 0; }
+.cc-checkin--stale { color: var(--mm-warn); }
+/* The window chrome a desktop shell draws, off in a browser (see the desktop/ app). */
+.cc-titlebar { display: none; }
 .cc-flash { position: fixed; right: var(--ads-space-300); bottom: var(--ads-space-300);
   z-index: 5; max-width: 440px; box-shadow: var(--ads-shadow-overlay); }
 .cc-mention { color: var(--ads-color-text-brand); font-weight: 600; }
@@ -308,12 +369,13 @@ body { margin: 0; --cc-bar-h: 56px; }
 .cc-section-body > * + * { margin-top: var(--ads-space-100); }
 .cc-menu { position: relative; }
 .cc-menu > summary { list-style: none; cursor: pointer; min-height: 36px; padding: 0 10px;
-  border-radius: 2px; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  border-radius: 2px; display: flex; align-items: center; gap: 8px; }
 .cc-menu > summary::-webkit-details-marker { display: none; }
 .cc-menu > summary:hover, .cc-menu[open] > summary { background: var(--ads-surface-hovered); }
 .cc-menu > summary svg { width: 12px; height: 12px; flex: none; fill: none;
   stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
-.cc-menu__panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 6; width: 290px;
+.cc-menu__panel { position: absolute; left: 0; bottom: calc(100% + 6px); z-index: 6;
+  width: 290px; max-width: calc(100vw - 24px); box-sizing: border-box;
   background: var(--ads-surface-raised); color: var(--ads-color-text); border-radius: 2px;
   border: 1px solid var(--ads-border); box-shadow: var(--ads-shadow-overlay);
   padding: var(--ads-space-200); }
@@ -336,14 +398,37 @@ body { margin: 0; --cc-bar-h: 56px; }
   align-items: baseline; flex-wrap: wrap; }
 .cc-notify__list a { overflow-wrap: anywhere; }
 .cc-notify__when { color: var(--ads-color-text-subtlest); font-size: 12px; }
-@media (max-width: 1080px) {
-  body { --cc-bar-h: 0px; }
-  .cc-bar { position: static; }
-  .cc-bar__inner { height: auto; flex-wrap: wrap; gap: 0 12px; padding-top: 8px; }
-  .cc-nav { order: 3; width: 100%; height: 44px; }
+/* Too narrow for the sidebar and the page's own columns: the sidebar keeps only its
+   icons. Each link keeps its name for assistive tech, and shows it beside the icon when
+   the pointer is on it or the keyboard is (a title would show on hover only). */
+@media (max-width: __RAIL_AT__px) {
+  .cc-app { --cc-nav-w: __RAIL_W__px; }
+  .cc-sidebar__head { justify-content: center; padding: 0; }
+  .cc-mark { display: none; }
+  .cc-logo { display: block; }
+  .cc-nav { padding: 4px 8px 12px; overflow: visible; }
+  .cc-nav a { justify-content: center; padding: 0; min-height: 40px; }
+  .cc-nav a:is(:hover, :focus-visible) .cc-nav__label { left: calc(100% + 10px); top: 50%;
+    transform: translateY(-50%); width: auto; height: auto; clip: auto; margin: 0;
+    overflow: visible; z-index: 20; padding: 4px 8px; pointer-events: none;
+    background: var(--ads-surface-raised); color: var(--ads-color-text);
+    border: 1px solid var(--ads-border); border-radius: var(--ads-radius-medium);
+    box-shadow: var(--ads-shadow-overlay); font-size: 13px; font-weight: 500; }
+  .cc-nav__label, .cc-health__words, .cc-offline__words, .cc-menu > summary > svg:last-child {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
+    white-space: nowrap; margin: -1px; }
+  .cc-nav .cc-badge { position: absolute; top: 2px; right: 2px; margin: 0; min-width: 16px;
+    height: 16px; padding: 0 4px; box-sizing: border-box; border-radius: 8px;
+    background: var(--ads-bg-brand-bold); color: var(--ads-color-text-inverse);
+    font-size: 11px; line-height: 16px; text-align: center; }
+  .cc-nav a[aria-current="page"] .cc-badge { color: var(--ads-color-text-inverse); }
+  .cc-status { padding: 8px; justify-items: center; }
+  .cc-offline { padding: 4px; }
+  .cc-menu > summary { justify-content: center; padding: 0; width: 40px; min-height: 40px; }
+  .cc-menu__panel { left: calc(100% + 8px); bottom: 0; }
+  :root[data-shell="desktop"] .cc-app { --cc-nav-w: __RAIL_DESKTOP_W__px; }
 }
-@media (max-width: 820px) {
-  .cc-bar__inner { padding-left: 16px; padding-right: 16px; }
+@media (max-width: room(820)) {
   .ads-page { padding: 24px 16px 64px; }
   .cc-notify__inner, .cc-notify__list { padding-left: 16px; padding-right: 16px; }
 }
@@ -352,8 +437,36 @@ body { margin: 0; --cc-bar-h: 56px; }
   .ads-input, .ads-select, .cc-nav a, .cc-tabs a, .cc-menu > summary { min-height: 44px; }
   .cc-tabs a { padding: 12px 0; }
 }
+/* In a desktop shell (``data-shell="desktop"`` on <html>, set by the desktop/ app): the
+   window's own controls sit over the top of the sidebar, the sidebar lets the window's
+   material show through, and a title bar the window is dragged by tops the page. */
+:root[data-shell="desktop"], :root[data-shell="desktop"] body { background: transparent; }
+:root[data-shell="desktop"] body { --cc-bar-h: __TITLEBAR_H__px; }
+:root[data-shell="desktop"] .cc-sidebar { background: transparent; }
+:root[data-shell="desktop"] .cc-sidebar__head { height: __TITLEBAR_H__px;
+  -webkit-app-region: drag; }
+:root[data-shell="desktop"] .cc-brand { display: none; }
+:root[data-shell="desktop"] .cc-skip { top: calc(var(--cc-bar-h) + 8px); }
+:root[data-shell="desktop"] .cc-content { background: var(--ads-surface); min-height: 100vh; }
+:root[data-shell="desktop"] .cc-titlebar { display: flex; align-items: center;
+  position: sticky; top: 0; z-index: 9; height: __TITLEBAR_H__px; box-sizing: border-box;
+  padding: 0 32px; background: var(--ads-surface); border-bottom: 1px solid var(--ads-border);
+  font-size: 15px; font-weight: 600; color: var(--ads-color-text); -webkit-app-region: drag;
+  user-select: none; -webkit-user-select: none; cursor: default; }
+:root[data-shell="desktop"] .cc-titlebar > span { min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: room(820)) {
+  :root[data-shell="desktop"] .cc-titlebar { padding: 0 16px; }
+}
 @media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto; } }
 """
+APP_CSS = shell.rooms(
+    APP_CSS.replace("__NAV_W__", str(shell.NAV_WIDTH))
+    .replace("__RAIL_W__", str(shell.RAIL_WIDTH))
+    .replace("__RAIL_DESKTOP_W__", str(shell.RAIL_DESKTOP_WIDTH))
+    .replace("__RAIL_AT__", str(shell.RAIL_AT))
+    .replace("__TITLEBAR_H__", str(shell.TITLEBAR_HEIGHT))
+)
 
 
 def _badge(n: int) -> str:
@@ -367,7 +480,7 @@ def _workers(conn: sqlite3.Connection) -> int:
 
 
 def nav_counts(conn: sqlite3.Connection) -> dict[str, int]:
-    """Each nav section's badge count, as the title bar shows it and ``/api/changes`` sends it."""
+    """Each nav section's badge count, as the sidebar shows it and ``/api/changes`` sends it."""
     counts: dict[str, int] = {}
     for item in NAV:
         count = 0
@@ -381,7 +494,7 @@ def nav_counts(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def health(supervisor_up: bool, manager_stale: bool) -> str:
-    """The level behind the title bar's status, from the two facts its menu shows.
+    """The level behind the sidebar's status, from the two facts its menu shows.
 
     Red: the supervisor is not running, so no worker can start or finish. Amber: it
     runs, but the manager has not checked in lately (or ever), so answers wait.
@@ -423,15 +536,34 @@ def project_css(conn: sqlite3.Connection) -> str:
     )
 
 
-def title_bar(req: Request, active: str) -> str:
+_WARN_ICON = "M8 2.25 14.25 13H1.75zM8 6.5v3M8 11.25v.01"
+#: The status's shape, so the level never rests on color alone: a check when all is
+#: well, the warning triangle when the manager is away, a stop sign when nothing moves.
+_HEALTH_ICONS = {
+    "green": "M3 8.5 6.5 12 13 4.5",
+    "amber": _WARN_ICON,
+    "red": "M8 1.75a6.25 6.25 0 1 0 0 12.5 6.25 6.25 0 1 0 0-12.5zM3.6 3.6l8.8 8.8",
+}
+
+
+def sidebar(req: Request, active: str) -> str:
+    """The app's sidebar: the brand, the sections (``active`` marked), and the status.
+
+    It is a source list in the Mac manner: one row per section in :data:`NAV` order,
+    an icon and the name, the count of what waits there on the right, and the current
+    one filled. Under the sections are what the old title bar held besides its links:
+    the "can't reach mm" note and the status menu.
+    """
     links = []
     counts = nav_counts(req.conn)
     for item in NAV:
         count = counts.get(item.key, 0)
         current = ' aria-current="page"' if item.key == active else ""
+        label = esc(item.label)
         links.append(
-            f'<a href="{esc(item.path)}" data-nav="{esc(item.key)}"{current}>'
-            f"{esc(item.label)}{_badge(count)}</a>"
+            f'<li><a href="{esc(item.path)}" data-nav="{esc(item.key)}"{current}>'
+            f"{icon_svg(item.icon or ICONS.get(item.key, _DOT))}"
+            f'<span class="cc-nav__label">{label}</span>{_badge(count)}</a></li>'
         )
     up = req.supervisor_up()
     workers = _workers(req.conn)
@@ -452,30 +584,37 @@ def title_bar(req: Request, active: str) -> str:
             "folder so it can pick up your answers.</p>"
         )
     level = health(up, seen.stale)
+    words = esc(health_words(level, workers))
     stale = " cc-checkin--stale" if seen.stale else ""
-    return f"""<header class="cc-bar"><div class="cc-bar__inner">
-  <a class="cc-brand" href="/" aria-label="Middle Manager, home">
-    <span class="cc-mark" aria-hidden="true"><span>MIDDLE</span><span
-      class="cc-mark__second">MANAGER</span></span></a>
-  <nav class="cc-nav" aria-label="Sections">{"".join(links)}</nav>
+    return f"""<div class="cc-sidebar" data-sidebar>
+  <div class="cc-sidebar__head">
+    <a class="cc-brand" href="/" aria-label="Middle Manager, home">
+      <span class="cc-mark" aria-hidden="true"><span>MIDDLE</span><span
+        class="cc-mark__second">MANAGER</span></span>
+      <span class="cc-logo" aria-hidden="true">{LOGO_SVG}</span></a>
+  </div>
+  <nav class="cc-nav" aria-label="Sections"><ul>{"".join(links)}</ul></nav>
   <div class="cc-status">
-    <span class="cc-offline" role="status" data-offline hidden>Can't reach mm, retrying</span>
+    <span class="cc-offline" role="status" data-offline hidden title="Can't reach mm, retrying"
+      >{icon_svg(_WARN_ICON)}<span class="cc-offline__words">Can't reach mm, retrying</span
+      ></span>
     <details class="cc-menu">
-      <summary class="cc-health cc-health--{level}" data-health="{level}">{
-        esc(health_words(level, workers))
-    }<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></summary>
+      <summary class="cc-health cc-health--{level}" data-health="{level}" title="{words}"
+        >{icon_svg(_HEALTH_ICONS[level], "cc-icon cc-health__icon")}<span
+        class="cc-health__words">{words}</span><svg viewBox="0 0 12 12" aria-hidden="true"
+        ><path d="M2.5 7.5 6 4l3.5 3.5"/></svg></summary>
       <div class="cc-menu__panel">
         <p>{esc(supervisor)}</p>
         <p class="cc-checkin{stale}">{esc(checkin, quote=False)}</p>
         {help_line}
         <label class="cc-menu__item"><input type="checkbox" data-desktop-toggle>
           Desktop notifications</label>
-        <p class="cc-menu__hint" data-desktop-hint>Off. When on, your browser shows a notice
-          when something new arrives while you're in another window.</p>
+        <p class="cc-menu__hint" data-desktop-hint>Off. When on, you get a notice when
+          something new arrives while you're in another window.</p>
       </div>
     </details>
   </div>
-</div></header>"""
+</div>"""
 
 
 _FRAME_SCRIPT = r"""
@@ -514,6 +653,46 @@ mm.flash = function (text, tone, link) {
     sessionStorage.setItem('mm-flash', JSON.stringify({ text: text, tone: tone, link: link }));
   } catch (e) {}
 };
+// The sections are one list and one tab stop, as a Mac source list is: Tab reaches the
+// current section, the arrow keys move between them, Home and End go to the ends.
+(function () {
+  var nav = document.querySelector('.cc-nav');
+  if (!nav) return;
+  var links = Array.prototype.slice.call(nav.querySelectorAll('a[data-nav]'));
+  var current = nav.querySelector('a[aria-current="page"]') || links[0];
+  function stop(link) {
+    links.forEach(function (a) { a.tabIndex = a === link ? 0 : -1; });
+  }
+  stop(current);
+  nav.addEventListener('keydown', function (e) {
+    var at = links.indexOf(document.activeElement), to = null;
+    if (at < 0) return;
+    if (e.key === 'ArrowDown') to = Math.min(links.length - 1, at + 1);
+    else if (e.key === 'ArrowUp') to = Math.max(0, at - 1);
+    else if (e.key === 'Home') to = 0;
+    else if (e.key === 'End') to = links.length - 1;
+    if (to === null) return;
+    e.preventDefault();
+    stop(links[to]);
+    links[to].focus();
+  });
+  nav.addEventListener('focusout', function (e) {
+    if (!nav.contains(e.relatedTarget)) stop(current);
+  });
+})();
+// The status menu closes as a menu does: Escape (focus back on it) or a click elsewhere.
+(function () {
+  var menu = document.querySelector('.cc-sidebar .cc-menu');
+  if (!menu) return;
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape' || !menu.open) return;
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  });
+  document.addEventListener('click', function (e) {
+    if (menu.open && !menu.contains(e.target)) menu.open = false;
+  });
+})();
 (function () {
   var raw = null;
   try { raw = sessionStorage.getItem('mm-flash'); sessionStorage.removeItem('mm-flash'); }
@@ -749,8 +928,8 @@ _NOTIFY_SCRIPT = r"""
       hint.textContent = 'Your browser blocks notifications for this page; allow them in its ' +
         'site settings, then turn this on again.';
     } else {
-      hint.textContent = 'Off. When on, your browser shows a notice when something new ' +
-        'arrives while you are in another window.';
+      hint.textContent = 'Off. When on, you get a notice when something new arrives ' +
+        'while you are in another window.';
     }
   }
   function setDesktop(on) {
@@ -785,7 +964,7 @@ def page(
     left: shell.Side | None = None,
     right: shell.Side | None = None,
 ) -> Response:
-    """Wrap a page body in the shared frame: the title bar, the house design and the token.
+    """Wrap a page body in the shared frame: the sidebar, the house design and the token.
 
     ``left`` and ``right`` are the page's sidebars (see :mod:`shell`).
 
@@ -813,9 +992,15 @@ def page(
 </style>
 </head>
 <body>
-{title_bar(req, active)}
+<a class="cc-skip" href="#cc-main">Skip to content</a>
+<div class="cc-app">
+{sidebar(req, active)}
+<div class="cc-content">
+<div class="cc-titlebar" aria-hidden="true"><span>{esc(title)}</span></div>
 {_NOTIFY_HTML}
 {shell.shell_html(body, left=left, right=right)}
+</div>
+</div>
 <div class="ads-message cc-flash" data-flash hidden role="status">
   <span class="ads-message__icon" aria-hidden="true">&#10003;</span>
   <div class="ads-message__body"></div>
