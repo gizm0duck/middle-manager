@@ -92,10 +92,40 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     )
     if cfg.forge.kind != "github":
         print(f"forge {cfg.forge.kind} (twg); check access with `mm doctor`")
+    _setup_context_handoff(edit_statusline=args.statusline)
     if not args.skip_tools:
         print("provisioning companion tools (treehouse, lavish-axi, gh-axi)…")
         _print_provision(_provision(force=False))
     return 0
+
+
+def _setup_context_handoff(*, edit_statusline: bool) -> None:
+    """Wire the low-context handoff: the harness hooks, then the status line's record."""
+    from middle_manager.setup import harness_hooks, statusline
+
+    for result in harness_hooks.ensure():
+        error = result.get("error")
+        if error == "refused":
+            print(f"hooks and status line: not set up: {result['detail']}.", file=sys.stderr)
+            return
+        if error == "unwritable":
+            print(
+                f"hooks: could not write {result['path']} ({result['detail']}); it was left "
+                "as it is (`mm doctor` lists what it lacks)",
+                file=sys.stderr,
+            )
+        elif error:
+            print(
+                f"hooks: {result['path']} is not a settings file mm can merge into; left as "
+                "it is (`mm doctor` lists what it lacks)",
+                file=sys.stderr,
+            )
+        elif result.get("added"):
+            print(f"hooks: added {', '.join(result['added'])} to {result['path']}")
+    state = statusline.install(edit_script=edit_statusline)
+    print(f"status line: {state.detail}")
+    if state.line:
+        print(f"  {state.line}")
 
 
 def _provision(*, force: bool, names: list[str] | None = None) -> list:
@@ -227,6 +257,22 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 f"or {cfg.health.plan_minutes}m without a plan; refuse dispatch above "
                 f"{cfg.health.max_stale_stacks} stale compose stack(s); a new worktree needs "
                 f"{cfg.health.min_free_gb:g} GB free"
+            )
+            return 0
+        if args.config_cmd == "context":
+            from middle_manager.config import save_config
+
+            cfg = load_config(validate=False)
+            for name in ("save_at", "pause_at", "window_tokens"):
+                value = getattr(args, name, None)
+                if value is not None:
+                    setattr(cfg.context, name, value)
+            save_config(cfg)
+            window = cfg.context.window_tokens
+            print(
+                f"low context: hand off at {cfg.context.save_at}% left, pause at "
+                f"{cfg.context.pause_at}%; transcript estimates use "
+                + (f"a {window:,}-token window" if window else "the detected window")
             )
             return 0
         if args.config_cmd == "assessments":
@@ -1790,25 +1836,83 @@ def _cmd_note(args: argparse.Namespace) -> int:
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
-    from middle_manager.hooks import handle_hook_stdin
+    from middle_manager.hooks import hook_stdout
 
     raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-    result = handle_hook_stdin(args.event, raw)
-    print(json.dumps(result))
+    print(hook_stdout(args.event, raw))
     return 0
 
 
 def _cmd_handoff(args: argparse.Namespace) -> int:
     """Write the snapshot to `.mm/memory/handoff.md` and print the short pickup prompt."""
+    from middle_manager import context_window
     from middle_manager.handoff import build_handoff
 
+    if args.session and context_window.session_dir(args.session) is None:
+        print(f"handoff: {args.session!r} is not a session id", file=sys.stderr)
+        return 2
+    if args.session and context_window.development():
+        print(
+            "handoff: this is a development session (MM_DEV); `mm handoff` writes the "
+            "installation's manager state. Write your own pickup at "
+            f"{context_window.pickup_path(args.session)} instead",
+            file=sys.stderr,
+        )
+        return 2
     result = build_handoff()
+    if args.session:
+        snapshot = Path(result["snapshot"]).read_text(encoding="utf-8")
+        result["pickup"] = str(
+            context_window.write_pickup(args.session, snapshot, result["prompt"])
+        )
     if args.json:
         print(json.dumps(result, indent=2))
         return 0
+    if result.get("pickup"):
+        print(f"pickup file for session {args.session}: {result['pickup']}", file=sys.stderr)
     for warning in result["warnings"]:
         print(f"warning: {warning}", file=sys.stderr)
     print(result["prompt"])
+    return 0
+
+
+def _cmd_context(args: argparse.Namespace) -> int:
+    from middle_manager import context_window
+
+    if args.context_cmd in ("record", "statusline"):
+        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        with contextlib.suppress(Exception):  # a status line must never fail
+            context_window.record_status_line(payload)
+        if args.context_cmd == "statusline":
+            print(context_window.status_text(payload))
+        return 0
+    sid = args.session or context_window.latest_session()
+    if not sid or context_window.session_dir(sid) is None:
+        print(
+            "context: no session recorded yet (the status line records one after each reply); "
+            "pass --session <id>",
+            file=sys.stderr,
+        )
+        return 1
+    if args.context_cmd == "pause":
+        when = context_window.mark_paused(sid).read_text().strip()
+        print(f"pause marker set for session {sid} at {when}")
+        return 0
+    if args.context_cmd == "unpause":
+        cleared = context_window.clear_paused(sid)
+        print(f"pause marker {'cleared' if cleared else 'was not set'} for session {sid}")
+        return 0
+    info = context_window.describe(sid)
+    if args.json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(context_window.render_description(info))
     return 0
 
 
@@ -2779,6 +2883,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not provision companion tools during setup",
     )
     setup.add_argument(
+        "--statusline",
+        dest="statusline",
+        action="store_true",
+        help="add one line to your existing status line script so it records the context "
+        "left exactly (a backup is kept). Without it, setup changes no status line you have: "
+        "it sets mm's own only when there is none at any level, and the figure is otherwise "
+        "estimated from the transcript",
+    )
+    setup.add_argument(
         "--reset",
         action="store_true",
         help="rebuild an existing config from defaults and flags (the old file is kept "
@@ -2850,6 +2963,33 @@ def build_parser() -> argparse.ArgumentParser:
         "on the allowlist). auto hands each command to Claude Code's auto-mode reviewer; use "
         "it where a managed policy (allowManagedPermissionRulesOnly) makes Claude Code ignore "
         "--allowedTools",
+    )
+
+    context_cfg = csub.add_parser(
+        "context", help="when the manager is told its context is running low"
+    )
+    context_cfg.add_argument(
+        "--save-at",
+        dest="save_at",
+        type=int,
+        default=None,
+        help="percent of context left at which the manager starts no new work and hands off "
+        "(default 40)",
+    )
+    context_cfg.add_argument(
+        "--pause-at",
+        dest="pause_at",
+        type=int,
+        default=None,
+        help="percent left at which the pickup is made final and peers are paused (default 15)",
+    )
+    context_cfg.add_argument(
+        "--window-tokens",
+        dest="window_tokens",
+        type=int,
+        default=None,
+        help="the auto-compact window, in tokens, for estimates from the transcript when no "
+        "status line has recorded the figure (0: detect it)",
     )
 
     health_cfg = csub.add_parser("health", help="change the worker quiet threshold")
@@ -3799,7 +3939,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="write the snapshot to .mm/memory/handoff.md and print a short pickup prompt",
     )
     handoff.add_argument("--json", action="store_true", help="machine-readable output")
+    handoff.add_argument(
+        "--session",
+        default=None,
+        help="also write this manager session's pickup file (.mm/sessions/<id>/pickup.md), "
+        "the one the compaction hooks resume from; the low-context notice names the id",
+    )
     handoff.set_defaults(func=_cmd_handoff)
+
+    ctx = sub.add_parser(
+        "context", help="how much of the manager session's context is left, and the pause marker"
+    )
+    ctxsub = ctx.add_subparsers(dest="context_cmd", required=True)
+    ctxsub.add_parser(
+        "record", help="record the status line's context figure (status line JSON on stdin)"
+    )
+    ctxsub.add_parser(
+        "statusline",
+        help="mm's own status line: record the figure and print a short line (stdin as above)",
+    )
+    for name, text in (
+        ("show", "print the last figure, its source and age, the stage said and the pickup"),
+        ("pause", "record that the pause notice went out to peer sessions"),
+        ("unpause", "clear the pause marker (the compaction did not come)"),
+    ):
+        p = ctxsub.add_parser(name, help=text)
+        p.add_argument(
+            "--session", default=None, help="session id (default: the most recently recorded)"
+        )
+        if name == "show":
+            p.add_argument("--json", action="store_true", help="machine-readable output")
+    ctx.set_defaults(func=_cmd_context)
 
     watch_cmd = sub.add_parser(
         "watch",

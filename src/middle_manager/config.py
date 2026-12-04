@@ -240,6 +240,28 @@ class FilesPolicy:
 
 
 @dataclass
+class ContextPolicy:
+    """When the manager session is told its context is running low.
+
+    ``save_at`` and ``pause_at`` are percentages of the context left, measured
+    against the auto-compact window (what Claude Code's status line reports as
+    ``remaining_percentage``). At ``save_at`` the manager starts no new work, lets
+    in-flight work finish and hands off; at ``pause_at`` it makes the pickup final
+    and asks peer sessions to hold their messages. ``window_tokens`` is the window
+    used when the figure has to be estimated from the session transcript (no status
+    line record); it overrides any other. 0 means ``CLAUDE_CODE_AUTO_COMPACT_WINDOW``
+    when it is set, else the window this session's own status line last reported,
+    else what the transcript or the model name states. With none of those, 200,000
+    tokens is assumed, and an assumed window gives only the save-early notice. See
+    :mod:`middle_manager.context_window`.
+    """
+
+    save_at: int = 40
+    pause_at: int = 15
+    window_tokens: int = 0
+
+
+@dataclass
 class MMConfig:
     manager: ManagerProfile = field(default_factory=ManagerProfile)
     worker: WorkerCeiling = field(default_factory=WorkerCeiling)
@@ -253,6 +275,7 @@ class MMConfig:
     forge: ForgePolicy = field(default_factory=ForgePolicy)
     app: AppPolicy = field(default_factory=AppPolicy)
     files: FilesPolicy = field(default_factory=FilesPolicy)
+    context: ContextPolicy = field(default_factory=ContextPolicy)
 
     def _fallback_worker_model(self) -> str:
         """The worker default when none is configured: the provider's usual default
@@ -373,6 +396,16 @@ class MMConfig:
             or self.files.max_file_bytes < 1
         ):
             raise ConfigError("files.max_file_bytes must be a positive number of bytes")
+        for name in ("save_at", "pause_at", "window_tokens"):
+            value = getattr(self.context, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ConfigError(f"context.{name} must be a whole number, zero or greater")
+        if not 0 < self.context.pause_at < self.context.save_at < 100:
+            raise ConfigError(
+                "context thresholds must satisfy 0 < pause_at < save_at < 100 "
+                f"(percent of context left); got save_at={self.context.save_at}, "
+                f"pause_at={self.context.pause_at}"
+            )
         if self.claude.permission_mode not in CLAUDE_PERMISSION_MODES:
             raise ConfigError(
                 f"claude.permission_mode must be one of {list(CLAUDE_PERMISSION_MODES)}; "
@@ -407,6 +440,8 @@ class MMConfig:
             data["app"] = asdict(self.app)
         if self.files != FilesPolicy():
             data["files"] = asdict(self.files)
+        if self.context != ContextPolicy():
+            data["context"] = asdict(self.context)
         return data
 
 
@@ -423,6 +458,7 @@ _SECTIONS: dict[str, type] = {
     "forge": ForgePolicy,
     "app": AppPolicy,
     "files": FilesPolicy,
+    "context": ContextPolicy,
 }
 _TOP_LEVEL = {"cost_posture", *_SECTIONS}
 
@@ -475,6 +511,7 @@ def _from_dict(data: dict) -> MMConfig:
         forge=ForgePolicy(**_known("forge", data)),
         app=AppPolicy(**_known("app", data)),
         files=FilesPolicy(**_known("files", data)),
+        context=ContextPolicy(**_known("context", data)),
     )
     return cfg
 
@@ -580,6 +617,14 @@ def app_off_reason() -> str:
     except (ConfigError, OSError, TypeError, ValueError) as exc:
         return f"off while the config cannot be read ({exc}); `mm doctor` says what to fix"
     return "turned off in config ([app] enabled = false)"
+
+
+def context_policy() -> ContextPolicy:
+    """The low-context thresholds; the defaults when there is no usable config."""
+    try:
+        return load_config().context
+    except (ConfigError, OSError, TypeError, ValueError):
+        return ContextPolicy()
 
 
 def save_config(cfg: MMConfig, path: Path | None = None) -> Path:

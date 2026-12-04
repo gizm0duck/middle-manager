@@ -142,6 +142,28 @@ def _stale_heads(repo: dict) -> dict:
     return stale
 
 
+def _context_handoff() -> dict:
+    """The low-context handoff's wiring: hooks, the status line's record, thresholds."""
+    from dataclasses import asdict
+
+    from middle_manager import context_window
+    from middle_manager.config import context_policy
+    from middle_manager.setup import harness_hooks, statusline
+
+    out: dict = {}
+    try:
+        policy = context_policy()
+        out["save_at"], out["pause_at"] = policy.save_at, policy.pause_at
+        out["hooks"] = harness_hooks.status()
+        state = statusline.inspect()
+        out["statusline"] = {**asdict(state), "recording": state.recording}
+        latest = context_window.latest_session()
+        out["latest"] = context_window.describe(latest) if latest else None
+    except Exception as exc:  # noqa: BLE001 - diagnostics must not crash
+        out["error"] = str(exc)
+    return out
+
+
 def collect() -> dict:
     report = discover()
     home = mm_home()
@@ -166,6 +188,7 @@ def collect() -> dict:
         "capability_drift": _capability_drift(report),
         "repos": _repo_forges(),
         "supervisor_outdated": _supervisor_outdated(),
+        "context_handoff": _context_handoff(),
     }
     if cfg_status.get("forge") == "bitbucket":
         from middle_manager import forge
@@ -282,6 +305,7 @@ def render_text(data: dict) -> str:
                     f"  {r['name']:<24} {remote}/HEAD names {head}, not the default branch "
                     f"on record; run `mm repo sync {r['name']}`"
                 )
+    lines.extend(_render_context_handoff(data.get("context_handoff") or {}))
     db = data["state_db"]
     if db.get("present") and db.get("version") is not None:
         mark = "ok" if db.get("version") == db.get("expected") else "MISMATCH"
@@ -291,6 +315,39 @@ def render_text(data: dict) -> str:
     usable = data["usable_harnesses"]
     lines.append(f"Usable harnesses: {', '.join(usable) if usable else 'none'}")
     return "\n".join(lines)
+
+
+def _render_context_handoff(ctx: dict) -> list[str]:
+    lines = ["", "Low-context handoff:"]
+    if ctx.get("error"):
+        return [*lines, f"  could not check it: {ctx['error']}"]
+    lines.append(
+        f"  lines    hand off at {ctx.get('save_at')}% of context left, pause at "
+        f"{ctx.get('pause_at')}% (`mm config context`)"
+    )
+    for h in ctx.get("hooks", []):
+        if not h["readable"]:
+            lines.append(f"  {h['harness']:<8} [UNREADABLE] {h['path']}")
+        elif h["missing"]:
+            lines.append(
+                f"  {h['harness']:<8} [MISSING] {', '.join(h['missing'])} in {h['path']}; "
+                "`mm setup` adds them"
+            )
+        else:
+            lines.append(f"  {h['harness']:<8} [ok] hooks: {', '.join(h['wired'])}")
+    sl = ctx.get("statusline") or {}
+    if sl:
+        # For this installation only: another installation's line never counts.
+        mark = "recording" if sl.get("recording") else "estimate only"
+        lines.append(f"  status   [{mark}] {sl.get('detail')}")
+        if sl.get("line"):
+            lines.append(f"           {sl['line']}")
+    latest = ctx.get("latest")
+    if latest:
+        from middle_manager.context_window import render_description
+
+        lines.extend(f"  {line}" for line in render_description(latest).splitlines())
+    return lines
 
 
 def run_doctor(as_json: bool = False) -> str:
