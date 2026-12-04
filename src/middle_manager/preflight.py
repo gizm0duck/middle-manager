@@ -13,6 +13,7 @@ starting point and the gate a worker is handed are checked, not assumed.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -85,13 +86,30 @@ def title_from_brief(text: str) -> str | None:
 HARD_FLOOR_GB = 1.0
 
 
-def _gb(raw: object) -> float | None:
-    if raw is None or raw == "":
+class FloorError(PreflightError):
+    """A disk floor that is not a finite number of GB, zero or more."""
+
+
+def parse_floor(raw: object, *, where: str) -> float | None:
+    """``raw`` as a floor in GB; None when unset. Anything else is refused, by name.
+
+    A floor of ``nan``, ``-3`` or ``junk`` used to read as zero or as unset: the
+    first two removed the floor altogether, the last was dropped without a word.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
-    try:
-        return max(0.0, float(raw))
-    except (TypeError, ValueError):
-        return None
+    value: float | None = None
+    if not isinstance(raw, bool):
+        try:
+            value = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            value = None
+    if value is None or not math.isfinite(value) or value < 0:
+        raise FloorError(
+            f"{where} is {raw!r}; a disk floor must be a number of GB, zero or more "
+            f"(the {HARD_FLOOR_GB:g} GB every launch needs is fixed)"
+        )
+    return value
 
 
 def disk_floor(requested: object = None) -> tuple[float, str]:
@@ -101,22 +119,26 @@ def disk_floor(requested: object = None) -> tuple[float, str]:
     to the supervisor with the request, so the override works where the check
     runs. Then this process's own environment, then the standing
     ``health.min_free_gb`` setting, then the default. The source is one of
-    ``command``, ``environment``, ``config`` or ``default``.
+    ``command``, ``environment``, ``config`` or ``default``. An override lowers
+    this floor only down to :data:`HARD_FLOOR_GB`, which every launch needs.
+    Raises :class:`FloorError` for a value that is not a finite number >= 0.
     """
-    value = _gb(requested)
+    value = parse_floor(requested, where=f"the command's {MIN_FREE_GB_ENV}")
     if value is not None:
-        return value, "command"
-    value = _gb(os.environ.get(MIN_FREE_GB_ENV))
+        return max(value, HARD_FLOOR_GB), "command"
+    value = parse_floor(
+        os.environ.get(MIN_FREE_GB_ENV), where=f"{MIN_FREE_GB_ENV} in this process's environment"
+    )
     if value is not None:
-        return value, "environment"
+        return max(value, HARD_FLOOR_GB), "environment"
     from middle_manager.config import ConfigError, load_config
 
     try:
-        configured = _gb(load_config().health.min_free_gb)
+        configured = parse_floor(load_config().health.min_free_gb, where="health.min_free_gb")
     except ConfigError:
         configured = None
     if configured is not None:
-        return configured, "config"
+        return max(configured, HARD_FLOOR_GB), "config"
     return DEFAULT_MIN_FREE_GB, "default"
 
 

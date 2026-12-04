@@ -1176,6 +1176,19 @@ def _launch_failed(verb: str, resp: dict) -> str:
     return line
 
 
+def _floor_gb(raw: str) -> float:
+    """``--min-free-gb``: a finite number of GB, zero or more."""
+    from middle_manager import preflight
+
+    try:
+        value = preflight.parse_floor(raw, where="--min-free-gb")
+    except preflight.FloorError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if value is None:
+        raise argparse.ArgumentTypeError("--min-free-gb needs a number of GB")
+    return value
+
+
 def _cmd_resume(args: argparse.Namespace) -> int:
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
 
@@ -2674,10 +2687,11 @@ def build_parser() -> argparse.ArgumentParser:
     health_cfg.add_argument(
         "--min-free-gb",
         dest="min_free_gb",
-        type=float,
+        type=_floor_gb,
         default=None,
         help="free disk space (GB) a launch that creates or rebuilds a worktree needs "
-        "(default 5); MM_MIN_FREE_GB on one command overrides it for that command",
+        "(default 5; every launch needs 1 GB whatever this says); MM_MIN_FREE_GB on one "
+        "command overrides it for that command",
     )
     config.set_defaults(func=_cmd_config)
 

@@ -26,6 +26,12 @@ class SupervisorClient:
     def _call(self, request: dict, timeout: float = 60.0) -> dict:
         floor = os.environ.get("MM_MIN_FREE_GB")
         if floor and request.get("cmd") in _LAUNCHES:
+            from middle_manager import preflight
+
+            try:
+                preflight.parse_floor(floor, where="MM_MIN_FREE_GB")
+            except preflight.FloorError as exc:
+                return {"ok": False, "error": str(exc), "code": "floor"}
             request = {**request, "min_free_gb": floor}
         try:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

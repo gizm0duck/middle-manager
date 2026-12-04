@@ -255,8 +255,12 @@ def _launch_gates(
                 f"empty), so it could not run a command, commit, or report progress; {remedy}",
                 code="tools",
             )
-    full, source = preflight.disk_floor(min_free_gb)
-    floor = full if new_worktree else min(full, preflight.HARD_FLOOR_GB)
+    try:
+        full, source = preflight.disk_floor(min_free_gb)
+    except preflight.FloorError as exc:
+        # The request field comes from any socket caller, so it is checked here too.
+        raise LaunchRefused(f"{verb} refused: {exc}", code="floor") from exc
+    floor = full if new_worktree else preflight.HARD_FLOOR_GB
     free, probe = preflight.free_space()
     if free < floor:
         need = (
@@ -1073,9 +1077,7 @@ class Supervisor:
         # here, before the worktree is rebuilt or synced, before any status write.
         execution = self._admit(conn, limit=self._max_concurrent(provider), task_id=task_id)
         try:
-            if forced is not None:
-                _record_forced(conn, task_id, forced, via=plan_via)
-            return self._launch_resumed(
+            launched = self._launch_resumed(
                 conn,
                 execution,
                 task,
@@ -1089,6 +1091,11 @@ class Supervisor:
         except BaseException:
             self._release(execution)
             raise
+        if forced is not None:
+            # Said once the worker is running on the unreviewed plan, never for a
+            # launch that was refused (the worktree sync, a close mid-resume).
+            _record_forced(conn, task_id, forced, via=plan_via)
+        return launched
 
     def _launch_resumed(
         self,
@@ -2459,12 +2466,23 @@ def _compose_checkpoint(included: list[tuple[int, dict]]) -> str:
 
 
 def _latest_deferred(conn, task_id: int) -> dict | None:
+    """The deferral still in force: the newest one, unless a launch followed it.
+
+    A resume after it ends that episode, so the next refusal for the same reason
+    is a new deferral, and is said (as `_pending_deferred` reads it too).
+    """
     row = conn.execute(
-        "SELECT payload FROM events WHERE task_id = ? AND kind = 'continuation_deferred' "
+        "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'continuation_deferred' "
         "ORDER BY id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     if row is None:
+        return None
+    launched = conn.execute(
+        "SELECT 1 FROM events WHERE task_id = ? AND kind = 'resumed' AND id > ? LIMIT 1",
+        (task_id, row["id"]),
+    ).fetchone()
+    if launched is not None:
         return None
     try:
         return json.loads(row["payload"])

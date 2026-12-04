@@ -11,6 +11,7 @@ known, flat-ish schema.
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
@@ -312,9 +313,10 @@ class MMConfig:
         if (
             isinstance(self.health.min_free_gb, bool)
             or not isinstance(self.health.min_free_gb, int | float)
+            or not math.isfinite(self.health.min_free_gb)
             or self.health.min_free_gb < 0
         ):
-            raise ConfigError("health.min_free_gb must be a number of GB, zero or greater")
+            raise ConfigError("health.min_free_gb must be a finite number of GB, zero or greater")
         for name in ("input_ceiling_per_task", "input_ceiling_per_review"):
             value = getattr(self.usage, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:

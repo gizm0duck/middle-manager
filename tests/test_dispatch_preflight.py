@@ -44,8 +44,10 @@ def test_floor_is_env_overridable(monkeypatch) -> None:
     assert preflight.min_free_gb() == preflight.DEFAULT_MIN_FREE_GB
     monkeypatch.setenv(preflight.MIN_FREE_GB_ENV, "12")
     assert preflight.min_free_gb() == 12.0
+    # A value that is not a number of GB is refused by name, never silently dropped.
     monkeypatch.setenv(preflight.MIN_FREE_GB_ENV, "garbage")
-    assert preflight.min_free_gb() == preflight.DEFAULT_MIN_FREE_GB
+    with pytest.raises(preflight.FloorError, match="garbage"):
+        preflight.min_free_gb()
 
 
 def test_archive_brief_keeps_the_exact_packet(home) -> None:
