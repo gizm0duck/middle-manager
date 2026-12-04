@@ -1453,6 +1453,68 @@ def _note_line(item: dict) -> str:
     )
 
 
+def _learning_line(item: dict) -> str:
+    when = (item["created_at"] or "")[:10]
+    head = f"#{item['id']} [{item['scope']}] {item['text']}"
+    origin = f"{item['source']} {when}"
+    if item.get("quote"):
+        origin += f', "{item["quote"]}"'
+    if item.get("evidence"):
+        origin += ", evidence: " + "; ".join(item["evidence"])
+    state = "" if item["status"] == "active" else f" [{item['status']}: {item['retired_reason']}]"
+    replaces = f" (replaces #{item['supersedes_id']})" if item.get("supersedes_id") else ""
+    return f"{head}{replaces}\n    why: {item['why']} ({origin}){state}"
+
+
+def _cmd_learn(args: argparse.Namespace) -> int:
+    """Learnings: lasting rules, scoped to the installation, a repository or a workflow."""
+    from middle_manager import memory_items
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    try:
+        if args.learn_cmd == "add":
+            learning_id = memory_items.add_learning(
+                conn,
+                args.text,
+                scope=args.scope,
+                source=args.source,
+                why=args.why,
+                quote=args.quote,
+                evidence=args.evidence,
+                replaces=args.replaces,
+            )
+            replaced = f"; #{args.replaces} superseded" if args.replaces else ""
+            print(f"learning #{learning_id} added ({args.scope}){replaced}")
+            return 0
+        if args.learn_cmd == "list":
+            scope = memory_items.normalize_scope(conn, args.scope) if args.scope else None
+            items = memory_items.list_items(conn, "learning", include_all=args.all, scope=scope)
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("no active learnings" if not args.all else "no learnings")
+            for item in items:
+                print(_learning_line(item))
+            if scope and scope.startswith("workflow:"):
+                print("(workflow learnings do not load automatically yet)")
+            return 0
+        if args.learn_cmd == "retire":
+            memory_items.retire_learning(conn, args.id, reason=args.reason)
+            print(f"learning #{args.id} retired (`mm memory archive` still has it)")
+            return 0
+        if args.learn_cmd == "promote":
+            memory_items.promote_learning(conn, args.id, ref=args.ref)
+            print(f"learning #{args.id} promoted to {args.ref}; it no longer loads here")
+            return 0
+    except memory_items.MemoryItemError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("no learn subcommand given", file=sys.stderr)
+    return 2
+
+
 def _cmd_note(args: argparse.Namespace) -> int:
     """Notes for the work under way; each retires itself when its condition is met."""
     from middle_manager import memory_items
@@ -2964,6 +3026,55 @@ def build_parser() -> argparse.ArgumentParser:
     nrenew.add_argument("id", type=int)
     nrenew.add_argument("--until", default=None, help="a new retire condition")
     note.set_defaults(func=_cmd_note)
+
+    learn = sub.add_parser(
+        "learn",
+        help="learnings: how to work from now on, from the user's corrections and from "
+        "problems you solved; they hold until replaced, retired or promoted",
+    )
+    lsub = learn.add_subparsers(dest="learn_cmd", required=True)
+    ladd = lsub.add_parser(
+        "add",
+        help="record a learning. Installation learnings load at session start; repo:NAME "
+        "learnings load into every worker on that repository; workflow:NAME learnings do "
+        "not load automatically yet (`mm learn list --scope workflow:NAME` shows them)",
+    )
+    ladd.add_argument("text")
+    ladd.add_argument("--scope", required=True, help="installation | repo:NAME | workflow:NAME")
+    ladd.add_argument(
+        "--source",
+        required=True,
+        choices=["correction", "problem"],
+        help="correction: the user corrected you (needs --quote); problem: you solved or "
+        "uncovered one (needs --evidence)",
+    )
+    ladd.add_argument("--why", required=True, help="what happened that this follows from")
+    ladd.add_argument("--quote", default=None, help="the user's own words, for a correction")
+    ladd.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        help="a task, pull request, commit or command that shows it (repeatable)",
+    )
+    ladd.add_argument(
+        "--replaces", type=int, default=None, help="the learning this one changes; it stops loading"
+    )
+    llist = lsub.add_parser(
+        "list", help="active learnings, optionally for one scope (all of them with --all)"
+    )
+    llist.add_argument("--scope", default=None, help="installation | repo:NAME | workflow:NAME")
+    llist.add_argument("--all", action="store_true")
+    llist.add_argument("--json", action="store_true")
+    lretire = lsub.add_parser("retire", help="retire a learning; it goes to the archive")
+    lretire.add_argument("id", type=int)
+    lretire.add_argument("--reason", required=True)
+    lpromote = lsub.add_parser(
+        "promote",
+        help="the runtime now carries this learning for everyone; it stops loading here",
+    )
+    lpromote.add_argument("id", type=int)
+    lpromote.add_argument("--ref", required=True, help="the issue or pull request URL")
+    learn.set_defaults(func=_cmd_learn)
 
     todo = sub.add_parser("todo", help="the manager's intent ledger: next steps and waits")
     tsub = todo.add_subparsers(dest="todo_cmd", required=True)

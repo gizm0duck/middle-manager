@@ -1089,6 +1089,21 @@ only for the delta. The user can inspect or retract memory at your prompting via
 `mm decision list [--all] | invalidate | forget`; do this on their behalf when
 they ask.
 
+Memory comes in two kinds, told apart when you write them. A **learning** changes
+how you work from now on and holds until it is replaced, retired or promoted. It
+comes from only two places: an explicit correction from the user (`mm learn add
+... --source correction --quote "their words"`) or a problem you solved or
+uncovered while working (`--source problem --evidence <task, pull request, commit
+or command>`). A worker's reflection or an unconfirmed claim is a candidate, not a
+learning, until you confirm it at the source. Give it the narrowest scope that
+fits: `installation` learnings load at session start, `repo:NAME` learnings go
+into every worker's preamble on that repository, and `workflow:NAME` learnings do
+not load automatically yet (`mm learn list --scope workflow:NAME`). A learning that
+changes an earlier one names it with `--replaces ID`, and the earlier one stops
+loading. At each performance review, the active learnings are in the evidence:
+file the ones that would help every installation against Middle Manager, and once
+one ships, `mm learn promote ID --ref URL`.
+
 Something that serves one piece of work is a **note**, never a standing rule:
 "check this pull request every ten minutes", "finish what's running, then stop", a
 one-off approval. Record it with `mm note add "..." --until <condition>`, naming
@@ -1238,6 +1253,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Cross-repo order | `mm plan rollout <run_id>` (`mm plan <run_id>` still works) |
 | Memory | `mm decision list [--all] | invalidate <id> | forget <id>` |
 | Notes | `mm note add "TEXT" --until date:YYYY-MM-DD\|task:ID\|run:ID\|plan:KEY\|pr:URL\|once\|manual [--scope installation\|repo:NAME\|workflow:NAME]` records a note for the work under way; it retires itself when its condition is met, and every note expires 14 days after it was added or renewed. `mm note list [--all] [--json]`, `mm note retire ID [--reason TEXT]`, `mm note renew ID [--until <condition>]` (resets the expiry and brings back an expired note). Active notes load at session start, at most 12 |
+| Learnings | `mm learn add "TEXT" --scope installation\|repo:NAME\|workflow:NAME --source correction\|problem --why "TEXT" [--quote "THE USER'S WORDS"] [--evidence "TASK/PR/COMMIT/COMMAND"]... [--replaces ID]`: a correction needs `--quote`, a problem at least one `--evidence`; `--replaces` supersedes the earlier learning. `mm learn list [--scope ...] [--all] [--json]`, `mm learn retire ID --reason TEXT`, `mm learn promote ID --ref <issue or pull request URL>`. Installation learnings load at session start (at most 20), repository learnings in that repository's worker preamble (at most 12), workflow learnings not automatically yet |
 | Memory archive | `mm memory archive [--search TEXT] [--limit N] [--json]`: retired, superseded and promoted notes and learnings, newest first, with why each one stopped loading (earlier handoff snapshots are here too, in full with `--json`). Never loaded into any session |
 | Cost | `mm usage <run_id>`; `mm status`, `mm watch`, and `mm review show` warn above `usage.input_ceiling_per_task` (default 12,000,000) or, for reviewer tasks, `usage.input_ceiling_per_review` (default 3,000,000). The ceilings are advisory. |
 | Self-assessment | `mm assessment tick|status|show|complete|align` |

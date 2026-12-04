@@ -27,6 +27,16 @@ expires is named once on the watch line, so the manager can renew it on purpose.
 Retired items are never deleted. They stop loading and stay searchable with
 ``mm memory archive``. To-dos linked to a task or run that is over are closed the
 same way, with the reason recorded on the to-do.
+
+A **learning** changes how the manager works from now on, and holds until it is
+replaced (``--replaces``), retired, or promoted into the runtime itself. It comes
+from one of two sources only: an explicit correction from the user (it quotes their
+words) or a problem the manager solved or uncovered (it cites the evidence: a task,
+pull request, commit or command). Its scope says where it loads: ``installation``
+learnings at session start, ``repo:NAME`` learnings in the preamble of every worker
+on that repository, and ``workflow:NAME`` learnings only on request (``mm learn list
+--scope workflow:NAME``) for now. At each performance review the active learnings are
+in the evidence, as candidates to promote into Middle Manager for every installation.
 """
 
 from __future__ import annotations
@@ -45,10 +55,18 @@ NOTE_MAX_AGE_DAYS = 14
 SESSION_NOTE_LIMIT = 12
 #: The most characters of one item the session-start context shows.
 ITEM_CHARS = 240
+#: The most installation learnings the session-start context lists.
+SESSION_LEARNING_LIMIT = 20
+#: The most repository learnings a worker's preamble lists.
+WORKER_LEARNING_LIMIT = 12
+#: The most learnings the performance review's evidence lists.
+REVIEW_LEARNING_LIMIT = 20
 
 KINDS = ("note", "learning")
 STATUSES = ("active", "retired", "superseded", "promoted")
 CONDITIONS = ("date", "task", "run", "plan", "pr", "once", "manual")
+#: Where a learning may come from, and nowhere else.
+SOURCES = ("correction", "problem")
 #: Statuses that mean an item no longer loads; ``mm memory archive`` lists them.
 ARCHIVED = ("retired", "superseded", "promoted")
 
@@ -524,7 +542,7 @@ def record_handoff(
 
     ``previous_file`` is what ``handoff.md`` held before this handoff replaces it. When
     no stored handoff carries that text (an installation from before handoffs were
-    notes, or a hand-edited file), it is archived as its own retired note first, so
+    notes, or a hand-edited file), it is archived as a note of its own first, so
     replacing the file never loses a snapshot.
     """
     latest = conn.execute(
@@ -567,6 +585,142 @@ def record_handoff(
 
 
 # --------------------------------------------------------------------------- #
+# Learnings
+# --------------------------------------------------------------------------- #
+
+
+def add_learning(
+    conn: sqlite3.Connection,
+    text: str,
+    *,
+    scope: str,
+    source: str,
+    why: str,
+    quote: str | None = None,
+    evidence: list[str] | tuple[str, ...] = (),
+    replaces: int | None = None,
+) -> int:
+    """Record a learning. A correction quotes the user; a problem cites its evidence.
+
+    ``replaces`` names an active learning this one changes: it is marked superseded
+    (it stops loading) and the new one records the link.
+    """
+    text, why = (text or "").strip(), (why or "").strip()
+    quote = (quote or "").strip() or None
+    cited = [e.strip() for e in evidence if e and e.strip()]
+    if not text:
+        raise MemoryItemError("a learning needs text")
+    if source not in SOURCES:
+        raise MemoryItemError(
+            "--source must be correction (the user corrected you) or problem (you solved "
+            f"or uncovered one), got {source!r}"
+        )
+    if not why:
+        raise MemoryItemError("a learning needs --why: what happened that it follows from")
+    if source == "correction" and not quote:
+        raise MemoryItemError("a correction quotes the user: add --quote with their words")
+    if source == "problem" and not cited:
+        raise MemoryItemError(
+            "a problem cites its evidence: add --evidence with the task, pull request, "
+            "commit or command that shows it"
+        )
+    scope = normalize_scope(conn, scope)
+    old = None
+    if replaces is not None:
+        old = _require(conn, replaces, "learning")
+        if old["status"] != "active":
+            raise MemoryItemError(f"learning #{replaces} is already {old['status']}")
+    new_id = _insert(
+        conn,
+        kind="learning",
+        text=text,
+        scope=scope,
+        source=source,
+        why=why,
+        quote=quote,
+        evidence=json.dumps(cited) if cited else None,
+        supersedes_id=replaces,
+    )
+    if old is not None:
+        _close(conn, int(old["id"]), status="superseded", reason=f"replaced by learning #{new_id}")
+    return new_id
+
+
+def retire_learning(conn: sqlite3.Connection, learning_id: int, *, reason: str) -> None:
+    row = _require(conn, learning_id, "learning")
+    if row["status"] != "active":
+        raise MemoryItemError(f"learning #{learning_id} is already {row['status']}")
+    if not (reason or "").strip():
+        raise MemoryItemError("retiring a learning needs --reason")
+    _close(conn, learning_id, status="retired", reason=reason.strip())
+
+
+def promote_learning(conn: sqlite3.Connection, learning_id: int, *, ref: str) -> None:
+    """The runtime now carries this learning for everyone, so it stops loading here."""
+    row = _require(conn, learning_id, "learning")
+    if row["status"] != "active":
+        raise MemoryItemError(f"learning #{learning_id} is already {row['status']}")
+    ref = (ref or "").strip()
+    if not re.match(r"^https?://", ref):
+        raise MemoryItemError("--ref wants the URL of the issue or pull request that carries it")
+    _close(conn, learning_id, status="promoted", reason=f"promoted: {ref}")
+    conn.execute("UPDATE memory_items SET promoted_ref = ? WHERE id = ?", (ref, learning_id))
+    conn.commit()
+
+
+def _learning_line(item: dict[str, Any]) -> str:
+    when = (item["created_at"] or "")[:10]
+    if item["source"] == "correction" and item.get("quote"):
+        tail = f' (correction {when}: "{item["quote"]}")'
+    else:
+        tail = f" ({item['source']} {when})"
+    return f"- #{item['id']} {_clip(item['text'] + tail)}"
+
+
+def _bounded(items: list[dict[str, Any]], limit: int, more: str) -> list[str]:
+    lines = [_learning_line(item) for item in items[:limit]]
+    if len(items) > limit:
+        lines.append(f"- and {len(items) - limit} more ({more})")
+    return lines
+
+
+def worker_learnings(conn: sqlite3.Connection, repo: str) -> str:
+    """The short "Learnings for this repository" list for a worker's preamble, or ``""``."""
+    items = list_items(conn, "learning", scope=f"repo:{repo}")
+    if not items:
+        return ""
+    return "\n".join(
+        [
+            "Learnings for this repository (your manager learned these the hard way; follow "
+            "them unless the brief or the repo's own rules say otherwise):",
+            *_bounded(items, WORKER_LEARNING_LIMIT, f"`mm learn list --scope repo:{repo}`"),
+        ]
+    )
+
+
+def review_evidence(conn: sqlite3.Connection) -> dict[str, Any]:
+    """The active learnings for the performance review, as promotion candidates."""
+    items = list_items(conn, "learning")
+    return {
+        "active": len(items),
+        "question": (
+            "Which of these learnings would help every installation? Each is a candidate "
+            "to file as an issue or pull request on Middle Manager; once one ships, mark it "
+            "with `mm learn promote ID --ref URL` so it stops loading here."
+        ),
+        "items": [
+            {
+                "id": item["id"],
+                "scope": item["scope"],
+                "source": item["source"],
+                "text": _clip(item["text"]),
+            }
+            for item in items[:REVIEW_LEARNING_LIMIT]
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Session start
 # --------------------------------------------------------------------------- #
 
@@ -581,19 +735,39 @@ def _note_line(item: dict[str, Any]) -> str:
 def session_parts(conn: sqlite3.Connection) -> list[Any]:
     """The session-start context's memory parts, for ``handoff.fit_to_budget``.
 
-    Active notes, kept after live state and open runs and trimmed before them. Each
-    part is already bounded here, so the budget rarely has to cut it.
+    Installation learnings (at most :data:`SESSION_LEARNING_LIMIT`) and active notes
+    (at most :data:`SESSION_NOTE_LIMIT`), each item at most :data:`ITEM_CHARS`
+    characters, with a count of the rest. Both are kept after live state and open runs;
+    under pressure the learnings are trimmed before the notes, whose work is under way
+    now. Each part is already bounded here, so the budget rarely has to cut it.
     """
     from middle_manager import handoff
 
-    lines = _notes_lines(conn)
-    if not lines:
-        return []
-    return [
-        handoff.ContextPart(
-            lines, handoff.PRIORITY_RUNS, "notes", "mm note list", header=1, block="memory"
+    parts = []
+    learnings = list_items(conn, "learning", scope="installation")
+    if learnings:
+        lines = [
+            "Learnings: how to work for this installation, until replaced (`mm learn list`):",
+            *_bounded(learnings, SESSION_LEARNING_LIMIT, "`mm learn list`"),
+        ]
+        parts.append(
+            handoff.ContextPart(
+                lines,
+                handoff.PRIORITY_WARNINGS,
+                "learnings",
+                "mm learn list",
+                header=1,
+                block="memory",
+            )
         )
-    ]
+    notes = _notes_lines(conn)
+    if notes:
+        parts.append(
+            handoff.ContextPart(
+                notes, handoff.PRIORITY_RUNS, "notes", "mm note list", header=1, block="memory"
+            )
+        )
+    return parts
 
 
 def session_context(conn: sqlite3.Connection) -> str:
@@ -604,8 +778,7 @@ def session_context(conn: sqlite3.Connection) -> str:
 def _notes_lines(conn: sqlite3.Connection) -> list[str]:
     """Active notes, bounded. Marks the ``once`` notes it lists as loaded.
 
-    At most :data:`SESSION_NOTE_LIMIT` notes of at most :data:`ITEM_CHARS` characters
-    each; ``once`` notes come first so a handoff is never the one cut, then the newest.
+    ``once`` notes come first so a handoff is never the one cut, then the newest.
     """
     rows = conn.execute(
         "SELECT * FROM memory_items WHERE kind = 'note' AND status = 'active' "

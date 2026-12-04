@@ -113,7 +113,7 @@ def session_start_context(conn) -> str | None:
                     block="command-center",
                 )
             )
-    # Active notes, already bounded by memory_items (issue #153).
+    # Installation learnings and active notes, bounded by memory_items (issue #153).
     with contextlib.suppress(Exception):  # a hook must never break the harness
         from middle_manager import memory_items
 
