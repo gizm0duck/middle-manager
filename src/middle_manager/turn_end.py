@@ -425,10 +425,17 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
             stderr=f"the lease worktree {worktree} is gone, so there is nothing left to push",
         )
     remote = stacks.push_remote(conn, task)
-    head = subprocess.run(
-        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-    )
-    sha = head.stdout.strip() if head.returncode == 0 else None
+    try:
+        head = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=stacks.GIT_TIMEOUT_SECONDS,
+        )
+        sha = head.stdout.strip() if head.returncode == 0 else None
+    except subprocess.TimeoutExpired:
+        sha = None
     pull_request = open_pull_request(conn, task)
     if pull_request:
         store.append_event(
@@ -482,12 +489,18 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
         )
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     repos.prepare_shallow_push(worktree, remote, [default_branch, branch])
-    proc = subprocess.run(
-        ["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=stacks.GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess(
+            [], 124, "", f"git push did not finish in {stacks.GIT_TIMEOUT_SECONDS} s"
+        )
     if proc.returncode != 0:
         return PushResult(
             task_id=task_id,

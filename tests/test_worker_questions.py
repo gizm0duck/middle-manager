@@ -241,7 +241,7 @@ def _failed_after_a_blocked_note(supervisor, added, note: str = QUESTION) -> int
     )["task_id"]
     _wait_for(lambda: _live(task_id))
     progress.record(task_id, phase="blocked", note=note)
-    supervisor._runners[task_id].interrupt()
+    supervisor._runners[task_id].kill()
     _wait_for(lambda: _settled(task_id) and not _live(task_id))
     return task_id
 

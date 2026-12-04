@@ -25,7 +25,9 @@ from middle_manager.providers.fake import FakeProvider
 from middle_manager.router import CeilingError, WorkerProfile, choose_worker, enforce_ceiling
 from middle_manager.schemas import SchemaError, validate_task
 from middle_manager.state import init_db, store
+from middle_manager.supervisor import procs
 from middle_manager.supervisor.runner import RunnerGuardian
+from middle_manager.supervisor.threads import guarded_thread
 from middle_manager.worktree import Lease, LeaseError, LeaseManager
 
 #: A task waits on an answer when its newest turn recorded a blocked note and ended:
@@ -311,64 +313,6 @@ def _repo_name(conn, task) -> str | None:
     return row["name"] if row is not None else None
 
 
-#: Thread deaths already recorded by this process, so a failure that repeats on
-#: every tick is one event, not one a minute.
-_REPORTED_DEATHS: set[tuple[str, str]] = set()
-
-
-def guarded_thread(
-    name: str,
-    target,
-    *args,
-    task_id: int | None = None,
-    run_id: int | None = None,
-    **kwargs,
-) -> threading.Thread:
-    """A supervisor background thread that never dies silently.
-
-    Supervisor threads are daemon threads, and an exception that escaped one
-    used to end it with a traceback in a log nobody reads: a runner thread that
-    died after its turn left a queued steer unapplied, with nothing to say so.
-    Whatever kills the thread is recorded as an ``error`` event naming the
-    thread and the error, and the traceback still goes to the supervisor's log.
-    """
-
-    def run() -> None:
-        try:
-            target(*args, **kwargs)
-        except BaseException as exc:  # noqa: BLE001 - recorded, never silent
-            record_thread_death(name, exc, task_id=task_id, run_id=run_id)
-
-    return threading.Thread(target=run, name=name, daemon=True)
-
-
-def record_thread_death(
-    name: str, exc: BaseException, *, task_id: int | None = None, run_id: int | None = None
-) -> None:
-    """Record that a supervisor thread died, once per thread name and error."""
-    import sys
-    import traceback
-
-    traceback.print_exception(exc, file=sys.stderr)
-    key = (name, repr(exc))
-    if key in _REPORTED_DEATHS:
-        return
-    _REPORTED_DEATHS.add(key)
-    with contextlib.suppress(Exception):  # the record is best effort; the log has it
-        store.append_event(
-            init_db(),
-            kind="error",
-            payload={
-                "thread": name,
-                "error": repr(exc),
-                "task_id": task_id,
-                "summary": f"supervisor thread {name} died: {exc!r}",
-            },
-            run_id=run_id,
-            task_id=task_id,
-        )
-
-
 class Supervisor:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -377,6 +321,14 @@ class Supervisor:
         self._leases: dict[int, object] = {}
         #: Every admitted execution, pending or bound, by token.
         self._executions: dict[str, _Execution] = {}
+        #: Set first thing in `shutdown`: from then on nothing starts a worker, and
+        #: what would have is left queued for the next supervisor.
+        self._stopping = threading.Event()
+        #: Threads that may start a worker other than the runner threads (the
+        #: resume after an interrupt), so a shutdown waits for them too.
+        self._side_threads: list[threading.Thread] = []
+        #: Runner rows already reported as stuck finishing, so it is said once.
+        self._stuck_said: set[str] = set()
 
     # ------------------------------------------------------------------ #
     # Dispatch
@@ -997,6 +949,12 @@ class Supervisor:
         task — pending or live — is refused here, before any side effect.
         """
         with self._lock:
+            if self._stopping.is_set():
+                raise LaunchRefused(
+                    "the supervisor is stopping, so no worker is started; anything queued "
+                    "stays queued and is tried again when the supervisor next starts",
+                    code="stopping",
+                )
             live = store.live_runners(conn)
             if task_id is not None:
                 refused = self._duplicate_refusal(task_id, live)
@@ -1640,12 +1598,22 @@ class Supervisor:
         store.set_task_status(conn, task_id, "in_progress")
         if runner is not None:
             runner.interrupt()
-        else:
-            # A worker that outlived a supervisor restart has no runner here; its
-            # own process group (it runs in its own session) is interrupted instead.
-            for row in superseded:
-                if _worker_group_alive(row["pid"]):
-                    _signal_group(row["pid"], runner_signal="interrupt")
+        unproven: list[int] = []
+        for entry in superseded:
+            if runner is not None and entry["runner"] == runner.runner_id:
+                continue
+            # A worker that outlived a supervisor restart has no runner here, only
+            # its row. Its process group is interrupted only when the process on
+            # that pid provably is the worker the row started; a row naming a dead
+            # or unproven process is closed now, unsignalled, so it holds nothing.
+            row = store.get_runner(conn, entry["runner"])
+            who = procs.row_identity(row) if row is not None else procs.GONE
+            if who == procs.WORKER:
+                _signal_group(row["pid"], runner_signal="interrupt")
+                continue
+            self._close_leftover(conn, task, row, reason="steer-interrupt", who=who)
+            if who == procs.STRANGER:
+                unproven.append(int(row["pid"]))
         store.append_event(
             conn,
             kind="steer",
@@ -1669,16 +1637,25 @@ class Supervisor:
             task_id=task_id,
             run_id=task["run_id"],
         )
+        with self._lock:
+            self._side_threads = [t for t in self._side_threads if t.is_alive()] + [thread]
         thread.start()
+        note = (
+            "interrupt delivered; the session is being resumed with the steer — "
+            "the task stays in_progress"
+        )
+        if unproven:
+            note += (
+                f"; pid {', '.join(map(str, unproven))} on a leftover runner row is not the "
+                "worker that row started, so it was not signalled and the row was closed"
+            )
         return {
             "mode": "interrupt_resume",
             "task_id": task_id,
             "status": "in_progress",
             "superseded_runners": superseded,
-            "note": (
-                "interrupt delivered; the session is being resumed with the steer — "
-                "the task stays in_progress"
-            ),
+            "unproven_pids": unproven,
+            "note": note,
         }
 
     def _resume_after_interrupt(
@@ -1687,6 +1664,8 @@ class Supervisor:
         """Wait for the interrupted worker process to die, then resume with the steer."""
         deadline = time.monotonic() + self.INTERRUPT_DRAIN_SECONDS
         while time.monotonic() < deadline:
+            if self._stopping.is_set():
+                break  # the shutdown stops the worker; the steer stays queued
             conn = init_db()
             pending = False
             for runner_id in runner_ids:
@@ -1705,6 +1684,7 @@ class Supervisor:
         conn = init_db()
         task = store.get_task(conn, task_id)
         run_id = task["run_id"] if task else None
+        self._settle_interrupted(conn, task, runner_ids)
         # The interrupt has retired the worker; from here the steer is a queued
         # message like any other, delivered by the resume that carries it.
         queued = store.append_event(
@@ -1767,10 +1747,77 @@ class Supervisor:
                 runner.kill()
                 continue
             row = store.get_runner(conn, runner_id)
-            if row is not None and _worker_group_alive(row["pid"]):
+            if row is not None and procs.row_identity(row) == procs.WORKER:
                 _signal_group(row["pid"], runner_signal="kill")
         if thread is not None and thread.is_alive():
             thread.join(timeout=self.STOP_KILL_SECONDS)
+
+    def _settle_interrupted(self, conn, task, runner_ids: list[str]) -> None:
+        """Let the interrupted session's rows stop holding the task before it resumes.
+
+        This supervisor's own runner thread records its retired session itself;
+        it is given the moment it needs. A row no thread here will close (a
+        worker that outlived a restart, now gone) is closed here, as a stop
+        closes it, so admission does not take it for a live execution.
+        """
+        if task is None:
+            return
+        task_id = int(task["id"])
+        with self._lock:
+            runner = self._runners.get(task_id)
+            thread = self._threads.get(task_id)
+        own = runner.runner_id if runner is not None else None
+        if own in runner_ids and thread is not None and thread.is_alive():
+            thread.join(timeout=self.STOP_KILL_SECONDS)
+        for runner_id in runner_ids:
+            if runner_id == own:
+                continue
+            row = store.get_runner(conn, runner_id)
+            if row is not None and procs.row_identity(row) != procs.WORKER:
+                self._close_leftover(conn, task, row, reason="steer-interrupt", who=procs.GONE)
+
+    def _close_leftover(self, conn, task, row, *, reason: str, who: str) -> None:
+        """Close a runner row that no runner thread here will close.
+
+        ``who`` is what the row's pid turned out to be: ``gone`` (the worker
+        exited), or ``stranger`` (a live process that is not the worker the row
+        started, which is never signalled, and is said).
+        """
+        if row is None or row["status"] not in ("starting", "running"):
+            return
+        task_id = int(task["id"])
+        store.update_runner(conn, row["id"], status="superseded", exit_code=-1, result_recorded=1)
+        store.append_event(
+            conn,
+            kind="runner_superseded",
+            payload={
+                "task_id": task_id,
+                "runner": row["id"],
+                "session_id": row["session_id"],
+                "reason": reason,
+                "orphaned": True,
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
+        if who == procs.STRANGER:
+            store.append_event(
+                conn,
+                kind="error",
+                payload={
+                    "task_id": task_id,
+                    "runner": row["id"],
+                    "pid": row["pid"],
+                    "summary": (
+                        f"runner {row['id']} named pid {row['pid']}, but that process is not "
+                        "the worker the row started (its start time differs from the one "
+                        "recorded at launch, or none was recorded); nothing was signalled and "
+                        "the row is closed"
+                    ),
+                },
+                run_id=task["run_id"],
+                task_id=task_id,
+            )
 
     NO_LIVE_TURN_STATUSES = (
         "worker_done",
@@ -1910,8 +1957,11 @@ class Supervisor:
         health tick (which is how a pending continuation survives a supervisor
         restart). Each pending continuation is attempted at most once per call;
         one that is refused again simply waits for the next call. Nothing here
-        bypasses admission or the ceiling — that is the point.
+        bypasses admission or the ceiling — that is the point. A stopping
+        supervisor tries nothing: the next one does, on its first tick.
         """
+        if self._stopping.is_set():
+            return []
         conn = init_db()
         attempted: list[dict] = []
         for task_id, deferred in _pending_deferred(conn):
@@ -2048,6 +2098,9 @@ class Supervisor:
         only starves later dispatches. A worktree with uncommitted edits or new
         commits is kept for inspection and ``mm resume``.
         """
+        if self._stopping.is_set():
+            # A stop removes no worktree: whatever the turn left is there to resume.
+            return
         conn = init_db()
         task = store.get_task(conn, task_id)
         if task is None or task["status"] != "failed":
@@ -2075,9 +2128,27 @@ class Supervisor:
         mgr = LeaseManager(lease.backend)
         try:
             pristine = not mgr.is_dirty(lease) and mgr.head_sha(lease) == started_at
-        except LeaseError:
-            # Missing or unreadable worktree: nothing to preserve.
-            pristine = True
+        except LeaseError as exc:
+            from pathlib import Path
+
+            if Path(lease.worktree_path).exists():
+                # Unreadable is not clean: a corrupt index can sit over real work.
+                store.append_event(
+                    conn,
+                    kind="error",
+                    payload={
+                        "task_id": task_id,
+                        "summary": (
+                            f"task {task_id} failed and git could not read its worktree "
+                            f"({exc}); it is not known to be clean, so its lease and worktree "
+                            f"are kept at {lease.worktree_path}"
+                        ),
+                    },
+                    run_id=task["run_id"],
+                    task_id=task_id,
+                )
+                return
+            pristine = True  # the worktree is gone: nothing left to preserve
         if not pristine:
             return
         try:
@@ -2295,10 +2366,14 @@ class Supervisor:
         findings = []
         for row in store.live_runners(conn):
             pid = row["pid"]
-            if self._finishing(row):
+            finishing = self._finishing_for(row)
+            if finishing is not None:
                 # The worker exited and this supervisor's runner thread is still
                 # recording the turn: committing, pushing, judging it. The row says
-                # `running` until it is done; that is not a vanished runner.
+                # `running` until it is done; that is not a vanished runner, but a
+                # thread that has been at it for ten minutes is stuck, and is said.
+                if finishing > self.FINISHING_LIMIT_SECONDS:
+                    findings.append(self._stuck_finishing(conn, row, finishing))
                 continue
             if not _pid_alive(pid):
                 # Process is gone but no result was recorded: never assume success.
@@ -2328,17 +2403,56 @@ class Supervisor:
         retried = self.retry_deferred_continuations()
         return {"reconciled": findings, "continuations": retried}
 
-    def _finishing(self, row) -> bool:
-        """True while this supervisor's own thread still holds the runner ``row``."""
+    #: How long a runner thread may spend recording a turn after its worker
+    #: exited (committing, pushing, judging it) before reconcile calls it stuck.
+    FINISHING_LIMIT_SECONDS = 600.0
+
+    def _finishing_for(self, row) -> float | None:
+        """Seconds this supervisor's own thread has been finishing ``row``'s turn.
+
+        None when no thread here holds the row. Zero while the worker is still
+        running (the row is live for the ordinary reason).
+        """
         with self._lock:
             runner = self._runners.get(int(row["task_id"]))
             thread = self._threads.get(int(row["task_id"]))
-        return (
-            runner is not None
-            and runner.runner_id == row["id"]
-            and thread is not None
-            and thread.is_alive()
-        )
+        if (
+            runner is None
+            or runner.runner_id != row["id"]
+            or thread is None
+            or not thread.is_alive()
+        ):
+            return None
+        exited = runner.exited_at
+        return 0.0 if exited is None else time.monotonic() - exited
+
+    def _stuck_finishing(self, conn, row, seconds: float) -> dict:
+        minutes = int(seconds // 60)
+        task_id = int(row["task_id"])
+        if row["id"] not in self._stuck_said:
+            self._stuck_said.add(row["id"])
+            task = store.get_task(conn, task_id)
+            store.append_event(
+                conn,
+                kind="error",
+                payload={
+                    "task_id": task_id,
+                    "runner": row["id"],
+                    "summary": (
+                        f"task {task_id}'s worker exited {minutes} minutes ago and its runner "
+                        "is still recording the turn: a commit, push or hook in its worktree "
+                        "is not returning. Look for a hung git process there; the task keeps "
+                        "its status until the runner finishes"
+                    ),
+                },
+                run_id=task["run_id"] if task else None,
+                task_id=task_id,
+            )
+        return {
+            "runner": row["id"],
+            "task_id": task_id,
+            "action": f"stuck finishing for {minutes} min",
+        }
 
     # How long a stop waits for an interrupted worker to exit before killing it,
     # and then for the runner thread to finish recording the retired session.
@@ -2370,7 +2484,18 @@ class Supervisor:
             thread = self._threads.get(task_id)
         retired = store.supersede_runners(conn, task_id, reason=reason)
         own = runner.runner_id if runner is not None else None
-        orphans = [r for r in retired if r["runner"] != own and _worker_group_alive(r["pid"])]
+        orphans = []
+        for entry in retired:
+            if entry["runner"] == own:
+                continue
+            # Only a process that provably is the worker its row started is
+            # signalled; a row naming a dead or unproven process is closed as is.
+            row = store.get_runner(conn, entry["runner"])
+            who = procs.row_identity(row) if row is not None else procs.GONE
+            if who == procs.WORKER:
+                orphans.append(entry)
+            else:
+                self._close_leftover(conn, task, row, reason=reason, who=who)
         was_running = (runner is not None and runner.is_running()) or bool(orphans)
         killed = False
         if runner is not None:
@@ -2454,36 +2579,46 @@ class Supervisor:
         LeaseManager(lease.backend).release(lease, repo_path=repo_path, remove_branch=remove_branch)
 
     def shutdown(self) -> dict:
-        """Interrupt every running worker and wait for each turn to be recorded.
+        """Stop starting workers, interrupt every running one, and wait for each turn.
 
-        The runner threads are daemon threads: returning straight after the
-        interrupt let the process exit before any of them recorded its turn, so
-        every interrupted task stayed `in_progress` with a dead process. Each
-        thread now gets the same bounded drain a stop gives one task; a worker
-        still running after it is killed, so it does not keep its slot. An
-        interrupted turn is recorded as `worker_stopped`, for `mm resume`.
+        The stopping flag goes up first: from then on admission refuses, so the
+        end of an interrupted turn cannot start a new worker (a queued steer, a
+        stored answer or a deferred continuation stays queued and is tried by the
+        next supervisor), and no worktree is removed. The runner threads are
+        daemon threads: returning straight after the interrupt let the process
+        exit before any of them recorded its turn. Each thread gets one shared
+        bounded drain; a worker still running after it is killed. An interrupted
+        turn is recorded as `worker_stopped`, for `mm resume`.
+
+        Returns the tasks interrupted, killed, and still finishing when it gave up.
         """
+        self._stopping.set()
         with self._lock:
-            runners = list(self._runners.values())
-            threads = list(self._threads.values())
-        live = [r for r in runners if r.is_running()]
-        for runner in live:
+            runners = dict(self._runners)
+            threads = dict(self._threads)
+            side = list(self._side_threads)
+        live = {task_id: r for task_id, r in runners.items() if r.is_running()}
+        for runner in live.values():
             runner.interrupt()
+        waiting = [*threads.values(), *side]
         deadline = time.monotonic() + self.STOP_DRAIN_SECONDS
-        for thread in threads:
+        for thread in waiting:
             if thread.is_alive():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        killed = 0
-        for runner in live:
+        killed = []
+        for task_id, runner in live.items():
             if runner.is_running():
                 runner.kill()
-                killed += 1
+                killed.append(task_id)
         deadline = time.monotonic() + self.STOP_KILL_SECONDS
-        for thread in threads:
+        for thread in waiting:
             if thread.is_alive():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        unfinished = sum(thread.is_alive() for thread in threads)
-        return {"interrupted": len(live), "killed": killed, "unfinished": unfinished}
+        return {
+            "interrupted": sorted(live),
+            "killed": sorted(killed),
+            "unfinished": sorted(t for t, thread in threads.items() if thread.is_alive()),
+        }
 
 
 def _self_contained(conn, task, message: str | None) -> tuple[str | None, bool]:

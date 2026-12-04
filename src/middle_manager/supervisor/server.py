@@ -30,8 +30,9 @@ import threading
 import time
 
 from middle_manager.paths import ensure_layout, mm_home, run_dir
-from middle_manager.supervisor.core import Supervisor, SupervisorError, guarded_thread
+from middle_manager.supervisor.core import Supervisor, SupervisorError
 from middle_manager.supervisor.protocol import encode, read_request
+from middle_manager.supervisor.threads import guarded_thread, record_thread_death
 
 
 class SupervisorOwned(RuntimeError):
@@ -188,6 +189,18 @@ class SupervisorServer:
                 os.close(fd)  # closing drops the flock
 
     def _serve_loop(self) -> None:
+        """Serve until stopped; a death is recorded, whichever thread runs the loop.
+
+        `mm supervisor start` and `serve` run it on the main thread, not through
+        :func:`guarded_thread`, so it records its own death before re-raising.
+        """
+        try:
+            self._serve()
+        except Exception as exc:
+            record_thread_death("serve-loop", exc)
+            raise
+
+    def _serve(self) -> None:
         assert self._sock is not None
         while not self._stop.is_set():
             self._tick_assessments()
@@ -386,9 +399,9 @@ class SupervisorServer:
             if cmd == "reconcile":
                 return {"ok": True, **sup.reconcile()}
             if cmd == "shutdown":
-                sup.shutdown()
+                drained = sup.shutdown()
                 self._stop.set()
-                return {"ok": True, "shutdown": True}
+                return {"ok": True, "shutdown": True, **drained}
             return {"ok": False, "error": f"unknown command {cmd!r}"}
         except (SupervisorError, KeyError, ValueError) as exc:
             refused = {"ok": False, "error": str(exc)}

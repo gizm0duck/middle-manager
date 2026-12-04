@@ -1694,7 +1694,9 @@ def run_in_background(conn: sqlite3.Connection, routine: Routine, given: dict[st
             with _ACTIVE_LOCK:
                 _ACTIVE.discard(routine.name)
 
-    thread = threading.Thread(target=work, name=f"routine-{routine.name}", daemon=True)
+    from middle_manager.supervisor.threads import guarded_thread
+
+    thread = guarded_thread(f"routine-{routine.name}", work)
     _THREADS[:] = [t for t in _THREADS if t.is_alive()] + [thread]
     thread.start()
     return run_id

@@ -486,6 +486,8 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         try:
             server._serve_loop()
         except KeyboardInterrupt:
+            # Ctrl-C drains like `mm supervisor stop`: each running turn is recorded.
+            print(_drained(server.supervisor.shutdown()))
             server.stop()
             print("supervisor stopped")
         return 0
@@ -501,8 +503,8 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
                 print(f"log: {daemon.log_path('supervisor')}")
             return 0
         if args.supervisor_cmd == "stop":
-            client.shutdown()
-            print("supervisor shutdown requested")
+            resp = client.shutdown()
+            print(_drained(resp))
             return 0
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -1189,6 +1191,27 @@ def _floor_gb(raw: str) -> float:
     return value
 
 
+def _drained(resp: dict) -> str:
+    """What a supervisor stop did to the workers it found running."""
+
+    def tasks(ids) -> str:
+        return ", ".join(f"task {i}" for i in ids) or "none"
+
+    if "interrupted" not in resp:
+        return "supervisor shutdown requested"
+    line = (
+        f"supervisor stopped; interrupted: {tasks(resp['interrupted'])} (each recorded "
+        f"worker_stopped, for `mm resume`); killed after ignoring the interrupt: "
+        f"{tasks(resp.get('killed') or [])}"
+    )
+    if resp.get("unfinished"):
+        line += (
+            f"; still recording its turn when the supervisor exited: "
+            f"{tasks(resp['unfinished'])} (run `mm reconcile` after the next start)"
+        )
+    return line
+
+
 def _cmd_resume(args: argparse.Namespace) -> int:
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
 
@@ -1775,6 +1798,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     dispatch = health.dispatch_snapshot()
     plans = plan_review.all_awaiting()
     drift = health.capability_drift()
+    deaths = health.supervisor_thread_deaths()
     if args.json:
         print(
             json.dumps(
@@ -1785,6 +1809,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "dispatch": dispatch,
                     "plans_awaiting_review": plans,
                     "capability_drift": drift,
+                    "supervisor_thread_deaths": deaths,
                 },
                 indent=2,
             )
@@ -1795,6 +1820,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_drift(entry))
     for plan in plans:
         print(f"plan awaiting review: {plan_review.describe_awaiting(plan)}")
+    for death in deaths:
+        print(health.describe_thread_death(death))
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")

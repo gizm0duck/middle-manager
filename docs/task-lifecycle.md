@@ -220,29 +220,50 @@ non-zero with no result event, which the adapter correctly reads as a failed
 `runner_superseded` event against the retired session id and never touches the
 task. A manual `mm resume` is no longer needed after a steer. A worker that has
 not exited 60 seconds after the interrupt is killed, so the resume carrying the
-steer can start; a worker that outlived a supervisor restart is interrupted
-through its own process group.
+steer can start. A worker that outlived a supervisor restart has only its
+runner row: it is interrupted through its own process group, and the row is
+closed out before the resume, so the steer is not refused as a duplicate. Only a process that provably is the worker its row started is ever signalled:
+the runner row keeps the worker's start time from launch, and the pid's start
+time must match it. A row naming a dead process, or a live one that is not
+that worker (the pid was reused, or the row is from before start times were
+kept), is closed without a signal, and a live stranger is said in an `error`
+event.
 
 ## The supervisor's own bookkeeping
 
-- **Stopping the supervisor** interrupts every running worker, waits up to 20
-  seconds for each, kills one that ignores the interrupt, and records each turn.
-  A cut-short turn lands `worker_stopped` ("the supervisor was stopped and
-  interrupted this turn"), so `mm resume` picks it up.
+- **Stopping the supervisor** first stops it starting workers: from then on
+  every launch is refused, the end of an interrupted turn starts nothing (a
+  queued steer, a stored answer or a deferred continuation stays queued and the
+  next supervisor delivers it on its first tick), and no worktree is removed. It
+  then interrupts every running worker, waits up to 20 seconds in all, kills one
+  that ignores the interrupt, and records each turn. A cut-short turn lands
+  `worker_stopped` ("the supervisor was stopped and interrupted this turn"), so
+  `mm resume` picks it up. `mm supervisor stop`, and Ctrl-C on `mm supervisor
+  serve`, print the tasks interrupted, the ones killed, and any turn still being
+  recorded when the supervisor exited.
 - **A worker that fails on its first instant** (a rejected model name, a launch
   that crashed) leaves a worktree with no edits and no commits beyond where the
   work started. Its lease is handed back so the pool does not fill with dead
   slots. "Where the work started" is the task's starting commit, after dispatch
   moved the worktree onto its starting branch, and the lease is read from the
-  database, so a stacked or reused slot and a supervisor restart are covered.
+  database, so a stacked or reused slot and a supervisor restart are covered. A
+  worktree git cannot read (a corrupt index, a failed `git status`) is not known
+  to be clean: its lease is kept, and an `error` event says why.
 - **`mm reconcile`** leaves a runner alone while this supervisor's thread is still
   finishing it. Its process has exited, but the thread is still committing,
   pushing and judging the turn. Only a runner nobody is finishing, whose process
-  is gone, is marked `needs_recovery`.
+  is gone, is marked `needs_recovery`. Every git call at the end of a turn
+  (commit, add, status, fetch, push) gives up after 5 minutes and reads as a
+  failure, and a runner still finishing 10 minutes after its worker exited is
+  reported by reconcile as `stuck finishing for N min`, with one `error` event
+  naming the task.
 - **A supervisor thread that dies** (a runner thread after its turn, the resume
   after a steer's interrupt, the plan tick, a request handler) records an `error`
-  event naming the thread and the error, once per distinct error, so a queued
-  steer lost to a crash is never silent. Two connections opening an older
+  event naming the thread and the error, once per thread, exception type and
+  line, so a queued steer lost to a crash is never silent and a message that
+  changes every time does not flood the log. A death with no run to report to
+  (the plan tick, a request handler, the serve loop) is listed by `mm health`
+  for a day. Two connections opening an older
   database at once both migrate it; a column the other one just added counts as
   added.
 
@@ -294,9 +315,7 @@ process group if it has not exited after 20 seconds. The interrupted turn is
 recorded as `runner_superseded`, never as `failed`. A worker that outlived a
 supervisor restart has no runner in the new supervisor, only its runner row:
 its process group (a worker runs in its own session, so that is its pid) is
-interrupted and killed the same way, and the row is closed out. A pid that no
-longer leads its own process group belongs to some other process by now and is
-never signalled. With a worker running and no supervisor to stop it, the close
+interrupted and killed the same way, and the row is closed out. Only a process that provably is the worker its row started is ever signalled: the runner row keeps the worker's start time from launch, and the pid's start time must match it. A row naming a dead process, or a live one that is not that worker (the pid was reused, or the row is from before start times were kept), is closed without a signal, and a live stranger is said in an `error` event. With a worker running and no supervisor to stop it, the close
 is refused and the task is unchanged.
 
 A close can land while a launch is still leasing or starting its worker. The

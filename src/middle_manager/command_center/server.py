@@ -338,8 +338,10 @@ def url(port: int) -> str:
 def start_background(
     app: App, port: int | None = None
 ) -> tuple[ThreadingHTTPServer, threading.Thread]:
+    from middle_manager.supervisor.threads import guarded_thread
+
     server = make_server(app, port)
-    thread = threading.Thread(target=server.serve_forever, name="command-center", daemon=True)
+    thread = guarded_thread("command-center", server.serve_forever)
     thread.start()
     return server, thread
 

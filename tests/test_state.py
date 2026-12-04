@@ -44,6 +44,7 @@ def test_existing_tasks_migrate_to_done_terminal_phase(tmp_path) -> None:
     run_id = store.create_run(conn, "existing run")
     task_id = store.add_task(conn, run_id=run_id, title="existing task", repo_id=repo_id)
     conn.execute("ALTER TABLE tasks DROP COLUMN ends_at")
+    conn.execute("PRAGMA user_version = 0")  # an older database: it migrates
     conn.commit()
     conn.close()
 

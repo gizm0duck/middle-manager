@@ -134,6 +134,19 @@ def _hold_seconds(instructions: str) -> float:
     return 0.0
 
 
+def _hold_until(instructions: str) -> str | None:
+    """``UNTIL:<path>``: hold the turn open until that file exists.
+
+    A test that needs the worker live at a given moment releases it by state,
+    not by guessing how long the moment takes under load. Capped at two minutes
+    so a test that forgets to release it does not hang the suite.
+    """
+    for token in instructions.split():
+        if token.startswith("UNTIL:"):
+            return token[len("UNTIL:") :] or None
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec", required=True)
@@ -170,6 +183,12 @@ def _work(spec: dict, session_id: str) -> int:
         # result event — exactly what a real interrupted worker looks like.
         _emit({"type": "progress", "session_id": session_id, "text": f"holding {hold}s"})
         time.sleep(hold)
+    gate = _hold_until(instructions)
+    if gate:
+        _emit({"type": "progress", "session_id": session_id, "text": "holding until released"})
+        deadline = time.monotonic() + 120
+        while not os.path.exists(gate) and time.monotonic() < deadline:
+            time.sleep(0.02)
 
     if instructions.startswith("PLANNOTE"):
         from middle_manager import progress

@@ -452,7 +452,7 @@ def test_a_version_31_database_gains_memory_items_and_todo_reasons(mm_home) -> N
     conn.commit()
 
     migrated = init_db()
-    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 32
+    assert db.schema_version(migrated) == db.SCHEMA_VERSION
     assert {"kind", "scope", "retire_when", "expires_at", "loaded_count"} <= db._column_names(
         migrated, "memory_items"
     )

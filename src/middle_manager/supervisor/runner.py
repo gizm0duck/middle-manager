@@ -13,6 +13,7 @@ import contextlib
 import os
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,12 +22,24 @@ from pathlib import Path
 from middle_manager import worker_process
 from middle_manager.providers.base import ProviderAdapter, TaskSpec, WorkerResult
 from middle_manager.state import init_db, store
-from middle_manager.supervisor import autocommit
+from middle_manager.supervisor import autocommit, procs
+from middle_manager.supervisor.autocommit import GIT_TIMEOUT_SECONDS
 from middle_manager.supervisor.spool import EventSpool
+from middle_manager.supervisor.threads import guarded_thread
 
 
 def _git(args: list[str], cwd: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
@@ -100,22 +113,29 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
     refused: list[str] = []
     error = ""
     if committed:
-        proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "user.name=Middle Manager",
-                "-c",
-                "user.email=manager@mm.local",
-                "commit",
-                "-qm",
-                f"task {spec.task_id}: {summary or spec.title}",
-            ],
-            cwd=spec.worktree_path,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Middle Manager",
+                    "-c",
+                    "user.email=manager@mm.local",  # hygiene: allow
+                    "commit",
+                    "-qm",
+                    f"task {spec.task_id}: {summary or spec.title}",
+                ],
+                cwd=spec.worktree_path,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GIT_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            # A commit hook that never returns must not hold the turn open for good.
+            proc = subprocess.CompletedProcess(
+                [], 124, "", f"git commit did not finish in {GIT_TIMEOUT_SECONDS} s"
+            )
         if proc.returncode != 0:
             lines = [
                 line for line in (proc.stderr or proc.stdout or "").splitlines() if line.strip()
@@ -198,6 +218,8 @@ class RunnerGuardian:
         # Set when this runner's session was retired mid-flight (a resume or a
         # steer's interrupt started a newer session for the same task).
         self.superseded = False
+        #: When the worker process exited (monotonic), while the turn is recorded.
+        self.exited_at: float | None = None
 
     def interrupt(self) -> None:
         """Request a cooperative stop of the running worker."""
@@ -301,7 +323,15 @@ class RunnerGuardian:
             bufsize=1,
             start_new_session=True,
         )
-        store.update_runner(conn, runner_id, pid=self._proc.pid, status="running")
+        # The start time proves, later, that a pid is still this worker: a
+        # supervisor that outlives it signals nothing it cannot prove (procs.py).
+        store.update_runner(
+            conn,
+            runner_id,
+            pid=self._proc.pid,
+            pid_started=procs.process_started(self._proc.pid),
+            status="running",
+        )
         # The close (or a recorded merge) may also land between that check and the
         # process starting. Then the worker is stopped at once, its runner retired so
         # the turn is recorded as superseded when it ends, and no status is written:
@@ -326,7 +356,9 @@ class RunnerGuardian:
                 for line in stderr_pipe:
                     stderr_tail.append(line)
 
-        stderr_reader = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_reader = guarded_thread(
+            f"task-{spec.task_id}-stderr", _drain_stderr, task_id=spec.task_id, run_id=spec.run_id
+        )
         stderr_reader.start()
 
         events = []
@@ -358,6 +390,7 @@ class RunnerGuardian:
                 on_event(ev.kind, ev.raw)
 
         self._proc.wait()
+        self.exited_at = time.monotonic()
         stderr_reader.join(timeout=5)
         stderr = "".join(stderr_tail)
         exit_code = self._proc.returncode

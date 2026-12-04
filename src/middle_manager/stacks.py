@@ -80,10 +80,22 @@ class BranchState:
         return self.behind > 0 and self.ahead == 0
 
 
+#: A fetch or push that hangs (a network stall, a hook waiting on input) must not
+#: hold the end of a worker's turn, or a stack command, open for good.
+GIT_TIMEOUT_SECONDS = 300
+
+
 def _git(worktree: str, *args: str) -> tuple[int, str]:
-    proc = subprocess.run(
-        ["git", "-C", worktree, *args], capture_output=True, text=True, check=False
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", worktree, *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, ""
     return proc.returncode, proc.stdout.strip()
 
 

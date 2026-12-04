@@ -19,6 +19,7 @@ from middle_manager import lifecycle, repos
 from middle_manager.cli import main
 from middle_manager.delivery import DeliveryError, record_merged
 from middle_manager.state import init_db, store
+from middle_manager.supervisor import procs
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 
@@ -185,7 +186,9 @@ def _task_with_runner(pid, status="running"):
     run_id = store.create_run(conn, "objective")
     task_id = store.add_task(conn, run_id=run_id, title="orphaned")
     store.register_runner(conn, runner_id=f"r-{pid}", task_id=task_id, provider="fake")
-    store.update_runner(conn, f"r-{pid}", pid=pid, status=status)
+    # The start time the runner records at launch: proof the pid is still this worker.
+    started = procs.process_started(pid)
+    store.update_runner(conn, f"r-{pid}", pid=pid, pid_started=started, status=status)
     return task_id
 
 

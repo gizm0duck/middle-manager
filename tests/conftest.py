@@ -24,6 +24,66 @@ def _not_a_worker_process(monkeypatch):
     monkeypatch.delenv(worker_process.TASK_ENV, raising=False)
 
 
+class Gates:
+    """Fake workers that hold their turn open until the test releases them.
+
+    ``gates.hold(name)`` is the instruction; ``gates.release(name)`` ends the
+    turn. A test that needs a worker live at a given moment (while a steer is
+    queued, while a slot is contested) used a fixed ``HOLD:<seconds>``, a guess
+    at how long that moment takes that ran out under load. A gate ends the turn
+    when the test says so; every gate is released at teardown.
+    """
+
+    def __init__(self, root) -> None:
+        self.root = root
+        self.names: set[str] = set()
+
+    def hold(self, name: str) -> str:
+        self.names.add(name)
+        return f"UNTIL:{self.root / name}"
+
+    def release(self, name: str) -> None:
+        (self.root / name).touch()
+
+
+@pytest.fixture
+def gates(tmp_path):
+    root = tmp_path / "gates"
+    root.mkdir()
+    made = Gates(root)
+    yield made
+    for name in made.names:
+        made.release(name)
+
+
+@pytest.fixture(autouse=True)
+def _no_supervisor_outlives_its_test(monkeypatch):
+    """Stop every supervisor a test made before the next test's state exists.
+
+    A supervisor finds its database through ``MM_HOME`` each time it looks. One
+    a test left running (a worker still holding, a turn still being recorded)
+    went on working after the next test pointed ``MM_HOME`` somewhere else, and
+    acted on that test's tasks: it resumed the next test's task 1 and recorded
+    "task 1 already has a live execution" there (to-do 915). Each supervisor is
+    shut down with no drain while this test's ``MM_HOME`` is still set; the
+    stopping flag keeps the end of any turn from starting another worker.
+    """
+    from middle_manager.supervisor.core import Supervisor
+
+    made: list[Supervisor] = []
+    real_init = Supervisor.__init__
+
+    def init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(Supervisor, "__init__", init)
+    yield
+    for supervisor in made:
+        supervisor.STOP_DRAIN_SECONDS = 0.0
+        supervisor.shutdown()
+
+
 @pytest.fixture(autouse=True)
 def _force_git_lease_backend(monkeypatch):
     """Keep the hermetic suite on the git lease backend.

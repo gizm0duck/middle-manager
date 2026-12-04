@@ -71,6 +71,7 @@ def test_schema_gains_stacked_on_on_fresh_and_existing_databases(mm_home) -> Non
     assert "stacked_on" in _column_names(conn, "tasks")
     # An older database without the column is migrated forward, idempotently.
     conn.execute("ALTER TABLE tasks DROP COLUMN stacked_on")
+    conn.execute("PRAGMA user_version = 0")  # an older database: it migrates
     conn.commit()
     assert "stacked_on" not in _column_names(conn, "tasks")
     conn = init_db()

@@ -123,4 +123,6 @@ class SupervisorClient:
         return self._call({"cmd": "reconcile"})
 
     def shutdown(self) -> dict:
-        return self._call({"cmd": "shutdown"})
+        # The supervisor drains its workers first: up to 20 s for interrupted
+        # workers to exit, then 5 s after killing the ones that did not.
+        return self._call({"cmd": "shutdown"}, timeout=60.0)

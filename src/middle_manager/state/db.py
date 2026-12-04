@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -256,7 +256,10 @@ CREATE TABLE IF NOT EXISTS runners (
     exit_code INTEGER,
     result_recorded INTEGER NOT NULL DEFAULT 0,
     superseded_at TEXT,
-    supersede_reason TEXT
+    supersede_reason TEXT,
+    -- The worker process's start time, read at launch: proof, later, that the
+    -- pid is still this worker before anything signals it (supervisor/procs.py).
+    pid_started TEXT
 );
 
 CREATE TABLE IF NOT EXISTS todos (
@@ -742,6 +745,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # exits: its late exit code belongs to a session nobody is waiting on.
         if col not in runner_cols:
             _add_column(conn, f"ALTER TABLE runners ADD COLUMN {col} TEXT")
+    if "pid_started" not in runner_cols:
+        # A row from before start times were kept proves nothing about its pid,
+        # so nothing is signalled through it.
+        _add_column(conn, "ALTER TABLE runners ADD COLUMN pid_started TEXT")
     repo_cols = _column_names(conn, "repos")
     for col in ("provision_command", "provision_venv"):
         # Opt-in worktree provisioning; a repo with neither set behaves as before.
@@ -839,8 +846,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def init_db(path: Path | None = None) -> sqlite3.Connection:
-    """Create the schema idempotently, migrate, and stamp the version."""
+    """Open the state database; create, migrate and stamp it only when it is behind.
+
+    Every call used to run the schema script, the migration and the version
+    stamp, which is a write transaction, including the supervisor's 100 ms
+    waits: a reader queued behind every writer. A database already at
+    :data:`SCHEMA_VERSION` is only read, so every schema change bumps it.
+    """
     conn = connect(path)
+    if schema_version(conn) == SCHEMA_VERSION:
+        return conn
     conn.executescript(_SCHEMA)
     _migrate(conn)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

@@ -328,6 +328,40 @@ def check(
     return out
 
 
+def supervisor_thread_deaths(
+    conn: sqlite3.Connection | None = None, *, within: timedelta = timedelta(days=1)
+) -> list[dict[str, Any]]:
+    """Supervisor threads that died with no run to report to, newest first.
+
+    A plan tick, a request handler or the serve loop belongs to no run, so its
+    death event reaches no run's actionable events; this is where it is read.
+    """
+    conn = conn or init_db()
+    since = (datetime.now(UTC) - within).isoformat()
+    rows = conn.execute(
+        "SELECT payload, created_at FROM events WHERE kind = 'error' AND run_id IS NULL "
+        "AND json_extract(payload, '$.thread') IS NOT NULL AND created_at >= ? "
+        "ORDER BY id DESC",
+        (since,),
+    ).fetchall()
+    out = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        out.append({**payload, "at": row["created_at"]})
+    return out
+
+
+def describe_thread_death(entry: dict[str, Any]) -> str:
+    return (
+        f"supervisor thread {entry.get('thread')} died at {entry.get('at')}: "
+        f"{entry.get('error')} ({entry.get('site') or 'site unknown'}); the supervisor log "
+        "has the traceback"
+    )
+
+
 def _providers_in_use() -> list[str]:
     """The harnesses this installation runs: its manager and its workers."""
     from middle_manager.config import ConfigError, load_config

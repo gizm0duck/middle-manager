@@ -110,6 +110,7 @@ def test_reviews_gain_a_note_column_on_fresh_and_existing_databases(home) -> Non
     conn = home
     assert "note" in _column_names(conn, "reviews")
     conn.execute("ALTER TABLE reviews DROP COLUMN note")
+    conn.execute("PRAGMA user_version = 0")  # an older database: it migrates
     conn.commit()
     assert "note" not in _column_names(conn, "reviews")
     conn = init_db()
