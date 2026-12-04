@@ -19,8 +19,17 @@ from middle_manager import final_report, merge_card
 from middle_manager.command_center import wake
 from middle_manager.command_center.web import esc, time_tag
 
-#: Event kinds the timeline never shows: provider chatter and hook bookkeeping.
-NOISE_PREFIXES = ("worker_item.", "worker_thread.", "worker_turn.", "hook_")
+#: The only ``worker_*`` events that are about the work. Every other one is the
+#: provider's raw stream (tool calls, assistant text, system chatter): most of what is
+#: recorded, up to megabytes for one task, and never shown.
+WORKER_KINDS = (
+    "worker_progress",
+    "worker_done",
+    "worker_stopped",
+    "worker_quiet",
+    "worker_reflection",
+    "worker_error",
+)
 
 #: Plain words for what an event is. A kind not listed is shown by its own name.
 LABELS = {
@@ -214,14 +223,25 @@ def pull_request_url(conn: sqlite3.Connection, task_id: int) -> str | None:
     return None
 
 
+def task_events(conn: sqlite3.Connection, task_id: int) -> list[sqlite3.Row]:
+    """One task's events in order, without the provider's stream or hook bookkeeping.
+
+    The stream is left out in SQL, so its payloads are never read from disk.
+    """
+    marks = ",".join("?" for _ in WORKER_KINDS)
+    return conn.execute(
+        "SELECT * FROM events WHERE task_id = ? AND kind NOT GLOB 'hook_*' "
+        f"AND (kind NOT GLOB 'worker_*' OR kind IN ({marks})) ORDER BY id",
+        (task_id, *WORKER_KINDS),
+    ).fetchall()
+
+
 def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
     """Everything that happened to one task, oldest first."""
     entries: list[Entry] = []
-    for row in conn.execute(
-        "SELECT * FROM events WHERE task_id = ? ORDER BY id", (task_id,)
-    ).fetchall():
+    for row in task_events(conn, task_id):
         kind = str(row["kind"])
-        if kind.startswith(NOISE_PREFIXES) or kind in SKIP:
+        if kind in SKIP:
             continue
         p = _payload(row)
         tone = (

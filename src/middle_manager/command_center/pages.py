@@ -23,6 +23,7 @@ from middle_manager.command_center import (
     history,
     home,
     inbox,
+    paging,
     shell,
     wake,
 )
@@ -452,7 +453,10 @@ def _thread_html(row: sqlite3.Row, users: dict[str, str], req: Request) -> str:
 def _replies_rail(req: Request, current: str) -> shell.Side:
     """Everyone who is waiting, beside the one being answered."""
     items = []
-    for row in inbox.open_items(req.conn):
+    rows = inbox.open_items(req.conn)
+    here = next((n for n, row in enumerate(rows) if row["id"] == current), None)
+    cut = paging.rail(req, rows, at=here)
+    for row in cut.items:
         at = inbox.message_time(row["ts"])
         facts = [
             f"#{row['channel_name']}" if row["channel_name"] else "Direct message",
@@ -468,7 +472,8 @@ def _replies_rail(req: Request, current: str) -> shell.Side:
             )
         )
     note = "" if items else "No one else is waiting."
-    return shell.Side("Waiting on a reply", shell.rail("Waiting on a reply", items, note))
+    heading = "Waiting on a reply"
+    return shell.Side(heading, shell.rail(heading, items, note) + paging.nav(req, cut, heading))
 
 
 def _reply_about(req: Request, row: sqlite3.Row, channel: str) -> shell.Side:
@@ -674,7 +679,8 @@ def _plural(n: int, word: str) -> str:
 def _doc_list_page(req: Request, kind: str) -> Response:
     heading, lede, empty, empty_text = _AREA_TEXT[kind]
     area = docs.area(kind)
-    rows = docs.list_docs(req.conn, kind)
+    cut = paging.paged(req, docs.list_docs(req.conn, kind))
+    rows = cut.items
     if rows:
         lis = []
         for row in rows:
@@ -698,7 +704,7 @@ def _doc_list_page(req: Request, kind: str) -> Response:
                 f'<div class="cc-item__meta">revision {int(row["revision"])} · updated '
                 f"{time_tag(row['updated_at'], req.now)}</div></a></li>"
             )
-        listing = f'<ul class="cc-list">{"".join(lis)}</ul>'
+        listing = f'<ul class="cc-list">{"".join(lis)}</ul>{paging.nav(req, cut)}'
     else:
         listing = f"""<section class="ads-empty"><h2>{esc(empty)}</h2>
 <p>{esc(empty_text)}</p>
@@ -736,7 +742,10 @@ def _doc_rail(req: Request, kind: str, key: str) -> shell.Side:
     """Every write-up in this area, beside the one being read."""
     heading = _AREA_TEXT[kind][0]
     items = []
-    for row in docs.list_docs(req.conn, kind):
+    rows = docs.list_docs(req.conn, kind)
+    at = next((n for n, row in enumerate(rows) if row["key"] == key), None)
+    cut = paging.rail(req, rows, at=at)
+    for row in cut.items:
         new = row["viewed_revision"] == 0 or docs.changed_since_viewed(row)
         at = wake.parse_time(row["updated_at"])
         ago = wake.ago((req.now - at).total_seconds()) if at else ""
@@ -744,7 +753,7 @@ def _doc_rail(req: Request, kind: str, key: str) -> shell.Side:
         items.append(
             (f"/{docs.area(kind)}/{quote(row['key'])}", row["title"], fact, row["key"] == key)
         )
-    return shell.Side(heading, shell.rail(heading, items))
+    return shell.Side(heading, shell.rail(heading, items) + paging.nav(req, cut, heading))
 
 
 def _doc_page(req: Request, kind: str) -> Response:
@@ -973,7 +982,8 @@ def _history_page(req: Request) -> Response:
     status = req.query.get("status") or None
     q = (req.query.get("q") or "").strip()
     repos = [r["name"] for r in req.conn.execute("SELECT name FROM repos ORDER BY name")]
-    runs = history.runs(req.conn, repo=repo, status=status, query=q or None)
+    cut = paging.paged(req, history.runs(req.conn, repo=repo, status=status, query=q or None))
+    runs = cut.items
 
     def options(values: list[str], chosen: str | None, empty: str) -> str:
         out = [f'<option value="">{esc(empty)}</option>']
@@ -1014,7 +1024,7 @@ def _history_page(req: Request) -> Response:
                 f'<div class="cc-item__meta">{_status_lozenge(run["status"])} {run_facts} · '
                 f"started {time_tag(run['created_at'], req.now)}</div>{inner_html}</li>"
             )
-        listing = f'<ul class="cc-list">{"".join(rows)}</ul>'
+        listing = f'<ul class="cc-list">{"".join(rows)}</ul>{paging.nav(req, cut)}'
     else:
         what = "matches those filters" if (repo or status or q) else "has run yet"
         listing = f"""<section class="ads-empty"><h2>Nothing {esc(what)}</h2>
@@ -1100,13 +1110,14 @@ def _results_rail(req: Request, current: int) -> shell.Side:
 
 def _decisions_page(req: Request) -> Response:
     q = (req.query.get("q") or "").strip()
-    rows = history.decision_rows(req.conn, query=q or None)
+    cut = paging.paged(req, history.decision_rows(req.conn, query=q or None))
+    rows = cut.items
     if rows:
         table = (
             '<div class="ads-table-wrap"><table class="ads-table"><thead><tr><th>Asked</th>'
             "<th>Answer</th><th>Note</th><th>When</th><th>Scope</th></tr></thead><tbody>"
             + "".join(history.decision_row_html(d, req.now) for d in rows)
-            + "</tbody></table></div>"
+            + f"</tbody></table></div>{paging.nav(req, cut)}"
         )
     else:
         what = f"No decision matches “{esc(q)}”" if q else "No decisions yet"

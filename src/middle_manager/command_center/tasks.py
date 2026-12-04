@@ -46,12 +46,6 @@ MANAGER, WORKER, SYSTEM, YOU = "Manager", "Worker", "System", "You"
 #: Text longer than this folds behind "Show all", with its first lines in view.
 FOLD_CHARS = 600
 
-#: The worker's own messages that are not stream noise.
-_WORKER_KINDS = ("worker_progress", "worker_done", "worker_reflection")
-
-#: The provider's raw stream and hook bookkeeping, never shown.
-_STREAM = ("worker_", "hook_")
-
 #: Lifecycle events shown as a line from the system. Anything else is bookkeeping.
 _SYSTEM_KINDS = (
     "dispatched",
@@ -167,10 +161,9 @@ def _safe_url(url: str | None) -> str | None:
 def active(conn: sqlite3.Connection) -> list[ActiveTask]:
     """Every task the manager is still tracking, newest activity first."""
     rows = conn.execute(
-        "SELECT t.*, r.name AS repo_name, "
-        "(SELECT MAX(e.created_at) FROM events e WHERE e.task_id = t.id) AS last_event "
-        "FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id "
-        "WHERE t.status NOT IN ('closed', 'cancelled')"
+        "SELECT t.*, r.name AS repo_name FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id "
+        "WHERE t.status NOT IN ('closed', 'cancelled') "
+        "AND NOT (t.status = 'delivered' AND COALESCE(t.merged_sha, '') != '')"
     ).fetchall()
     out: list[ActiveTask] = []
     for row in rows:
@@ -183,7 +176,13 @@ def active(conn: sqlite3.Connection) -> list[ActiveTask]:
             (row["id"],),
         ).fetchone()
         progress = _payload(latest) if latest is not None else {}
-        last = max(str(row["updated_at"] or ""), str(row["last_event"] or ""), key=_sort_key)
+        event = conn.execute(
+            "SELECT created_at FROM events WHERE id = "
+            "(SELECT MAX(id) FROM events WHERE task_id = ?)",
+            (row["id"],),
+        ).fetchone()
+        last_event = str(event["created_at"]) if event is not None else ""
+        last = max(str(row["updated_at"] or ""), last_event, key=_sort_key)
         out.append(
             ActiveTask(
                 id=int(row["id"]),
@@ -366,12 +365,8 @@ def conversation(conn: sqlite3.Connection, task_id: int) -> list[Item]:
     said: list[Item] = []
     steers: list[str] = []
     brief_at: tuple[str, float] | None = None
-    for row in conn.execute(
-        "SELECT * FROM events WHERE task_id = ? ORDER BY id", (task_id,)
-    ).fetchall():
+    for row in history.task_events(conn, task_id):
         kind = str(row["kind"])
-        if kind.startswith(_STREAM) and kind not in _WORKER_KINDS + _SYSTEM_KINDS:
-            continue  # the provider's own stream: tool calls, assistant text, system chatter
         if kind == "dispatched" and brief_at is None:
             brief_at = (str(row["created_at"]), float(row["id"]) + 0.5)
         entry = _event_item(conn, task_id, row, steers, said)

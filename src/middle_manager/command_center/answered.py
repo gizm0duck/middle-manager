@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import quote
 
 from middle_manager import deck
-from middle_manager.command_center import wake
+from middle_manager.command_center import paging, wake
 from middle_manager.command_center.web import (
     Request,
     Response,
@@ -80,7 +80,11 @@ class AnsweredCard:
 
 
 def anchor_href(key: str) -> str:
-    """The link to one card in the Answered view (the toast after answering uses it)."""
+    """The link to one card in the Answered view (the toast after answering uses it).
+
+    A card just answered is on the first page. A link to an older one adds ``?card=``,
+    which opens the page that holds it (see :func:`_answered_page`).
+    """
     return f"{PATH}#answered-{quote(key, safe=':/')}"
 
 
@@ -377,10 +381,13 @@ def _answered_page(req: Request) -> Response:
   <button type="submit" class="ads-btn">Filter</button>
 </form>"""
     if items:
+        asked = req.query.get("card")
+        at = next((n for n, c in enumerate(items) if c.key == asked), None)
+        cut = paging.paged(req, items, at=at)
         listing = (
             '<ul class="cc-list" aria-label="Cards you answered">'
-            + "".join(_item_html(c, req.now) for c in items)
-            + "</ul>"
+            + "".join(_item_html(c, req.now) for c in cut.items)
+            + f"</ul>{paging.nav(req, cut)}"
         )
     elif total:
         clear = f'<a href="{PATH}">Show every answer</a>'

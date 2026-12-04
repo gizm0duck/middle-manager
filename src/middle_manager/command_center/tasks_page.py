@@ -8,7 +8,7 @@ manager and its worker, oldest first. Read-only: nothing here changes state.
 
 from __future__ import annotations
 
-from middle_manager.command_center import shell, tasks
+from middle_manager.command_center import paging, shell, tasks
 from middle_manager.command_center.web import (
     NavItem,
     Request,
@@ -207,7 +207,10 @@ def _tasks_view(req: Request, current: int | None) -> Response:
 
             return _not_found(req, "tasks", "There is no task with that number.")
     if shown:
-        listing = f'<ul class="tk-list">{"".join(_row(t, req, show, current) for t in shown)}</ul>'
+        at = next((n for n, t in enumerate(shown) if t.id == current), None)
+        cut = paging.paged(req, shown, at=at)
+        rows = "".join(_row(t, req, show, current) for t in cut.items)
+        listing = f'<ul class="tk-list">{rows}</ul>{paging.nav(req, cut)}'
     elif active:
         listing = """<section class="ads-empty"><h2>Nothing here right now</h2>
 <p>No active task is in this state.</p></section>"""

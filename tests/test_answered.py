@@ -211,7 +211,7 @@ def test_the_feed_reports_a_handled_answer_with_its_note(app, conn) -> None:
     assert data["kinds"] == {"handled": 1}
     (item,) = data["items"]
     assert item["title"] == "Answer handled: Cap saved searches? — Revised the plan"
-    assert item["link"] == "/answered#answered-limit"
+    assert item["link"] == "/answered?card=limit#answered-limit"
     assert _poll(app, data["cursor"])["items"] == []
     assert "handled: ['answer handled', 'answers handled']" in web._NOTIFY_SCRIPT
     assert changes.decode(data["cursor"]) is not None

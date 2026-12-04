@@ -47,7 +47,7 @@ from typing import Any
 from urllib.parse import quote
 
 from middle_manager import deck_page
-from middle_manager.command_center import maps, maps_page, routines, shell, wake
+from middle_manager.command_center import maps, maps_page, paging, routines, shell, wake
 from middle_manager.command_center.web import (
     NavItem,
     Request,
@@ -619,7 +619,13 @@ def _routines_page(req: Request) -> Response:
 
     found = sorted(found, key=lambda entry: not needs_a_look(entry))
     looks = sum(1 for entry in found if needs_a_look(entry))
-    for name, routine, problem in found:
+    for _name, routine, _problem in found:
+        if routine is None or not routine.manifest.get("schedule"):
+            continue
+        if not routines.schedule_state(routine)["paused"]:
+            active.append(routine)
+    cut = paging.paged(req, found)
+    for name, routine, problem in cut.items:
         if routine is None:
             items.append(
                 f'<li class="cc-item"><div><strong>{esc(name)}</strong> '
@@ -628,11 +634,7 @@ def _routines_page(req: Request) -> Response:
             )
             continue
         rows = routines.runs_of(req.conn, name, TREND_RUNS * 2)
-        count = int(
-            req.conn.execute(
-                "SELECT COUNT(*) FROM routine_runs WHERE routine = ?", (name,)
-            ).fetchone()[0]
-        )
+        count = routines.run_count(req.conn, name)
         durations = _durations(rows)
         facts = [f"{count} run{'s' if count != 1 else ''}"]
         if durations:
@@ -652,8 +654,6 @@ def _routines_page(req: Request) -> Response:
         trends = trend_svg(durations, label="duration") + trend_svg(
             _costs(rows), label="cost", unit="cost"
         )
-        if routine.manifest.get("schedule") and not routines.schedule_state(routine)["paused"]:
-            active.append(routine)
         items.append(
             f'<li class="rt-listed"><a class="cc-item rt-routine" href="/routines/{quote(name)}">'
             f"<div><div><strong>{esc(routine.title)}</strong></div>"
@@ -665,6 +665,7 @@ def _routines_page(req: Request) -> Response:
         )
     if items:
         listing = f'<ul class="cc-list" aria-label="Routines">{"".join(items)}</ul>'
+        listing += paging.nav(req, cut)
     else:
         listing = """<section class="ads-empty"><h2>No routines yet</h2>
 <p>When you ask for the same thing again and again, the manager offers to make it a routine:
@@ -821,7 +822,9 @@ def _waiting_words(row: sqlite3.Row) -> str:
     return f"Scripts done; waiting on the manager at {at}"
 
 
-def _history(req: Request, name: str, rows: list[sqlite3.Row]) -> str:
+def _history(req: Request, name: str) -> str:
+    cut = paging.window(req, routines.run_count(req.conn, name))
+    rows = routines.runs_of(req.conn, name, paging.PAGE_SIZE, max(cut.first - 1, 0))
     if not rows:
         return '<p class="ads-muted">No runs yet. Press Run, or run it from the command line.</p>'
     trs = []
@@ -837,6 +840,7 @@ def _history(req: Request, name: str, rows: list[sqlite3.Row]) -> str:
         '<div class="ads-table-wrap"><table class="ads-table rt-history"><thead><tr><th>When</th>'
         "<th>Started by</th><th>Status</th><th>Duration</th><th>Tokens and cost</th>"
         f"<th>Summary</th></tr></thead><tbody>{''.join(trs)}</tbody></table></div>"
+        + paging.nav(req, cut)
     )
 
 
@@ -850,7 +854,10 @@ def _load(req: Request) -> routines.Routine | Response:
 def _rail(req: Request, current: str) -> shell.Side:
     """Every routine, beside the one being read."""
     items = []
-    for name, routine, _problem in routines.list_routines():
+    found = routines.list_routines()
+    at = next((n for n, entry in enumerate(found) if entry[0] == current), None)
+    cut = paging.rail(req, found, at=at)
+    for name, routine, _problem in cut.items:
         latest = routines.runs_of(req.conn, name, 1)
         if routine is None:
             fact = "Cannot load"
@@ -863,7 +870,7 @@ def _rail(req: Request, current: str) -> shell.Side:
             fact = ", ".join(f for f in (status, ago) if f)
         title = routine.title if routine is not None else name
         items.append((f"/routines/{quote(name)}", title, fact, name == current))
-    return shell.Side("Routines", shell.rail("Routines", items))
+    return shell.Side("Routines", shell.rail("Routines", items) + paging.nav(req, cut))
 
 
 def _page_with_view(req: Request, title: str, body: str, has_map: bool, current: str) -> Response:
@@ -949,7 +956,7 @@ def _routine_page(req: Request) -> Response:
 {schedule_html}
 {_inputs_form(routine, busy is not None)}
 {latest_html}
-<section class="ads-section"><h2>History</h2>{_history(req, routine.name, rows)}</section>"""
+<section class="ads-section"><h2>History</h2>{_history(req, routine.name)}</section>"""
     return _page_with_view(req, routine.title, body, has_map, routine.name)
 
 

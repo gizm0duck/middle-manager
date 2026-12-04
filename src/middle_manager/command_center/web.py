@@ -15,6 +15,8 @@ A later section touches neither this file's logic nor the other pages:
   JSON endpoint. A ``POST`` route is only ever reached after the server has
   checked the Host, the Origin and the token, so a handler never re-checks them.
 - Everything shown that did not come from the manager is escaped (``esc``).
+- A list that grows with the record shows a page at a time (``paging.py``), and a query
+  on ``events`` names the task, so it never reads the whole table.
 
 Import the module that registers the section from ``command_center/pages.py``'s
 last lines, the way Maps (``maps_page.py``), Routines (``routines_page.py``) and Tasks
@@ -237,6 +239,10 @@ body { margin: 0; --cc-bar-h: 56px; }
 .cc-tabs a:hover { color: var(--ads-color-text); }
 .cc-tabs a[aria-current="page"] { color: var(--ads-color-text);
   box-shadow: inset 0 -2px 0 var(--ads-bg-brand-bold); }
+.cc-pages { display: flex; gap: 20px; align-items: baseline; padding: 14px 0;
+  color: var(--ads-color-text-subtle); font-variant-numeric: tabular-nums; }
+.cc-pages [aria-disabled] { color: var(--ads-color-text-subtlest); opacity: .5; }
+.cc-side .cc-pages { padding: 14px 24px 14px 32px; gap: 14px; font-size: 13px; }
 .cc-bar { position: sticky; top: 0; z-index: 10; background: var(--ads-surface);
   color: var(--ads-color-text); border-bottom: 1px solid var(--ads-border); }
 .cc-bar__inner { box-sizing: border-box; height: 55px; padding: 0 32px; display: flex;
