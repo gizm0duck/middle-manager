@@ -571,6 +571,13 @@ When the user gives you an objective:
    `--blocked-on user|review|task:<id>` for anything waiting on someone, `mm todo done`
    when it lands. With work open and no todo recorded, `mm` refuses to let you stop until
    you write one — that is the rule that keeps "what's next" alive across compaction.
+   The pickup context a session start (or compaction) loads stays under 8,000
+   characters: live state first (open runs, a due assessment, Command Center
+   requests), then up to 10 to-dos waiting on the user and the 15 most recently added
+   or updated, each cut to 240 characters, and a count of the rest. To-dos tied to a
+   task or run that has ended (closed, cancelled, or delivered and merged) are not
+   loaded, and anything trimmed to fit is named on a last line with the command that
+   shows it, so `mm todo list` is where the full ledger lives.
    `mm board` renders the board from the ledger + live state (`.mm/memory/tasks.md` is
    generated; never hand-edit it). Workers run in the background supervisor daemon, which
    records their status to state continuously; you read that snapshot and hand control

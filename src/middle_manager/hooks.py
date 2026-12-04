@@ -76,20 +76,46 @@ def session_start_context(conn) -> str | None:
 
     Fires on a fresh session *and* after a compaction, so it carries the durable
     pickup context: open todos, live work, team health — plus any due assessment.
+
+    The whole context stays within ``handoff.SESSION_CONTEXT_BUDGET`` characters. Live
+    state (open runs, a due assessment, what the user asked for in the Command Center)
+    is kept longest; the to-do backlog is trimmed first, and a last line names what was
+    left out and the command that shows it.
     """
     from middle_manager import assessments, handoff
 
-    parts: list[str] = []
+    parts: list[handoff.ContextPart] = []
     with contextlib.suppress(Exception):  # a hook must never break the harness
-        parts.append(handoff.render_session_context(handoff.collect(conn)))
-    assessment = assessments.hook_context(conn)
+        parts.extend(handoff.session_parts(handoff.collect(conn)))
+    assessment = assessments.hook_context(conn, evidence_limit=handoff.SESSION_EVIDENCE_CHARS)
     if assessment:
-        parts.append(assessment)
+        parts.append(
+            handoff.ContextPart(
+                [assessment],
+                handoff.PRIORITY_LIVE,
+                "assessment instructions",
+                "mm assessment show",
+                block="assessment",
+            )
+        )
     with contextlib.suppress(Exception):  # a hook must never break the harness
         from middle_manager.command_center import wake
 
-        parts.append(wake.session_context(conn) or "")
-    return "\n\n".join(p for p in parts if p) or None
+        requests = wake.session_context(conn)
+        if requests:
+            parts.append(
+                handoff.ContextPart(
+                    requests.splitlines(),
+                    handoff.PRIORITY_LIVE,
+                    "Command Center requests",
+                    "mm app pending",
+                    header=1,
+                    block="command-center",
+                )
+            )
+    with contextlib.suppress(Exception):  # a hook must never break the harness
+        return handoff.fit_to_budget(parts, handoff.SESSION_CONTEXT_BUDGET)
+    return None
 
 
 def stop_block_reason(conn, payload: dict[str, Any] | None = None) -> str | None:
