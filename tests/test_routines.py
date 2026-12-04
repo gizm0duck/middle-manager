@@ -867,12 +867,14 @@ def test_a_scheduled_run_nobody_judged_is_missed_and_the_schedule_moves_on(conn,
     assert cli.main(["routine", "due", "--start"]) == 0
     (first,) = routines.runs_of(conn, "check")
     assert len(wake.pending(conn)) == 1, "a scheduled run's judgment is on the manager's list"
+    by_user = routines.start_run(conn, routine, started_by="app")
+    routines.advance(conn, by_user["run_id"])
 
     def waited(minutes: int) -> None:
         stamp = (dt.now(UTC) - td(minutes=minutes)).isoformat(timespec="seconds")
         conn.execute(
-            "UPDATE routine_runs SET started_at = ?, updated_at = ? WHERE run_id = ?",
-            (stamp, stamp, first["run_id"]),
+            "UPDATE routine_runs SET started_at = ?, updated_at = ? WHERE run_id IN (?, ?)",
+            (stamp, stamp, first["run_id"], by_user["run_id"]),
         )
         conn.commit()
 
@@ -887,10 +889,22 @@ def test_a_scheduled_run_nobody_judged_is_missed_and_the_schedule_moves_on(conn,
     missed = routines.get_run(conn, first["run_id"])
     assert missed["status"] == "failed" and missed["error"].startswith("missed: nobody did")
     assert [s["status"] for s in routines.steps_of(missed)] == ["ok", "skipped"]
-    latest = routines.runs_of(conn, "check")[0]
-    assert latest["run_id"] != first["run_id"] and latest["status"] == "waiting"
-    (req,) = wake.pending(conn)
-    assert json.loads(req["payload"])["run"] == latest["run_id"], "the missed one is settled"
+    assert routines.get_run(conn, by_user["run_id"])["status"] == "waiting", (
+        "a run the user started is closed only by the manager"
+    )
+    open_runs = {json.loads(r["payload"])["run"] for r in wake.pending(conn)}
+    assert first["run_id"] not in open_runs, "the missed one is settled"
+    assert by_user["run_id"] in open_runs
+
+
+def test_continue_waits_for_another_run_still_running_its_scripts(conn) -> None:
+    routine = _judgment_routine()
+    waiting = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
+    other = routines.start_run(conn, routine)  # running, not yet advanced
+    (Path(waiting["run_dir"]) / "sorted.json").write_text(json.dumps({"x": 1}))
+    with pytest.raises(routines.RoutineBusy, match=f"run {other['run_id']} is still running"):
+        routines.continue_run(conn, waiting["run_id"])
+    assert routines.get_run(conn, waiting["run_id"])["status"] == "waiting"
 
 
 def test_a_daily_window_counts_from_the_window_so_no_day_is_skipped(conn) -> None:

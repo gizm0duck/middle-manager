@@ -1152,7 +1152,9 @@ def _abandon_missed(conn: sqlite3.Connection, routine: Routine) -> None:
     A waiting run holds its schedule back (see :func:`due_status`). Once it has
     waited longer than the interval (and at least :data:`WAITING_PATIENCE`), the
     turn that owed the judgment is gone: the run is closed as missed, its request
-    is settled, and the schedule moves on to a fresh run.
+    is settled, and the schedule moves on to a fresh run. A run the user started
+    from the app is never closed this way: its request is listed at every session
+    start, and only the manager closes it (the judgment, or ``mm app ack``).
     """
     schedule = routine.manifest.get("schedule")
     if not schedule:
@@ -1160,7 +1162,8 @@ def _abandon_missed(conn: sqlite3.Connection, routine: Routine) -> None:
     patience = max(timedelta(seconds=schedule["seconds"]), WAITING_PATIENCE)
     cutoff = (datetime.now(UTC) - patience).isoformat(timespec="seconds")
     for row in conn.execute(
-        "SELECT * FROM routine_runs WHERE routine = ? AND status = 'waiting' AND updated_at < ?",
+        "SELECT * FROM routine_runs WHERE routine = ? AND status = 'waiting' AND updated_at < ? "
+        "AND started_by != 'app'",
         (routine.name, cutoff),
     ).fetchall():
         _close_unjudged(
@@ -1583,8 +1586,19 @@ def continue_run(
     cost: float | None = None,
     model: str | None = None,
 ) -> sqlite3.Row:
-    """The manager wrote the judgment step's output: record it and run the rest."""
+    """The manager wrote the judgment step's output: record it and run the rest.
+
+    Refuses while another run of the routine is running its scripts: the rest of
+    this run would share its state folder. A running run always ends, so this
+    never sticks.
+    """
     routine, row, step = _waiting_step(conn, run_id)
+    _abandon_stale(conn, routine)
+    busy = running_run(conn, routine.name)
+    if busy is not None and busy["run_id"] != run_id:
+        raise RoutineBusy(
+            f"run {busy['run_id']} is still running its scripts; continue when it finishes"
+        )
     output = Path(row["run_dir"]) / step["output"]
     if not output.is_file():
         raise RoutineError(f"write the judgment step's output first: {output}")

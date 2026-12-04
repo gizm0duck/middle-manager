@@ -189,8 +189,11 @@ A routine is **due** when it isn't paused, its window is open, its interval has
 passed since the last run started (scheduled or by hand), and no run is running
 or waiting on you. A daily (or longer) schedule with a window counts from when the
 window opened for its last run, so a late or by-hand run never skips the next
-day. A scheduled run left waiting on you past its next run (at least an hour) is
-closed as missed and the schedule starts a fresh one. To drop a waiting run
+day. A run by hand before today's window opens counts toward yesterday's window,
+so the scheduled run still fires today; that is intended, not a double run. A
+scheduled run left waiting on you past its next run (at least an hour) is closed
+as missed and the schedule starts a fresh one; a run the user started from the
+app is never closed that way, only by your judgment or `mm app ack`. To drop a waiting run
 yourself, `mm app ack <id> --note "<why>"` on its request closes it as failed.
 
 **The heartbeat pattern.** There is no daemon. One harness timer drives every
