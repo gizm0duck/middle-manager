@@ -16,6 +16,8 @@ const launch = require('./launch');
 const APP_NAME = 'Middle Manager';
 const REPO_URL = 'https://github.com/gizm0duck/middle-manager';
 const STARTING_PAGE = path.join(__dirname, 'starting.html');
+/** The 1024px icon `npm run icons` makes; a packaged app has the .icns in its bundle. */
+const DEV_ICON = path.join(__dirname, '..', 'icons', 'icon.png');
 
 app.setName(APP_NAME);
 
@@ -314,6 +316,8 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     nativeTheme.themeSource = 'system';
+    // Run from the checkout (`npm start`) the Dock would show Electron's own icon.
+    if (!app.isPackaged && app.dock && fs.existsSync(DEV_ICON)) app.dock.setIcon(DEV_ICON);
     app.setAboutPanelOptions({
       applicationName: APP_NAME,
       credits: 'The Command Center of Middle Manager, in a window of its own.',

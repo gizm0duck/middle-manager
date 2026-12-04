@@ -10,7 +10,9 @@
     "prestart": "node node_modules/electron/install.js",
     "start": "electron .",
     "test": "node --test test/*.test.js",
-    "package": "electron-packager . \"Middle Manager\" --platform=darwin --out=dist --overwrite --asar --icon=icons/icon.icns --app-bundle-id=io.github.middle-manager.desktop --app-category-type=public.app-category.developer-tools --darwin-dark-mode-support --ignore=\"^/(dist|test|icons)(/|$)\""
+    "preicons": "node node_modules/electron/install.js",
+    "icons": "electron scripts/icons.js",
+    "package": "electron-packager . \"Middle Manager\" --platform=darwin --out=dist --overwrite --asar --icon=icons/icon.icns --app-bundle-id=io.github.middle-manager.desktop --app-category-type=public.app-category.developer-tools --darwin-dark-mode-support --ignore=\"^/(dist|test|icons|scripts)(/|$)\""
   },
   "devDependencies": {
     "@electron/packager": "20.3.1",

@@ -271,7 +271,16 @@ npm install
 npm start          # run it from this checkout
 npm run package    # build an unsigned Middle Manager.app under desktop/dist/
 npm test           # its own tests (plain Node)
+npm run icons      # redraw the app icon (macOS) from scripts/icon-svg.js
 ```
+
+Its icon is the Command Center's favicon on the macOS app-icon grid: the same two Ms
+and colors, on an 824-pixel rounded square with continuous corners and a soft shadow,
+centred on a 1024 canvas. `npm run icons` draws it with Electron's own renderer and
+packs it with `iconutil`, writing `icons/icon.svg`, `icons/icon.png` (the 1024 master,
+which `npm start` puts in the Dock) and `icons/icon.icns` (which the packaged app
+carries). If the favicon in `command_center/web.py` changes, change
+`scripts/icon-svg.js` to match and run it again; `npm test` fails until they agree.
 
 On launch it finds `mm` in this order: `$MM_BIN`; `mmPath` in its settings file
 (`~/Library/Application Support/Middle Manager/settings.json`, which Help > Open the
