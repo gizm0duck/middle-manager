@@ -1075,7 +1075,9 @@ part when its turn comes.
 The Command Center is a local web app that shows the user everything you need
 from them, live from mm's state, and takes their answers straight back into it.
 The supervisor runs it on `http://127.0.0.1:7717/` (`[app] port` in config.toml;
-loopback only). The browser has to be signed in: `mm app` prints the URL and opens
+loopback only). With no config yet it starts on that default; a config that exists
+but cannot be read keeps it off until `mm doctor`'s fix, and `MM_APP=off` in the
+environment keeps it off whatever the config says. The browser has to be signed in: `mm app` prints the URL and opens
 the user's browser with a link that signs it in, works once and expires after two
 minutes (30 days signed in, then `mm app` again). When no browser opens,
 `mm app link` prints such a link for them. Workers are refused both, and

@@ -135,11 +135,11 @@ class SupervisorServer:
         turned off in config leaves the supervisor running without it, and
         ``app_error`` says why.
         """
-        from middle_manager.config import app_policy
+        from middle_manager.config import app_off_reason, app_policy
 
         policy = app_policy()
         if not policy.enabled and port is None:
-            self.app_error = "turned off in config ([app] enabled = false)"
+            self.app_error = app_off_reason()
             return None
         try:
             from middle_manager.command_center import server as app_server

@@ -7,6 +7,7 @@ session and no harness-tracked parent. These tests spawn the real CLI.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
@@ -114,6 +115,91 @@ def test_watch_detaches_writes_ticks_to_its_log_and_stops(home) -> None:
     assert stopped.returncode == 0 and f"watch stopped (pid {pid})" in stopped.stdout
     _wait_for(lambda: daemon.running_pid("watch") is None)
     assert "no detached watch was running" in _mm(home, "watch", "--stop").stdout
+
+
+def _tcp_listeners(pid: int) -> list[str]:
+    """The TCP ports ``pid`` listens on, from ``lsof`` or, without it, from ``/proc``."""
+    import shutil
+
+    if shutil.which("lsof"):
+        out = subprocess.run(
+            ["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout
+        return [line[1:] for line in out.splitlines() if line.startswith("n")]
+    proc = Path(f"/proc/{pid}")
+    if not proc.is_dir():
+        pytest.skip("neither lsof nor /proc can list a process's listening sockets here")
+    inodes = set()
+    for fd in (proc / "fd").iterdir():
+        with contextlib.suppress(OSError):
+            target = os.readlink(fd)
+            if target.startswith("socket:["):
+                inodes.add(target[8:-1])
+    found = []
+    for table in ("tcp", "tcp6"):
+        with contextlib.suppress(OSError):
+            for row in (proc / "net" / table).read_text().splitlines()[1:]:
+                cols = row.split()
+                if cols[3] == "0A" and cols[9] in inodes:  # 0A: LISTEN
+                    found.append(cols[1])
+    return found
+
+
+def test_a_test_supervisor_started_through_the_real_cli_listens_on_no_tcp_port(home) -> None:
+    """A test home must never take the port a person's own Command Center uses.
+
+    `mm supervisor start` always asks for the app, and a test home has no config, so
+    without the suite's ``MM_APP=off`` it would bind the default port whenever the
+    person's own Command Center was down. The control below proves the probe sees a
+    listener when there is one, so this guard cannot pass by going blind.
+    """
+    started = _mm(home, "supervisor", "start")
+    assert started.returncode == 0, started.stderr
+    pid = daemon.running_pid("supervisor")
+    assert pid is not None
+    try:
+        assert _tcp_listeners(pid) == []
+        assert (
+            "Command Center not started: turned off by MM_APP=off"
+            in (home / "run" / "supervisor.log").read_text()
+        )
+    finally:
+        assert _mm(home, "supervisor", "stop").returncode == 0
+        _wait_for(lambda: daemon.running_pid("supervisor") is None)
+
+
+def test_the_listener_probe_sees_an_app_that_opted_in_on_a_free_port(home) -> None:
+    """The control for the guard above: an opted-in app on a free port is seen listening."""
+    import socket
+
+    from middle_manager import config
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    cfg = config.MMConfig()
+    cfg.app = config.AppPolicy(port=port)
+    config.save_config(cfg, home / "config.toml")
+    env = {k: v for k, v in os.environ.items() if k != config.APP_SWITCH_ENV}
+    started = subprocess.run(
+        [sys.executable, "-m", "middle_manager", "supervisor", "start"],
+        env={**env, "MM_HOME": str(home), "PYTHONPATH": _SRC},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
+    pid = daemon.running_pid("supervisor")
+    assert pid is not None
+    try:
+        assert any(addr.endswith(f":{port}") for addr in _tcp_listeners(pid))
+    finally:
+        assert _mm(home, "supervisor", "stop").returncode == 0
+        _wait_for(lambda: daemon.running_pid("supervisor") is None)
 
 
 def test_a_body_that_refuses_leaves_nothing_running(home) -> None:
