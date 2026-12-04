@@ -14,7 +14,7 @@ from urllib.parse import urlencode, urlsplit
 import pytest
 
 from middle_manager import board, cli, deck, deck_page, hooks, watch, worker_process
-from middle_manager.command_center import docs, history, inbox, server, signin, wake
+from middle_manager.command_center import docs, history, inbox, server, shell, signin, wake, web
 from middle_manager.config import AppPolicy
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.runner import worker_env
@@ -264,20 +264,20 @@ def test_a_card_body_can_not_run_anything_in_the_page(app, conn) -> None:
         assert "onerror" not in body and "<input name=value>" not in body
 
 
-# --------------------------------------------------------------------------- the title bar
+# --------------------------------------------------------------------------- the sidebar
 
 
-def test_the_title_bar_counts_open_cards_and_unanswered_mentions(app, conn) -> None:
+def test_the_sidebar_counts_open_cards_and_unanswered_mentions(app, conn) -> None:
     _card(conn, "a")
     _card(conn, "b", "Rename the button?")
     board.add("Pick a launch date", blocked_on="user", conn=conn)
     inbox.sync(conn, [{"id": "m1", "text": "hi", "ts": "1"}, {"id": "m2", "text": "yo", "ts": "2"}])
     body = _get(app, "/").body
-    assert 'Your desk <span class="cc-badge" aria-label="3 open">3</span>' in body
-    assert 'Replies <span class="cc-badge" aria-label="2 open">2</span>' in body
+    assert 'Your desk</span> <span class="cc-badge" aria-label="3 open">3</span>' in body
+    assert 'Replies</span> <span class="cc-badge" aria-label="2 open">2</span>' in body
     assert "Supervisor running · 0 workers" in body
     for label in ("Maps", "Routines", "Documents", "Proposals", "History"):
-        assert f">{label}</a>" in body
+        assert f'<span class="cc-nav__label">{label}</span></a>' in body
     nav = body.split('<nav class="cc-nav"', 1)[1].split("</nav>", 1)[0]
     assert "Waiting on you" not in nav and "The plan" not in nav
     assert 'aria-label="Middle Manager, home"' in body
@@ -291,6 +291,63 @@ def test_the_nav_marks_the_current_section_with_the_accent(app, conn) -> None:
     assert 'data-nav="deck" aria-current' not in body
     assert "--mm-accent: #E4502B" in body, "the accent is a token in the app stylesheet"
     assert '.cc-nav a[aria-current="page"]' in body
+
+
+def test_the_sidebar_marks_exactly_the_current_section(app, conn) -> None:
+    order = [item.key for item in web.NAV]
+    assert order[:3] == ["deck", "tasks", "maps"] and order[-1] == "history"
+    for item in web.NAV:
+        body = _get(app, item.path).body
+        nav = body.split('<nav class="cc-nav" aria-label="Sections">', 1)[1].split("</nav>", 1)[0]
+        assert re.findall(r'data-nav="([^"]+)"', nav) == order, "the same sections, in order"
+        assert nav.count('aria-current="page"') == 1, item.path
+        assert f'href="{item.path}" data-nav="{item.key}" aria-current="page"' in nav
+        assert nav.count("<li>") == len(order) and nav.count('class="cc-icon"') == len(order)
+
+
+def test_the_sidebar_holds_what_the_title_bar_held_and_leaves_room_for_a_desktop_shell(
+    app,
+) -> None:
+    body = _get(app, "/tasks").body
+    assert '<header class="cc-bar"' not in body, "no title bar across the top any more"
+    sidebar = body[body.index('<div class="cc-sidebar"') : body.index('<div class="cc-content">')]
+    for part in (
+        'aria-label="Middle Manager, home"',
+        "data-offline",
+        "data-health=",
+        "data-desktop-toggle",
+    ):
+        assert part in sidebar, part
+    assert body.index('class="cc-skip" href="#cc-main"') < body.index('<div class="cc-sidebar"')
+    assert '<main class="ads-page" id="cc-main"' in body
+    # Hidden until focused, in a browser and under the desktop shell's title bar alike:
+    # the skip link sits at top = title bar + 8px, so it must move up past all of that,
+    # not by a multiple of its own height (that left it hanging below the window buttons).
+    assert "transform: translateY(calc(-100% - var(--cc-bar-h) - 16px)); }" in body
+    assert ':root[data-shell="desktop"] .cc-skip { top: calc(var(--cc-bar-h) + 8px); }' in body
+    # A narrow window keeps the icons; the names stay for assistive tech, and show beside
+    # the icon for the pointer and the keyboard alike.
+    assert f"@media (max-width: {shell.RAIL_AT}px)" in body
+    assert '<span class="cc-nav__label">Tasks</span>' in sidebar
+    assert ".cc-nav a:is(:hover, :focus-visible) .cc-nav__label" in body
+    # The desktop shell sets data-shell="desktop" and gets a title bar and room at the top.
+    assert '<div class="cc-titlebar" aria-hidden="true"><span>Tasks</span></div>' in body
+    assert ':root[data-shell="desktop"] .cc-titlebar { display: flex;' in body
+    assert ':root[data-shell="desktop"] .cc-sidebar__head' in body
+
+
+def test_a_pages_own_breakpoints_count_the_room_beside_the_sidebar(app) -> None:
+    # A page that reflowed in a 1100px window reflows when 1100px is left beside the
+    # sidebar: the full sidebar's width added above the icons-only width, the icons' below.
+    assert shell.window_at(1100) == 1100 + shell.NAV_WIDTH
+    assert shell.window_at(720) == 720 + shell.RAIL_WIDTH
+    assert shell.window_at(shell.PAGE_COLUMNS) == shell.STACK_AT
+    assert shell.rooms("@media (max-width: room(980)) {}") == "@media (max-width: 1192px) {}"
+    for item in web.NAV:
+        body = _get(app, item.path).body
+        assert not re.search(r"room\(\d", body), item.path
+        assert not re.search(r"max-width: (1100|980|820)px\)", body), item.path
+    assert f"@media (max-width: {shell.window_at(1100)}px)" in _get(app, "/tasks").body
 
 
 def test_the_status_light_follows_the_supervisor_and_the_manager(conn) -> None:
@@ -310,6 +367,10 @@ def test_the_status_light_follows_the_supervisor_and_the_manager(conn) -> None:
     assert "Running, 1 worker active" in _get(app, "/").body
     off = server.App(port=7717, token=TOKEN, supervisor_up=lambda: False)
     assert "Supervisor is off" in _get(off, "/").body
+    # Each level has its own shape too, so the icons-only sidebar never says it in color alone.
+    assert len(set(web._HEALTH_ICONS.values())) == 3
+    assert f'<path d="{web._HEALTH_ICONS["red"]}"/>' in _get(off, "/").body
+    assert f'<path d="{web._HEALTH_ICONS["green"]}"/>' in _get(app, "/").body
 
 
 def test_the_installations_own_colors_load_last_so_they_win(app, mm_home) -> None:

@@ -4,7 +4,7 @@ back into state.
 
 - :mod:`server` is the stdlib HTTP server (loopback only; Host, Origin and token
   checks). The supervisor starts it; ``mm app serve`` runs it in the foreground.
-- :mod:`web` is the page frame: the title bar, the nav and route registries, and
+- :mod:`web` is the page frame: the sidebar, the nav and route registries, and
   the extension points a later section (Maps, Routines) uses.
 - :mod:`pages` holds the four sections: Your desk (the deck, on the home page with
   :mod:`home`'s plan lanes and Live operations), Replies (Slack

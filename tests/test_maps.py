@@ -474,7 +474,7 @@ def test_the_map_page_has_every_part_in_order(app, conn) -> None:
 def test_the_nav_badge_counts_maps_with_news_or_decisions(app, conn) -> None:
     def badge() -> str | None:
         m = re.search(
-            r'href="/maps"[^>]*>Maps(?: <span class="cc-badge"[^>]*>(\d+)</span>)?',
+            r'href="/maps"[^>]*>.*?Maps</span>(?: <span class="cc-badge"[^>]*>(\d+)</span>)?',
             _get(app, "/history").body,
         )
         return m.group(1) if m else "missing"

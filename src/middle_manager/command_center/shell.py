@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -30,6 +31,45 @@ esc = html.escape
 #: Each side's default, smallest and largest width, in pixels. ``slim`` is a right side
 #: that only holds a short list; its width is kept apart from the wide one's.
 WIDTHS = {"left": (288, 220, 520), "right": (460, 320, 860), "slim": (280, 200, 520)}
+
+#: The app's own sidebar of sections (see ``web.py``) sits beside every page: this wide,
+#: or this narrow (icons only) in a window of at most :data:`RAIL_AT` pixels.
+NAV_WIDTH = 212
+RAIL_WIDTH = 60
+#: The icons-only sidebar in a desktop shell, wide enough for the window's controls.
+RAIL_DESKTOP_WIDTH = 84
+#: The room a page needs before its sidebars sit beside it as columns.
+PAGE_COLUMNS = 820
+#: The window widths where the layout changes, so that the page always has the room it
+#: had before the sections moved into a sidebar: the sidebar becomes icons where the page
+#: would lose its columns, and the page's columns stack only when even the icons leave
+#: too little room. A page with both sides drops the right one under the page at
+#: :data:`BOTH_AT`.
+RAIL_AT = PAGE_COLUMNS + NAV_WIDTH
+
+
+def window_at(room: int) -> int:
+    """The window width at which the room beside the app's sidebar is ``room`` pixels.
+
+    A page's own breakpoints are about the room it has, which the window gave it whole
+    before the sections moved into a sidebar: above :data:`RAIL_AT` the sidebar takes
+    :data:`NAV_WIDTH`, at or below it the icons take :data:`RAIL_WIDTH`.
+    """
+    return room + (NAV_WIDTH if room + NAV_WIDTH > RAIL_AT else RAIL_WIDTH)
+
+
+def rooms(css: str) -> str:
+    """``css`` with each ``room(N)`` written as the window width :func:`window_at` gives.
+
+    A page writes ``@media (max-width: room(1100))`` for "when I have 1100px or less".
+    """
+    return re.sub(r"room\((\d+)\)", lambda m: f"{window_at(int(m.group(1)))}px", css)
+
+
+STACK_AT = window_at(PAGE_COLUMNS)
+BOTH_AT = window_at(1000)
+#: The height of the title bar a desktop shell shows (``data-shell="desktop"``).
+TITLEBAR_HEIGHT = 52
 
 
 @dataclass(frozen=True)
@@ -72,7 +112,7 @@ def _side_html(name: str, side: Side) -> str:
 
 def shell_html(main: str, *, left: Side | None, right: Side | None) -> str:
     """The page body between its sidebars, or on its own when it has none."""
-    page = f'<main class="ads-page">\n{main}\n</main>'
+    page = f'<main class="ads-page" id="cc-main" tabindex="-1">\n{main}\n</main>'
     if left is None and right is None:
         return page
     names = "".join(
@@ -139,12 +179,12 @@ SHELL_CSS = """
   text-underline-offset: 3px; }
 .cc-toc span { color: var(--mm-warn); font-size: 13px; }
 .cc-rail__note { color: var(--ads-color-text-subtle); padding: 0 24px 0 32px; margin: 0; }
-@media (max-width: 1000px) {
+@media (max-width: __BOTH_AT__px) {
   .cc-shell--left.cc-shell--right { grid-template-columns: var(--cc-left, 260px) minmax(0, 1fr); }
   .cc-shell--left.cc-shell--right > .cc-side--right:not([data-overlay]) { grid-column: 2;
     position: static; height: auto; border-left: 0; border-top: 1px solid var(--ads-border); }
 }
-@media (max-width: 820px) {
+@media (max-width: __STACK_AT__px) {
   .cc-shell, .cc-shell--left, .cc-shell--right, .cc-shell--left.cc-shell--right {
     grid-template-columns: minmax(0, 1fr); }
   .cc-shell > .cc-side { grid-column: 1; position: static; height: auto; border: 0;
@@ -166,7 +206,7 @@ SHELL_CSS = """
   .cc-side[data-overlay] .cc-side__body { padding-top: 8px; }
 }
 @media (prefers-reduced-motion: reduce) { .cc-side__grip::after { transition: none; } }
-"""
+""".replace("__BOTH_AT__", str(BOTH_AT)).replace("__STACK_AT__", str(STACK_AT))
 
 #: The part with no page in it, so it can be run on its own.
 CORE_JS = r"""
@@ -198,10 +238,15 @@ SHELL_SCRIPT = (
     + r"""
 (function () {
   var core = mmSideCore, root = document.documentElement, sides = {};
-  function narrow() { return window.matchMedia('(max-width: 820px)').matches; }
+  function narrow() { return window.matchMedia('(max-width: __STACK_AT__px)').matches; }
+  /** The room beside the app's sidebar, which a side's width is a share of. */
+  function room() {
+    var c = document.querySelector('.cc-content');
+    return c ? c.clientWidth : window.innerWidth;
+  }
   function paint(name) {
     var s = sides[name], saved = core.read(localStorage, s.size);
-    var w = core.width(s.size, saved.width, window.innerWidth);
+    var w = core.width(s.size, saved.width, room());
     root.style.setProperty('--cc-' + name, (saved.collapsed ? 48 : w) + 'px');
     s.el.classList.toggle('cc-side--collapsed', !!saved.collapsed);
     s.toggle.setAttribute('aria-expanded', String(!saved.collapsed));
@@ -263,8 +308,7 @@ SHELL_SCRIPT = (
       function done() {
         grip.removeEventListener('pointermove', move);
         document.body.classList.remove('cc-resizing');
-        set(name, { width: core.width(size, core.read(localStorage, size).width,
-          window.innerWidth) });
+        set(name, { width: core.width(size, core.read(localStorage, size).width, room()) });
       }
       grip.addEventListener('pointermove', move);
       grip.addEventListener('pointerup', done, { once: true });
@@ -308,6 +352,5 @@ SHELL_SCRIPT = (
     clearTimeout(timer);
     timer = setTimeout(function () { Object.keys(sides).forEach(paint); }, 60);
   });
-})();
-"""
+})();""".replace("__STACK_AT__", str(STACK_AT))
 )
