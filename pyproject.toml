@@ -39,3 +39,6 @@ markers = [
 ]
 # Default run stays hermetic (no live network, no provider spawning).
 addopts = "-m 'not live'"
+# A thread that dies in a test fails it: supervisor threads record their own
+# deaths, so an unhandled one is a bug, never noise.
+filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
