@@ -53,14 +53,21 @@ def answer_card(
     value: str | None = None,
     written: str | None = None,
     note: str | None = None,
+    revision: str | None = None,
 ) -> tuple[deck.Card, deck.Outcome, str, int]:
-    """Answer a card the way ``mm deck answer`` does, and raise the event that wakes the manager."""
+    """Answer a card the way ``mm deck answer`` does, and raise the event that wakes the manager.
+
+    ``revision`` is the version of the card the page showed; an answer to an older one
+    is refused (:class:`deck.CardChanged`).
+    """
     kw: dict[str, Any] = {}
     if action == "answer":
         kw["value"] = value
     elif action == "written":
         kw["written"] = written
-    card, outcome, next_step = deck.answer(conn, key, action=action, note=note, **kw)
+    card, outcome, next_step = deck.answer(
+        conn, key, action=action, note=note, revision=revision, **kw
+    )
     said = {
         "answer": f"“{outcome.label}”",
         "written": f"“{outcome.written}”",
@@ -231,9 +238,11 @@ def _deck_answer(req: Request) -> Response:
             value=f.get("value"),
             written=f.get("written"),
             note=f.get("note"),
+            revision=f.get("revision"),
         )
     except deck.CardError as exc:
-        return json_response({"ok": False, "error": str(exc)}, 409)
+        changed = isinstance(exc, deck.CardChanged)
+        return json_response({"ok": False, "error": str(exc), "changed": changed}, 409)
     return json_response(
         {"ok": True, "card": card.key, "decision_id": outcome.decision_id, "request": request_id}
     )
@@ -242,8 +251,9 @@ def _deck_answer(req: Request) -> Response:
 def _deck_answers(req: Request) -> Response:
     """Send several finished drafts at once; each is answered on its own, like one answer.
 
-    ``answers`` is a JSON list of ``{key, action, value, written, note}``. The reply
-    says, per card, whether it went through, so a failed one stays a draft.
+    ``answers`` is a JSON list of ``{key, action, value, written, note, revision}``. The
+    reply says, per card, whether it went through, so a failed one stays a draft;
+    ``changed`` marks one refused because the card was revised after the page loaded.
     """
     try:
         items = json.loads(req.form.get("answers", ""))
@@ -274,9 +284,11 @@ def _deck_answers(req: Request) -> Response:
                 value=_text(item, "value"),
                 written=_text(item, "written"),
                 note=_text(item, "note"),
+                revision=_text(item, "revision"),
             )
         except deck.CardError as exc:
-            results.append({"key": key, "ok": False, "error": str(exc)})
+            changed = isinstance(exc, deck.CardChanged)
+            results.append({"key": key, "ok": False, "error": str(exc), "changed": changed})
             continue
         results.append(
             {

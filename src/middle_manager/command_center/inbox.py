@@ -4,7 +4,9 @@ mm has no Slack access and never sends anything. The manager session reads Slack
 through its own tools and pushes what it finds in:
 
 - ``mm inbox sync --file mentions.json`` upserts the open mentions. An item marked
-  ``replied``, or missing from a sync that says it is ``complete``, drops off.
+  ``replied``, or missing from a sync that says it is ``complete``, drops off, and
+  any draft or send the user asked for on it is withdrawn from ``mm app pending``:
+  someone already answered, so posting the approved text would be a second reply.
 - ``mm inbox status --state ok|not_configured|needs_auth|error`` records whether
   the session could reach Slack at all, so the app can say what to do.
 
@@ -137,6 +139,7 @@ def sync(
     users = dict(users or {})
     seen: set[str] = set()
     counts = {"added": 0, "updated": 0, "dropped": 0}
+    dropped: list[str] = []
     for raw in mentions:
         if not isinstance(raw, dict):
             raise InboxError("each mention is an object")
@@ -163,6 +166,7 @@ def sync(
                     (now, item_id),
                 )
                 counts["dropped"] += 1
+                dropped.append(item_id)
             continue
         values = (
             _str(raw.get("channel_id")),
@@ -200,7 +204,10 @@ def sync(
                     (now, row["id"]),
                 )
                 counts["dropped"] += 1
+                dropped.append(row["id"])
     conn.commit()
+    for item_id in dropped:
+        _withdraw_requests(conn, item_id)
     wake.set_meta(conn, SYNCED_KEY, now)
     # A sync that worked means the connection works.
     if wake.get_meta(conn, STATE_KEY) != "ok":
@@ -348,6 +355,45 @@ def request_send(conn: sqlite3.Connection, item_id: str, text: str) -> int:
         ack=f"mm inbox sent {item_id} --ts <ts of the sent message>",
         payload={"item_id": item_id, "text": text},
     )
+
+
+def _withdraw_requests(conn: sqlite3.Connection, item_id: str) -> None:
+    """Take a dropped mention's draft and send requests out of ``mm app pending``."""
+    wake.handle_matching(conn, wake.SEND_REQUESTED, item_id=item_id)
+    wake.handle_matching(conn, wake.DRAFT_REQUESTED, item_id=item_id)
+
+
+def release(conn: sqlite3.Connection, request: sqlite3.Row) -> str | None:
+    """A draft or send request the manager acked without doing it: hand the reply back.
+
+    ``mm app ack`` on an ``inbox_send_requested`` means the reply was not posted (the
+    post failed, or the manager decided not to): without this the Replies page says
+    "Sending…" forever and the user cannot approve it again. The approved text stays
+    as the draft. Returns what the user now sees, or ``None`` when nothing changed.
+    """
+    if request["kind"] not in (wake.SEND_REQUESTED, wake.DRAFT_REQUESTED):
+        return None
+    item_id = json.loads(request["payload"] or "{}").get("item_id")
+    row = conn.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()
+    if row is None or row["state"] != "open":
+        return None
+    now = wake.now_iso()
+    if request["kind"] == wake.SEND_REQUESTED and row["send_requested_at"]:
+        conn.execute(
+            "UPDATE inbox_items SET send_requested_at = NULL, "
+            "draft = COALESCE(send_text, draft), updated_at = ? WHERE id = ?",
+            (now, item_id),
+        )
+        conn.commit()
+        return "the reply was not sent; it is back to a draft the user can send again"
+    if request["kind"] == wake.DRAFT_REQUESTED and row["draft_requested_at"] and not row["draft"]:
+        conn.execute(
+            "UPDATE inbox_items SET draft_requested_at = NULL, updated_at = ? WHERE id = ?",
+            (now, item_id),
+        )
+        conn.commit()
+        return "no draft was written; the user can ask for one again"
+    return None
 
 
 def mark_sent(conn: sqlite3.Connection, item_id: str, ts: str) -> None:

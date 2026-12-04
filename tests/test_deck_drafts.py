@@ -147,6 +147,41 @@ def test_a_partial_failure_says_which_card_failed(app, conn) -> None:
     assert len(wake.pending(conn)) == 1
 
 
+def test_an_answer_to_a_card_revised_since_the_page_loaded_is_refused(app, conn) -> None:
+    # A tab opened before the manager revised the card holds the old revision. Its
+    # answer must not approve the new version, which the user never saw.
+    _card(conn)
+    seen = re.search(r'data-revision="([^"]+)"', _get(app, "/").body).group(1)
+    _card(conn, title="Cap saved searches at fifty, and delete the rest?")  # a revision
+    answers = [{"key": "limit", "action": "answer", "value": "fifty", "revision": seen}]
+    status, data = _batch(app, answers)
+    assert status == 200 and not data["ok"]
+    result = data["results"][0]
+    assert not result["ok"] and result["changed"] and "changed after this page" in result["error"]
+    assert deck.find(conn, "limit") is not None and wake.pending(conn) == []
+    response = _post(app, "/api/deck/answer", {"key": "limit", "value": "fifty", "revision": seen})
+    assert response.status == 409 and json.loads(response.body)["changed"]
+    # The page now shows the new revision; answering that one goes through.
+    current = re.search(r'data-revision="([^"]+)"', _get(app, "/").body).group(1)
+    assert current != seen and current == deck.answer_revision(deck.find(conn, "limit"))
+    answers[0]["revision"] = current
+    status, data = _batch(app, answers)
+    assert status == 200 and data["ok"] and deck.find(conn, "limit") is None
+
+
+def test_a_derived_card_changes_revision_when_its_item_does(conn) -> None:
+    # A plan rewritten under the same key keeps revision 1 but changes its stamp.
+    card = deck.Card(key="plan:x", kind="plan", title="Approve?", stamp="2026-12-01T00:00:00")
+    later = deck.Card(key="plan:x", kind="plan", title="Approve?", stamp="2026-12-02T00:00:00")
+    assert deck.answer_revision(card) != deck.answer_revision(later)
+
+
+def test_the_page_sends_the_revision_and_reloads_on_a_changed_card() -> None:
+    script = deck_drafts.deck_script(answered.anchor_href(""), answered.PATH)
+    assert "revision: c.dataset.revision" in script
+    assert "x.changed" in script and "location.reload()" in script
+
+
 def test_the_batch_has_the_same_checks_as_one_answer(app, conn) -> None:
     _card(conn)
     answers = [{"key": "limit", "action": "answer", "value": "fifty"}]
@@ -220,6 +255,9 @@ assert.deepStrictEqual(out, [
   { key: 'c', note: '', action: 'written', written: 'mine' },
   { key: 'd', note: '', action: 'decline' },
 ]);
+// The revision the card was drawn at goes with its answer, when there is one.
+assert.deepStrictEqual(core.batch([{ key: 'a', draft: { choice: 'x' }, revision: '2:t' }]),
+  [{ key: 'a', note: '', revision: '2:t', action: 'answer', value: 'x' }]);
 // What the user said, in words, and the counts the page shows.
 assert.strictEqual(core.said({ choice: 'fifty' }, { fifty: 'Fifty' }), 'Fifty');
 assert.strictEqual(core.said({ choice: W, written: 'mine' }, {}), '“mine”');

@@ -678,6 +678,48 @@ def test_an_ack_keeps_the_managers_note_and_counts_as_seen(conn, capsys) -> None
     assert row["handled_note"] == note and row["seen_at"] and row["handled_at"]
 
 
+def test_a_mention_answered_elsewhere_withdraws_its_send_request(conn, capsys) -> None:
+    # The user approved a reply, then answered in Slack themselves before the manager
+    # posted it: the next sync drops the mention, and the approved text must not still
+    # wait in `mm app pending` as "send exactly this text".
+    inbox.sync(conn, [_mention("m1"), _mention("m2")])
+    inbox.write_draft(conn, "m1", "On it.")
+    inbox.request_send(conn, "m1", "On it, <@U0ANA>.")
+    inbox.request_draft(conn, "m2")
+    assert {r["kind"] for r in wake.pending(conn)} == {wake.SEND_REQUESTED, wake.DRAFT_REQUESTED}
+    inbox.sync(conn, [_mention("m1", replied=True)])
+    assert [r["kind"] for r in wake.pending(conn)] == [wake.DRAFT_REQUESTED]
+    inbox.sync(conn, [], complete=True)  # m2 is gone from a complete sync
+    assert wake.pending(conn) == [] and inbox.pending(conn) == []
+    assert cli.main(["app", "pending"]) == 0
+    assert "nothing from the browser waits on you" in capsys.readouterr().out
+
+
+def test_acking_a_send_that_was_not_posted_hands_the_reply_back(conn, capsys) -> None:
+    inbox.sync(conn, [_mention("m1")])
+    inbox.write_draft(conn, "m1", "First go.")
+    request_id = inbox.request_send(conn, "m1", "Edited by the user.")
+    assert inbox.phase(inbox.get(conn, "m1")) == "sending"
+    assert cli.main(["app", "ack", str(request_id), "--note", "Slack refused the post"]) == 0
+    out = capsys.readouterr().out
+    assert "back to a draft" in out and "the user sees" not in out
+    row = inbox.get(conn, "m1")
+    assert inbox.phase(row) == "drafted" and row["draft"] == "Edited by the user."
+    assert inbox.request_send(conn, "m1", "Edited by the user.")  # they can send it again
+
+
+def test_acking_a_comment_is_refused_because_only_the_reply_closes_it(conn, capsys) -> None:
+    docs.add(conn, key="next", title="Next", text=DOC, fmt="markdown")
+    comment_id = docs.add_comment(conn, "next", "where-we-are", "Why lose them?")
+    (req,) = wake.pending(conn)
+    assert cli.main(["app", "ack", str(req["id"]), "--note", "answered"]) == 1
+    err = capsys.readouterr().err
+    assert "closes when you reply" in err and f"mm doc resolve next {comment_id}" in err
+    assert len(wake.pending(conn)) == 1, "the comment still waits on the manager"
+    docs.resolve(conn, "next", comment_id, "They are kept for a day.")
+    assert wake.pending(conn) == []
+
+
 def test_browser_requests_reach_the_hooks_and_the_heartbeat(conn, monkeypatch) -> None:
     monkeypatch.delenv("MM_DEV", raising=False)
     _card(conn)
