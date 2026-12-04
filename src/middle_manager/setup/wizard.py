@@ -9,6 +9,7 @@ authenticated harnesses.
 from __future__ import annotations
 
 from middle_manager.config import (
+    DEFAULT_WORKER_MODELS,
     FORGES,
     REASONING_LEVELS,
     Authority,
@@ -114,7 +115,7 @@ def _default_worker_model(provider: str) -> str:
     On Claude that is Sonnet under an Opus ceiling: routine work runs on the cheaper
     model, and the router still escalates heavy briefs up to Opus.
     """
-    return {"claude": "sonnet"}.get(provider, _default_model(provider))
+    return DEFAULT_WORKER_MODELS.get(provider, _default_model(provider))
 
 
 def run_setup(non_interactive: bool = False, overrides: dict | None = None) -> MMConfig:

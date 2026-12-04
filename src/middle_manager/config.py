@@ -30,6 +30,14 @@ class ConfigError(Exception):
     """Raised when configuration is missing or invalid."""
 
 
+# Model names are the harness's own aliases, so "opus" and "sonnet" always mean the
+# newest Opus and Sonnet the installed Claude Code knows, with no release pinned here.
+#: The model a worker gets when its task names none, per provider, when the
+#: configuration does not say. Sonnet under an Opus ceiling: routine work runs on
+#: the cheaper model and the router still sends heavy briefs up to Opus.
+DEFAULT_WORKER_MODELS = {"claude": "sonnet"}
+
+
 @dataclass
 class ManagerProfile:
     provider: str = "claude"
@@ -39,8 +47,8 @@ class ManagerProfile:
 
 @dataclass
 class WorkerCeiling:
-    provider: str = "codex"
-    max_model: str = "gpt-5-codex"
+    provider: str = "claude"
+    max_model: str = "opus"
     max_reasoning: str = "medium"
     # Defaults are independent of the ceiling: omitted task choices must resolve
     # deterministically instead of leaking through to a harness/account default.
@@ -207,6 +215,22 @@ class MMConfig:
     forge: ForgePolicy = field(default_factory=ForgePolicy)
     app: AppPolicy = field(default_factory=AppPolicy)
 
+    def _fallback_worker_model(self) -> str:
+        """The worker default when none is configured: the provider's usual default
+        when it fits under the ceiling, otherwise the ceiling model itself."""
+        from middle_manager.router import CeilingError, WorkerProfile, enforce_ceiling
+
+        model = DEFAULT_WORKER_MODELS.get(self.worker.provider)
+        if model is None:
+            return self.worker.max_model
+        try:
+            enforce_ceiling(
+                self, WorkerProfile(self.worker.provider, model, self.worker.max_reasoning)
+            )
+        except CeilingError:
+            return self.worker.max_model
+        return model
+
     def validate(self) -> None:
         if self.manager.provider not in PROVIDERS:
             raise ConfigError(f"manager.provider must be one of {PROVIDERS}")
@@ -217,7 +241,7 @@ class MMConfig:
         if self.worker.max_reasoning not in REASONING_LEVELS:
             raise ConfigError(f"worker.max_reasoning must be one of {REASONING_LEVELS}")
         if self.worker.default_model is None:
-            self.worker.default_model = self.worker.max_model
+            self.worker.default_model = self._fallback_worker_model()
         if self.worker.default_reasoning is None:
             self.worker.default_reasoning = self.worker.max_reasoning
         if self.worker.default_reasoning not in REASONING_LEVELS:
@@ -331,9 +355,12 @@ class MMConfig:
 def _from_dict(data: dict) -> MMConfig:
     worker = dict(data.get("worker", {}))
     # A pre-defaults config inherits its former ceiling explicitly. That keeps old
-    # custom-model configs loadable and deterministic without guessing a rank.
-    worker.setdefault("default_model", worker.get("max_model", WorkerCeiling.max_model))
-    worker.setdefault("default_reasoning", worker.get("max_reasoning", WorkerCeiling.max_reasoning))
+    # custom-model configs loadable and deterministic without guessing a rank. A
+    # config that names no ceiling gets the schema defaults, worker default included.
+    if "max_model" in worker:
+        worker.setdefault("default_model", worker["max_model"])
+    if "max_reasoning" in worker:
+        worker.setdefault("default_reasoning", worker["max_reasoning"])
     worker.setdefault("max_concurrent", LEGACY_MAX_CONCURRENT)
     cfg = MMConfig(
         manager=ManagerProfile(**data.get("manager", {})),

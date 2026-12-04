@@ -437,7 +437,9 @@ After preflight, on your first reply:
    - **Recommend from what's on the machine.** `mm doctor` says which harnesses
      are installed and signed in. When Claude Code is, recommend **Claude Opus as
      the manager and Claude Sonnet as the worker default, under an Opus ceiling**
-     (routine work on Sonnet, heavy briefs routed up to Opus); `mm setup` writes
+     (routine work on Sonnet, heavy briefs routed up to Opus). The names are Claude
+     Code's aliases, so they always mean its newest Opus and Sonnet. The same pair is
+     the default for a configuration that names no models. `mm setup` writes
      exactly that when no provider is named. With only Codex, recommend Codex.
      Keep workers on the manager's harness unless the user asks to mix.
    - **Ask how they work**, in one or two plain questions rather than a form:

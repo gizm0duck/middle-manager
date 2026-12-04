@@ -95,3 +95,23 @@ def test_worker_default_must_fit_model_and_reasoning_ceiling() -> None:
     cfg = MMConfig(worker=WorkerCeiling("codex", "gpt-5.6-sol", "high", "gpt-6-astra", "xhigh"))
     with pytest.raises(ConfigError, match="worker default exceeds"):
         cfg.validate()
+
+
+def test_a_config_without_a_worker_section_gets_opus_and_sonnet(tmp_path) -> None:
+    # Every installation defaults to Claude: the newest Opus manages, workers run
+    # on the newest Sonnet under an Opus ceiling. The names are Claude Code's
+    # aliases, so they follow each new release without a code change.
+    path = tmp_path / "config.toml"
+    path.write_text('cost_posture = "lean"\n')
+    loaded = load_config(path)
+    assert (loaded.manager.provider, loaded.manager.model) == ("claude", "opus")
+    assert (loaded.worker.provider, loaded.worker.max_model) == ("claude", "opus")
+    assert loaded.worker.default_model == "sonnet"
+    assert loaded.worker.default_reasoning == loaded.worker.max_reasoning == "medium"
+
+
+def test_the_worker_default_never_rises_above_a_lower_ceiling(tmp_path) -> None:
+    path = tmp_path / "config.toml"
+    cfg = MMConfig(worker=WorkerCeiling("claude", "haiku", "low"))
+    save_config(cfg, path)
+    assert load_config(path).worker.default_model == "haiku"
