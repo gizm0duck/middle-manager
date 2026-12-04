@@ -180,6 +180,43 @@ def _sparse_paths(repo_row) -> list[str] | None:
     return sparse_paths_of(repo_row)
 
 
+def _launch_gates(conn, *, provider: str, repo: str | None, new_worktree: bool, verb: str) -> None:
+    """Refuse a worker launch that would start broken or starve the machine.
+
+    One function for every launch: a dispatch, `mm resume`, a steer that
+    resumes, and the supervisor's automatic continuations. These checks used to
+    run on dispatch only, so a resume could start a Claude worker with no
+    allowed tools, on a full disk, or into a pool with no slot to rebuild its
+    worktree in. A refusal happens before any task state changes and names its
+    remedy; a refused automatic continuation stays queued and says why.
+    """
+    from middle_manager import health, preflight
+
+    if provider == "claude":
+        # A Claude worker with no allowed tools has no shell: it cannot run the
+        # suite, commit, or even report progress. That used to happen silently
+        # whenever the supervisor was started without MM_CLAUDE_ALLOWED_TOOLS.
+        allowed, source = effective_allowed_tools()
+        if not allowed:
+            raise SupervisorError(
+                f"{verb} refused: claude worker would have no tools at all ({source} is "
+                "empty) — it could not run a command, commit, or report progress. Restore the "
+                "profile with `mm config claude --reset`, or set one with "
+                "`mm config claude --allowed-tools 'Read,Edit,Bash(git:*),...'`."
+            )
+    try:
+        preflight.check_disk()
+    except preflight.PreflightError as exc:
+        raise SupervisorError(f"{verb} refused: {exc}") from exc
+    if new_worktree:
+        pool = health.pool_capacity(repo, conn=conn)
+        if pool["known"] and pool["free_slots"] == 0:
+            raise SupervisorError(
+                f"{verb} refused: the worktree pool has no free slot for this worker's "
+                "checkout; run `mm worktree prune` to reclaim finished or orphaned worktrees"
+            )
+
+
 class Supervisor:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -289,18 +326,7 @@ class Supervisor:
             model, reasoning, routing = self._route_and_enforce(
                 provider, model, reasoning, instructions
             )
-        if provider == "claude":
-            # A Claude worker with no allowed tools has no shell: it cannot run the
-            # suite, commit, or even report progress. That used to happen silently
-            # whenever the supervisor was started without MM_CLAUDE_ALLOWED_TOOLS.
-            allowed, source = effective_allowed_tools()
-            if not allowed:
-                raise SupervisorError(
-                    f"claude worker would have no tools at all ({source} is empty) — it could "
-                    "not run a command, commit, or report progress. Restore the profile with "
-                    "`mm config claude --reset`, or set one with "
-                    "`mm config claude --allowed-tools 'Read,Edit,Bash(git:*),...'`."
-                )
+        _launch_gates(conn, provider=provider, repo=repo, new_worktree=True, verb="dispatch")
 
         execution = self._admit(conn, limit=self._max_concurrent(provider), task_id=None)
         try:
@@ -925,6 +951,21 @@ class Supervisor:
         model, reasoning = task["model"], task["reasoning"]
         if provider in ("claude", "codex"):
             model, reasoning = self._resolve_and_enforce(provider, model, reasoning)
+        # Every launch passes the gates a dispatch does: a resume, a steer and the
+        # supervisor's own continuations all come through here.
+        from pathlib import Path
+
+        repo_row = conn.execute(
+            "SELECT name FROM repos WHERE id = ?", (task["repo_id"],)
+        ).fetchone()
+        path = task["worktree_path"]
+        _launch_gates(
+            conn,
+            provider=provider,
+            repo=repo_row["name"] if repo_row is not None else None,
+            new_worktree=not (path and Path(path).is_dir()),
+            verb="resume",
+        )
         # Admission names the task: a second resume of this task is refused right
         # here, before the worktree is rebuilt or synced, before any status write.
         execution = self._admit(conn, limit=self._max_concurrent(provider), task_id=task_id)

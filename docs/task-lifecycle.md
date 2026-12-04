@@ -303,6 +303,16 @@ result, and prints `worker alive (pid …)` or `already finished`. Nothing appea
 is reported as an incident and the command exits 1 — on 2026-09-09 three resumes
 went into a supervisor the harness had already killed, and nothing said so.
 
+Every launch passes the same gates a dispatch does, in one function: a Claude
+worker with an empty tool profile is refused, so is any launch below the disk
+floor (`MM_MIN_FREE_GB`), and a launch that has to rebuild its worktree needs a
+free slot in a Treehouse pool. That covers `mm resume`, a steer that resumes, and
+the supervisor's own continuations (queued steers, stored answers, the resume
+after an interrupt). A refused `mm resume` or `mm steer` changes nothing and names
+the remedy; a refused continuation stays queued, is recorded as
+`continuation_deferred` with the reason, and is retried when a slot frees or on
+reconcile.
+
 A released lease identity and its old path are never reused. When that worktree is
 gone, a resumable task gets a **new lease** on the same branch/base, then resume
 proves the new lease owns the task and path before branch synchronization or worker
