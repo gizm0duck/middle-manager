@@ -158,6 +158,40 @@ def waiting(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
     return [t for t in open_todos(conn) if t["blocked_on"]]
 
 
+#: SQL that holds when task ``t`` is over: closed, cancelled, or delivered with its
+#: merge recorded. A delivered task whose pull request has not merged is still live.
+_TASK_OVER_SQL = (
+    "(t.status IN ('closed', 'cancelled') OR (t.status = 'delivered' AND "
+    "(t.merged_at IS NOT NULL OR t.merged_sha IS NOT NULL)))"
+)
+
+
+def ended_work_todo_ids(conn: sqlite3.Connection | None = None) -> list[int]:
+    """Open to-dos tied to work that is over, so a session start can leave them out.
+
+    A to-do is tied to ended work when its linked task is over, or its linked run has
+    tasks and every one of them is over. Nothing is changed: the to-dos stay open and
+    `mm todo list` still shows them.
+    """
+    conn = conn or init_db()
+    rows = conn.execute(
+        f"""
+        SELECT d.id FROM todos d
+        WHERE d.status = 'open' AND (
+          EXISTS (SELECT 1 FROM tasks t WHERE t.id = d.task_id AND {_TASK_OVER_SQL})
+          OR (
+            EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = d.run_id)
+            AND NOT EXISTS (
+              SELECT 1 FROM tasks t WHERE t.run_id = d.run_id AND NOT {_TASK_OVER_SQL}
+            )
+          )
+        )
+        ORDER BY d.id
+        """
+    ).fetchall()
+    return [int(r["id"]) for r in rows]
+
+
 def recently_done(conn: sqlite3.Connection | None = None, limit: int = 10) -> list[dict[str, Any]]:
     conn = conn or init_db()
     return [todo_dict(r) for r in store.list_todos(conn, status="done", limit=limit)]

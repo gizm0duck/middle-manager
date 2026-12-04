@@ -340,13 +340,24 @@ def cycle_dict(conn: sqlite3.Connection, cycle_id: int) -> dict[str, Any]:
     return data
 
 
-def assessment_prompt(cycle: dict[str, Any]) -> str:
-    """Render bounded instructions for the manager model, not for the user."""
+def assessment_prompt(cycle: dict[str, Any], *, evidence_limit: int | None = None) -> str:
+    """Render bounded instructions for the manager model, not for the user.
+
+    With ``evidence_limit``, evidence longer than that many characters is not inlined;
+    the prompt names the command that prints it instead.
+    """
     evidence = json.dumps(cycle["evidence"], sort_keys=True)
+    if evidence_limit is not None and len(evidence) > evidence_limit:
+        inspect = (
+            "Inspect its deterministic evidence, which is too long to load here, with "
+            f"`./bin/mm assessment show {cycle['id']} --json`."
+        )
+    else:
+        inspect = f"Inspect this deterministic evidence: {evidence}."
     return (
         f"Periodic performance assessment {cycle['id']} is due ({cycle['trigger']}). "
-        "Do it now without asking whether to begin. Inspect this deterministic evidence: "
-        f"{evidence}. Weigh the workers' reflections in it (their self-assessments and their "
+        f"Do it now without asking whether to begin. {inspect} "
+        "Weigh the workers' reflections in it (their self-assessments and their "
         "assessments of you — brief clarity, scope, steering, review) as first-class input, "
         "quoting them where they change a conclusion. Identify what improved, what "
         "underperformed, and the most likely root causes. Propose only 1-3 measurable "
@@ -511,14 +522,19 @@ def _append_memory(cycle: dict[str, Any], response: dict[str, str]) -> None:
         fh.write("\n".join(lines) + "\n")
 
 
-def hook_context(conn: sqlite3.Connection | None = None) -> str | None:
-    """Return context for a pending cycle at session start."""
+def hook_context(
+    conn: sqlite3.Connection | None = None, *, evidence_limit: int | None = None
+) -> str | None:
+    """Return context for a pending cycle at session start.
+
+    ``evidence_limit`` keeps long evidence out of the text (see ``assessment_prompt``).
+    """
     conn = conn or init_db()
     cycle = ensure_due(conn)
     if cycle is None:
         return None
     if cycle["status"] == "ready":
-        return assessment_prompt(cycle)
+        return assessment_prompt(cycle, evidence_limit=evidence_limit)
     if cycle["status"] == "awaiting_user":
         return (
             f"Assessment {cycle['id']} is waiting for user alignment. Briefly present its "

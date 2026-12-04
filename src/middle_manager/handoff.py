@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,27 @@ from middle_manager.state import init_db, store
 IN_FLIGHT = ("requested", "in_progress")
 NEEDS_ME = ("worker_done", "worker_stopped", "blocked", "needs_recovery", "failed")
 DONE = ("delivered",)
+
+# What a session start loads. The pickup context rides into every fresh session and
+# every compaction, so it stays small: live state first, then a bounded slice of the
+# to-do ledger and a count of the rest. On 2026-12-03 one long-running installation
+# injected 240 KB, almost all of it 385 open to-dos from work that had ended.
+
+#: The most to-dos blocked on the user that a session start lists.
+SESSION_TODOS_ON_USER = 10
+#: The most other open to-dos a session start lists, most recently added or updated first.
+SESSION_TODOS_RECENT = 15
+#: The longest a single to-do, task or run objective is shown at session start.
+SESSION_ITEM_CHARS = 240
+#: The longest a single warning is shown at session start.
+SESSION_WARNING_CHARS = 500
+#: The most tasks listed for one open run at session start.
+SESSION_RUN_TASKS = 10
+#: Assessment evidence longer than this is named by its command, not inlined.
+SESSION_EVIDENCE_CHARS = 2_000
+#: The whole session-start context (pickup, assessment, Command Center requests)
+#: stays at or under this many characters.
+SESSION_CONTEXT_BUDGET = 8_000
 
 _STATUS_HINT = {
     "requested": "queued, not started",
@@ -156,6 +178,7 @@ def collect(conn: sqlite3.Connection | None = None, *, recent_runs: int = 10) ->
         "assessment": assessment,
         "next": board.next_steps(conn),
         "waiting": board.waiting(conn),
+        "ended_work_todos": board.ended_work_todo_ids(conn),
         "supervisor": supervisor_status(),
         "health": health.check(conn, quiet_after=health.quiet_threshold()),
     }
@@ -343,20 +366,221 @@ def render_pickup_prompt(
     return "\n".join(lines)
 
 
-def render_session_context(data: dict[str, Any]) -> str | None:
-    """Compact pickup context for the SessionStart hook (fresh session or post-compaction)."""
+@dataclass(eq=False)
+class ContextPart:
+    """A piece of the session-start context that can be trimmed a line at a time.
+
+    ``lines`` starts with ``header`` lines that only introduce the items after them.
+    Trimming drops items from the end, and the header goes with the last item. Lower
+    ``priority`` numbers are kept longest. ``what`` and ``command`` name the part in
+    the line that says what was left out. Parts in the same ``block`` sit together; a
+    blank line separates blocks.
+    """
+
+    lines: list[str]
+    priority: int
+    what: str
+    command: str
+    header: int = 0
+    block: str = "pickup"
+    dropped: int = 0
+
+
+# Trim order, last first: recent to-dos, to-dos waiting on the user, the count of the
+# rest, warnings, open runs. Live state (a due assessment, what the user asked for in
+# the Command Center, the pickup header) is kept longest.
+PRIORITY_LIVE = 0
+PRIORITY_RUNS = 1
+PRIORITY_WARNINGS = 2
+PRIORITY_TODO_COUNT = 3
+PRIORITY_TODOS_ON_USER = 4
+PRIORITY_TODOS_RECENT = 5
+
+
+def _clip(text: str, limit: int) -> str:
+    """Text as one line of at most ``limit`` characters; longer text ends in "..."."""
+    flat = " ".join(str(text).split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: max(limit - 3, 0)].rstrip() + "..."
+
+
+def _on_user(t: dict[str, Any]) -> bool:
+    blocked = t.get("blocked_on") or ""
+    return blocked == "user" or blocked.startswith("user:")
+
+
+def _todo_item(t: dict[str, Any]) -> str:
+    return "  - " + _clip(_todo_brief(t), SESSION_ITEM_CHARS)
+
+
+def _todo_parts(data: dict[str, Any]) -> list[ContextPart]:
+    """The bounded to-do section: waiting on the user, the most recent, a count of the rest."""
+    ended = set(data.get("ended_work_todos") or ())
+    everything = [*data["next"], *data["waiting"]]
+    live = [t for t in everything if t["id"] not in ended]
+    live.sort(key=lambda t: (t.get("updated_at") or t.get("created_at") or "", t["id"]))
+    live.reverse()
+    on_user = [t for t in live if _on_user(t)][:SESSION_TODOS_ON_USER]
+    shown = {t["id"] for t in on_user}
+    recent = [t for t in live if t["id"] not in shown][:SESSION_TODOS_RECENT]
+    more = len(live) - len(on_user) - len(recent)
+    ended_count = len(everything) - len(live)
+
+    parts: list[ContextPart] = []
+    if on_user:
+        parts.append(
+            ContextPart(
+                ["- Waiting on the user (todo ledger):", *(_todo_item(t) for t in on_user)],
+                PRIORITY_TODOS_ON_USER,
+                "to-dos waiting on the user",
+                "mm todo list",
+                header=1,
+            )
+        )
+    if recent:
+        parts.append(
+            ContextPart(
+                ["- Next (todo ledger, most recent first):", *(_todo_item(t) for t in recent)],
+                PRIORITY_TODOS_RECENT,
+                "recent to-dos",
+                "mm todo list",
+                header=1,
+            )
+        )
+    counts: list[str] = []
+    if more:
+        counts.append(f"and {more} more open to-dos (`mm todo list`)")
+    if ended_count:
+        counts.append(
+            f"{ended_count} open to-dos tied to tasks or runs that have ended are not loaded"
+            + ("" if more else " (`mm todo list`)")
+        )
+    if counts:
+        parts.append(
+            ContextPart(
+                ["- " + "; ".join(counts) + "."],
+                PRIORITY_TODO_COUNT,
+                "to-do count",
+                "mm todo list",
+            )
+        )
+    return parts
+
+
+def _run_line(run: dict[str, Any]) -> str:
+    tasks = [*run["needs_me"], *run["in_flight"]]
+    briefs = [_clip(_task_brief(e), SESSION_ITEM_CHARS) for e in tasks[:SESSION_RUN_TASKS]]
+    hidden = len(tasks) - len(briefs)
+    if hidden:
+        briefs.append(f"and {hidden} more tasks (`mm run {run['id']}`)")
+    objective = _clip(run["objective"], SESSION_ITEM_CHARS)
+    return f'- Run {run["id"]} "{objective}": ' + "; ".join(briefs)
+
+
+def session_parts(data: dict[str, Any]) -> list[ContextPart]:
+    """The handoff's share of the session-start context, as trimmable parts.
+
+    Empty when nothing is open: no run needs anything and the ledger is empty.
+    """
     if not (data["open_runs"] or data["next"] or data["waiting"]):
-        return None
-    lines = [
-        "Middle Manager pickup context (from `mm` durable state; live state wins — "
-        "reconcile with `mm status`, `mm run <id>`, `mm health` before acting):",
-        *_snapshot_lines(data),
+        return []
+    parts = [
+        ContextPart(
+            [
+                "Middle Manager pickup context (from `mm` durable state; live state wins, so "
+                "reconcile with `mm status`, `mm run <id>`, `mm health` before acting):"
+            ],
+            PRIORITY_LIVE,
+            "pickup header",
+            "mm handoff",
+        )
     ]
+    runs = [_run_line(run) for run in data["open_runs"]] or [
+        "- Nothing in flight; nothing waiting on me."
+    ]
+    parts.append(ContextPart(runs, PRIORITY_RUNS, "open runs", "mm status"))
+    if data["assessment"]:
+        a = data["assessment"]
+        parts.append(
+            ContextPart(
+                [f"- Assessment cycle {a['id']} is {a['status']}; handle it via `mm assessment`."],
+                PRIORITY_LIVE,
+                "assessment notice",
+                "mm assessment status",
+            )
+        )
+    parts.extend(_todo_parts(data))
     warnings = warnings_for(data)
     if warnings:
-        lines.append("Attention:")
-        lines.extend(f"- {w}" for w in warnings)
-    return "\n".join(lines)
+        parts.append(
+            ContextPart(
+                ["Attention:", *(f"- {_clip(w, SESSION_WARNING_CHARS)}" for w in warnings)],
+                PRIORITY_WARNINGS,
+                "warnings",
+                "mm handoff",
+                header=1,
+            )
+        )
+    return parts
+
+
+def _render_parts(parts: list[ContextPart], omitted: str | None) -> str:
+    blocks: list[list[str]] = []
+    last: str | None = None
+    for part in parts:
+        if not part.lines:
+            continue
+        if part.block != last:
+            blocks.append([])
+            last = part.block
+        blocks[-1].extend(part.lines)
+    if omitted:
+        blocks.append([omitted])
+    return "\n\n".join("\n".join(b) for b in blocks)
+
+
+def _omitted_line(parts: list[ContextPart], budget: int) -> str | None:
+    gone = [p for p in parts if p.dropped]
+    if not gone:
+        return None
+    named = "; ".join(
+        f"{p.dropped} {'line' if p.dropped == 1 else 'lines'} of {p.what} (`{p.command}`)"
+        for p in gone
+    )
+    return f"Left out to stay under the {budget:,}-character session-start budget: {named}."
+
+
+def fit_to_budget(parts: list[ContextPart], budget: int = SESSION_CONTEXT_BUDGET) -> str | None:
+    """Join the parts, dropping whole lines from the lowest-priority parts until it fits.
+
+    A line is never cut in two. When anything is dropped, a last line says what was
+    left out and which command shows it.
+    """
+    parts = [replace(p, lines=list(p.lines), dropped=0) for p in parts if p.lines]
+    while True:
+        text = _render_parts(parts, _omitted_line(parts, budget))
+        if len(text) <= budget:
+            return text or None
+        trimmable = [p for p in parts if p.lines]
+        if not trimmable:
+            return _omitted_line(parts, budget)
+        part = max(trimmable, key=lambda p: (p.priority, parts.index(p)))
+        if len(part.lines) > part.header:
+            part.lines.pop()
+            part.dropped += 1
+        if len(part.lines) <= part.header:
+            part.lines = []
+
+
+def render_session_context(
+    data: dict[str, Any], budget: int = SESSION_CONTEXT_BUDGET
+) -> str | None:
+    """Compact pickup context for the SessionStart hook (fresh session or post-compaction).
+
+    Bounded: see ``session_parts`` for what loads and ``fit_to_budget`` for the cap.
+    """
+    return fit_to_budget(session_parts(data), budget)
 
 
 def write_snapshot(data: dict[str, Any], warnings: list[str]) -> Path:
