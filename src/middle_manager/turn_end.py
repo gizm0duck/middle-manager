@@ -115,11 +115,50 @@ def hold_push_line(branch: str | None, pull_request: str) -> str:
     )
 
 
-def _phase(row) -> str | None:
+def _payload(row) -> dict:
     try:
-        return json.loads(row["payload"]).get("phase")
+        payload = json.loads(row["payload"])
     except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _phase(row) -> str | None:
+    return _payload(row).get("phase")
+
+
+def _newest_note(conn, task_id: int) -> tuple[object | None, bool]:
+    """The task's newest progress note, and whether it was filed this turn."""
+    row = conn.execute(
+        "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'worker_progress' "
+        "AND json_extract(payload, '$.phase') IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None, False
+    started = conn.execute(
+        "SELECT MAX(id) AS id FROM events WHERE task_id = ? AND kind = 'resumed'", (task_id,)
+    ).fetchone()
+    boundary = int(started["id"] or 0) if started is not None else 0
+    return row, int(row["id"]) > boundary
+
+
+def turn_question(conn, task_id: int) -> str | None:
+    """The question a worker asked this turn, or None.
+
+    A worker that cannot go on files ``mm progress --phase blocked`` with its
+    question and stops. Real providers never report a blocked result of their
+    own, so this note is what makes the turn a question: the task lands
+    ``blocked`` and the note's text, verbatim, is the question ``mm answer`` and
+    a stored decision answer.
+    """
+    row, this_turn = _newest_note(conn, task_id)
+    if row is None or not this_turn:
         return None
+    payload = _payload(row)
+    if payload.get("phase") != "blocked":
+        return None
+    return str(payload.get("note") or "").strip() or "the worker is blocked and gave no reason"
 
 
 def _turn_phases(conn, task_id: int) -> tuple[str | None, str | None]:
@@ -133,18 +172,10 @@ def _turn_phases(conn, task_id: int) -> tuple[str | None, str | None]:
     to be typed ``progress`` is recorded under the same kind and says nothing
     about the gate.
     """
-    row = conn.execute(
-        "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'worker_progress' "
-        "AND json_extract(payload, '$.phase') IS NOT NULL ORDER BY id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
+    row, this_turn = _newest_note(conn, task_id)
     if row is None:
         return None, None
-    started = conn.execute(
-        "SELECT MAX(id) AS id FROM events WHERE task_id = ? AND kind = 'resumed'", (task_id,)
-    ).fetchone()
-    boundary = int(started["id"] or 0) if started is not None else 0
-    if int(row["id"]) > boundary:
+    if this_turn:
         return _phase(row), None
     return None, _phase(row)
 

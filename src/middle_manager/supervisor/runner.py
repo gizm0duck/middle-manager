@@ -440,6 +440,16 @@ class RunnerGuardian:
         else:
             verdict, _pushed = turn_end.rescue_unpushed(conn, spec.task_id, verdict)
 
+        # A worker that filed a `blocked` note this turn asked a question and
+        # stopped. Claude and Codex report only completed or failed, so the note is
+        # the only way a real worker blocks; its text is the question, verbatim.
+        if result.status == "completed":
+            question = turn_end.turn_question(conn, spec.task_id)
+            if question is not None:
+                result.status = "blocked"
+                result.question = question
+                verdict = turn_end.StopVerdict()
+
         task_status = _TERMINAL_STATUS.get(result.status, "failed")
         if verdict.stopped:
             task_status = turn_end.WORKER_STOPPED

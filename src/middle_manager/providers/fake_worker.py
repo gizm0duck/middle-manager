@@ -5,6 +5,10 @@ leased worktree, so the runner/spool/supervisor path is exercised end to end
 without any model. Behavior is driven by instruction markers:
 
 - ``ASK:<question>`` -> emit a blocked/question result and stop (no commit).
+- ``BLOCKNOTE:<question>`` -> what a real worker does: file ``--phase blocked``
+  with the question as its note, then end the turn with a completed result.
+- ``PLANNOTE`` -> file a ``--phase plan`` note and end the turn, as a worker told
+  to wait for its plan review does.
 - ``FAIL`` -> emit no result event and exit non-zero (failure path).
 - ``HOLD:<seconds>`` -> stay in a live turn for that long before finishing, so a
   test can steer, interrupt, or supersede a worker that is genuinely mid-turn.
@@ -166,6 +170,41 @@ def _work(spec: dict, session_id: str) -> int:
         # result event — exactly what a real interrupted worker looks like.
         _emit({"type": "progress", "session_id": session_id, "text": f"holding {hold}s"})
         time.sleep(hold)
+
+    if instructions.startswith("PLANNOTE"):
+        from middle_manager import progress
+
+        progress.record(
+            int(spec["task_id"]),
+            phase="plan",
+            note="add the widget behind the flag; verify with the unit suite. Claims: none",
+        )
+        _emit(
+            {
+                "type": "result",
+                "session_id": session_id,
+                "status": "completed",
+                "summary": "posted the plan and is waiting for review",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            }
+        )
+        return 0
+
+    if instructions.startswith("BLOCKNOTE:"):
+        from middle_manager import progress
+
+        question = instructions[len("BLOCKNOTE:") :].strip() or "need direction"
+        progress.record(int(spec["task_id"]), phase="blocked", note=question)
+        _emit(
+            {
+                "type": "result",
+                "session_id": session_id,
+                "status": "completed",
+                "summary": "asked a question and ended the turn",
+                "usage": {"input_tokens": 100, "output_tokens": 10},
+            }
+        )
+        return 0
 
     if instructions.startswith("ASK:"):
         question = instructions[len("ASK:") :].strip() or "need direction"

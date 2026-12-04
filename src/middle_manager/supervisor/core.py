@@ -184,9 +184,6 @@ class Supervisor:
         self._leases: dict[int, object] = {}
         #: Every admitted execution, pending or bound, by token.
         self._executions: dict[str, _Execution] = {}
-        # Question fingerprints already auto-answered per task; a fingerprint that
-        # reappears after its stored answer is escalated instead of looping.
-        self._auto_answered: dict[int, set[str]] = {}
 
     # ------------------------------------------------------------------ #
     # Dispatch
@@ -888,6 +885,16 @@ class Supervisor:
             raise SupervisorError(str(exc)) from exc
         from middle_manager.config import default_worker_provider
 
+        # A blocked worker is waiting for an answer. A bare resume would send it
+        # back with nothing, so it is refused and pointed at the answer instead.
+        if task["status"] == "blocked" and not (message or "").strip() and continuation is None:
+            question = _last_question(conn, task_id)
+            asked = f": {question}" if question else ""
+            raise SupervisorError(
+                f"task {task_id} is blocked on a question{asked}. Answer it with "
+                f'`mm answer {task_id} --answer "..."` (recorded and reused), or resume '
+                "with --message to say something else"
+            )
         provider = task["provider"] or default_worker_provider()
         model, reasoning = task["model"], task["reasoning"]
         if provider in ("claude", "codex"):
@@ -938,7 +945,14 @@ class Supervisor:
         pull_request = turn_end.open_pull_request(conn, task)
         if message is None:
             recorded = turn_end.latest_stop_verdict(conn, task_id)
-            if recorded is not None and task["status"] == turn_end.WORKER_STOPPED:
+            # A worker that stopped after its plan note was told to wait for the
+            # plan review; that review is all it should hear, not "you were cut
+            # short, finish and push".
+            if (
+                recorded is not None
+                and task["status"] == turn_end.WORKER_STOPPED
+                and recorded.phase != "plan"
+            ):
                 message = recorded.resume_message(pull_request=pull_request)
         # Review feedback the worker has not heard yet rides this resume: a bare
         # resume after request-changes used to send nothing at all (issue #102).
@@ -1627,7 +1641,6 @@ class Supervisor:
                 decision_id=decision_id,
                 scope=scope,
             )
-        self._auto_answered.setdefault(task_id, set()).add(decisions.fingerprint(question))
         payload = {
             "task_id": task_id,
             "question": question,
@@ -1750,9 +1763,7 @@ class Supervisor:
         is left actionable so the human is not looped.
         """
         conn = init_db()
-        fp = decisions.fingerprint(question)
-        answered = self._auto_answered.setdefault(spec.task_id, set())
-        if fp in answered:
+        if _auto_answered_before(conn, spec.task_id, question):
             store.append_event(
                 conn,
                 kind="blocked",
@@ -2238,6 +2249,27 @@ def _task_context(conn, task_id: int) -> str | None:
         return None
     base = row["base_sha"]
     return f"repo@{base[:12]}" if base else None
+
+
+def _auto_answered_before(conn, task_id: int, question: str) -> bool:
+    """Whether a stored decision already answered this question for this task.
+
+    Read from the recorded ``auto_answered`` events, so the guard against looping
+    a worker on the same answer survives a supervisor restart.
+    """
+    import json
+
+    fp = decisions.fingerprint(question)
+    for row in conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'auto_answered'", (task_id,)
+    ).fetchall():
+        try:
+            asked = json.loads(row["payload"]).get("question")
+        except (TypeError, ValueError):
+            continue
+        if asked and decisions.fingerprint(str(asked)) == fp:
+            return True
+    return False
 
 
 def _last_question(conn, task_id: int) -> str | None:

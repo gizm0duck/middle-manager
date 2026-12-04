@@ -12,6 +12,7 @@ import json
 import subprocess
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -443,6 +444,29 @@ def test_a_rebased_remote_branch_moves_the_worktree_and_records_an_event(
 
     # Second call: nothing left to do.
     assert stacks.sync_worktree_with_remote(task["id"])["action"] == "none"
+
+
+def test_a_cascade_never_resets_over_uncommitted_work(server, source_repo) -> None:
+    """Moving onto a rewritten remote is a hard reset; uncommitted edits stop it.
+
+    A refused auto-commit leaves the worker's edits uncommitted on purpose, and a
+    resume used to reset them away without a word.
+    """
+    srv, client = server
+    task = _task_on_a_pushed_branch(client, source_repo)
+    head = _git(task["worktree_path"], "rev-parse", "HEAD")
+    _cascade_remote_branch(source_repo, task["branch"])
+    tracked = f"mm-fake-{task['id']}.txt"
+    edited = Path(task["worktree_path"]) / tracked
+    edited.write_text("work a refused auto-commit left behind\n", encoding="utf-8")
+    _git(task["worktree_path"], "add", tracked)
+
+    with pytest.raises(stacks.StackError) as exc:
+        stacks.sync_worktree_with_remote(task["id"])
+    assert tracked in str(exc.value)
+    assert "nothing was moved" in str(exc.value)
+    assert _git(task["worktree_path"], "rev-parse", "HEAD") == head
+    assert edited.read_text(encoding="utf-8") == "work a refused auto-commit left behind\n"
 
 
 def test_a_diverged_worktree_is_refused_with_both_commits_named(server, source_repo) -> None:

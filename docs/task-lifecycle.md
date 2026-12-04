@@ -12,7 +12,7 @@ the manager schedules, nags, and reports off it, and the heartbeat treats
 | `in_progress` | A worker session is live, or is being started right now. |
 | `worker_done` | The worker finished a turn and reached its stored terminal phase. A `done` task also has nothing unpushed; a `review` task stays local for manager review and delivery. Neither may leave a backgrounded command hanging. |
 | `worker_stopped` | The turn ended mid-gate. Not terminal, not a failure — the work is there and unfinished, and `mm resume` picks it up. |
-| `blocked` | The worker asked a question and stopped. |
+| `blocked` | The worker asked a question and stopped: its newest note this turn is `--phase blocked`, and that note's text is the question. A bare `mm resume` is refused; `mm answer` (or a stored decision) resumes it. |
 | `failed` | The worker's *current* session ended without a result. |
 | `needs_recovery` | The runner process vanished without recording a result. |
 | `delivered` | Pushed after an approved review, with its pull request open (or `--no-pr` said to deliver without one). A delivery that could not open the pull request it was asked for leaves the task where it was. |
@@ -99,7 +99,20 @@ default). `mm resume --ends-at ...` can override and persist it; otherwise resum
 keeps the stored value. `mm progress --phase done` is refused without a state
 change for a review-ending task.
 
-So a completed turn is now judged on evidence. Any of these means the task lands
+A worker that needs a ruling files `mm progress <id> --phase blocked --note
+"<question>"` and ends its turn. Claude and Codex report only a completed or failed
+result, so that note is how a real worker asks: when the newest note of the turn is
+`blocked`, the task lands `blocked` and a `question` event carries the note's text
+word for word. The preamble tells workers what the note holds: the question, the
+options they see, and what they will do with each answer. `mm answer <id> --answer
+...` records the answer as a decision and resumes the worker with it; a stored
+decision that matches answers it on its own and records `auto_answered` with the
+decision's id. A question that comes back after its stored answer was sent goes to
+the manager instead of looping; that check reads the `auto_answered` events, so it
+holds across a supervisor restart. A bare `mm resume` of a blocked task is refused
+and names `mm answer`; `--message` still resumes it with something else.
+
+Otherwise a completed turn is judged on evidence. Any of these means the task lands
 in `worker_stopped` instead:
 
 | Signal | What it means |
@@ -120,7 +133,8 @@ refused rather than committed.
 
 `mm run` surfaces the reason next to the event, `mm task <id>` shows it, and
 `mm resume <id>` **with no `--message`** sends the worker back in with what was cut
-short — the unfinished gate, the unpushed commits, and the instruction to run the
+short (except after a plan note: a worker that stopped to wait for its plan review
+hears only that review) — the unfinished gate, the unpushed commits, and the instruction to run the
 suite in the foreground, file the done note, and push. Claude workers are told the
 same thing up front in the injected command rules.
 
@@ -295,6 +309,7 @@ for that first:
 | --- | --- |
 | The remote branch holds commits the worktree lacks, and the worktree holds nothing whose patch is not already upstream | The worktree is reset onto the remote branch and a `worktree_cascaded` event records both commits. |
 | Both sides hold commits nothing upstream matches | The command is **refused**, naming both commits. Nothing is force-pushed: which commits survive is a judgement call, not a default. |
+| The remote was rewritten, but the worktree holds uncommitted changes to tracked files (for example, work a refused auto-commit left behind) | The command is **refused**, naming the files. The move is a hard reset, which would throw them away; commit them or set them aside first. |
 | Anything else | Nothing happens. |
 
 "Holds commits the remote lacks" is a question about *patches*, not SHAs

@@ -274,8 +274,12 @@ def worker_context(name: str, *, task_id: int | None = None, ends_at: str = "don
         "evidence for its premise the same way. Your manager reviews the plan early and may "
         "steer you if the approach is off; a task that runs without a plan gets flagged.\n"
         f"- As you go: `mm progress {tid} --phase implement|test|review --note "
-        '"<what you did / what\'s next>"`; if you are stuck: `--phase blocked --note '
-        '"<why>"`. Keep notes short. If a course-correction arrives, adjust and report it.\n'
+        '"<what you did / what\'s next>"`. Keep notes short. If a course-correction '
+        "arrives, adjust and report it.\n"
+        f"- If you need a ruling to go on, ask for it: `mm progress {tid} --phase blocked "
+        '--note "<question>"`, then end your turn. The note is passed to your manager word '
+        "for word as your question, so it holds three things: the question, the options you "
+        "see, and what you will do with each answer. The answer resumes you.\n"
         "- Stop and flag instead of working around it. If the brief turns out wrong, or the "
         "work needs something Out of scope excludes, stop: post `--phase blocked` and put "
         'the conflict, its effect on the Goals and the smallest fix under "Flagged, not '
