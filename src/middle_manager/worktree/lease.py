@@ -200,7 +200,7 @@ class LeaseManager:
         lease_id = data["lease_id"]
         base_sha = _git(["rev-parse", "HEAD"], cwd=worktree_path)
         # Treehouse hands out a pooled checkout; give the task its own branch so
-        # delivery can push HEAD:<branch> exactly as with the git backend.
+        # delivery can push its head to <branch> exactly as with the git backend.
         if branch and _branch_exists(worktree_path, branch):
             _git(["switch", branch], cwd=worktree_path)
         else:

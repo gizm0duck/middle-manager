@@ -35,7 +35,7 @@ class CodexAdapter(ProviderAdapter):
         return capabilities_for("codex")
 
     def worker_prompt(self, spec: TaskSpec) -> str:
-        """No command rules (Codex has a real shell), but the same environment block.
+        """No shell rules (Codex has a real shell); the push rule and the environment block.
 
         Where receipts go, which suite is the local gate, and which database stack
         is this task's are facts about the repository, so a Codex worker reads the

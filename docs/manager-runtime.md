@@ -951,23 +951,37 @@ that see one slice with no context.
     moment (`git ls-remote`, the commit fetched if missing); a local branch or
     remote-tracking ref is never trusted, because a worker shares the clone's refs,
     and the base recorded at dispatch is not used either. A stacked layer's range
-    therefore includes the layers below it. Each content any of those commits gives
-    a file (with rename detection off) is read by its blob id, so a secret added in
-    one commit and deleted, or overwritten, in a later one is still caught: the
-    refusal says it is still in the branch's history and that the way out is to
-    rewrite the branch or `--allow-file`. If a file is caught, mm refuses, names
-    the files and pushes nothing (`mm deliver` opens no pull request either).
-    `mm deliver N --allow-file <path> --reason "..."` lets the file through and
-    records a `file_gate_override` event with each file's path, its content (git
-    blob id) and the reason; an `--allow-file` that names no caught file (a typo,
-    a directory, a glob) is refused. That decision covers the same path with the
-    same content on every later push of the task — rescue, `mm task push` and
-    deliver alike — and of the stack layers above it; other content at that path
-    needs a new decision. The rescue push makes no decision of its own: when
-    nothing recorded covers a file, the turn lands `worker_stopped` with the file
-    names. A forge that cannot be asked refuses the push.
+    therefore includes the layers below it. The commits are listed with git's
+    plumbing (`rev-list` into `diff-tree`), which ignores the user's `log.*`
+    settings such as `log.showSignature`, and output mm cannot read refuses the
+    push. Each content any of those commits gives a file (with rename detection
+    off) is read by its blob id, so a secret added in one commit and deleted, or
+    overwritten, in a later one is still caught. The refusal counts the contents
+    of each file and says where each one is (`.env (...; 2 contents: 1 at the
+    head, 1 only in history)`), names the files and pushes nothing (`mm deliver`
+    opens no pull request either). The push then sends exactly the commit that
+    was checked (`<sha>:refs/heads/<branch>`), never `HEAD` read a second time.
+    `mm deliver N --allow-file <path> --reason "..."` lets through the file's
+    content **at the head** (or its one content, when the head no longer has the
+    file); each content that is only in the branch's history needs `--allow-history
+    <path>` as well, so a placeholder at the head never carries a real token from
+    an earlier commit. Each is recorded in a `file_gate_override` event with the
+    file's path, the content (git blob id) and the reason; a flag that covers no
+    caught content (a typo, a directory, a glob) is refused. That decision covers
+    the same path with the same content on every later push of the task — rescue,
+    `mm task push` and deliver alike — and of the stack layers above it; other
+    content at that path needs a new decision. The rescue push makes no decision
+    of its own: when nothing recorded covers a file, the turn lands
+    `worker_stopped` with the file names. A forge that cannot be asked refuses the
+    push. In a **shallow clone**, a commit at the clone's shallow boundary is never
+    read as adding its tree (it came from the forge); when the range reaches that
+    boundary before the forge's default branch, mm deepens its copy of that branch
+    (50, then 500 more commits) and refuses as "cannot be listed", naming `git
+    fetch --unshallow`, if the two still do not meet.
 
-  Workers do not push: their command rules say to commit and file the report, and
+  Workers do not push: every provider's worker prompt (Claude's command rules,
+  and the push rule a Codex worker gets in their place) says to commit and file
+  the report, and
   mm pushes the branch at turn end and at delivery, through this gate. Two limits.
   A worker that runs `git push` anyway is **not stopped at push time**; `mm
   deliver` still refuses that branch, so a person hears about it before any

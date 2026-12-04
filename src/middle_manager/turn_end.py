@@ -467,15 +467,23 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
 
     # A secret-shaped or oversized file this branch adds is never pushed on the
     # worker's behalf. There is no override here: the turn stops and names it.
-    refused = file_gate.check_task_push(conn, task, worktree=worktree, remote=remote).refusal
-    if refused:
+    # The push sends exactly the commit checked, never HEAD resolved a second time.
+    refused = file_gate.check_task_push(
+        conn, task, worktree=worktree, remote=remote, head=sha or ""
+    ).refusal
+    if refused or not sha:
         return PushResult(
-            task_id=task_id, pushed=False, branch=branch, remote=remote, sha=sha, stderr=refused
+            task_id=task_id,
+            pushed=False,
+            branch=branch,
+            remote=remote,
+            sha=sha,
+            stderr=refused or "the worktree has no head commit to push",
         )
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     repos.prepare_shallow_push(worktree, remote, [default_branch, branch])
     proc = subprocess.run(
-        ["git", "-C", worktree, "push", remote, f"HEAD:{branch}"],
+        ["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"],
         capture_output=True,
         text=True,
         check=False,

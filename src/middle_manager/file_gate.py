@@ -13,9 +13,11 @@ way, both reading the same rules:
    including a delivery of a branch that is already pushed — reads every commit
    the forge's default branch does not hold (asked of the forge, never a local
    ref) and each content those commits give a file, and refuses, pushing nothing,
-   when one is caught. ``mm deliver N --allow-file PATH --reason "..."`` lets that
-   path's content through and records it; the record holds for every later push
-   of the task and of the layers above it. The rescue push makes no decision.
+   when one is caught, then pushes exactly the commit it checked.
+   ``mm deliver N --allow-file PATH --reason "..."`` lets that path's content at
+   the head through (``--allow-history PATH`` each content only in history) and
+   records each by blob id; the record holds for every later push of the task and
+   of the layers above it. The rescue push makes no decision.
 
 What counts, for an added file only (a file the repository already tracks is
 never caught):
@@ -45,7 +47,7 @@ import posixpath
 import re
 import subprocess
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 #: Base-name patterns of files that usually hold a secret. Last match wins; a
 #: leading ``!`` exempts (the ``.env`` templates people do commit).
@@ -78,6 +80,11 @@ CONTENT_SCAN_BYTES = 64 * 1024
 
 #: How long one git call of the push gate may take.
 GIT_TIMEOUT_SECONDS = 120
+
+#: How far, in commits, a shallow clone's copy of the forge's default branch is
+#: deepened, step by step, when the range reaches the clone's shallow boundary
+#: before it reaches that branch. Past the last step the push is refused.
+SHALLOW_DEEPEN_STEPS: tuple[int, ...] = (50, 500)
 
 
 @dataclass(frozen=True)
@@ -211,6 +218,15 @@ class GateError(RuntimeError):
     """The push gate could not read the range, so nothing may be pushed."""
 
 
+class Unconnected(GateError):
+    """The range reached the shallow clone's boundary before any excluded tip.
+
+    A commit in the clone's shallow file is held without its parents, so its
+    patch would be its whole tree. That boundary came from the forge, not from
+    the task, so it is never read as adding anything.
+    """
+
+
 @dataclass(frozen=True)
 class Added:
     """One content a commit in the range gave a file: its path and its blob id."""
@@ -227,6 +243,8 @@ def _git(worktree: str, *args: str, stdin: bytes | None = None) -> subprocess.Co
             capture_output=True,
             check=False,
             timeout=GIT_TIMEOUT_SECONDS,
+            # A credential prompt would wait out the timeout inside the supervisor.
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise GateError(f"git could not list the files this push adds: {exc}") from exc
@@ -270,21 +288,46 @@ def added_blobs(
     version of an added file (an override covers one content). Rename detection is
     off, so `git mv .env.example .env` adds ``.env``. A path the forge's default
     branch (``tracked``) holds is never caught: the repository already tracks it.
+
+    Listed with plumbing (``rev-list`` into ``diff-tree``), which reads none of
+    the user's ``log.*`` settings: ``log.showSignature`` once put signature text
+    in front of each commit's first file and hid it, and ``log.showRoot false``
+    hid a root commit. Output the parser does not understand refuses. A range
+    that reaches the shallow clone's boundary is :class:`Unconnected`.
     """
+    from middle_manager import repos
+
+    listed = _git(worktree, "rev-list", head, "--not", *[ref for ref in exclude if ref], "--")
+    if listed.returncode != 0:
+        said = listed.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise GateError(
+            f"git could not list the commits {head[:12]} adds"
+            + (": " + " ".join(said) if said else "")
+        )
+    commits = listed.stdout.decode().split()
+    boundary = repos.shallow_roots(worktree).intersection(commits)
+    if boundary:
+        raise Unconnected(
+            f"the range reaches the shallow clone's boundary at {sorted(boundary)[0][:12]} "
+            "before the forge's branch"
+        )
+    if not commits:
+        return []
     proc = _git(
         worktree,
-        "log",
-        "--no-renames",
+        "diff-tree",
+        "--stdin",
+        "--root",
+        "-r",
+        # `-m --first-parent` diffs a merge against every parent in diff-tree.
         "--diff-merges=first-parent",
+        "--no-renames",
         "--diff-filter=AMT",
         "--raw",
         "-z",
         "--no-abbrev",
-        "--format=",
-        head,
-        "--not",
-        *[ref for ref in exclude if ref],
-        "--",
+        "--no-commit-id",
+        stdin="".join(f"{sha}\n" for sha in commits).encode(),
     )
     if proc.returncode != 0:
         said = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
@@ -294,19 +337,7 @@ def added_blobs(
         )
     found: list[Added] = []
     seen: set[Added] = set()
-    tokens = proc.stdout.split(b"\0")
-    i = 0
-    while i < len(tokens):
-        meta = tokens[i].lstrip(b"\n")
-        i += 1
-        if not meta.startswith(b":") or i >= len(tokens):
-            continue
-        path = tokens[i].decode("utf-8", "surrogateescape")
-        i += 1
-        fields = meta[1:].split()
-        if len(fields) < 5 or fields[1] == b"160000":
-            continue  # malformed, or a submodule: a commit, not a file
-        added = Added(path=path, blob=fields[3].decode())
+    for added in _raw_records(proc.stdout):
         if added not in seen:
             seen.add(added)
             found.append(added)
@@ -314,6 +345,32 @@ def added_blobs(
         known = _tree_blobs(worktree, tracked, [a.path for a in found])
         found = [a for a in found if a.path not in known]
     return found
+
+
+def _raw_records(out: bytes) -> Iterable[Added]:
+    """The ``Added`` records of ``diff-tree --raw -z`` output, failing closed.
+
+    Each record is ``:<mode> <mode> <blob> <blob> <status>`` then its path. Any
+    other token (other than the empty one after the last NUL) is a
+    :class:`GateError`: a skipped token once hid a file.
+    """
+    tokens = out.split(b"\0")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    i = 0
+    while i < len(tokens):
+        meta = tokens[i]
+        fields = meta[1:].split() if meta.startswith(b":") else []
+        if len(fields) != 5 or i + 1 >= len(tokens):
+            raise GateError(
+                "git listed the files this push adds in a form mm does not read: "
+                + meta[:80].decode("utf-8", "replace")
+            )
+        path = tokens[i + 1].decode("utf-8", "surrogateescape")
+        i += 2
+        if fields[1] == b"160000":
+            continue  # a submodule: a commit, not a file
+        yield Added(path=path, blob=fields[3].decode())
 
 
 def _batch(worktree: str, blobs: list[str], *, contents: bool) -> dict:
@@ -398,17 +455,11 @@ def refusal(
     leaked: set[str],
     remote_ref: str,
     override: str,
-    history_only: set[str] = frozenset(),
 ) -> str:
     """The words a refused push says: what, why, what is already out, what to do."""
     text = f"refusing to push: this branch adds {len(caught)} file(s) mm will not push: " + (
         describe(caught)
     )
-    if history_only:
-        text += (
-            f". Gone from the head but still in the branch's history, which a push sends: "
-            f"{', '.join(sorted(history_only))}"
-        )
     if leaked:
         text += (
             f". Already on the forge ({remote_ref}): {', '.join(sorted(leaked))} — treat "
@@ -417,6 +468,20 @@ def refusal(
         )
     text += f". Rewrite the branch's history without it, or {override}"
     return text
+
+
+def _where(reason: str, *, at_head: int, in_history: int) -> str:
+    """``reason`` plus how many contents of the file there are and where each one is.
+
+    A push sends every content in the range, not just the head's, so a file with
+    a placeholder at the head and a real token in history must say so.
+    """
+    if at_head + in_history == 1:
+        return f"{reason}; {'at the head' if at_head else 'only in history'}"
+    return (
+        f"{reason}; {at_head + in_history} contents: {at_head} at the head, "
+        f"{in_history} only in history"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -518,12 +583,62 @@ class PushCheck:
     undecided: dict[Added, str]
     #: Why the push is refused, or None when it may go.
     refusal: str | None
+    #: The undecided contents the caller's ``--allow-file`` and ``--allow-history``
+    #: cover, for it to record with the override.
+    let_through: dict[Added, str] = field(default_factory=dict)
+    #: An allow flag that covers no caught content, in words, for the caller to refuse.
+    unmatched: list[str] = field(default_factory=list)
+
+
+def _deepen(worktree: str, remote: str, branch: str, commits: int) -> None:
+    """Fetch ``commits`` more of ``branch``'s history below the shallow boundary."""
+    from middle_manager import repos
+
+    fetched = _git(
+        worktree,
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        f"--deepen={commits}",
+        remote,
+        f"refs/heads/{branch}",
+    )
+    if fetched.returncode != 0:
+        raise GateError(f"the forge's {branch} could not be deepened to compare")
+    repos.reconnect_shallow(worktree)
+
+
+def _added_connected(
+    worktree: str, remote: str, default_branch: str, head: str, exclude: list[str], tracked: str
+) -> list[Added]:
+    """:func:`added_blobs`, deepening a shallow clone's default branch until it connects."""
+    for step in (0, *SHALLOW_DEEPEN_STEPS):
+        if step:
+            _deepen(worktree, remote, default_branch, step)
+        try:
+            return added_blobs(worktree, head, exclude, tracked=tracked)
+        except Unconnected as exc:
+            why = str(exc)
+    raise GateError(
+        f"{why}, even {sum(SHALLOW_DEEPEN_STEPS)} commits deeper; run `git fetch "
+        f"--unshallow {remote}` in the clone, or deliver from a full clone"
+    )
 
 
 def check_task_push(
-    conn, task, *, worktree: str, remote: str, allow_paths: Iterable[str] = ()
+    conn,
+    task,
+    *,
+    worktree: str,
+    remote: str,
+    head: str | None = None,
+    allow_paths: Iterable[str] = (),
+    allow_history: Iterable[str] = (),
 ) -> PushCheck:
-    """Check the commits a push of ``task``'s branch would carry.
+    """Check the commits a push of ``head`` (the worktree's HEAD by default) would carry.
+
+    The caller pushes exactly ``head``, never ``HEAD`` resolved again: a commit
+    made after the check would ride the push unchecked.
 
     The range is every commit reachable from the head that the forge's default
     branch does not hold, as the forge reports it now (never a local branch, never
@@ -531,54 +646,81 @@ def check_task_push(
     a stacked task, and a branch the worker already pushed itself, which delivery
     must still refuse. A plain starting branch (not a task) the forge holds is left
     out too. A caught content is let through only by a recorded override for that
-    path and content, on this task or a layer below, or, for the caller to record,
-    by a path in ``allow_paths``. A range that cannot be read refuses.
+    path and content, on this task or a layer below, or, for the caller to record:
+    a path in ``allow_paths`` covers its content at the head (or its one content,
+    when the head no longer has the file), and a path in ``allow_history`` covers
+    each content of it that is not the head's. A range that cannot be read refuses.
     """
     from middle_manager import repos
 
-    head_proc = _git(worktree, "rev-parse", "HEAD")
-    head = head_proc.stdout.decode().strip() if head_proc.returncode == 0 else ""
+    if head is None:
+        head_proc = _git(worktree, "rev-parse", "HEAD")
+        head = head_proc.stdout.decode().strip() if head_proc.returncode == 0 else ""
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     plain_base = task["stacked_on"] if not task["stacked_on_task"] else None
     if not head or not default_branch:
         return PushCheck({}, {}, _unlistable("no head or no default branch on record"))
+    allow_file, allow_old = set(allow_paths), set(allow_history)
     try:
         tips = forge_tips(worktree, remote, [default_branch, plain_base or "", task["branch"]])
         if default_branch not in tips:
             raise GateError(f"the forge ({remote}) has no {default_branch} to compare with")
-        exclude = [tips[default_branch]] + ([tips[plain_base]] if plain_base in tips else [])
-        added = added_blobs(worktree, head, exclude, tracked=tips[default_branch])
+        main_tip = tips[default_branch]
+        exclude = [main_tip] + ([tips[plain_base]] if plain_base in tips else [])
+        added = _added_connected(worktree, remote, default_branch, head, exclude, main_tip)
         repo_row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
         caught = check_added(added, worktree, rules_for(repo_row))
         decided = recorded_overrides(conn, task)
         undecided = {item: why for item, why in caught.items() if item not in decided}
-        allow = set(allow_paths)
-        blocking = {item: why for item, why in undecided.items() if item.path not in allow}
+        at_head = _tree_blobs(worktree, head, sorted({item.path for item in caught}))
+        contents: dict[str, int] = {}
+        for item in undecided:
+            contents[item.path] = contents.get(item.path, 0) + 1
+
+        def covered(item: Added) -> bool:
+            head_blob = at_head.get(item.path)
+            if item.blob == head_blob:
+                return item.path in allow_file
+            if head_blob is None and contents[item.path] == 1 and item.path in allow_file:
+                return True
+            return item.path in allow_old
+
+        let_through = {item: why for item, why in undecided.items() if covered(item)}
+        unmatched = [
+            f"--allow-file {path} names no file the secret-file gate caught on this branch"
+            for path in sorted(allow_file - {item.path for item in caught})
+        ] + [
+            f"--allow-history {path} names no caught file with a content only in history"
+            for path in sorted(allow_old)
+            if not any(i.path == path and i.blob != at_head.get(path) for i in caught)
+        ]
+        blocking = {item: why for item, why in undecided.items() if item not in let_through}
         if not blocking:
-            return PushCheck(caught, undecided, None)
-        at_head = _tree_blobs(worktree, head, [item.path for item in blocking])
-        history_only = {item.path for item in blocking if at_head.get(item.path) != item.blob}
+            return PushCheck(caught, undecided, None, let_through, unmatched)
         leaked: set[str] = set()
         published = tips.get(task["branch"])
         if published:
-            out = set(added_blobs(worktree, published, exclude))
+            out = set(_added_connected(worktree, remote, default_branch, published, exclude, ""))
             leaked = {item.path for item in blocking if item in out}
     except GateError as exc:
         return PushCheck({}, {}, _unlistable(str(exc)))
+    named: dict[str, str] = {}
+    for path, why in by_path(blocking).items():
+        here = sum(1 for i in blocking if i.path == path and i.blob == at_head.get(path))
+        older = sum(1 for i in blocking if i.path == path) - here
+        named[path] = _where(why, at_head=here, in_history=older)
     override = (
         f"if it truly belongs on the branch, `mm deliver {task['id']} --allow-file <path> "
-        '--reason "..."` lets that content through and records that you did'
+        '--reason "..."` lets its content at the head through (or its one content, when '
+        "the head no longer has it), `--allow-history <path>` each content only in "
+        "history, and either records that you did"
     )
     return PushCheck(
         caught,
         undecided,
-        refusal(
-            by_path(blocking),
-            leaked=leaked,
-            remote_ref=f"{remote}/{task['branch']}",
-            override=override,
-            history_only=history_only,
-        ),
+        refusal(named, leaked=leaked, remote_ref=f"{remote}/{task['branch']}", override=override),
+        let_through,
+        unmatched,
     )
 
 

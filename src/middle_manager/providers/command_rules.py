@@ -11,7 +11,8 @@ section to say all of that. Hand-copied rules drift and get forgotten, and a
 worker that hits a denial with nowhere to record it either retries blindly or
 goes quiet. So the rules live here, in one place, and the runtime prepends them
 at dispatch. Codex workers run in their own sandbox with a real shell and get
-nothing.
+none of the shell rules, but every provider gets the one rule that is not about
+the shell: do not push (:data:`PUSH_RULE`).
 """
 
 from __future__ import annotations
@@ -23,6 +24,16 @@ HEADING = "Command rules for this environment"
 #: adapter launches workers with this as that cap (see ``ClaudeAdapter.child_env``).
 #: Before that, the rule asked for 20 minutes and the tool quietly cut the suite at 10.
 GATE_TIMEOUT_MS = 1_200_000
+
+#: The heading of the block a provider without shell rules gets.
+PUSH_HEADING = "Pushing"
+
+#: Every provider's worker reads this: a worker's own push goes around the
+#: secret-file gate (:mod:`middle_manager.file_gate`), so every push is mm's.
+PUSH_RULE = (
+    "- **Do not push.** Commit your work on `{branch}` and file your report; mm checks\n"
+    "  the branch and pushes it for you when your turn ends and again at delivery."
+)
 
 _CLAUDE_RULES = """\
 ## Command rules for this environment
@@ -43,8 +54,7 @@ These are not style preferences — anything else is denied before it runs.
   {timeout_ms} ms ({timeout_minutes} minutes) — never as a background task. A backgrounded
   command is killed when your turn ends, so a suite you left running in the
   background never finished and its result is worthless.
-- **Do not push.** Commit your work on `{branch}` and file your report; mm checks
-  the branch and pushes it for you when your turn ends and again at delivery.
+{push_rule}
 - **Do not try to open a pull request.** You have no `gh` and no forge
   credentials. Commit and stop; the manager opens the PR from your branch.
 - Your `--phase plan` note ends with **Claims:** — each load-bearing fact the plan
@@ -75,15 +85,19 @@ def command_rules(provider: str, branch: str | None = None, environment: str | N
     ``environment`` is the per-repository environment block dispatch rendered
     (:mod:`middle_manager.environment`): the evidence directory, the local gate,
     the private database stack, the push-hook policy. It is appended after the
-    command rules for a Claude worker and is the whole block for a Codex worker,
-    whose sandbox has a real shell and needs no command rules — the environment
-    facts are the repository's, not the provider's.
+    command rules for a Claude worker. A Codex worker's sandbox has a real shell
+    and needs no command rules, so it gets the push rule alone, then the same
+    environment block — the environment facts are the repository's, not the
+    provider's.
     """
     block = (environment or "").strip()
+    push_rule = PUSH_RULE.format(branch=branch or "<your task branch>")
     if provider != "claude":
-        return f"{block}\n" if block else ""
+        lead = f"## {PUSH_HEADING}\n\n{push_rule}\n"
+        return f"{lead}\n{block}\n" if block else lead
     rules = _CLAUDE_RULES.format(
         branch=branch or "<your task branch>",
+        push_rule=push_rule,
         timeout_ms=GATE_TIMEOUT_MS,
         timeout_minutes=GATE_TIMEOUT_MS // 60_000,
     )

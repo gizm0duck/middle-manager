@@ -173,7 +173,7 @@ def test_a_secret_added_then_deleted_is_still_refused(mm_home, source_repo):
 
     result = turn_end.push_lease_branch(conn, task_id)
     assert not result.pushed
-    assert ".env" in result.stderr and "still in the branch's history" in result.stderr
+    assert ".env" in result.stderr and "only in history" in result.stderr
     assert "Rewrite the branch's history" in result.stderr and "--allow-file" in result.stderr
     assert _remote_sha(source_repo, branch) is None
 

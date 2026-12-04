@@ -21,7 +21,7 @@ from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.claude import ClaudeAdapter
 from middle_manager.providers.codex import CodexAdapter
 from middle_manager.providers.command_rules import HEADING as RULES_HEADING
-from middle_manager.providers.command_rules import command_rules
+from middle_manager.providers.command_rules import PUSH_HEADING, command_rules
 from middle_manager.state import init_db, store
 from middle_manager.state.db import _column_names
 from middle_manager.supervisor import autocommit
@@ -553,14 +553,15 @@ def _spec(provider="claude", **kwargs):
     )
 
 
-def test_command_rules_append_the_block_for_claude_and_hand_it_alone_to_codex() -> None:
+def test_command_rules_append_the_block_for_claude_and_give_codex_the_push_rule_and_block():
     claude = command_rules("claude", "mm/task-7-abc", environment=BLOCK)
     assert claude.index(RULES_HEADING) < claude.index(environment.HEADING)
     assert "Commit your work on `mm/task-7-abc`" in claude
     codex = command_rules("codex", "mm/task-7-abc", environment=BLOCK)
-    assert codex.startswith(f"## {environment.HEADING}")
+    assert codex.startswith(f"## {PUSH_HEADING}")
+    assert codex.index(PUSH_HEADING) < codex.index(environment.HEADING)
     assert RULES_HEADING not in codex
-    assert command_rules("codex", "mm/task-7-abc") == ""
+    assert command_rules("codex", "mm/task-7-abc").startswith(f"## {PUSH_HEADING}")
     assert command_rules("claude", "mm/task-7-abc", environment=None) == command_rules(
         "claude", "mm/task-7-abc"
     )
@@ -576,12 +577,13 @@ def test_a_claude_worker_prompt_places_the_block_between_the_rules_and_the_brief
     )
 
 
-def test_a_codex_worker_prompt_carries_the_block_and_nothing_else_extra() -> None:
+def test_a_codex_worker_prompt_carries_the_push_rule_and_the_block_and_nothing_else() -> None:
     prompt = CodexAdapter().worker_prompt(_spec(provider="codex", environment=BLOCK))
-    assert prompt.startswith(f"## {environment.HEADING}")
+    assert prompt.startswith(f"## {PUSH_HEADING}")
     assert RULES_HEADING not in prompt
     assert prompt.index(environment.HEADING) < prompt.index("THE BRIEF BODY")
-    assert CodexAdapter().worker_prompt(_spec(provider="codex")) == "THE BRIEF BODY"
+    bare = CodexAdapter().worker_prompt(_spec(provider="codex"))
+    assert bare.startswith(f"## {PUSH_HEADING}") and bare.endswith("THE BRIEF BODY")
 
 
 @pytest.fixture

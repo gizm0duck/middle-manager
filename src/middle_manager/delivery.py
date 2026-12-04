@@ -303,6 +303,7 @@ def deliver(
     body_file: str | None = None,
     allow_files: list[str] | None = None,
     allow_reason: str | None = None,
+    allow_history: list[str] | None = None,
 ) -> DeliveryResult:
     conn = init_db()
     task = store.get_task(conn, task_id)
@@ -382,29 +383,37 @@ def deliver(
     # Never push, or open a pull request for, a branch that adds a secret-shaped or
     # oversized file — including a branch the worker already pushed itself, which
     # is how a person hears about it before any merge. `--allow-file` lets a named
-    # file through, with a reason, and that is recorded.
+    # file's content at the head through, `--allow-history` its other contents, each
+    # with a reason, and that is recorded. The push sends exactly the commit checked.
     from middle_manager import file_gate
 
     allowed = [path.strip() for path in (allow_files or []) if path.strip()]
-    if allowed and not (allow_reason or "").strip():
-        raise DeliveryError('--allow-file needs --reason "..." saying why the file belongs')
+    allowed_old = [path.strip() for path in (allow_history or []) if path.strip()]
+    if (allowed or allowed_old) and not (allow_reason or "").strip():
+        raise DeliveryError(
+            '--allow-file and --allow-history need --reason "..." saying why the file belongs'
+        )
     check = file_gate.check_task_push(
-        conn, task, worktree=worktree, remote=remote, allow_paths=allowed
+        conn,
+        task,
+        worktree=worktree,
+        remote=remote,
+        head=head,
+        allow_paths=allowed,
+        allow_history=allowed_old,
     )
-    unmatched = sorted(set(allowed) - {item.path for item in check.caught})
-    if unmatched and not (check.refusal or "").startswith(
+    if check.unmatched and not (check.refusal or "").startswith(
         "refusing to push: the files this branch adds cannot be listed"
     ):
         raise DeliveryError(
-            "refusing to push: --allow-file names no file the secret-file gate caught on "
-            "this branch: "
-            + ", ".join(unmatched)
+            "refusing to push: "
+            + "; ".join(check.unmatched)
             + " (give each caught file's exact path, as the refusal names it)"
         )
     if check.refusal:
         raise DeliveryError(check.refusal)
     # Recorded by content: the same path with other content needs a new decision.
-    let_through = {item: why for item, why in check.undecided.items() if item.path in allowed}
+    let_through = check.let_through
     if let_through:
         store.append_event(
             conn,
@@ -432,7 +441,7 @@ def deliver(
         repos.prepare_shallow_push(
             worktree, remote, [base or repos.recorded_default_branch(conn, task["repo_id"]), branch]
         )
-        proc = _run(["git", "push", remote, f"HEAD:{branch}"], cwd=worktree)
+        proc = _run(["git", "push", remote, f"{head}:refs/heads/{branch}"], cwd=worktree)
         if proc.returncode != 0:
             raise DeliveryError(f"git push failed: {proc.stderr.strip()}")
         pushed = True
