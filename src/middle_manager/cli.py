@@ -2994,6 +2994,9 @@ def build_parser() -> argparse.ArgumentParser:
     march.add_argument("--limit", type=int, default=50)
     march.add_argument("--json", action="store_true")
     memory.set_defaults(func=_cmd_memory)
+    from middle_manager import memory_cli
+
+    memory_cli.add_parsers(msub)
 
     note = sub.add_parser(
         "note",

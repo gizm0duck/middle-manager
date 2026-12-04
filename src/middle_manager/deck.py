@@ -907,6 +907,6 @@ def answer(
     return card, outcome, next_step
 
 
-# The merge card and the plan card register their own kinds and sources; imported
-# last so they can use everything above.
-from middle_manager import merge_card, plan_parts  # noqa: E402,F401,I001
+# The merge card and the plan card register their own kinds and sources, and the
+# memory sweep its answer hook; imported last so they can use everything above.
+from middle_manager import memory_sweep, merge_card, plan_parts  # noqa: E402,F401,I001
