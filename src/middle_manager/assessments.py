@@ -7,6 +7,7 @@ measurable experiments and then aligns those proposals with the user.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
@@ -329,6 +330,12 @@ def ensure_due(
         kind="assessment_ready",
         payload={"assessment_id": cycle_id, "trigger": trigger},
     )
+    # Every performance review starts with memory swept: stale notes and conflicting
+    # learnings go on the deck beside it (issue #153).
+    from middle_manager import memory_sweep
+
+    with contextlib.suppress(Exception):  # a sweep must never stop a review being prepared
+        memory_sweep.sweep(conn, now=now, trigger="assessment")
     return cycle_dict(conn, cycle_id)
 
 

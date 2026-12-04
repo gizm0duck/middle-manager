@@ -399,6 +399,15 @@ def tick(
         expired = memory_items.unannounced_expiries(conn)
     except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
         retired, expired = [], []
+    # Memory is swept for stale notes and conflicting learnings at most once every
+    # SWEEP_DAYS; what it finds goes on the deck (see memory_sweep.py).
+    memory_news: list[str] = []
+    try:
+        from middle_manager import memory_sweep
+
+        memory_news = memory_sweep.maybe_sweep(conn, now=now)
+    except Exception:  # noqa: BLE001 - a sweep must never take the heartbeat down
+        memory_news = []
     marks = ",".join("?" for _ in NEEDS_ME)
     needs_me = [
         dict(r)
@@ -429,6 +438,7 @@ def tick(
         "plans": plan_news,
         "retired": [r for r in retired if r.get("reason") != "expired"],
         "notes_expired": expired,
+        "memory": memory_news,
         "usage_advisories": health.usage_advisories(conn),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
         "browser": _browser_pending(conn),
@@ -464,7 +474,7 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
         return False
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
         return False
-    if snapshot.get("plans") or snapshot.get("notes_expired"):
+    if snapshot.get("plans") or snapshot.get("notes_expired") or snapshot.get("memory"):
         return False
     return not any(entry.get("ci") in ("pending", "fail") for entry in snapshot["prs"])
 
@@ -516,6 +526,8 @@ def render(snapshot: dict[str, Any]) -> str:
         todos = sum(1 for r in snapshot["retired"] if r["kind"] == "todo")
         done = [f"{notes} note(s)" if notes else "", f"{todos} todo(s)" if todos else ""]
         line += " | retired with their work: " + ", ".join(d for d in done if d)
+    if snapshot.get("memory"):
+        line += " | " + "; ".join(snapshot["memory"])
     if snapshot.get("browser"):
         line += f" | browser: {snapshot['browser']} waiting (`mm app pending`)"
     if snapshot.get("usage_advisories"):
