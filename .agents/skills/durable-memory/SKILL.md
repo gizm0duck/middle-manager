@@ -247,7 +247,9 @@ its entry gives, and a to-do that becomes one is closed with a pointer to it, un
 it waits on someone: that to-do stays open), moves their original text and the
 retired entries' into an archive file next to each memory file, and leaves the "ask"
 entries where they are. Nothing is deleted. While those files still hold entries
-nothing loads, session start says how many still need your call.
+nothing loads, session start says how many: it names triage while triage can sort
+some of them; once only the user's calls are left, raise them with the user and
+record each with `mm learn add` or `mm note add`, or move it out of the file.
 
 ## The files under `.mm/memory/`
 

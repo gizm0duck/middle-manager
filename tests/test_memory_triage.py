@@ -316,6 +316,11 @@ def test_todos_suggested_as_learnings_or_notes_are_recorded_when_applied(mm_home
     assert store.get_todo(conn, dated)["closed_reason"] == f"triage: became note #{note['id']}"
     assert "2 to-do(s) moved" in result.summary()
 
+    # The waiting to-do stays open, so applying again must not record its learning twice.
+    again = memory_triage.apply(conn, today=TODAY)
+    assert again.learnings == []
+    assert len(memory_items.list_items(conn, "learning")) == 2
+
 
 def test_a_triaged_learning_keeps_the_date_its_entry_gives(mm_home) -> None:
     """Review finding: learnings were dated the triage day, so the sweep misjudged "newer"."""
@@ -344,7 +349,7 @@ def test_session_start_counts_the_entries_still_stranded_in_older_memory_files(m
     memory.preferences_path().write_text(PREFERENCES, encoding="utf-8")
     reminder = memory_triage.untriaged_reminder(conn)
     assert reminder is not None
-    assert reminder.startswith("13 entries in preferences.md still need your call")
+    assert reminder.startswith("13 entries in preferences.md no longer load")
     assert "`mm memory triage`" in reminder
     assert reminder in (hooks.session_start_context(conn) or "")
 
@@ -357,6 +362,8 @@ def test_session_start_counts_the_entries_still_stranded_in_older_memory_files(m
     # session start, until none is left.
     memory_triage.apply(conn, today=TODAY)
     after = memory_triage.untriaged_reminder(conn)
-    assert after is not None and after.startswith("4 entries in preferences.md")
+    assert after is not None and after.startswith("4 entries in preferences.md need the user")
+    # Triage cannot clear these, so the line names what does instead of triage.
+    assert "mm memory triage" not in after and "`mm learn add`" in after
     memory.preferences_path().write_text("# Preferences\n", encoding="utf-8")
     assert memory_triage.untriaged_reminder(conn) is None

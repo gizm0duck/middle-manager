@@ -37,6 +37,7 @@ named so a wrong suggestion is easy to trace.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Iterable
@@ -493,9 +494,18 @@ def untriaged_reminder(conn: sqlite3.Connection) -> str | None:
     if not found:
         return None
     names = ", ".join(sorted({s.label for s in found}))
+    sortable = sum(1 for s in found if s.cls != "ask")
+    if sortable:
+        return (
+            f"{len(found)} entries in {names} no longer load at session start: "
+            "`mm memory triage` sorts them into learnings and notes."
+        )
+    # Triage leaves "ask" entries where they are, so naming it again would change
+    # nothing. Say what does clear them.
     return (
-        f"{len(found)} entries in {names} still need your call: nothing loads them at "
-        "session start. `mm memory triage` sorts them into learnings and notes."
+        f"{len(found)} entries in {names} need the user's call (nothing loads them): raise "
+        "them with the user, then record each with `mm learn add` or `mm note add`, or "
+        "move it out of the file."
     )
 
 
@@ -807,6 +817,28 @@ def _apply_file(
     path.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
 
 
+def _learning_recorded_from(conn: sqlite3.Connection, s: Suggestion) -> bool:
+    """Is there an active learning made from this entry already? Its evidence says so.
+
+    A to-do that waits on someone stays open after its learning is recorded, so a
+    second apply would record the same learning again without this check.
+    """
+    cite = f"recorded in {s.label} line "
+    rows = conn.execute(
+        "SELECT evidence FROM memory_items WHERE kind = 'learning' AND status = 'active' "
+        "AND evidence LIKE ?",
+        (f"%{cite}%",),
+    ).fetchall()
+    for row in rows:
+        try:
+            cited = json.loads(row["evidence"] or "[]")
+        except ValueError:
+            continue
+        if any(str(e).startswith(cite) for e in cited):
+            return True
+    return False
+
+
 def apply(conn: sqlite3.Connection, *, today: date | None = None) -> ApplyResult:
     """Apply the suggestions to the files as they are now. Never deletes a file or a row."""
     today = today or datetime.now(UTC).date()
@@ -827,7 +859,7 @@ def apply(conn: sqlite3.Connection, *, today: date | None = None) -> ApplyResult
         if todo_id in waiting:
             # A to-do waiting on someone is closed by that answer, never by triage. A
             # lasting rule in its text is still recorded; the to-do stays open.
-            if s.cls == "learning":
+            if s.cls == "learning" and not _learning_recorded_from(conn, s):
                 try:
                     _, item_id = _record(conn, s, today)
                 except Exception as exc:  # noqa: BLE001 - one entry that won't record stays put
