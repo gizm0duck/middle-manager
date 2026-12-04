@@ -218,7 +218,27 @@ non-zero with no result event, which the adapter correctly reads as a failed
 *session* — but a steer is a redirection, not a failure. So the runner is marked
 **superseded** before the signal goes out; its exit is recorded as a
 `runner_superseded` event against the retired session id and never touches the
-task. A manual `mm resume` is no longer needed after a steer.
+task. A manual `mm resume` is no longer needed after a steer. A worker that has
+not exited 60 seconds after the interrupt is killed, so the resume carrying the
+steer can start; a worker that outlived a supervisor restart is interrupted
+through its own process group.
+
+## The supervisor's own bookkeeping
+
+- **Stopping the supervisor** interrupts every running worker, waits up to 20
+  seconds for each, kills one that ignores the interrupt, and records each turn.
+  A cut-short turn lands `worker_stopped` ("the supervisor was stopped and
+  interrupted this turn"), so `mm resume` picks it up.
+- **A worker that fails on its first instant** (a rejected model name, a launch
+  that crashed) leaves a worktree with no edits and no commits beyond where the
+  work started. Its lease is handed back so the pool does not fill with dead
+  slots. "Where the work started" is the task's starting commit, after dispatch
+  moved the worktree onto its starting branch, and the lease is read from the
+  database, so a stacked or reused slot and a supervisor restart are covered.
+- **`mm reconcile`** leaves a runner alone while this supervisor's thread is still
+  finishing it. Its process has exited, but the thread is still committing,
+  pushing and judging the turn. Only a runner nobody is finishing, whose process
+  is gone, is marked `needs_recovery`.
 
 ## Continuations that admission refuses
 

@@ -424,6 +424,17 @@ class RunnerGuardian:
         verdict = turn_end.StopVerdict()
         if result.status == "completed":
             verdict = turn_end.why_stopped(conn, spec.task_id)
+        elif self._interrupt.is_set():
+            # Only a supervisor stop interrupts a runner it has not retired first (a
+            # steer and a close supersede it), so this turn was cut short by the
+            # stop, not failed: it is resumable, and says so.
+            task_row = store.get_task(conn, spec.task_id)
+            ends_at = task_row["ends_at"] if task_row is not None else None
+            verdict = turn_end.StopVerdict(
+                stopped=True,
+                reasons=["the supervisor was stopped and interrupted this turn"],
+                expected_phase=ends_at or "done",
+            )
 
         # For a completed task, guarantee a reviewable commit and record head.
         finalized = None

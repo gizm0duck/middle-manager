@@ -1570,6 +1570,12 @@ class Supervisor:
         store.set_task_status(conn, task_id, "in_progress")
         if runner is not None:
             runner.interrupt()
+        else:
+            # A worker that outlived a supervisor restart has no runner here; its
+            # own process group (it runs in its own session) is interrupted instead.
+            for row in superseded:
+                if _worker_group_alive(row["pid"]):
+                    _signal_group(row["pid"], runner_signal="interrupt")
         store.append_event(
             conn,
             kind="steer",
@@ -1617,6 +1623,10 @@ class Supervisor:
             if not pending:
                 break
             time.sleep(0.1)
+        else:
+            # The worker ignored the interrupt. Resuming beside it is refused (its
+            # execution still holds the task), so it is killed, as a stop does.
+            self._kill_interrupted(task_id, runner_ids)
         conn = init_db()
         task = store.get_task(conn, task_id)
         run_id = task["run_id"] if task else None
@@ -1670,6 +1680,22 @@ class Supervisor:
                 run_id=run_id,
                 task_id=task_id,
             )
+
+    def _kill_interrupted(self, task_id: int, runner_ids: list[str]) -> None:
+        """Kill interrupted workers that are still running, and wait for their slots."""
+        with self._lock:
+            runner = self._runners.get(task_id)
+            thread = self._threads.get(task_id)
+        conn = init_db()
+        for runner_id in runner_ids:
+            if runner is not None and runner.runner_id == runner_id:
+                runner.kill()
+                continue
+            row = store.get_runner(conn, runner_id)
+            if row is not None and _worker_group_alive(row["pid"]):
+                _signal_group(row["pid"], runner_signal="kill")
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=self.STOP_KILL_SECONDS)
 
     NO_LIVE_TURN_STATUSES = (
         "worker_done",
@@ -1951,31 +1977,40 @@ class Supervisor:
         task = store.get_task(conn, task_id)
         if task is None or task["status"] != "failed":
             return
-        with self._lock:
-            entry = self._leases.get(task_id)
-        if entry is None:
+        # The lease comes from the database, not this process's memory: after a
+        # supervisor restart, or for a lease a resume rebuilt, memory has none.
+        try:
+            row = lifecycle.require_live_lease(conn, task_id)
+        except lifecycle.LifecycleError:
             return
-        lease, repo_path = entry
-        assert isinstance(lease, Lease)
+        lease = Lease(
+            id=row["id"],
+            repo_id=row["repo_id"],
+            task_id=row["task_id"],
+            branch=row["branch"],
+            worktree_path=row["worktree_path"],
+            base_sha=row["base_sha"],
+            backend=row["backend"],
+        )
+        # The commit the work started from is the task's, recorded after dispatch
+        # moved the worktree onto its starting branch (a stack parent, or the
+        # forge's default for a reused slot). The lease's own base is where the
+        # slot was cut, before that move, so a stacked or reused slot never matched.
+        started_at = task["base_sha"] or lease.base_sha or ""
         mgr = LeaseManager(lease.backend)
         try:
-            pristine = not mgr.is_dirty(lease) and mgr.head_sha(lease) == (lease.base_sha or "")
+            pristine = not mgr.is_dirty(lease) and mgr.head_sha(lease) == started_at
         except LeaseError:
             # Missing or unreadable worktree: nothing to preserve.
             pristine = True
         if not pristine:
             return
         try:
-            self.release_task_lease(task_id, remove_branch=True)
-        except LeaseError:
+            lifecycle.release_task_lease(task_id, reason="failed, pristine", remove_branch=True)
+        except lifecycle.LifecycleError:
             return
-        store.append_event(
-            conn,
-            kind="lease_released",
-            payload={"task_id": task_id, "lease": lease.id, "reason": "failed, pristine"},
-            run_id=task["run_id"],
-            task_id=task_id,
-        )
+        with self._lock:
+            self._leases.pop(task_id, None)
 
     def _maybe_auto_answer(self, spec: TaskSpec, question: str) -> None:
         """Resolve a blocking question from durable decisions, or leave it for a human.
@@ -2185,6 +2220,11 @@ class Supervisor:
         findings = []
         for row in store.live_runners(conn):
             pid = row["pid"]
+            if self._finishing(row):
+                # The worker exited and this supervisor's runner thread is still
+                # recording the turn: committing, pushing, judging it. The row says
+                # `running` until it is done; that is not a vanished runner.
+                continue
             if not _pid_alive(pid):
                 # Process is gone but no result was recorded: never assume success.
                 store.update_runner(conn, row["id"], status="orphaned")
@@ -2212,6 +2252,18 @@ class Supervisor:
         # Recovery may have freed slots, and a restart has no other trigger.
         retried = self.retry_deferred_continuations()
         return {"reconciled": findings, "continuations": retried}
+
+    def _finishing(self, row) -> bool:
+        """True while this supervisor's own thread still holds the runner ``row``."""
+        with self._lock:
+            runner = self._runners.get(int(row["task_id"]))
+            thread = self._threads.get(int(row["task_id"]))
+        return (
+            runner is not None
+            and runner.runner_id == row["id"]
+            and thread is not None
+            and thread.is_alive()
+        )
 
     # How long a stop waits for an interrupted worker to exit before killing it,
     # and then for the runner thread to finish recording the retired session.
@@ -2326,11 +2378,37 @@ class Supervisor:
         lease, repo_path = entry
         LeaseManager(lease.backend).release(lease, repo_path=repo_path, remove_branch=remove_branch)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> dict:
+        """Interrupt every running worker and wait for each turn to be recorded.
+
+        The runner threads are daemon threads: returning straight after the
+        interrupt let the process exit before any of them recorded its turn, so
+        every interrupted task stayed `in_progress` with a dead process. Each
+        thread now gets the same bounded drain a stop gives one task; a worker
+        still running after it is killed, so it does not keep its slot. An
+        interrupted turn is recorded as `worker_stopped`, for `mm resume`.
+        """
         with self._lock:
             runners = list(self._runners.values())
-        for runner in runners:
+            threads = list(self._threads.values())
+        live = [r for r in runners if r.is_running()]
+        for runner in live:
             runner.interrupt()
+        deadline = time.monotonic() + self.STOP_DRAIN_SECONDS
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        killed = 0
+        for runner in live:
+            if runner.is_running():
+                runner.kill()
+                killed += 1
+        deadline = time.monotonic() + self.STOP_KILL_SECONDS
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        unfinished = sum(thread.is_alive() for thread in threads)
+        return {"interrupted": len(live), "killed": killed, "unfinished": unfinished}
 
 
 def _self_contained(conn, task, message: str | None) -> tuple[str | None, bool]:
