@@ -24,9 +24,11 @@ _FLAG_DOC = {
 DRIFT_PARAGRAPH = (
     "A record applies only to the CLI version it was probed on. When a steer is asked"
     " for, the adapter reads the installed CLI's version (`claude --version`, `codex "
-    "--version`). If it differs from the record, or can't be read, the record is "
+    "--version`; one process keeps the answer for five minutes). If it differs from "
+    "the record, or can't be read, the record is "
     "treated as unproven and the steer waits for the turn to end; `mm steer` says so "
-    "and why. `mm doctor`, `mm health` and the heartbeat name the drift with the one "
+    "and why. `mm doctor`, `mm health`, the heartbeat and the session-start context "
+    "name the drift with the one "
     'remedy, a local re-probe: `make probe ARGS="--provider <name>"`. A running '
     "supervisor reads the new record on its next steer, with no restart. To interrupt"
     ' anyway, the manager runs `mm steer <id> --interrupt --reason "..."`, which is '

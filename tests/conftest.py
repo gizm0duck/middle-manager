@@ -89,11 +89,13 @@ def _installed_cli_matches_its_record(monkeypatch):
     Steering and the heartbeat compare the installed CLI's version with the capability
     record, and a real CLI that has updated itself would make every hermetic steer
     checkpoint-only and every heartbeat name drift. Here the installed version is the
-    recorded one; drift tests patch ``capability.installed_version`` themselves.
+    recorded one, and each test starts with an empty version cache; drift tests patch
+    ``capability.installed_version`` themselves.
     """
     from middle_manager.providers import capability
 
-    monkeypatch.setattr(capability, "installed_version", capability.recorded_version)
+    monkeypatch.setattr(capability, "_read_installed_version", capability.recorded_version)
+    monkeypatch.setattr(capability, "_version_cache", {})
 
 
 @pytest.fixture(autouse=True)

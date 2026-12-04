@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from functools import lru_cache
 
 import middle_manager
@@ -151,8 +152,31 @@ def record_source(provider: str, path: str | None = None) -> str | None:
 _SEMVER = re.compile(r"\d+\.\d+\.\d+")
 
 
+#: How long one process trusts an installed CLI's ``--version`` answer. Every heartbeat
+#: tick and every steer asks, and each ask can take up to the 10 s timeout.
+VERSION_CACHE_SECONDS = 300.0
+
+_version_cache: dict[tuple[str, str | None], tuple[float, str | None]] = {}
+
+
 def installed_version(provider: str) -> str | None:
-    """The installed CLI's ``x.y.z`` version, or ``None`` when it can't be read."""
+    """The installed CLI's ``x.y.z`` version, or ``None`` when it can't be read.
+
+    Cached per process for ``VERSION_CACHE_SECONDS``, and per recorded version: a
+    probe that writes a new record asks the CLI again at once, so a re-probe after
+    an update is never reported as drift from a stale answer.
+    """
+    key = (provider, recorded_version(provider))
+    now = time.monotonic()
+    hit = _version_cache.get(key)
+    if hit is not None and now - hit[0] < VERSION_CACHE_SECONDS:
+        return hit[1]
+    version = _read_installed_version(provider)
+    _version_cache[key] = (now, version)
+    return version
+
+
+def _read_installed_version(provider: str) -> str | None:
     if provider not in ("claude", "codex") or shutil.which(provider) is None:
         return None
     try:

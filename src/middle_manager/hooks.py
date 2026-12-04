@@ -133,6 +133,21 @@ def session_start_context(conn) -> str | None:
                 )
             )
     with contextlib.suppress(Exception):  # a hook must never break the harness
+        from middle_manager import health
+
+        drift = health.drift_session_lines()
+        if drift:
+            parts.append(
+                handoff.ContextPart(
+                    ["Capability drift (stands until re-probed):", *drift],
+                    handoff.PRIORITY_WARNINGS,
+                    "capability drift",
+                    "mm health",
+                    header=1,
+                    block="capability",
+                )
+            )
+    with contextlib.suppress(Exception):  # a hook must never break the harness
         return handoff.fit_to_budget(parts, handoff.SESSION_CONTEXT_BUDGET)
     return None
 

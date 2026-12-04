@@ -226,6 +226,39 @@ def test_a_reprobe_is_seen_without_a_restart(tmp_path, monkeypatch) -> None:
     assert capability.drift("claude") is None
 
 
+def test_the_installed_version_is_asked_once_per_few_minutes(tmp_path, monkeypatch) -> None:
+    """C3 re-review: every heartbeat tick and steer asks for the version, and each ask
+    can take 10 s, so one process trusts an answer for a few minutes; a new record
+    (a re-probe) asks again at once."""
+    import os
+
+    _proven(tmp_path, monkeypatch, "2.1.251")
+    asked: list[str] = []
+
+    def read(provider: str) -> str:
+        asked.append(provider)
+        return "2.1.336"
+
+    clock = [1000.0]
+    monkeypatch.setattr(capability, "_read_installed_version", read)
+    monkeypatch.setattr(capability.time, "monotonic", lambda: clock[0])
+
+    assert capability.installed_version("claude") == "2.1.336"
+    assert capability.drift("claude") is not None
+    assert asked == ["claude"]
+
+    clock[0] += capability.VERSION_CACHE_SECONDS
+    capability.installed_version("claude")
+    assert asked == ["claude", "claude"]
+
+    local = tmp_path / "local.json"
+    before = local.stat().st_mtime_ns
+    local.write_text(local.read_text().replace("2.1.251", "2.1.336"), encoding="utf-8")
+    os.utime(local, ns=(before + 10**9, before + 10**9))
+    assert capability.drift("claude") is None
+    assert asked == ["claude", "claude", "claude"]
+
+
 def test_drift_lines_name_one_remedy_and_codex_is_only_stale() -> None:
     """C3 review: one real remedy in every line; Codex never interrupt-steers, so its
     line says the record is stale rather than that steering falls back."""
@@ -268,10 +301,11 @@ def test_health_names_capability_drift(tmp_path, monkeypatch, capsys) -> None:
     assert 'make probe ARGS="--provider claude"' in out
 
 
-def test_the_heartbeat_names_drift_once(tmp_path, monkeypatch) -> None:
-    """C3 review: the manager acts on heartbeat lines, so drift is said there, once,
-    and again only when it changes."""
-    from middle_manager import health
+def test_the_heartbeat_names_drift_once_by_its_own_cursor(tmp_path, monkeypatch) -> None:
+    """C3 re-review: drift is said like all heartbeat news, once per watch by its
+    cursor, and again when it changes or clears; a look reports the drift that stands,
+    and a manager session that starts while it stands is told at session start."""
+    from middle_manager import health, hooks, watch
     from middle_manager.state import init_db
 
     monkeypatch.setenv("MM_HOME", str(tmp_path / ".mm"))
@@ -280,9 +314,30 @@ def test_the_heartbeat_names_drift_once(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(capability, "installed_version", lambda provider: version.get(provider))
     monkeypatch.setattr(health, "_providers_in_use", lambda: ["claude"])
     conn = init_db()
+    start = watch.max_event_id(conn)
 
-    first = health.drift_news(conn)
-    assert len(first) == 1 and "claude is 2.1.336" in first[0]
-    assert health.drift_news(conn) == []
+    first = watch.tick(conn, since_event_id=start)
+    assert len(first["capability"]) == 1 and "claude is 2.1.336" in first["capability"][0]
+    assert "claude is 2.1.336" in watch.render(first)
+    assert health.DRIFT_EVENT not in first["new_events"]
+    assert watch.tick(conn, since_event_id=first["last_event_id"])["capability"] == []
+    # A watch whose cursor never passed that line (it was never printed) still says it.
+    assert watch.tick(conn, since_event_id=start)["capability"] == first["capability"]
+
+    # A look reports the drift that stands and leaves no news behind.
+    look = watch.tick(conn, since_event_id=first["last_event_id"], announce=False)
+    assert "claude is 2.1.336" in look["capability"][0]
+    assert watch.max_event_id(conn) == first["last_event_id"]
+
+    # A manager session starting now is told while the drift stands.
+    context = hooks.session_start_context(conn) or ""
+    assert "claude is 2.1.336" in context and 'make probe ARGS="--provider claude"' in context
+
     version["claude"] = "2.1.400"
-    assert "2.1.400" in health.drift_news(conn)[0]
+    changed = watch.tick(conn, since_event_id=first["last_event_id"])
+    assert "2.1.400" in changed["capability"][0]
+
+    version["claude"] = "2.1.251"
+    cleared = watch.tick(conn, since_event_id=changed["last_event_id"])
+    assert cleared["capability"] == [health.DRIFT_CLEARED]
+    assert "Capability drift" not in (hooks.session_start_context(conn) or "")

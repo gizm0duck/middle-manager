@@ -357,21 +357,58 @@ def describe_drift(entry: dict[str, Any]) -> str:
     return describe(entry)
 
 
-#: The watermark that remembers which drift the heartbeat already named.
-DRIFT_WATERMARK = "capability-drift"
+#: The event a change in capability drift leaves (it appears, changes or clears). The
+#: heartbeat says it by its own cursor, like every other piece of news.
+DRIFT_EVENT = "capability_drift"
+
+#: What the heartbeat says when drift that it named has cleared.
+DRIFT_CLEARED = "Capability drift cleared: every installed CLI matches its probed record."
 
 
-def drift_news(conn: sqlite3.Connection) -> list[str]:
-    """Drift lines the heartbeat hasn't said yet: once per drift, again if it changes."""
+def note_drift(conn: sqlite3.Connection) -> None:
+    """Leave a ``capability_drift`` event when the drift differs from the last one left.
+
+    Called by the heartbeat's own tick. Whether a line has been *said* is the
+    heartbeat's cursor's business, not this record's: a manager session that starts
+    later is told by the session-start context while the drift stands.
+    """
     entries = capability_drift()
     signature = ";".join(
         f"{e['provider']}:{e['recorded']}:{e.get('installed') or '?'}" for e in entries
     )
-    seen = store.get_watermark(conn, DRIFT_WATERMARK)
-    if (seen["watermark"] if seen else "") == signature:
-        return []
-    store.set_watermark(conn, DRIFT_WATERMARK, signature, note="capability drift last named")
-    return [describe_drift(e) for e in entries]
+    last = conn.execute(
+        "SELECT payload FROM events WHERE kind = ? ORDER BY id DESC LIMIT 1", (DRIFT_EVENT,)
+    ).fetchone()
+    try:
+        previous = json.loads(last["payload"]).get("signature", "") if last else ""
+    except (ValueError, TypeError, AttributeError):
+        previous = None
+    if previous == signature:
+        return
+    said = [describe_drift(e) for e in entries] or [DRIFT_CLEARED]
+    store.append_event(conn, kind=DRIFT_EVENT, payload={"signature": signature, "said": said})
+
+
+def drift_news_since(
+    conn: sqlite3.Connection, after_event_id: int, *, upto: int | None = None
+) -> list[str]:
+    """The drift lines left after ``after_event_id`` (through ``upto``), oldest first."""
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE id > ? AND id <= ? AND kind = ? ORDER BY id",
+        (after_event_id, upto if upto is not None else 2**62, DRIFT_EVENT),
+    ).fetchall()
+    lines: list[str] = []
+    for row in rows:
+        try:
+            lines.extend(str(line) for line in json.loads(row["payload"]).get("said") or [])
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return lines
+
+
+def drift_session_lines() -> list[str]:
+    """One line per standing drift, for a manager session that is just starting."""
+    return [f"- {describe_drift(e)}" for e in capability_drift()]
 
 
 def claude_tool_profile() -> dict[str, Any]:

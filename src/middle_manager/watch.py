@@ -427,10 +427,14 @@ def tick(
         memory_news = memory_sweep.maybe_sweep(conn, now=now) if announce else []
     except Exception:  # noqa: BLE001 - a sweep must never take the heartbeat down
         memory_news = []
-    # Capability drift is named once on the heartbeat, which is where the manager acts.
+    # A change in capability drift leaves an event, said below by this watch's cursor;
+    # a look (`--once`) reports the drift that stands instead.
     capability_news: list[str] = []
     try:
-        capability_news = health.drift_news(conn)
+        if announce:
+            health.note_drift(conn)
+        else:
+            capability_news = [health.describe_drift(e) for e in health.capability_drift()]
     except Exception:  # noqa: BLE001 - a version probe must never take the heartbeat down
         capability_news = []
     marks = ",".join("?" for _ in NEEDS_ME)
@@ -448,8 +452,8 @@ def tick(
     ).fetchall():
         last_id = int(row["id"])
         kind = str(row["kind"])
-        if kind.startswith(NOISE_PREFIXES):
-            continue
+        if kind.startswith(NOISE_PREFIXES) or kind == health.DRIFT_EVENT:
+            continue  # drift has its own line, so it isn't counted twice
         new_events[kind] = new_events.get(kind, 0) + 1
     # Plan news and what retired are read over exactly the events this tick counted,
     # so a line that lands mid-tick is said on the next tick rather than passed by
@@ -468,6 +472,11 @@ def tick(
         retired = memory_items.retirement_news_since(conn, since_event_id, upto=last_id)
     except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
         retired = []
+    if announce:
+        try:
+            capability_news = health.drift_news_since(conn, since_event_id, upto=last_id)
+        except Exception:  # noqa: BLE001 - drift news must never take the heartbeat down
+            capability_news = []
     snapshot = {
         "at": now.isoformat(timespec="seconds"),
         "in_flight": in_flight,

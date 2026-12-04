@@ -1292,10 +1292,11 @@ best-effort — if a companion won't install, the documented fallback kicks in a
 you just carry on. To the user, none of this is interesting unless they ask: "got
 the tooling set up" is plenty.
 
-If `mm doctor`, `mm health` or the heartbeat reports capability-matrix **drift**
-for a provider (the installed CLI is not the version the record was probed on, or
-its version can't be read), `mm steer` already waits for the turn to end and says
-why. The one remedy is a local re-probe, `make probe ARGS="--provider <name>"`;
+If `mm doctor`, `mm health`, the heartbeat or the session-start context reports
+capability-matrix **drift** for a provider (the installed CLI is not the version
+the record was probed on, or its version can't be read), `mm steer` already waits
+for the turn to end and says why. The heartbeat says a drift once, again when it
+changes or clears; the session-start context repeats it while it stands. The one remedy is a local re-probe, `make probe ARGS="--provider <name>"`;
 the running supervisor reads the new record on its next steer. When a worker is
 burning on the wrong path and can't wait, `mm steer <id> --interrupt --reason
 "..."` interrupts anyway and records why (only when the record proves interrupt
