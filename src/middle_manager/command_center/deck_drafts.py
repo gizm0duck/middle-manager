@@ -22,6 +22,11 @@ ready. A card with no options has one box, and its words are the answer. Nothing
 else sends. Sent
 drafts are cleared; a card that failed keeps its draft and the toast names it.
 
+Each answer carries the revision the card was drawn at. A card the manager revised
+after the page loaded (a plan rewritten under the same key, say) refuses it, so
+nothing the user did not see is approved; the page reloads to the new version and
+offers the draft back, the same as for a draft saved against an older revision.
+
 There is no keyboard shortcut for submitting: one could fire by accident. Without
 JavaScript the page says that nothing is sent and points the user at the chat.
 
@@ -86,9 +91,11 @@ var mmDeckCore = (function () {
     if (d.choice) return (labels && labels[d.choice]) || d.choice;
     return '';
   }
-  /** The answer ``/api/deck/answers`` takes for one ready draft. */
-  function answer(key, d) {
+  /** The answer ``/api/deck/answers`` takes for one ready draft, with the card's
+   *  revision when known: the server refuses an answer to a revision since replaced. */
+  function answer(key, d, revision) {
     var out = { key: key, note: trim(d.note) };
+    if (revision) out.revision = revision;
     if (d.decided) { out.action = d.decided; return out; }
     if (d.choice === WRITTEN) { out.action = 'written'; out.written = trim(d.written); }
     else { out.action = 'answer'; out.value = d.choice; }
@@ -97,7 +104,7 @@ var mmDeckCore = (function () {
   /** Only the ready drafts, as answers, in the order given. */
   function batch(entries) {
     return entries.filter(function (e) { return isReady(e.draft); })
-      .map(function (e) { return answer(e.key, e.draft); });
+      .map(function (e) { return answer(e.key, e.draft, e.revision); });
   }
   /** Drop the drafts of cards no longer open (``open`` is the set of shown keys). */
   function prune(storage, open) {
@@ -281,7 +288,7 @@ DECK_SCRIPT = r"""
   });
   function send(list, done) {
     var answers = core.batch(list.map(function (c) {
-      return { key: c.dataset.key, draft: drafts[c.dataset.key] };
+      return { key: c.dataset.key, draft: drafts[c.dataset.key], revision: c.dataset.revision };
     }));
     var byKey = {};
     list.forEach(function (c) { byKey[c.dataset.key] = c; });
@@ -298,7 +305,15 @@ DECK_SCRIPT = r"""
         var c = byKey[x.key];
         return c ? c.querySelector('.deck-form').dataset.title : x.key;
       };
-      if (!sent.length) { done(failed); return; }
+      var changed = failed.filter(function (x) { return x.changed; });
+      if (!sent.length && !changed.length) { done(failed); return; }
+      if (!sent.length) {
+        // The manager revised a card after this page loaded: nothing was sent. Reload
+        // so the new version shows; the draft stays and the card offers it back.
+        mm.flash(changed.map(function (x) { return x.error; }).join(' '), 'warning');
+        location.reload();
+        return;
+      }
       var href = sent.length === 1 ? '__ANSWERED__' +
         encodeURIComponent(sent[0].key).replace(/%3A/g, ':').replace(/%2F/g, '/')
         : '__ANSWERED_PATH__';

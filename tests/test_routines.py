@@ -431,6 +431,33 @@ def test_never_is_remembered(conn) -> None:
         _offer(conn)
 
 
+def test_never_from_the_command_line_is_remembered_too(conn, mm_home) -> None:
+    # `mm deck answer` loads the deck alone, not the Command Center: the routine's hook
+    # must still run, or "Never" is recorded on the card and the offer comes back.
+    import os
+    import subprocess
+    import sys
+
+    import middle_manager
+
+    key, _ = _offer(conn)
+    src = os.path.dirname(os.path.dirname(middle_manager.__file__))
+    env = dict(os.environ, MM_HOME=str(mm_home), PYTHONPATH=src)
+    env.pop("MM_WORKER", None)
+    done = subprocess.run(
+        [sys.executable, "-m", "middle_manager", "deck", "answer", key, "--answer", "never"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "never offer" in done.stdout
+    with pytest.raises(routines.RoutineError, match="said never"):
+        _offer(conn)
+
+
 def test_not_now_holds_the_offer_back(conn) -> None:
     key, _ = _offer(conn)
     deck.answer(conn, key, action="answer", value="later")

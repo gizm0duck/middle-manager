@@ -236,8 +236,8 @@ _LAVISH_ACTIONS = """
 
 
 def draft_revision(card: deck.Card) -> str:
-    """What a saved draft is checked against: it changes whenever the card is revised."""
-    return f"{card.revision}:{card.stamp or card.updated_at or card.created_at}"
+    """What a saved draft, and an answer, is checked against (:func:`deck.answer_revision`)."""
+    return deck.answer_revision(card)
 
 
 def _card(index: int, card: deck.Card, now: datetime, *, app: bool = False) -> str:

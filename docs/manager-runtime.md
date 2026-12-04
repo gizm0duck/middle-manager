@@ -999,11 +999,11 @@ new is waiting. `mm app pending` lists each with the command that finishes it:
 | Event | What it means | What you do |
 | --- | --- | --- |
 | `app_card_answered` | The user answered a card; it is already recorded as a decision | Do the next step its line names, then `mm app ack <id> --note "<what you did>"` |
-| `app_doc_comment` | A comment on a section of a proposal, or on a part of a document (the wake text quotes it) | Read it (`mm doc comments K --unread`), act, then `mm doc resolve K <comment id> --note "…"` |
+| `app_doc_comment` | A comment on a section of a proposal, or on a part of a document (the wake text quotes it) | Read it (`mm doc comments K --unread`), act, then `mm doc resolve K <comment id> --note "…"`. `mm app ack` refuses a comment: only the reply closes it on the user's page |
 | `app_map_comment` | A comment on a piece of a map | Read it (`mm map comments K --unread`), act (often a revision with `mm map add`), then `mm map resolve K <comment id> --note "…"` |
 | `app_routine_run` | A routine run reached a judgment step after its scripts: the user pressed Run, the schedule started it, or you ran it yourself | Read the routine's `SKILL.md` and the input file the line names, decide, write the output file, then the `mm routine continue` or `mm routine finish` command it names (with `--tokens`, `--cost`, `--model`); that handles it. To drop the run instead, `mm app ack <id> --note "<why>"` closes it as failed. A scheduled run nobody judged is closed as missed once it has waited past its next run (at least an hour), so the schedule moves on; a run the user started is never closed that way. `mm routine continue` waits while another run of the routine is running its scripts |
 | `inbox_draft_requested` | The user wants a reply to a Slack mention drafted | Read the mention and its thread (`mm inbox show ID`), write a draft, `mm inbox draft ID --file draft.txt` |
-| `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>` |
+| `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>`. If it could not be posted, `mm app ack <id>` hands it back to the user as a draft. A mention that drops off (answered in Slack, or gone from a complete sync) withdraws its draft and send requests, so nothing is posted twice |
 
 On *Waiting*, the user works through the cards in any order. Picking, writing,
 Decline and Put aside only change a draft kept in their browser (localStorage,
@@ -1011,7 +1011,11 @@ shared by every tab; the app sends `localhost` to `127.0.0.1` so there is one
 store); nothing reaches you until they submit. Submitting sends every finished card
 at once through `POST /api/deck/answers` (or one card on its own), each answered
 exactly as `mm deck answer` would, with its own `app_card_answered`. So expect
-several answers together, and handle each.
+several answers together, and handle each. Each answer carries the version of the
+card the page showed; when you revised the card (the same key again, or a plan
+rewritten) after the user's page loaded, that answer is refused, the page reloads to
+the new version, and their draft is offered back. Nothing the user did not see is
+approved.
 
 **Always ack an answered card with a note.** The deck has an *Answered* tab
 beside *Waiting*: every card the user answered, declined or put aside, with what

@@ -824,6 +824,32 @@ def _write_overlay(
     conn.commit()
 
 
+def answer_revision(card: Card) -> str:
+    """Which version of ``card`` the user saw: it changes whenever the card is revised.
+
+    An authored card counts its revisions; a derived card (a plan, a merge, a to-do)
+    changes when the item behind it does. The page sends it back with an answer, so
+    an answer given to an older version is refused rather than applied to a newer one.
+    """
+    return f"{card.revision}:{card.stamp or card.updated_at or card.created_at}"
+
+
+def _load_answer_hooks() -> None:
+    """Register every module's answer hook, whichever entry point is answering.
+
+    A hook registers when its module is imported. The app imports them all, but
+    `mm deck answer` loads only this module, and before this a routine suggestion or
+    map decision answered there ran no hook: "Never" was not remembered and "Create"
+    scaffolded nothing. These modules import this one at their top, so they are
+    loaded here, at answer time, rather than at the end of this module.
+    """
+    from middle_manager.command_center import maps, routines  # noqa: F401
+
+
+class CardChanged(CardError):
+    """The card was revised after the page that answered it was loaded."""
+
+
 def answer(
     conn: sqlite3.Connection,
     key: str,
@@ -832,8 +858,15 @@ def answer(
     value: str | None = None,
     written: str | None = None,
     note: str | None = None,
+    revision: str | None = None,
 ) -> tuple[Card, Outcome, str]:
-    """Record the user's answer on a card; return the card, the outcome and the next step."""
+    """Record the user's answer on a card; return the card, the outcome and the next step.
+
+    ``revision`` is what :func:`answer_revision` said when the user's page was drawn.
+    Given and no longer current, the answer is refused with :class:`CardChanged`: the
+    user answered a version of the question they are no longer being asked. The CLI
+    passes none, because the manager answers what `mm deck list` shows now.
+    """
     if action not in ACTIONS:
         raise CardError(f"action must be one of {ACTIONS}")
     card = find(conn, key)
@@ -842,6 +875,11 @@ def answer(
         if row is not None and row["status"] not in SHOWN:
             raise CardError(f"card {key} is already {row['status']}")
         raise CardError(f"no open card {key} (see `mm deck list`)")
+    if revision is not None and revision != answer_revision(card):
+        raise CardChanged(
+            f"“{heading(card.title)}” changed after this page was loaded, so nothing was "
+            "sent. Reload to see the new version, then answer it."
+        )
     note = (note or "").strip() or None
     outcome = Outcome(action=action, note=note)
     if action == "answer":
@@ -900,6 +938,7 @@ def answer(
     else:
         _write_overlay(conn, card, status=status, outcome=outcome)
     next_step = kind_of(card).next_step(card, outcome)
+    _load_answer_hooks()
     for hook in ANSWER_HOOKS:
         extra = hook(conn, card, outcome)
         if extra:
@@ -909,4 +948,6 @@ def answer(
 
 # The merge card and the plan card register their own kinds and sources, and the
 # memory sweep and triage their answer hooks; imported last so they can use everything above.
+# Maps and routine suggestions register theirs too, but they import this module at
+# their own top, so they are loaded when an answer lands (:func:`_load_answer_hooks`).
 from middle_manager import memory_sweep, memory_triage, merge_card, plan_parts  # noqa: E402,F401,I001

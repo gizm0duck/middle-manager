@@ -224,6 +224,20 @@ def _cmd_app(args: argparse.Namespace) -> int:
             print(wake.describe(row))
         return 0
     if args.app_cmd == "ack":
+        request = conn.execute("SELECT * FROM app_requests WHERE id = ?", (args.id,)).fetchone()
+        if (
+            request is not None
+            and request["handled_at"] is None
+            and request["kind"] in wake.CLOSED_BY_REPLY
+        ):
+            # Acking would hide the request from you while the user's comment still says
+            # "Waiting on the manager"; the reply is what closes both.
+            print(
+                f"#{args.id} is a comment: it closes when you reply to it, so the user sees "
+                f"the reply. Run: {request['ack']}",
+                file=sys.stderr,
+            )
+            return 1
         try:
             row = wake.handle(conn, args.id, args.note)
         except LookupError as exc:
@@ -241,9 +255,16 @@ def _cmd_app(args: argparse.Namespace) -> int:
                     f"routine run {dropped['run_id']} closed without its judgment step; "
                     "its schedule can start a fresh run"
                 )
+        from middle_manager.command_center import inbox
+
+        released = inbox.release(conn, row)
+        if released:
+            print(released)
         note = (args.note or "").strip()
-        if note:
+        if note and row["kind"] == wake.CARD_ANSWERED:
             print(f"the user sees: {note}")
+        elif note:
+            print("note kept for the record; the user's pages show one only beside a card")
         elif row["kind"] == wake.CARD_ANSWERED:
             print(
                 "no --note: the user's Answered view says you handled it but not what you did; "

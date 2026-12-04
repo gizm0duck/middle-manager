@@ -46,6 +46,10 @@ KINDS = (
     SEND_REQUESTED,
 )
 
+#: Kinds that close when the manager replies (``mm doc resolve``, ``mm map resolve``).
+#: ``mm app ack`` refuses them: an ack would leave the comment "Waiting on the manager".
+CLOSED_BY_REPLY = (DOC_COMMENT, MAP_COMMENT)
+
 #: What the manager does about each kind, in the words ``mm app pending`` prints.
 REACTIONS = {
     CARD_ANSWERED: "the user answered a card in the browser: do its next step, then ack it",
