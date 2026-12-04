@@ -682,7 +682,7 @@ class Supervisor:
             branch=lease.branch,
             memory_preamble=memory.worker_context(repo, task_id=task_id, ends_at=ends_at),
             environment=prepared.block,
-            evidence_dir=environment.for_repo(repo_row).evidence_dir,
+            evidence_dir=environment.task_evidence_dir(conn, task_id, repo_row),
             process_env=prepared.process_env or {},
         )
         adapter = _adapter_for(provider)
@@ -1057,7 +1057,7 @@ class Supervisor:
             branch=task["branch"],
             resume_session_id=session_id,
             steer_message=packet if fresh is None else None,
-            evidence_dir=environment.for_repo(repo_row).evidence_dir if repo_row else None,
+            evidence_dir=environment.task_evidence_dir(conn, task_id, repo_row),
             process_env=process_env,
         )
         if fresh is not None:

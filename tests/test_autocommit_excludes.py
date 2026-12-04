@@ -70,6 +70,12 @@ def _committed_paths(worktree) -> set[str]:
 # --------------------------------------------------------------------------- #
 
 
+def _held(worktree, path, **kwargs) -> bool:
+    """Write ``path`` into the worktree, then ask whether the auto-commit holds it back."""
+    _write(worktree, path)
+    return autocommit.is_excluded(path, worktree=str(worktree), **kwargs)
+
+
 @pytest.mark.parametrize(
     ("path", "excluded"),
     [
@@ -91,37 +97,46 @@ def _committed_paths(worktree) -> set[str]:
         (".mm-evidence-notes.md", False),
     ],
 )
-def test_the_default_rules_hold_back_only_what_mm_writes(path, excluded, tmp_path):
-    assert autocommit.is_excluded(path, worktree=str(tmp_path)) is excluded
+def test_the_defaults_hold_back_only_what_mm_writes(path, excluded, worktree):
+    assert _held(worktree, path) is excluded
 
 
-def test_the_default_receipt_directory_is_the_one_the_environment_block_pins():
+def test_mm_ships_no_user_rules_and_pins_the_same_receipt_directory():
     from middle_manager import environment
 
     assert autocommit.DEFAULT_EVIDENCE_DIR == environment.DEFAULT_EVIDENCE_DIR
-    # mm's own default is written anchored, so it never matches a user's
-    # directory of the same name deeper down.
-    anchored = f"/{environment.DEFAULT_EVIDENCE_DIR}/"
-    assert list(autocommit.DEFAULT_EXCLUDES) == [anchored]
+    assert autocommit.exclude_rules() == []
 
 
-def test_a_repository_evidence_dir_is_held_back_at_the_root_only(tmp_path):
-    def held(path):
-        return autocommit.is_excluded(path, worktree=str(tmp_path), evidence_dir="qa/receipts/")
-
-    assert held("qa/receipts/after.png") is True
-    assert held("src/qa/receipts/model.py") is False
-    assert held("qa/receipts.py") is False
+def test_a_repository_evidence_dir_is_held_back_at_the_root_only(worktree):
+    assert _held(worktree, "qa/receipts/after.png", evidence_dir="qa/receipts") is True
+    assert _held(worktree, "src/qa/receipts/model.py", evidence_dir="qa/receipts") is False
+    assert _held(worktree, "qa/receipts.py", evidence_dir="qa/receipts") is False
 
 
-def test_the_evidence_dir_is_held_back_even_when_the_list_is_replaced(monkeypatch, tmp_path):
-    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "!qa/")
-    assert autocommit.is_excluded("qa/out.txt", worktree=str(tmp_path), evidence_dir="qa") is True
+@pytest.mark.parametrize("rule", ["!qa/", "!/qa/", "!qa/out.txt", "!*"])
+def test_no_user_rule_can_un_hold_the_evidence_directory(rule, worktree, monkeypatch):
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, rule)
+    assert _held(worktree, "qa/out.txt", evidence_dir="qa") is True
 
 
-def test_no_user_rule_can_un_hold_the_evidence_directory(monkeypatch, tmp_path):
+def test_no_user_rule_can_un_hold_the_default_evidence_directory(worktree, monkeypatch):
     monkeypatch.setenv(autocommit.EXCLUDE_ENV, "!/.mm-evidence/")
-    assert autocommit.is_excluded(".mm-evidence/after.png", worktree=str(tmp_path)) is True
+    assert _held(worktree, ".mm-evidence/after.png") is True
+
+
+def test_a_tracked_file_under_the_evidence_directory_is_work(worktree):
+    """The built-in holds back mm's untracked receipts, never the repository's files."""
+    _write(worktree, ".mm-evidence/kept.txt", "a\n")
+    _git(worktree, "add", "-f", ".mm-evidence/kept.txt")
+    _git(worktree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base")
+    _write(worktree, ".mm-evidence/kept.txt", "changed\n")
+    _write(worktree, ".mm-evidence/after.png")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == [".mm-evidence/kept.txt"]
+    assert finalized.excluded == [".mm-evidence/after.png"]
 
 
 def test_the_scratch_roots_are_the_temp_directories():
@@ -133,10 +148,8 @@ def test_the_scratch_roots_are_the_temp_directories():
     assert os.path.realpath(tempfile.gettempdir()) in roots
 
 
-def test_a_link_into_scratch_space_outside_the_worktree_is_held_back(tmp_path):
+def test_a_link_into_scratch_space_outside_the_worktree_is_held_back(worktree, tmp_path):
     """A symlink cannot smuggle a scratch file onto the branch, and no rule un-holds it."""
-    worktree = tmp_path / "wt"
-    worktree.mkdir()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     (scratch / "receipt.json").write_text("{}")
@@ -144,22 +157,44 @@ def test_a_link_into_scratch_space_outside_the_worktree_is_held_back(tmp_path):
 
     assert autocommit.is_excluded("link.json", worktree=str(worktree)) is True
     assert autocommit.is_excluded("link.json", worktree=str(worktree), rules=["!link.json"])
-    assert autocommit.is_excluded("other.json", worktree=str(worktree)) is False
+    assert _held(worktree, "other.json") is False
 
 
-def test_a_worktree_under_the_temp_directory_still_commits_its_own_files(tmp_path):
-    """tmp_path is under the temp directory; the worktree's own files are never scratch."""
+def test_a_worktree_under_the_temp_directory_still_commits_its_own_files(worktree):
+    """The fixture's worktree is under a scratch root; its own files are never scratch."""
+    real = str(worktree.resolve())
+    assert any(real.startswith(root + "/") for root in autocommit.scratch_roots())
+    _write(worktree, "src/app.py")
+    (worktree / "alias.py").symlink_to(worktree / "src" / "app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert sorted(finalized.committed) == ["alias.py", "src/app.py"]
+    assert autocommit.work_left_behind(str(worktree)) == []
+
+
+def test_a_worktree_under_private_tmp_commits_its_work_and_keeps_it_as_work():
+    """Every file of a worktree under /private/tmp used to count as held back by the
+    shipped `/private/tmp/` rule, so prune deleted the slot's untracked work."""
+    import shutil
     import tempfile
 
-    worktree = tmp_path / "wt"
-    worktree.mkdir()
-    (worktree / "src").mkdir()
-    (worktree / "src" / "app.py").write_text("x\n")
-    (worktree / "alias.py").symlink_to(worktree / "src" / "app.py")
-    assert str(worktree.resolve()).startswith(str(Path(tempfile.gettempdir()).resolve()))
+    from conftest import make_git_repo as _make
 
-    assert autocommit.is_excluded("src/app.py", worktree=str(worktree)) is False
-    assert autocommit.is_excluded("alias.py", worktree=str(worktree)) is False
+    base = Path(tempfile.mkdtemp(prefix="mm-a9-", dir="/private/tmp"))
+    try:
+        path = Path(_make(base / "wt"))
+        _write(path, "src/app.py")
+        _write(path, ".mm-evidence/after.png")
+
+        finalized = _finalize_worktree(_spec(path), "s")
+
+        assert finalized.committed == ["src/app.py"]
+        assert finalized.excluded == [".mm-evidence/after.png"]
+        _write(path, "notes/unsaved.md")
+        assert autocommit.work_left_behind(str(path)) == ["notes/unsaved.md"]
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 @pytest.mark.parametrize(
@@ -170,9 +205,15 @@ def test_a_worktree_under_the_temp_directory_still_commits_its_own_files(tmp_pat
         ("notes/", "src/notes/a.md", True),
         ("notes/", "notes.md", False),
         ("notes/", "src/notes", False),  # a file named like the directory is not one
+        # A bare name without a slash matches a file or a directory, contents included.
+        ("vendor", "vendor/lib/a.js", True),
+        ("vendor", "src/vendor/a.js", True),
         # A leading slash anchors the rule at the worktree root.
         ("/notes/", "notes/a.md", True),
         ("/notes/", "src/notes/a.md", False),
+        # `**/` matches any number of directories.
+        ("**/y/", "x/y/z.txt", True),
+        ("**/y/", "y/z.txt", True),
         # A bare pattern matches a name at any depth.
         ("*.log", "run.log", True),
         ("*.log", "logs/deep/run.log", True),
@@ -186,23 +227,30 @@ def test_a_worktree_under_the_temp_directory_still_commits_its_own_files(tmp_pat
         ("/private/tmp/", "x.txt", False),
     ],
 )
-def test_user_rules_have_gitignore_meaning(rule, path, excluded, tmp_path):
-    assert autocommit.is_excluded(path, worktree=str(tmp_path), rules=[rule]) is excluded
+def test_user_rules_have_gitignore_meaning(rule, path, excluded, worktree):
+    assert _held(worktree, path, rules=[rule]) is excluded
 
 
-def test_a_later_negation_keeps_a_path_an_earlier_rule_excluded(tmp_path):
-    rules = ["notes/", "!/notes/keep.md"]
-    assert autocommit.is_excluded("notes/drop.md", worktree=str(tmp_path), rules=rules) is True
-    assert autocommit.is_excluded("notes/keep.md", worktree=str(tmp_path), rules=rules) is False
+def test_a_later_negation_keeps_a_path_an_earlier_rule_excluded(worktree):
+    rules = ["*.log", "!keep.log"]
+    assert _held(worktree, "drop.log", rules=rules) is True
+    assert _held(worktree, "keep.log", rules=rules) is False
 
 
-def test_the_rules_are_configurable(monkeypatch, tmp_path):
+def test_a_user_rule_holds_back_a_tracked_change_too(worktree):
+    _write(worktree, "notes/a.md", "a\n")
+    _git(worktree, "add", "notes/a.md")
+    _git(worktree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base")
+    _write(worktree, "notes/a.md", "changed\n")
+    assert autocommit.is_excluded("notes/a.md", worktree=str(worktree), rules=["notes/"])
+
+
+def test_the_rules_are_configurable(monkeypatch, worktree):
     monkeypatch.setenv(autocommit.EXCLUDE_ENV, "*.log, scratch/")
     assert autocommit.exclude_rules() == ["*.log", "scratch/"]
-    assert autocommit.is_excluded("run.log", worktree=str(tmp_path)) is True
-    assert autocommit.is_excluded("scratch/x.txt", worktree=str(tmp_path)) is True
-    # The defaults no longer apply once the list is replaced.
-    assert autocommit.is_excluded("evidence/after.png", worktree=str(tmp_path)) is False
+    assert _held(worktree, "run.log") is True
+    assert _held(worktree, "scratch/x.txt") is True
+    assert _held(worktree, "evidence/after.png") is False
 
 
 # --------------------------------------------------------------------------- #
@@ -271,6 +319,14 @@ def test_held_back_receipts_are_not_work_left_behind(worktree):
     # change, whatever the rules say.
     _write(worktree, "src/later.py")
     assert autocommit.work_left_behind(str(worktree)) == ["src/later.py"]
+
+
+def test_work_left_behind_never_reads_the_user_rules(worktree, monkeypatch):
+    """The rules belong to the supervisor's environment; prune runs in the CLI's."""
+    _write(worktree, "notes/todo.md")
+    _write(worktree, "run.log")
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "notes/,*.log")
+    assert sorted(autocommit.work_left_behind(str(worktree))) == ["notes/todo.md", "run.log"]
 
 
 def test_a_file_a_user_rule_held_back_is_still_work_left_behind(worktree, monkeypatch):

@@ -185,7 +185,7 @@ def test_held_back_receipts_do_not_keep_a_finished_slot(repo, evidence_dir):
 
     entry = {e.task_id: e for e in list_worktrees()}[task_id]
     assert entry.dirty is False and entry.reclaimable is True
-    assert "2 file(s) the auto-commit held back" in entry.reason
+    assert f"2 receipt file(s) in {receipts}/" in entry.reason
 
     res = prune()
 
@@ -194,19 +194,42 @@ def test_held_back_receipts_do_not_keep_a_finished_slot(repo, evidence_dir):
 
 
 def test_a_file_a_user_rule_held_back_keeps_the_slot(repo, monkeypatch):
-    """Only mm's built-ins are ignored: a user who excludes `notes/` has the only
-    copy of those files in the worktree."""
-    monkeypatch.setenv("MM_AUTOCOMMIT_EXCLUDE", "notes/")
+    """Only the evidence directory is ignored: a user who excludes `notes/` has the
+    only copy of those files in the worktree."""
+    monkeypatch.setenv("MM_AUTOCOMMIT_EXCLUDE", "notes/,*.log")
     task_id, lease = _lease_a_task(repo, status="delivered")
     Path(lease.worktree_path, "notes").mkdir()
-    Path(lease.worktree_path, "notes", "plan.md").write_text("only copy\n")
+    Path(lease.worktree_path, "notes", "todo.md").write_text("only copy\n")
+    Path(lease.worktree_path, "run.log").write_text("only copy\n")
 
     res = prune()
 
     assert res["removed"] == []
     assert res["skipped"][0]["task_id"] == task_id
     assert res["skipped"][0]["dirty"] is True
-    assert Path(lease.worktree_path, "notes", "plan.md").exists()
+    assert Path(lease.worktree_path, "notes", "todo.md").exists()
+    assert Path(lease.worktree_path, "run.log").exists()
+
+
+def test_prune_ignores_the_evidence_dir_the_task_was_dispatched_with(repo):
+    """The repository's setting can change after dispatch; the auto-commit used the
+    task's value, so prune must too."""
+    from middle_manager import environment
+
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    store.set_task_env(
+        init_db(), task_id, environment.EVIDENCE_DIR_KEY, "qa/receipts", source="dispatch"
+    )
+    repos.set_settings(repo.name, evidence_dir="later")
+    Path(lease.worktree_path, "qa", "receipts").mkdir(parents=True)
+    Path(lease.worktree_path, "qa", "receipts", "gate.txt").write_text("ok\n")
+    Path(lease.worktree_path, "later").mkdir()
+    Path(lease.worktree_path, "later", "unsaved.md").write_text("only copy\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+
+    assert entry.evidence_dir == "qa/receipts"
+    assert entry.dirty is True and entry.held_back == 1
 
 
 def test_a_user_file_named_like_evidence_still_keeps_the_slot(repo):

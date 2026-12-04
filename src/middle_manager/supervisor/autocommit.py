@@ -11,29 +11,28 @@ Three filters now decide what is staged:
 
 1. anything ``.gitignore`` ignores is never a candidate (``git status`` does not
    offer ignored paths, and we never use ``add -f``);
-2. an ordered exclusion list with gitignore meaning (``name/`` is a directory at
-   any depth, a leading ``/`` anchors a rule at the worktree root, ``!`` keeps a
-   path an earlier rule excluded, last match wins). ``MM_AUTOCOMMIT_EXCLUDE``
-   replaces it; mm's default holds back only ``/.mm-evidence/``; and
-3. mm's built-ins, applied after the list so no ``!`` rule can undo them: the
-   task's evidence directory, and anything that really lives in scratch space
-   outside the worktree (:func:`held_back_by_mm`).
+2. the user's own rules, ``MM_AUTOCOMMIT_EXCLUDE`` (comma-separated, read from
+   the supervisor's environment), with exactly ``.gitignore`` meaning because git
+   itself applies them (``git ls-files --exclude-from``). mm ships no rules of its
+   own in that list; and
+3. mm's built-ins, which no user rule can undo (:func:`held_back_by_mm`): an
+   untracked file in the task's evidence directory at the worktree root, and a
+   path whose real location is scratch space outside the worktree.
 
-The defaults used to match by name anywhere — any ``evidence/`` or ``receipts/``
+The old defaults matched by name anywhere — any ``evidence/`` or ``receipts/``
 directory and every ``*.png`` outside ``docs/`` — which held back a user's
 ``src/receipts/model.py`` and ``static/logo.png`` as if they were screenshots. A
 file of the user's is work whatever it is called.
 
 Whatever is held back is reported, not silently dropped: it stays in the worktree
-and is named in the task's ``autocommit`` event. What the built-ins hold back is
-mm's own, so :func:`work_left_behind` does not count it when ``mm worktree
-prune`` decides whether a finished task's slot still holds anything. What a
-user's rule holds back is counted: the worktree may hold the only copy.
+and is named in the task's ``autocommit`` event. ``mm worktree prune`` ignores
+only untracked files in the task's evidence directory (:func:`work_left_behind`);
+anything else held back, a user's rule included, still keeps the slot, because the
+worktree may hold the only copy.
 """
 
 from __future__ import annotations
 
-import fnmatch
 import os
 import subprocess
 import tempfile
@@ -43,49 +42,51 @@ EXCLUDE_ENV = "MM_AUTOCOMMIT_EXCLUDE"
 # The same value as environment.DEFAULT_EVIDENCE_DIR (a test holds them equal).
 DEFAULT_EVIDENCE_DIR = ".mm-evidence"
 
-# Ordered, gitignore meaning; later rules win. Written anchored, so mm's own
-# default can never match a user's directory of the same name deeper down.
-DEFAULT_EXCLUDES: tuple[str, ...] = (f"/{DEFAULT_EVIDENCE_DIR}/",)
+UNTRACKED = "??"
 
 
 def exclude_rules() -> list[str]:
-    """The user-facing exclusion list. ``MM_AUTOCOMMIT_EXCLUDE`` replaces the defaults."""
-    raw = os.environ.get(EXCLUDE_ENV)
-    if raw is None:
-        return list(DEFAULT_EXCLUDES)
+    """The user's exclusion rules from ``MM_AUTOCOMMIT_EXCLUDE``; none by default."""
+    raw = os.environ.get(EXCLUDE_ENV) or ""
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def _segments_match(names: list[str], patterns: list[str]) -> bool:
-    return len(names) == len(patterns) and all(
-        fnmatch.fnmatchcase(name, pattern) for name, pattern in zip(names, patterns, strict=True)
-    )
+def _held_by_rules(worktree: str, paths: list[str], rules: list[str]) -> set[str]:
+    """Which of ``paths`` the gitignore-style ``rules`` exclude, as git decides it.
 
-
-def _matches(path: str, pattern: str) -> bool:
-    """Does the gitignore-style ``pattern`` exclude repo-relative file ``path``?
-
-    A rule that matches a parent directory excludes everything beneath it. A
-    trailing ``/`` matches directories only. A rule with a leading or inner ``/``
-    is anchored at the worktree root; a bare name matches at any depth.
+    Only these rules count — not the repository's ``.gitignore`` — and they apply to
+    tracked changes (``-c``) as well as untracked files (``-o``).
     """
-    directory_only = pattern.endswith("/")
-    body = pattern.rstrip("/")
-    anchored = body.startswith("/") or "/" in body
-    wanted = [segment for segment in body.lstrip("/").split("/") if segment]
-    if not wanted:
-        return False
-    parts = path.split("/")
-    # Every prefix of the path is a candidate: its parent directories, and the
-    # file itself unless the rule names directories only.
-    last = len(parts) - 1 if directory_only else len(parts)
-    for end in range(1, last + 1):
-        if anchored:
-            if _segments_match(parts[:end], wanted):
-                return True
-        elif len(wanted) == 1 and fnmatch.fnmatchcase(parts[end - 1], wanted[0]):
-            return True
-    return False
+    if not rules or not paths:
+        return set()
+    with tempfile.NamedTemporaryFile("w", suffix=".exclude", delete=False) as fh:
+        fh.write("\n".join(rules) + "\n")
+        exclude_file = fh.name
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--literal-pathspecs",
+                "-C",
+                worktree,
+                "ls-files",
+                "-z",
+                "--ignored",
+                "--others",
+                "--cached",
+                f"--exclude-from={exclude_file}",
+                "--",
+                *paths,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.unlink(exclude_file)
+    if proc.returncode != 0:
+        return set()
+    return {p for p in proc.stdout.split("\0") if p} & set(paths)
 
 
 def scratch_roots() -> list[str]:
@@ -104,23 +105,55 @@ def _within(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def held_back_by_mm(path: str, *, worktree: str, evidence_dir: str | None = None) -> bool:
-    """Is ``path`` held back by mm's own built-ins, whatever the user's list says?
+def _evidence_root(evidence_dir: str | None) -> str:
+    return (evidence_dir or DEFAULT_EVIDENCE_DIR).strip().strip("/")
 
-    Two things are: the task's evidence directory at the worktree root
-    (``evidence_dir``, default ``.mm-evidence``), and a path whose real location,
-    symlinks followed, is outside the worktree and under one of
+
+def in_evidence_dir(path: str, code: str, *, evidence_dir: str | None = None) -> bool:
+    """An untracked file in the task's evidence directory at the worktree root.
+
+    A tracked file there is the repository's own and is work like any other.
+    """
+    own = _evidence_root(evidence_dir)
+    return code == UNTRACKED and bool(own) and (path == own or path.startswith(own + "/"))
+
+
+def held_back_by_mm(
+    path: str, *, worktree: str, evidence_dir: str | None = None, code: str = UNTRACKED
+) -> bool:
+    """Is ``path`` held back by mm's own built-ins, whatever the user's rules say?
+
+    Two things are: an untracked file in the task's evidence directory at the
+    worktree root (``evidence_dir``, default ``.mm-evidence``), and a path whose real
+    location, symlinks followed, is outside the worktree and under one of
     :func:`scratch_roots`. The worktree's own files are never scratch, even when the
     worktree itself lives under the temp directory (tests, a scratch MM_HOME).
     """
-    own = (evidence_dir or DEFAULT_EVIDENCE_DIR).strip().strip("/")
-    if own and _matches(path, f"/{own}/"):
+    if in_evidence_dir(path, code, evidence_dir=evidence_dir):
         return True
     home = os.path.realpath(worktree)
     resolved = os.path.realpath(os.path.join(worktree, path))
     if _within(resolved, home):
         return False
     return any(_within(resolved, root) for root in scratch_roots())
+
+
+def held_back(
+    worktree: str,
+    entries: list[tuple[str, str]],
+    *,
+    rules: list[str] | None = None,
+    evidence_dir: str | None = None,
+) -> set[str]:
+    """Which ``(code, path)`` entries the auto-commit holds back."""
+    rules = exclude_rules() if rules is None else rules
+    held = _held_by_rules(worktree, [path for _code, path in entries], rules)
+    held.update(
+        path
+        for code, path in entries
+        if held_back_by_mm(path, worktree=worktree, evidence_dir=evidence_dir, code=code)
+    )
+    return held
 
 
 def is_excluded(
@@ -130,19 +163,10 @@ def is_excluded(
     rules: list[str] | None = None,
     evidence_dir: str | None = None,
 ) -> bool:
-    """Should ``path`` (repo-relative) be held back from the auto-commit?
-
-    The user's list first, last match wins; then mm's built-ins, which no ``!``
-    rule undoes.
-    """
-    rules = exclude_rules() if rules is None else rules
-    excluded = False
-    for rule in rules:
-        negated = rule.startswith("!")
-        pattern = rule[1:] if negated else rule
-        if pattern and _matches(path, pattern):
-            excluded = not negated
-    return excluded or held_back_by_mm(path, worktree=worktree, evidence_dir=evidence_dir)
+    """Should ``path`` (repo-relative) be held back from the auto-commit?"""
+    codes = dict((p, c) for c, p in _status(worktree) or [])
+    entry = (codes.get(path, UNTRACKED), path)
+    return path in held_back(worktree, [entry], rules=rules, evidence_dir=evidence_dir)
 
 
 def _status(worktree: str) -> list[tuple[str, str]] | None:
@@ -185,19 +209,18 @@ def changed_paths(worktree: str) -> list[str]:
 def work_left_behind(worktree: str, *, evidence_dir: str | None = None) -> list[str] | None:
     """What in ``worktree`` is uncommitted work; None when git cannot read it.
 
-    Everything git reports counts except an untracked file mm's own built-ins hold
-    back (:func:`held_back_by_mm`): that is mm's leftover, which never belongs on
-    the branch, so it must not keep a finished task's slot "dirty" for ever. A file
-    held back by a rule the user wrote still counts — the worktree may hold the
-    only copy — and a tracked change always counts.
+    Everything git reports counts except an untracked file in the task's evidence
+    directory at the worktree root: that is mm's receipt, which never belongs on the
+    branch, so it must not keep a finished task's slot "dirty" for ever. Nothing
+    else is ignored — not a file the user's own rule held back (the worktree may
+    hold its only copy), and not ``MM_AUTOCOMMIT_EXCLUDE`` at all, which is the
+    supervisor's to read, not the CLI's.
     """
     entries = _status(worktree)
     if entries is None:
         return None
     return [
-        path
-        for code, path in entries
-        if code != "??" or not held_back_by_mm(path, worktree=worktree, evidence_dir=evidence_dir)
+        path for code, path in entries if not in_evidence_dir(path, code, evidence_dir=evidence_dir)
     ]
 
 
@@ -229,13 +252,12 @@ def stage(
     Raises :class:`StageError` when ``git add`` refuses: a commit made anyway would
     hold only part of the work and read as all of it.
     """
+    entries = _status(worktree) or []
+    held = held_back(worktree, entries, rules=rules, evidence_dir=evidence_dir)
     staged: list[str] = []
     excluded: list[str] = []
-    for path in changed_paths(worktree):
-        if is_excluded(path, worktree=worktree, rules=rules, evidence_dir=evidence_dir):
-            excluded.append(path)
-        else:
-            staged.append(path)
+    for _code, path in entries:
+        (excluded if path in held else staged).append(path)
     if staged:
         # `add --` also stages deletions, so a removed tracked file is still
         # committed. A path that is neither on disk nor in the index — the source

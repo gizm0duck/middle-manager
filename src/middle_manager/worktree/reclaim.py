@@ -8,8 +8,8 @@ or reclaim them was `du` plus a hand-written `git worktree remove`.
 Reclamation is deliberately conservative. A worktree is removed only when its
 task is over **and** the checkout holds nothing that exists nowhere else:
 
-- no uncommitted changes (``git status --porcelain`` is empty, apart from the
-  untracked receipts the end-of-task auto-commit held back as mm's own), and
+- no uncommitted changes (``git status --porcelain`` is empty, apart from
+  untracked receipts in the task's own evidence directory), and
 - no commits missing from a remote (``git rev-list HEAD --not --remotes`` is 0).
 
 A ``delivered`` task is over only once its pull request is: merged (recorded on
@@ -94,10 +94,11 @@ class WorktreeEntry:
     #: Heads ``mm deliver`` pushed for a task whose merge is recorded. Their commits
     #: are held by that merge even after a squash and the branch's deletion.
     merged_heads: tuple[str, ...] = ()
-    #: The repository's receipt directory, worktree-relative. Untracked files the
-    #: auto-commit holds back there are mm's leftovers, not work.
+    #: The task's receipt directory, worktree-relative: the value it was dispatched
+    #: with, so it is the one the auto-commit used. Untracked files there are mm's
+    #: receipts, not work.
     evidence_dir: str = ""
-    #: How many such held-back files the slot still has; they go with it.
+    #: How many such receipts the slot still has; they go with it.
     held_back: int = 0
 
     @property
@@ -162,8 +163,9 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
     if work is None:
         entry.reason = "not a readable git worktree; leaving it alone"
         return entry
-    # What the auto-commit held back stays untracked in the slot. It never belongs
-    # on the branch, so counting it as uncommitted work kept the slot for ever.
+    # Receipts stay untracked in the slot. They never belong on the branch, so
+    # counting them as uncommitted work kept the slot for ever. Nothing else is
+    # ignored: a file the user's own rule held back may exist nowhere else.
     entry.dirty = bool(work)
     entry.held_back = len(autocommit.changed_paths(entry.checkout)) - len(work)
 
@@ -203,7 +205,8 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
     )
     if entry.held_back:
         entry.reason += (
-            f"; {entry.held_back} file(s) the auto-commit held back as mm's receipts go with it"
+            f"; {entry.held_back} receipt file(s) in {entry.evidence_dir or '.mm-evidence'}/"
+            " go with it"
         )
     return entry
 
@@ -400,6 +403,14 @@ def managed_base_clones(conn: sqlite3.Connection) -> dict[str, str]:
     return out
 
 
+def _evidence_dir_for(conn: sqlite3.Connection, task_id: int | None, repo_value) -> str:
+    """The evidence directory the task was dispatched with, else the repository's."""
+    from middle_manager.environment import EVIDENCE_DIR_KEY
+
+    recorded = store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY) if task_id else None
+    return recorded or str(repo_value or "").strip("/")
+
+
 def orphan_slots(
     repo: str | None = None, *, conn: sqlite3.Connection | None = None
 ) -> list[WorktreeEntry]:
@@ -514,7 +525,9 @@ def orphan_slots(
                 merged_heads=(
                     held_heads.get(_resolved(slot)) or held_heads.get(_resolved(checkout)) or ()
                 ),
-                evidence_dir=evidence_dirs.get(owner or "", ""),
+                evidence_dir=_evidence_dir_for(
+                    conn, named_by[0] if named_by else None, evidence_dirs.get(owner or "", "")
+                ),
             )
             entries.append(_inspect(entry))
     return entries
@@ -584,7 +597,7 @@ def list_worktrees(repo: str | None = None, *, include_orphans: bool = True) -> 
                     repo_path=row["repo_path"] or "",
                     awaiting_merge=awaiting_merge(conn, row["task_id"]),
                     merged_heads=merged_heads(conn, row["task_id"]),
-                    evidence_dir=row["evidence_dir"] or "",
+                    evidence_dir=_evidence_dir_for(conn, row["task_id"], row["evidence_dir"]),
                 )
             )
         )

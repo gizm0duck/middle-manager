@@ -370,7 +370,11 @@ def test_prepare_records_the_stack_with_the_task_env_teardown_reads(leased) -> N
     assert compose.project_for(task_id, conn=conn) == f"task_{task_id}"
     assert store.get_task_env(conn, task_id, environment.DB_PORT_KEY) == str(54000 + task_id)
     rows = {row["key"]: row["source"] for row in store.task_env(conn, task_id)}
-    assert rows == {"compose_project": "dispatch", "db_port": "dispatch"}
+    assert rows == {
+        "compose_project": "dispatch",
+        "db_port": "dispatch",
+        "evidence_dir": "dispatch",
+    }
     assert f"compose project `task_{task_id}`" in prepared.block
     assert prepared.evidence_path == str(worktree / ".mm-evidence")
 
@@ -387,7 +391,11 @@ def test_prepare_leaves_a_repo_without_a_stack_alone_but_still_pins_evidence(
         conn, repo_row, task_id=task_id, worktree=str(tmp_path / "nowhere"), branch=None
     )
     assert prepared.compose_project is None
-    assert store.task_env(conn, task_id) == []
+    # The evidence directory is the only fact recorded: prune reads the same value
+    # the auto-commit used, whatever the repository's setting becomes later.
+    assert {row["key"]: row["value"] for row in store.task_env(conn, task_id)} == {
+        "evidence_dir": ".mm-evidence"
+    }
     assert ".mm-evidence/" in prepared.block
     assert "Private database stack" not in prepared.block
 
@@ -416,6 +424,61 @@ def test_ensure_excluded_shrugs_at_a_directory_that_is_not_a_worktree(tmp_path) 
 def test_the_auto_commit_holds_the_evidence_directory_back(tmp_path) -> None:
     assert autocommit.is_excluded(".mm-evidence/gate.log", worktree=str(tmp_path))
     assert not autocommit.is_excluded("src/app.py", worktree=str(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        ("/abs/receipts", "relative to the worktree"),
+        (".", "not the worktree or above it"),
+        ("./", "not the worktree or above it"),
+        ("../out", "not the worktree or above it"),
+        ("qa/../../out", "not the worktree or above it"),
+        ("./qa", "normal form"),
+        ("qa//receipts", "normal form"),
+        ("src", "tracks files there"),
+    ],
+)
+def test_repo_set_refuses_an_evidence_dir_that_is_not_mm_s_own(
+    mm_home, source_repo, value, why
+) -> None:
+    """Every untracked file under it is held back and deleted with the slot, so it
+    must name a directory inside the worktree that the repository does not track."""
+    added = repos.add_repo(source_repo)
+    base = store.get_repo(init_db(), added.name)["local_path"]
+    Path(base, "src").mkdir(exist_ok=True)
+    Path(base, "src", "app.py").write_text("x\n")
+    _git(base, "add", "src/app.py")
+    _git(base, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "src")
+
+    with pytest.raises(repos.RepoError, match=why):
+        repos.set_settings(added.name, evidence_dir=value)
+    assert environment.for_repo(store.get_repo(init_db(), added.name)).evidence_dir == (
+        environment.DEFAULT_EVIDENCE_DIR
+    )
+
+
+def test_a_fresh_start_keeps_the_evidence_dir_the_task_was_dispatched_with(leased) -> None:
+    conn, repo_row, task_id, worktree = leased
+    first = environment.prepare(
+        conn, repo_row, task_id=task_id, worktree=str(worktree), branch=None
+    )
+    repos.set_settings(repo_row["name"], evidence_dir="later")
+    changed = store.get_repo(conn, repo_row["name"])
+
+    again = environment.prepare(conn, changed, task_id=task_id, worktree=str(worktree), branch=None)
+
+    assert first.evidence_path == again.evidence_path == str(worktree / ".mm-evidence")
+    assert environment.task_evidence_dir(conn, task_id, changed) == ".mm-evidence"
+
+
+@pytest.mark.parametrize(("value", "stored"), [("qa/receipts", "qa/receipts"), ("qa/", "qa")])
+def test_repo_set_takes_an_evidence_dir_inside_the_worktree(
+    mm_home, source_repo, value, stored
+) -> None:
+    added = repos.add_repo(source_repo)
+    repos.set_settings(added.name, evidence_dir=value)
+    assert environment.for_repo(store.get_repo(init_db(), added.name)).evidence_dir == stored
 
 
 # --------------------------------------------------------------------------- #

@@ -2869,8 +2869,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help=(
             "worktree-relative directory workers write receipts to (default .mm-evidence; "
-            "excluded from version control, listed by `mm review show`); empty string "
-            "restores it"
+            "excluded from version control, listed by `mm review show`); must be relative, "
+            "inside the worktree, and hold no tracked files; empty string restores it"
         ),
     )
     repo.set_defaults(func=_cmd_repo)
