@@ -888,12 +888,13 @@ class Supervisor:
         # A blocked worker is waiting for an answer. A bare resume would send it
         # back with nothing, so it is refused and pointed at the answer instead.
         if task["status"] == "blocked" and not (message or "").strip() and continuation is None:
-            question = _last_question(conn, task_id)
-            asked = f": {question}" if question else ""
+            # The note can be a statement (a scope conflict, a missing prerequisite)
+            # as well as a question, so it is shown as what it is: why it is blocked.
+            note = _last_question(conn, task_id)
             raise SupervisorError(
-                f"task {task_id} is blocked on a question{asked}. Answer it with "
-                f'`mm answer {task_id} --answer "..."` (recorded and reused), or resume '
-                "with --message to say something else"
+                f"task {task_id} is waiting on you. Blocked: {note or 'no note given'}. "
+                f'Answer it with `mm answer {task_id} --answer "..."` (recorded and reused), '
+                "or resume with --message to say something else"
             )
         provider = task["provider"] or default_worker_provider()
         model, reasoning = task["model"], task["reasoning"]
@@ -1827,7 +1828,7 @@ class Supervisor:
             raise SupervisorError(f"task {task_id} not found")
         question = _last_question(conn, task_id)
         if question is None:
-            raise SupervisorError(f"task {task_id} has no pending question")
+            raise SupervisorError(f"task {task_id} is not blocked: there is nothing to answer")
         decision_id = decisions.record_decision(
             conn,
             question=question,

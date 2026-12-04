@@ -88,7 +88,7 @@ def test_warnings_cover_team_risks(mm_home, no_supervisor) -> None:
 
     assert "Supervisor is not running" in text and f"task(s) {ids['running']}" in text
     assert "Worker process gone" in text
-    assert 'is idle waiting on an answer: "v1 or v2 endpoint?"' in text
+    assert 'is idle waiting on you. Blocked: "v1 or v2 endpoint?"' in text
     assert "finished and waiting on review" in text
     assert "No next step is recorded" in text
 
@@ -139,7 +139,7 @@ def test_snapshot_goes_to_file_and_prompt_names_it(mm_home, no_supervisor, monke
     )
     assert f"- Waiting (todo ledger): #{c} confirm the endpoint (waiting on user)" in snapshot
     assert f'Run {ids["run_id"]} "ship the widget"' in snapshot
-    assert '"widget docs" (demo) — blocked · question: "v1 or v2 endpoint?"' in snapshot
+    assert '"widget docs" (demo) — blocked · Blocked: "v1 or v2 endpoint?"' in snapshot
     assert '"build widget" (demo) — in_progress · phase implement ("wiring it up")' in snapshot
     assert "## Known risks at handoff" in snapshot
     assert "No next step is recorded" not in snapshot

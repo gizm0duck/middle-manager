@@ -9,6 +9,7 @@ no question, and a bare resume told it to finish and push.
 
 from __future__ import annotations
 
+import html
 import json
 import time
 
@@ -106,6 +107,41 @@ def test_a_bare_resume_of_a_blocked_task_is_refused_and_points_at_mm_answer(team
 
     supervisor.resume_task(task_id, "drop the endpoint change; do the rest")
     _wait_for(lambda: _status(task_id) == "worker_done")
+
+
+def test_a_statement_style_blocked_note_is_shown_as_blocked_not_as_a_question(team) -> None:
+    """A scope conflict is a statement; every surface labels it "Blocked: <note>"."""
+    from middle_manager import handoff
+    from middle_manager.command_center import history, tasks
+
+    supervisor, added = team
+    note = "The brief's migration is out of scope, and the change cannot ship without it."
+    task_id = supervisor.dispatch_task(
+        repo=added.name, title="conflict", instructions=f"BLOCKNOTE:{note}", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _settled(task_id))
+    assert _status(task_id) == "blocked"
+    assert _events(task_id, "question")[-1]["question"] == note
+
+    with pytest.raises(SupervisorError) as refused:
+        supervisor.resume_task(task_id)
+    assert f"Blocked: {note}" in str(refused.value)
+    assert "question" not in str(refused.value)
+
+    conn = init_db()
+    shown = html.escape(note, quote=True)
+    entries = [e for e in history.timeline(conn, task_id) if e.label == "Worker is blocked"]
+    assert entries and f"Blocked: {shown}" in entries[0].body
+    said = [i for i in tasks.conversation(conn, task_id) if i.speaker == "Worker"]
+    blocked = [i for i in said if i.label == "Blocked"]
+    assert len(blocked) == 1, "the note and its question event are said once"
+    assert shown in blocked[0].body
+    assert "Question" not in [i.label for i in said]
+
+    data = handoff.collect(conn)
+    warnings = handoff.warnings_for(data)
+    assert any(f'Blocked: "{note}"' in w for w in warnings)
+    assert f'Blocked: "{note}"' in handoff.render_snapshot(data, warnings)
 
 
 def test_the_preamble_says_what_a_question_note_holds() -> None:

@@ -125,7 +125,7 @@ def test_a_steer_carried_by_a_resume_is_said_once(conn) -> None:
     _event(conn, task_id, "resumed", message="Stop and add a test.", steer_events=[4])
     said = [(i.speaker, i.label) for i in tasks.conversation(conn, task_id)]
     assert said == [
-        ("Worker", "Question"),
+        ("Worker", "Blocked"),
         ("Manager", "Answer"),
         ("Manager", "Steer, interrupting the worker"),
         ("System", "Resumed"),
