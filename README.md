@@ -35,8 +35,9 @@ That's it. I take it from there, in plain conversation:
 - **I see what you've got.** I detect which coding agents are installed and signed
   in on this machine and recommend a setup from them. With Claude Code, that's
   **Claude Opus as your manager** and **Claude Sonnet for the workers**: routine
-  tasks run on Sonnet, and the heavy ones move up to Opus. With only Codex, I
-  run on Codex.
+  tasks run on Sonnet, and the heavy ones move up to Opus. Those names always mean
+  the newest Opus and Sonnet your Claude Code knows. With only Codex, I run on
+  Codex.
 - **I ask how you work.** Where your code lives (GitHub or Bitbucket), which
   repositories I should work on, how many workers may run at once, how careful to
   be with spend, and whether I may merge pull requests myself or always hand them
