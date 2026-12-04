@@ -6,7 +6,7 @@ A later section touches neither this file's logic nor the other pages:
 
 - :func:`register_nav` adds a :class:`NavItem` to the title bar: a ``key`` (the
   page passes it as ``active``), the ``label``, the ``path`` it links to, an
-  ``order`` (Your desk is 10, The plan (maps) 15, Replies 20, Routines 25, Proposals 30,
+  ``order`` (Your desk is 10, Tasks 12, Maps 15, Replies 20, Routines 25, Proposals 30,
   Documents 35, History 40; leave gaps), and optionally ``badge(conn) -> int`` for a
   count shown beside it.
 - :func:`register_route` maps a method and a path regex to a handler,
@@ -17,7 +17,8 @@ A later section touches neither this file's logic nor the other pages:
 - Everything shown that did not come from the manager is escaped (``esc``).
 
 Import the module that registers the section from ``command_center/pages.py``'s
-last lines, the way Maps (``maps_page.py``) and Routines (``routines_page.py``) are.
+last lines, the way Maps (``maps_page.py``), Routines (``routines_page.py``) and Tasks
+(``tasks_page.py``) are.
 """
 
 from __future__ import annotations

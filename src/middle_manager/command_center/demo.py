@@ -14,7 +14,15 @@ import subprocess
 import time
 from pathlib import Path
 
-from middle_manager import deck, final_report, plan_parts, progress
+from middle_manager import (
+    deck,
+    final_report,
+    plan_parts,
+    plan_review,
+    preflight,
+    progress,
+    reflections,
+)
 from middle_manager.command_center import docs, inbox, maps, routine_demo, wake
 from middle_manager.state import init_db, store
 
@@ -345,6 +353,99 @@ def _repo(root: Path) -> tuple[Path, str]:
     return root, _git(root, "rev-parse", "HEAD")
 
 
+STEER = "Cap the list at fifty per person; the store has no paging yet."
+
+
+def _say(conn, task_id: int, kind: str, **payload) -> int:
+    """An event on a task, the way the supervisor records it."""
+    task = store.get_task(conn, task_id)
+    return store.append_event(
+        conn,
+        kind=kind,
+        payload={"task_id": task_id, **payload},
+        run_id=task["run_id"],
+        task_id=task_id,
+    )
+
+
+def _spread(conn, task_id: int, start: int, end: int) -> None:
+    """Space a task's events out between ``start`` and ``end`` minutes ago, in order."""
+    ids = [
+        r["id"]
+        for r in conn.execute("SELECT id FROM events WHERE task_id = ? ORDER BY id", (task_id,))
+    ]
+    now = time.time()
+    step = (start - end) / max(1, len(ids) - 1)
+
+    def iso(minutes: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now - minutes * 60))
+
+    for n, event_id in enumerate(ids):
+        conn.execute(
+            "UPDATE events SET created_at = ? WHERE id = ?", (iso(start - n * step), event_id)
+        )
+    conn.execute(
+        "UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?",
+        (iso(start), iso(end), task_id),
+    )
+    conn.commit()
+
+
+def _seed_tasks(conn, repo_id: int) -> None:
+    """Three more tasks in flight, each with a conversation: Tasks has something to show."""
+    run_id = store.create_run(conn, "Make search faster to use")
+
+    def task(title: str, branch: str, provider: str, model: str) -> int:
+        task_id = store.add_task(conn, run_id=run_id, title=title, repo_id=repo_id)
+        store.update_task_fields(
+            conn, task_id, branch=branch, provider=provider, model=model, reasoning="medium"
+        )
+        _say(conn, task_id, "dispatched", title=title, provider=provider)
+        preflight.archive_brief("web-app", task_id, BRIEF.format(title=title))
+        store.set_task_status(conn, task_id, "in_progress")
+        return task_id
+
+    paging = task("Search result paging", "mm/search-paging", "claude", "opus")
+    progress.record(
+        paging, phase="plan", note="Page with an offset; twenty results a page.", conn=conn
+    )
+    plan_review.record(
+        paging,
+        checked=["Results are sorted by score, not by id => read search.py"],
+        verdict="changes_requested",
+        findings="An offset skips or repeats results when the index changes. Use a cursor.",
+        conn=conn,
+    )
+    _say(conn, paging, "resumed", message="Plan review: use a cursor instead of an offset.")
+    progress.record(
+        paging, phase="plan", note="Cursor on (score, id); twenty results a page.", conn=conn
+    )
+    _say(conn, paging, "steer", mode="checkpoint_pending", message="Keep the old URLs working.")
+    _say(conn, paging, "steer_applied", steer_events=[])
+    progress.record(
+        paging,
+        phase="implement",
+        note="Cursor paging in; old ?page= links redirect to the first cursor.",
+        conn=conn,
+    )
+    _spread(conn, paging, 90, 4)
+
+    fuzzy = task("Typo-tolerant search", "mm/fuzzy-search", "codex", "gpt-5")
+    progress.record(fuzzy, phase="plan", note="Edit distance one, behind a flag.", conn=conn)
+    progress.record(fuzzy, phase="test", note="40 new tests; 352 passed.", conn=conn)
+    store.set_task_status(conn, fuzzy, "worker_done")
+    _say(conn, fuzzy, "worker_done", summary="Fuzzy matching behind a flag; 352 tests pass.")
+    _spread(conn, fuzzy, 150, 25)
+
+    rebuild = task("Search index rebuild", "mm/index-rebuild", "claude", "sonnet")
+    progress.record(rebuild, phase="plan", note="Build a new index beside the old one.", conn=conn)
+    _say(conn, rebuild, "question", question="Rebuild in place, or side by side and swap?")
+    _say(conn, rebuild, "resumed", message="Side by side, then swap. Keep the old one a day.")
+    store.set_task_status(conn, rebuild, "needs_recovery")
+    _say(conn, rebuild, "error", message="The worker exited while the new index was building.")
+    _spread(conn, rebuild, 200, 45)
+
+
 def seed(home: Path) -> dict[str, object]:
     """Fill the home at ``MM_HOME`` (already set by the caller) with a small, believable day."""
     conn = init_db()
@@ -367,7 +468,13 @@ def seed(home: Path) -> dict[str, object]:
     _git(repo_path, "commit", "-qm", "Saved searches")
     head = _git(repo_path, "rev-parse", "HEAD")
     store.update_task_fields(
-        conn, task_id, worktree_path=str(repo_path), branch="mm/saved-searches", base_sha=base
+        conn,
+        task_id,
+        worktree_path=str(repo_path),
+        branch="mm/saved-searches",
+        base_sha=base,
+        provider="codex",
+        model="gpt-5",
     )
     store.append_event(
         conn,
@@ -376,13 +483,28 @@ def seed(home: Path) -> dict[str, object]:
         run_id=run_id,
         task_id=task_id,
     )
+    preflight.archive_brief("web-app", task_id, BRIEF.format(title="Saved searches"))
     store.set_task_status(conn, task_id, "in_progress")
     progress.record(
         task_id, phase="plan", note="Add a save endpoint and a sidebar list.", conn=conn
     )
+    plan_review.record(
+        task_id,
+        checked=["The store already keys searches by person => read search.py"],
+        verdict="approved",
+        message="Go ahead.",
+        conn=conn,
+    )
+    _say(conn, task_id, "steer", mode="checkpoint_pending", message=STEER)
     progress.record(task_id, phase="test", note="312 passed; adding the cap test.", conn=conn)
     progress.record(task_id, phase="done", note="Pushed; final report filed.", conn=conn)
     final_report.file_report(task_id, REPORT, conn=conn)
+    reflections.record(
+        task_id,
+        self_note="The cap belonged in the plan; I added it only after the steer.",
+        manager_note="The brief was clear. Say the limits up front next time.",
+        conn=conn,
+    )
     conn.execute(
         "INSERT INTO reviews (task_id, base_sha, head_sha, verdict, findings, note, created_at) "
         "VALUES (?, ?, ?, 'approved', '', 'Read the diff and the cap test.', ?)",
@@ -415,6 +537,9 @@ def seed(home: Path) -> dict[str, object]:
         run_id=run_id,
         task_id=task_id,
     )
+
+    _spread(conn, task_id, 240, 60)
+    _seed_tasks(conn, repo_id)
 
     # A decision card.
     deck.add_card(

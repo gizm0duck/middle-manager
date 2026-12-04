@@ -156,7 +156,7 @@ def _report_entry(conn: sqlite3.Connection, payload: dict[str, Any]) -> str:
     return "".join(parts)
 
 
-def _event_body(conn: sqlite3.Connection, kind: str, p: dict[str, Any]) -> str:
+def event_body(conn: sqlite3.Connection, kind: str, p: dict[str, Any]) -> str:
     if kind == "worker_progress":
         phase = p.get("phase")
         head = f'<span class="ads-lozenge">{esc(str(phase))}</span>' if phase else ""
@@ -233,7 +233,7 @@ def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
             Entry(
                 at=row["created_at"],
                 label=LABELS.get(kind, kind.replace("_", " ").capitalize()),
-                body=_event_body(conn, kind, p),
+                body=event_body(conn, kind, p),
                 tone=tone,
                 order=int(row["id"]),
             )
@@ -243,7 +243,7 @@ def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
             Entry(
                 at=d["created_at"],
                 label="Answered card" if d["card_key"] else "Decision",
-                body=_decision_html(d),
+                body=decision_html(d),
                 tone="discovery",
             )
         )
@@ -287,7 +287,7 @@ def decision_rows(
     return rows
 
 
-def _decision_html(d: dict[str, Any]) -> str:
+def decision_html(d: dict[str, Any]) -> str:
     note = d.get("rationale") or d.get("card_note")
     parts = [
         f"<p><strong>{esc(str(d['question']))}</strong></p>",

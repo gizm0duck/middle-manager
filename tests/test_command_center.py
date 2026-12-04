@@ -318,7 +318,7 @@ def test_the_installations_own_colors_load_last_so_they_win(app, mm_home) -> Non
 def test_no_page_shouts_or_wears_a_stripe(app, conn) -> None:
     _card(conn)
     maps_css = _get(app, "/maps").body
-    for path in ("/", "/answered", "/replies", "/routines", "/proposals", "/history"):
+    for path in ("/", "/answered", "/replies", "/routines", "/proposals", "/history", "/tasks"):
         css = _get(app, path).body.split("</style>", 1)[0]
         ours = css[css.index("--mm-accent") :]
         assert "border-left: 3px" not in ours and "border-left: 4px" not in ours, path

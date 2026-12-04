@@ -74,6 +74,9 @@ dependencies, three or more pieces whose relationships matter), use a map instea
 of prose: *Maps* (`/maps`) draws them in lanes with the reason on every arrow, the
 `connected-maps` skill says how to author one, its decision nodes become cards,
 and a comment on a piece raises `app_map_comment`.
+When the user asks what the team is working on, or what a worker was told and
+said back, point them at *Tasks* (`/tasks`): every active task, and under each one
+its conversation with the worker, read straight from mm's record. It changes nothing.
 `mm deck list` is still the one answer to "what do you need from me".
 
 The app shows when you last checked in (any `mm status`, `mm wait`, `mm deck`,

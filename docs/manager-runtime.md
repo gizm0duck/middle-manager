@@ -837,7 +837,13 @@ minutes (30 days signed in, then `mm app` again). When no browser opens,
 `mm app link` prints such a link for them. Workers are refused both, and
 `mm deck answer`. Point the user there,
 never at a file path or a Lavish page: *Your desk* (the deck, at the top of the home
-page, above the plan and Live operations), *Replies* (Slack mentions
+page, above the plan and Live operations), *Tasks* (every task you are still
+tracking, newest activity first: in flight, waiting on you, blocked or needing
+recovery, or delivered with its pull request still open; opening one shows its
+facts and its conversation with the worker in the sidebar: the brief, your steers,
+answers and reviews, the worker's plan and progress notes, questions, reports and
+reflections, and the dispatches, resumes and deliveries between them, without the
+provider's raw tool stream; read-only), *Replies* (Slack mentions
 waiting on their reply), *Maps* (many connected pieces, `mm map add`,
 at `/maps`; see the
 `connected-maps` skill), *Routines* (recurring work made repeatable: each routine's
