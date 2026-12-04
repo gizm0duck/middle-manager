@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from middle_manager import merge_card
-from middle_manager.command_center import wake
+from middle_manager.command_center import shell, wake
 from middle_manager.command_center.web import esc
 from middle_manager.state import store
 
@@ -324,7 +324,7 @@ def since_html(conn: sqlite3.Connection, now: datetime) -> str:
     return f'<p class="cc-since">Since your last visit, {esc(ago)}: {esc(said)}.</p>'
 
 
-HOME_CSS = """
+HOME_CSS = shell.rooms("""
 .cc-home > * + * { margin-top: 44px; }
 .cc-since { margin: 2px 0 0; color: var(--ads-color-text-subtle); }
 .cc-qs { list-style: none; margin: 0; padding: 0; }
@@ -379,10 +379,9 @@ HOME_CSS = """
 .cc-desk > .cc-qs { margin-top: 0; }
 .cc-home-empty { margin: 0; color: var(--ads-color-text-subtle); }
 .cc-lanes { list-style: none; margin: 0; padding: 0; display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(7.5em, 1fr));
   border: solid var(--ads-border); border-width: 1px 0; }
-.cc-lanes > li { margin: 0; padding: 10px 12px; color: var(--ads-color-text-subtle); }
-.cc-lanes > li:first-child { padding-left: 0; }
+.cc-lanes > li { margin: 0; padding: 10px 24px 10px 0; color: var(--ads-color-text-subtle); }
 .cc-lanes b { color: var(--ads-color-text); font-variant-numeric: tabular-nums;
   margin-left: 6px; }
 .cc-group { margin-top: var(--ads-space-300); }
@@ -407,16 +406,15 @@ HOME_CSS = """
 .cc-more > summary::-webkit-details-marker { display: none; }
 .cc-more[open] > summary { display: none; }
 .cc-more > .cc-works { border-top: 1px solid var(--ads-border); }
-@media (max-width: 1100px) {
+@media (max-width: room(1100)) {
   .cc-q { grid-template-columns: minmax(0, 1fr) auto; }
   .cc-q__topic { grid-column: 1 / -1; font-size: 13px; }
 }
-@media (max-width: 720px) {
-  .cc-lanes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: room(720)) {
   .cc-lanes > li { padding: 8px 0; }
   .cc-work { flex-wrap: wrap; }
 }
-"""
+""")
 
 #: The list and the open card follow each other: picking a question opens its card, and the
 #: list marks which card is open and which have an answer waiting to be sent.

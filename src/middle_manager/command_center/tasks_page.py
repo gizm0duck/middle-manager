@@ -31,7 +31,7 @@ _TONES = {
     "delivered": "success",
 }
 
-TASKS_CSS = """
+TASKS_CSS = shell.rooms("""
 .tk-list { list-style: none; margin: var(--ads-space-200) 0 0; padding: 0;
   border-top: 1px solid var(--ads-border); }
 .tk-list > li { border-bottom: 1px solid var(--ads-border); }
@@ -72,11 +72,12 @@ TASKS_CSS = """
   color: var(--ads-color-link); }
 .tk-pre { white-space: pre-wrap; font: inherit; font-size: 13px; line-height: 19px;
   margin: 6px 0 0; padding: 10px 12px; background: var(--ads-surface-sunken); }
-@media (max-width: 1100px) {
+@media (max-width: room(1100)) {
   .tk-row { grid-template-columns: minmax(0, 1fr) auto; }
   .tk-row__project, .tk-row__state { grid-column: 1 / -1; }
+  .tk-row__when { grid-area: 1 / 2; }
 }
-"""
+""")
 
 
 def _lozenge(status: str) -> str:

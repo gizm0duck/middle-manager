@@ -947,7 +947,7 @@ def _status_lozenge(status: str) -> str:
     return f'<span class="ads-lozenge{cls}">{esc(words)}</span>'
 
 
-_HISTORY_CSS = """
+_HISTORY_CSS = shell.rooms("""
 .cc-find { padding: 0 24px 0 32px; }
 .cc-find .ads-field { margin: 0 0 14px; }
 .cc-find .ads-input { width: 100%; box-sizing: border-box; }
@@ -967,12 +967,12 @@ _HISTORY_CSS = """
 .cc-facts { display: grid; grid-template-columns: 140px 1fr; gap: 8px 24px; margin: 20px 0 0; }
 .cc-facts dt { color: var(--ads-color-text-subtle); }
 .cc-facts dd { margin: 0; overflow-wrap: anywhere; }
-@media (max-width: 1100px) {
+@media (max-width: room(1100)) {
   .cc-result { grid-template-columns: minmax(0, 1fr) auto; }
   .cc-result__when, .cc-result__project { grid-column: 1 / -1; }
 }
-@media (max-width: 820px) { .cc-find { padding: 0 16px; } }
-"""
+@media (max-width: room(820)) { .cc-find { padding: 0 16px; } }
+""")
 
 
 def _task_row(entry: dict[str, Any], req: Request, *, extra: str = "") -> str:

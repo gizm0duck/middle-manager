@@ -661,7 +661,7 @@ def test_the_nav_badge_counts_waiting_and_newly_failed_runs(app, conn) -> None:
     _judgment_routine()
     routines.advance(conn, routines.start_run(conn, routines.load("check"))["run_id"])
     body = _get(app, "/replies").body
-    assert 'Routines <span class="cc-badge" aria-label="1 open">1</span>' in body
+    assert 'Routines</span> <span class="cc-badge" aria-label="1 open">1</span>' in body
     nav = body[body.index('class="cc-nav"') :]
     assert nav.index(">Replies") < nav.index(">Routines") < nav.index(">Proposals")
     _get(app, "/routines")  # viewing the list clears the failed ones, not the waiting one

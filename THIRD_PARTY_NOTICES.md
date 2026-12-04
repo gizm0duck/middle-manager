@@ -18,3 +18,13 @@ sources above and are reproduced with each distributed artifact.
 
 The runtime Python control plane itself has zero third-party package
 dependencies. Development uses Ruff and pytest (see `pyproject.toml`).
+
+The optional macOS desktop app in `desktop/` is built with these development
+dependencies, pinned in `desktop/package-lock.json`. Neither is needed to install or
+run Middle Manager itself.
+
+- **Electron** `45.6.1`. Upstream: <https://github.com/electron/electron>.
+  License: MIT. A packaged app also carries Chromium's and Node's licenses, which
+  Electron ships beside it (`LICENSE` and `LICENSES.chromium.html`).
+- **@electron/packager** `20.3.1`. Upstream: <https://github.com/electron/packager>.
+  License: BSD-2-Clause.
