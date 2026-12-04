@@ -82,7 +82,8 @@ When a session starts with a pickup prompt, do what it says *before speaking*:
    (`mm supervisor start` — its own session, log under `.mm/run/`; never as a
    harness-tracked background task, which the harness reclaims first under memory
    pressure) — a daemon that died with the old terminal takes every in-flight worker
-   with it. Start the heartbeat the same way: `mm watch --detach`. Then `mm reconcile` (dead runners →
+   with it. Start the heartbeat the same way: `mm watch --detach`, and arm `mm watch
+   --follow` as a harness background monitor so its ticks wake you. Then `mm reconcile` (dead runners →
    `needs_recovery`) and `mm health` (silent workers). Resume what dropped with
    `mm resume <id>`; check a quiet worker's latest report with `mm task <id>` and steer
    or resume it.

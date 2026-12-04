@@ -25,6 +25,8 @@ every one of those ticks woke the manager to relay nothing.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -33,9 +35,11 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, TextIO
 
 from middle_manager import board, companions, health
+from middle_manager.paths import mm_home, run_dir
 from middle_manager.state import init_db
 
 DEFAULT_INTERVAL_SECONDS = 300.0
@@ -340,8 +344,14 @@ def tick(
     now: datetime | None = None,
     previous_prs: dict[str, dict[str, Any]] | None = None,
     settled_prs: dict[str, dict[str, Any]] | None = None,
+    announce: bool = True,
 ) -> dict[str, Any]:
-    """One snapshot of team state, plus the events that arrived since ``since_event_id``."""
+    """One snapshot of team state, plus the events that arrived since ``since_event_id``.
+
+    ``announce`` marks what is said once (an expired note) as said. Only the one
+    long-running watch passes it, because only its log is the announcement channel:
+    a `--once` look must not take news away from it.
+    """
     conn = conn or init_db()
     now = now or datetime.now(UTC)
     in_flight = health.check(conn, now=now)
@@ -394,14 +404,17 @@ def tick(
     except Exception:  # noqa: BLE001 - a plan must never take the heartbeat down
         plan_news = []
     # Notes whose work has ended retire here, and to-dos tied to that work close.
-    # A note that merely expired is named once, so the manager can renew it.
-    retired: list[dict[str, Any]] = []
+    # The supervisor retires on its own tick too, so what retired is read from the
+    # events either left, not from this call's return value. A note that merely
+    # expired is named once, so the manager can renew it.
+    retired: list[str] = []
     expired: list[dict[str, Any]] = []
     try:
         from middle_manager import memory_items
 
-        retired = memory_items.retire_due(conn, now=now)
-        expired = memory_items.unannounced_expiries(conn)
+        memory_items.retire_due(conn, now=now)
+        retired = memory_items.retirement_news_since(conn, since_event_id)
+        expired = memory_items.unannounced_expiries(conn, mark=announce)
     except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
         retired, expired = [], []
     # Memory is swept for stale notes and conflicting learnings at most once every
@@ -441,7 +454,7 @@ def tick(
         "prs": prs,
         "recorded_merges": recorded_merges,
         "plans": plan_news,
-        "retired": [r for r in retired if r.get("reason") != "expired"],
+        "retired": retired,
         "notes_expired": expired,
         "memory": memory_news,
         "usage_advisories": health.usage_advisories(conn),
@@ -540,10 +553,7 @@ def render(snapshot: dict[str, Any]) -> str:
         named = "; ".join(f'#{n["id"]} "{_short(n["text"])}"' for n in snapshot["notes_expired"])
         line += f" | notes expired: {named} (`mm note renew ID` keeps one)"
     if snapshot.get("retired"):
-        notes = sum(1 for r in snapshot["retired"] if r["kind"] == "note")
-        todos = sum(1 for r in snapshot["retired"] if r["kind"] == "todo")
-        done = [f"{notes} note(s)" if notes else "", f"{todos} todo(s)" if todos else ""]
-        line += " | retired with their work: " + ", ".join(d for d in done if d)
+        line += " | " + "; ".join(snapshot["retired"])
     if snapshot.get("memory"):
         line += " | " + "; ".join(snapshot["memory"])
     if snapshot.get("browser"):
@@ -558,6 +568,78 @@ def render(snapshot: dict[str, Any]) -> str:
     return line + f" | open todos: {snapshot['open_todos']}"
 
 
+# --------------------------------------------------------------------------- #
+# One heartbeat per MM_HOME, and the listener that wakes the manager
+# --------------------------------------------------------------------------- #
+
+#: The name a listener (`mm watch --follow`) records its pid under in ``run/``.
+FOLLOWER = "watch-follow"
+
+
+class WatchOwned(Exception):
+    """Another long-running watch already serves this ``MM_HOME``."""
+
+
+def owner_lock_path() -> Path:
+    return run_dir() / "watch.lock"
+
+
+def cursor_path() -> Path:
+    """The newest event the heartbeat has printed, so a restart says nothing twice."""
+    return run_dir() / "watch.cursor"
+
+
+def acquire_owner_lock() -> int:
+    """Become the one long-running watch for this ``MM_HOME``, or refuse.
+
+    The same OS lock the supervisor holds for its home: ``flock`` on
+    ``run/watch.lock`` for the life of the process, released by the kernel when it
+    exits however it exits. Two watches would split the news between them, and a
+    line the manager never reads is a line that was never said.
+    """
+    path = owner_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        owner = None
+        with contextlib.suppress(OSError, ValueError):
+            owner = int(path.read_text(encoding="utf-8").strip() or 0) or None
+        os.close(fd)
+        raise WatchOwned(
+            f"a watch already runs for {mm_home()}"
+            + (f" (pid {owner})" if owner else "")
+            + "; follow it with `mm watch --follow`, or stop it with `mm watch --stop`"
+        ) from exc
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    return fd
+
+
+def _read_cursor() -> int | None:
+    try:
+        return int(cursor_path().read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_cursor(event_id: int) -> None:
+    path = cursor_path()
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(str(event_id), encoding="utf-8")
+        tmp.replace(path)
+
+
+def listening() -> bool:
+    """Is a listener (`mm watch --follow`) alive to wake the manager on a tick?"""
+    from middle_manager import daemon
+
+    return daemon.running_pid(FOLLOWER) is not None
+
+
 def run(
     interval: float = DEFAULT_INTERVAL_SECONDS,
     *,
@@ -567,6 +649,7 @@ def run(
     out: TextIO | None = None,
     sleep=time.sleep,
     clock=None,
+    lock_held: bool = False,
 ) -> int:
     """Print a tick now and then every ``interval`` seconds until interrupted.
 
@@ -578,11 +661,30 @@ def run(
     runs this under a persistent monitor, and a silent process keeps that monitor
     armed with nothing to re-arm. ``--exit-when-idle`` is the opt-out for scripts
     that want a process that ends.
+
+    A long-running watch is the only one for its ``MM_HOME`` (``acquire_owner_lock``;
+    ``lock_held`` when the detached launcher already took it) and keeps a cursor of
+    the newest event it printed, so a restarted heartbeat picks up what happened
+    while it was down instead of losing it. ``--once`` is a look: it takes no lock,
+    moves no cursor and marks nothing said.
     """
     out = out or sys.stdout  # resolved per call so harness capture sees the ticks
+    lock_fd = None if (once or lock_held) else acquire_owner_lock()
+    try:
+        return _run(interval, once, as_json, exit_when_idle, out, sleep, clock)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)  # closing drops the flock
+
+
+def _run(interval, once, as_json, exit_when_idle, out, sleep, clock) -> int:
     conn = init_db()
-    # The first tick reports the current state, not the whole event history.
-    since = max_event_id(conn)
+    newest = max_event_id(conn)
+    # A first heartbeat reports the current state, not the whole event history; a
+    # restarted one resumes after the last event it printed (never past the newest,
+    # in case the database was replaced).
+    cursor = None if once else _read_cursor()
+    since = newest if cursor is None else min(cursor, newest)
     previous: dict[str, dict[str, Any]] | None = None
     settled: dict[str, dict[str, Any]] = {}
     idle_ticks = 0
@@ -598,6 +700,7 @@ def run(
             previous_prs=previous,
             settled_prs=settled,
             now=clock() if clock else None,
+            announce=not once,
         )
         since = snapshot["last_event_id"]
         previous = pr_index(snapshot["prs"])
@@ -608,10 +711,13 @@ def run(
         idle_ticks = idle_ticks + 1 if snapshot["idle"] else 0
         if idle_ticks >= 2 and exit_when_idle:
             emit(snapshot, f"TEAM {_when(snapshot)} — idle; watch exiting (--exit-when-idle)")
+            _write_cursor(since)
             return 0
         if idle_ticks < 2:
             emit(snapshot, render(snapshot))
         elif idle_ticks == 2:
             emit(snapshot, f"TEAM {_when(snapshot)} — idle; watch quiet until something changes")
         # Past that, an idle tick says nothing at all: silence is the report.
+        # Only after the line is out is its news counted as said.
+        _write_cursor(since)
         sleep(interval)

@@ -207,3 +207,18 @@ def test_status_names_a_dead_worker_as_an_incident(mm_home, capsys) -> None:
     assert cli.main(["status"]) == 0
     out = capsys.readouterr().out
     assert f"INCIDENT: 1 worker process(es) gone with no result — task(s) {task_id}" in out
+
+
+def test_a_detached_start_is_refused_while_another_watch_holds_the_lock(home) -> None:
+    """D1: the pid check alone let two starts (or a terminal watch and a detached one)
+    run at once; the detached heartbeat takes the same owner lock before it says ready."""
+    from middle_manager import watch
+
+    fd = watch.acquire_owner_lock()
+    try:
+        started = _mm(home, "watch", "--detach", "--interval", "0.2")
+        assert started.returncode == 0, started.stderr
+        assert "a watch already runs" in started.stdout
+        assert daemon.running_pid("watch") is None
+    finally:
+        os.close(fd)

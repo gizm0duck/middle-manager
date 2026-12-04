@@ -521,7 +521,55 @@ def retire_due(conn: sqlite3.Connection, *, now: datetime | None = None) -> list
         from middle_manager import board
 
         board.write_board(conn)
+    _record_retirements(conn, retired + todos)
     return retired + todos
+
+
+#: The event a retirement leaves, so the heartbeat says it whichever process retired it.
+RETIRED_EVENT = "memory_retired"
+
+
+def _record_retirements(conn: sqlite3.Connection, closed: list[dict[str, Any]]) -> None:
+    """Leave one event naming what closed with its work, for the heartbeat to say once.
+
+    The supervisor retires on its own tick, and its return value goes nowhere: the
+    line is stored on the event under ``said`` and printed by the watch, the same way
+    plan news is. A note that merely expired is left out: the heartbeat names those
+    one by one so the manager can renew them (``unannounced_expiries``).
+    """
+    with_work = [item for item in closed if item.get("reason") != EXPIRED]
+    if not with_work:
+        return
+    notes = sum(1 for item in with_work if item["kind"] == "note")
+    todos = sum(1 for item in with_work if item["kind"] == "todo")
+    counts = [f"{notes} note(s)" if notes else "", f"{todos} todo(s)" if todos else ""]
+    store.append_event(
+        conn,
+        kind=RETIRED_EVENT,
+        payload={
+            "said": "retired with their work: " + ", ".join(c for c in counts if c),
+            "items": [
+                {k: item[k] for k in ("kind", "id", "reason", "status") if k in item}
+                for item in with_work
+            ],
+        },
+    )
+
+
+def retirement_news_since(conn: sqlite3.Connection, after_event_id: int) -> list[str]:
+    """Every retirement line recorded after ``after_event_id``, whichever process retired."""
+    lines: list[str] = []
+    for row in conn.execute(
+        "SELECT payload FROM events WHERE id > ? AND kind = ? ORDER BY id",
+        (after_event_id, RETIRED_EVENT),
+    ).fetchall():
+        try:
+            said = json.loads(row["payload"]).get("said")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if said:
+            lines.append(str(said))
+    return lines
 
 
 def unannounced_expiries(conn: sqlite3.Connection, *, mark: bool = True) -> list[dict[str, Any]]:

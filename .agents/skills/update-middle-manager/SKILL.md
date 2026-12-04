@@ -91,8 +91,10 @@ Every step is idempotent; run all of them, in order:
 ## 6. Restart, detached
 
 `mm supervisor start` (never `serve` in a harness background task) and
-`mm watch --detach`. Confirm with `mm supervisor status` — it says `(detached)` and
-names the log.
+`mm watch --detach`, then re-arm `mm watch --follow` as your harness background
+monitor (stopping the watch in step 3 left the old listener saying `HEARTBEAT
+STOPPED`; stop it). Confirm with `mm supervisor status` — it says `(detached)` and
+names the log — and `mm status`, whose heartbeat line says the listener is armed.
 
 ## 7. Pick back up where the work was paused
 

@@ -410,8 +410,17 @@ quietly; do not narrate the steps or report diagnostics.
    (`repos/<name>/notes.md`), so you start smart, not blank (the
    `durable-memory` skill). Don't relearn or re-ask what's already on file.
 
-6. **Arm the heartbeat.** Start `./bin/mm watch` as a background monitor in your
-   harness (it prints one line of team state now and every five minutes: who is
+6. **Arm the heartbeat.** Two parts, always both. `./bin/mm watch --detach` is
+   the heartbeat: its own session, one per installation, ticks appended to
+   `.mm/run/watch.log`, so it survives the harness reclaiming background tasks
+   (it did, on 2026-09-09). Then arm `./bin/mm watch --follow` as a background
+   monitor in your harness: it is the listener that wakes you, printing each new
+   tick as it lands (it starts the detached watch if none is running). If the
+   harness reclaims the listener nothing is lost — the heartbeat keeps the news,
+   says each item once in its log, and picks up where it left off after a
+   restart — so just arm it again; `mm status` says when nothing is listening
+   while work is open. The heartbeat prints one line of team state now and every
+   five minutes: who is
    in flight and alive, which tasks are waiting on you, the *open* pull requests
    your delivered work is sitting in with their CI verdict and mergeability, what
    arrived since the last tick, how big the ledger is). It also names what
@@ -420,7 +429,8 @@ quietly; do not narrate the steps or report diagnostics.
    a re-reading. A merged or closed pull request is named once, on the tick it
    flips, and then drops off the line; when you merge one yourself, record it
    with `mm deliver <task> --merged <sha>` so the heartbeat stops asking the
-   forge about a branch that is already home. Every tick wakes you; while
+   forge about a branch that is already home. Each tick the listener prints wakes
+   you; while
    anything is in flight or a merge is gated on CI, check it, act on it, and tell
    the user in plain terms what changed. When nothing changed, say nothing. That
    means you never hand-arm a watcher per pull request, and never sit on a `gh pr
@@ -1310,7 +1320,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Worktrees & disk | `mm worktree list [--repo R]` (slot, task, status, branch, dirty/clean, size) — it walks the pool directories on disk as well as the leases, so a slot no active lease owns (a released lease, or one an earlier mm instance created) shows as `orphaned` instead of hiding; `mm worktree prune [--repo R] [--dry-run]` (removes the worktrees of `delivered`/`closed`/`cancelled` tasks **and** the orphaned slots, under one rule: clean, and every commit already on a remote; everything else is kept and listed with the reason). One pass is enough: a slot that a lease's release leaves on disk (a pool keeps returned slots for reuse) is deleted in the same pass, under the same rule, and "reclaimed" counts only bytes that actually left the disk. A slot that has to stay is listed as released but not reclaimed, with the reason. A slot no lease owns but which a task that is not over (`failed`, `needs_recovery`, `worker_stopped`, …) still records as its worktree is never taken — it is listed with that task named, because `mm resume` can still run there |
 | Delegate | `mm dispatch --repo ... --title ... --provider ... [--model] [--reasoning] [--stack-on <task_id>] [--ends-at review\|done]` — before creating a task it refuses when Treehouse has no reusable slot and no room to grow below its configured `max_trees` (remedy: `mm worktree prune`); an unreadable ceiling leaves capacity unknown and the gate open. It also refuses when a compose-enabled repo has more stale task stacks than `health.max_stale_stacks` (default 4; remedies: `mm task close` / `mm worktree prune`). Terminal phase defaults to `done` and is stored on the task. A review-ending worker commits, files `--phase review`, does not call done or push, and hands control to the manager for review and delivery. `--stack-on` builds on that task: its lease branch becomes the starting point and the stack parent is recorded, so `mm stack` and `mm deliver` follow the chain. A `claude` dispatch automatically prepends command rules and the repo environment block; Codex gets the environment block alone. Don't restate either in the brief. |
 | Command receipts | `mm receipt <task_id> -- <command ...>` runs the command in the task worktree under the same resolved child environment, tees combined output to `<evidence-dir>/<slug>.txt`, appends `<utc> \| <command> \| exit=<n> \| <elapsed>s \| head=<sha>` to `<evidence-dir>/receipts.txt`, and returns the command's nonzero exit unchanged. |
-| Heartbeat | `mm watch --detach` (own session; ticks append to `.mm/run/watch.log`; `mm watch --stop` ends it; a second `--detach` reports the one already running) or `mm watch` in a terminal (one line every `--interval` seconds, default 300) — in-flight workers, tasks waiting on you, and for every finished or delivered task whose branch has an open pull request: number, base, CI verdict (naming the failing checks), and mergeability, plus what flipped since the last tick. When the forge reports a PR merged, that tick records the forge's merge commit (including squash merges), tears down the task's compose stack, says so, and retires the PR; a closed-unmerged PR is never recorded. `mm deliver <task> --merged <sha>` remains the idempotent manual form. `--once` for one line, `--json` for machine output. Without `gh` it says `ci: unknown` rather than failing. It goes quiet on its own after two idle ticks (nothing in flight, nothing owed to you, no pending or failing checks, nothing new) and speaks again the moment that stops being true — leave it running rather than restarting it; `--exit-when-idle` makes it exit instead, for scripts |
+| Heartbeat | `mm watch --detach` (own session; ticks append to `.mm/run/watch.log`; one long-running watch per installation, held by an OS lock, so a second `--detach` reports the one already running and a second `mm watch` refuses; `mm watch --stop` ends it) plus `mm watch --follow`, the listener you arm in your harness (prints each new tick from the log as it lands, starts the detached watch if none is running, says `HEARTBEAT STOPPED` once if it goes away, and records its pid so `mm status` can say nothing is listening); `mm watch` in a terminal is the same loop for a person to read (one line every `--interval` seconds, default 300). What the heartbeat says once (plan news, notes and to-dos retired with their work, an expired note) is said in its log, whichever process did the work, and it keeps a cursor of the last event it printed so a restart says what happened while it was down; `--once` is a look that takes nothing from it — in-flight workers, tasks waiting on you, and for every finished or delivered task whose branch has an open pull request: number, base, CI verdict (naming the failing checks), and mergeability, plus what flipped since the last tick. When the forge reports a PR merged, that tick records the forge's merge commit (including squash merges), tears down the task's compose stack, says so, and retires the PR; a closed-unmerged PR is never recorded. `mm deliver <task> --merged <sha>` remains the idempotent manual form. `--once` for one line, `--json` for machine output. Without `gh` it says `ci: unknown` rather than failing. It goes quiet on its own after two idle ticks (nothing in flight, nothing owed to you, no pending or failing checks, nothing new) and speaks again the moment that stops being true — leave it running rather than restarting it; `--exit-when-idle` makes it exit instead, for scripts |
 | External sweeps | `mm watermark get <key>` (the newest comment timestamp already processed on a ticket URL or id; exit 1 and a plain message when unset, so the first sweep reads everything), `mm watermark set <key> <iso-timestamp> [--note ...]` after the sweep has handled what was newer (stored as UTC; moving it back is allowed and named, for a re-read), `mm watermark list [--json]`, `mm watermark clear <key>`. A sweep asks the source only for comments newer than the watermark and runs on the cheapest model |
 | Status (non-blocking) | `mm run <run_id>`, `mm task <task_id>` (long form `mm task show <task_id>`), `mm status` — snapshot; returns immediately. `mm status` prints an `INCIDENT:` line naming any in-flight task whose worker process is gone with no result (and the session-start hook lists the same under Attention). A task whose turn ended mid-gate shows as `worker_stopped` with the reason named (no done note, unpushed commits, or a backgrounded command killed with the session) — that is work to resume, not work to review. Unpushed commits under a done note are the exception: the harness pushes the lease branch itself and the task lands `worker_done`, unless the remote refuses, and then the reason quotes the refusal |
 | Await (blocking primitive) | `mm wait <run_id> [--timeout]` — scripts/tests only; **not** in a live turn (use `--timeout 0` to drain) |
@@ -1346,7 +1356,8 @@ If the `mm` supervisor is not running when you need to dispatch or wait, start i
 yourself with `mm supervisor start` (detached: its own session, pid and log under
 `.mm/run/`) — never as a harness-tracked background task, which the harness reclaims
 first under memory pressure (2026-09-09: three live workers orphaned) — and do not ask
-the user to. Run the heartbeat the same way: `mm watch --detach`.
+the user to. Run the heartbeat the same way: `mm watch --detach`, and arm
+`mm watch --follow` (the only harness-tracked piece) to be woken by its ticks.
 
 ### A repository with its own database stack
 

@@ -245,7 +245,8 @@ class SupervisorServer:
         """Retire notes whose work has ended, and close to-dos tied to it (issue #153).
 
         The heartbeat does the same, but it is not always running; the supervisor is
-        whenever workers are. Naming expired notes stays the heartbeat's job.
+        whenever workers are. Saying it stays the heartbeat's job: ``retire_due``
+        leaves an event naming what closed, and the watch prints it once.
         """
         now = time.monotonic()
         if now - self._last_memory_tick < 60:
