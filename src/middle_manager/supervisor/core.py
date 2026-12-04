@@ -311,6 +311,64 @@ def _repo_name(conn, task) -> str | None:
     return row["name"] if row is not None else None
 
 
+#: Thread deaths already recorded by this process, so a failure that repeats on
+#: every tick is one event, not one a minute.
+_REPORTED_DEATHS: set[tuple[str, str]] = set()
+
+
+def guarded_thread(
+    name: str,
+    target,
+    *args,
+    task_id: int | None = None,
+    run_id: int | None = None,
+    **kwargs,
+) -> threading.Thread:
+    """A supervisor background thread that never dies silently.
+
+    Supervisor threads are daemon threads, and an exception that escaped one
+    used to end it with a traceback in a log nobody reads: a runner thread that
+    died after its turn left a queued steer unapplied, with nothing to say so.
+    Whatever kills the thread is recorded as an ``error`` event naming the
+    thread and the error, and the traceback still goes to the supervisor's log.
+    """
+
+    def run() -> None:
+        try:
+            target(*args, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 - recorded, never silent
+            record_thread_death(name, exc, task_id=task_id, run_id=run_id)
+
+    return threading.Thread(target=run, name=name, daemon=True)
+
+
+def record_thread_death(
+    name: str, exc: BaseException, *, task_id: int | None = None, run_id: int | None = None
+) -> None:
+    """Record that a supervisor thread died, once per thread name and error."""
+    import sys
+    import traceback
+
+    traceback.print_exception(exc, file=sys.stderr)
+    key = (name, repr(exc))
+    if key in _REPORTED_DEATHS:
+        return
+    _REPORTED_DEATHS.add(key)
+    with contextlib.suppress(Exception):  # the record is best effort; the log has it
+        store.append_event(
+            init_db(),
+            kind="error",
+            payload={
+                "thread": name,
+                "error": repr(exc),
+                "task_id": task_id,
+                "summary": f"supervisor thread {name} died: {exc!r}",
+            },
+            run_id=run_id,
+            task_id=task_id,
+        )
+
+
 class Supervisor:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -823,8 +881,14 @@ class Supervisor:
             self._runners[task_id] = runner
             self._leases[task_id] = (lease, repo_row["local_path"])
 
-        thread = threading.Thread(
-            target=self._run_task, args=(runner, spec), kwargs={"execution": execution}, daemon=True
+        thread = guarded_thread(
+            f"task-{task_id}-runner",
+            self._run_task,
+            runner,
+            spec,
+            execution=execution,
+            task_id=task_id,
+            run_id=spec.run_id,
         )
         with self._lock:
             self._threads[task_id] = thread
@@ -1227,8 +1291,14 @@ class Supervisor:
         runner = RunnerGuardian(adapter)
         with self._lock:
             self._runners[task_id] = runner
-        thread = threading.Thread(
-            target=self._run_task, args=(runner, spec), kwargs={"execution": execution}, daemon=True
+        thread = guarded_thread(
+            f"task-{task_id}-runner",
+            self._run_task,
+            runner,
+            spec,
+            execution=execution,
+            task_id=task_id,
+            run_id=spec.run_id,
         )
         with self._lock:
             self._threads[task_id] = thread
@@ -1589,10 +1659,15 @@ class Supervisor:
             run_id=task["run_id"],
             task_id=task_id,
         )
-        thread = threading.Thread(
-            target=self._resume_after_interrupt,
-            args=(task_id, message, [r["runner"] for r in superseded], min_free_gb),
-            daemon=True,
+        thread = guarded_thread(
+            f"task-{task_id}-steer-resume",
+            self._resume_after_interrupt,
+            task_id,
+            message,
+            [r["runner"] for r in superseded],
+            min_free_gb,
+            task_id=task_id,
+            run_id=task["run_id"],
         )
         thread.start()
         return {

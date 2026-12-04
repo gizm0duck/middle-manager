@@ -236,3 +236,46 @@ def test_an_interrupt_steer_kills_a_worker_that_ignores_it_and_resumes(team, mon
     _wait_for(lambda: bool(_events(task_id, "resumed")), timeout=10)
     assert _events(task_id, "resumed")[-1]["message"] == "turn left"
     assert not _events(task_id, "continuation_deferred")
+
+
+# --------------------------------------------------------------------------- #
+# A supervisor thread that dies says so
+# --------------------------------------------------------------------------- #
+
+
+def test_a_runner_thread_that_dies_after_its_turn_records_why(team, monkeypatch):
+    """A queued steer lost to a crashed thread used to leave no trace at all."""
+    sup, added = team
+
+    def boom(spec):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(sup, "_apply_pending_steer", boom)
+    task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
+
+    _wait_for(lambda: any(e.get("thread") for e in _events(task_id, "error")))
+    [died] = [e for e in _events(task_id, "error") if e.get("thread")]
+    assert died["thread"] == f"task-{task_id}-runner"
+    assert "database is locked" in died["summary"]
+
+
+def test_a_thread_failing_the_same_way_every_tick_is_recorded_once(mm_home):
+    from middle_manager.supervisor import core
+
+    def tick():
+        raise ValueError("plans table is unreadable")
+
+    for _ in range(3):
+        thread = core.guarded_thread("plan-tick-test", tick)
+        thread.start()
+        thread.join(timeout=5)
+
+    rows = (
+        init_db()
+        .execute(
+            "SELECT payload FROM events WHERE kind = 'error' AND payload LIKE '%plan-tick-test%'"
+        )
+        .fetchall()
+    )
+    assert len(rows) == 1
+    assert "plans table is unreadable" in json.loads(rows[0]["payload"])["summary"]

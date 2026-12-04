@@ -239,6 +239,12 @@ through its own process group.
   finishing it. Its process has exited, but the thread is still committing,
   pushing and judging the turn. Only a runner nobody is finishing, whose process
   is gone, is marked `needs_recovery`.
+- **A supervisor thread that dies** (a runner thread after its turn, the resume
+  after a steer's interrupt, the plan tick, a request handler) records an `error`
+  event naming the thread and the error, once per distinct error, so a queued
+  steer lost to a crash is never silent. Two connections opening an older
+  database at once both migrate it; a column the other one just added counts as
+  added.
 
 ## Continuations that admission refuses
 

@@ -30,7 +30,7 @@ import threading
 import time
 
 from middle_manager.paths import ensure_layout, mm_home, run_dir
-from middle_manager.supervisor.core import Supervisor, SupervisorError
+from middle_manager.supervisor.core import Supervisor, SupervisorError, guarded_thread
 from middle_manager.supervisor.protocol import encode, read_request
 
 
@@ -78,7 +78,7 @@ class SupervisorServer:
 
     def start_background(self) -> None:
         self._bind()
-        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread = guarded_thread("serve-loop", self._serve_loop)
         self._thread.start()
 
     def serve_forever(self) -> None:
@@ -200,7 +200,7 @@ class SupervisorServer:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            guarded_thread("request", self._handle, conn).start()
         self._cleanup()
 
     def _tick_assessments(self) -> None:
@@ -275,17 +275,16 @@ class SupervisorServer:
         self._last_plan_tick = now
 
         def work() -> None:
-            try:
-                from middle_manager import plan_parts
-                from middle_manager.state import init_db
+            # A failure here never takes down dispatch: it ends this tick's thread,
+            # which records it (once per distinct error), and the next tick tries again.
+            from middle_manager import plan_parts
+            from middle_manager.state import init_db
 
-                conn = init_db()
-                if conn.execute("SELECT 1 FROM plans WHERE status = 'approved' LIMIT 1").fetchone():
-                    plan_parts.advance(conn)
-            except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
-                return
+            conn = init_db()
+            if conn.execute("SELECT 1 FROM plans WHERE status = 'approved' LIMIT 1").fetchone():
+                plan_parts.advance(conn)
 
-        self._plan_thread = threading.Thread(target=work, daemon=True)
+        self._plan_thread = guarded_thread("plan-tick", work)
         self._plan_thread.start()
 
     def _handle(self, conn: socket.socket) -> None:
