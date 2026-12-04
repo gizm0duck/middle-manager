@@ -22,6 +22,19 @@ def mm_home() -> Path:
     return Path.cwd() / ".mm"
 
 
+def checkout() -> Path:
+    """The Middle Manager checkout this code runs from (the folder ``bin/mm`` is in).
+
+    Found from the package's own location (``<checkout>/src/middle_manager``), never
+    from ``MM_HOME``, which an explicit setting can put anywhere, the user's home
+    included. ``MM_CHECKOUT`` overrides it, so tests can point it at a scratch folder.
+    """
+    override = os.environ.get("MM_CHECKOUT")
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[2]
+
+
 def config_path() -> Path:
     return mm_home() / "config.toml"
 
