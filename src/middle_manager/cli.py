@@ -224,6 +224,7 @@ def _cmd_repo(args: argparse.Namespace) -> int:
     from middle_manager.repos import (
         RepoError,
         add_repo,
+        describe_behind,
         describe_sparse,
         get_provision,
         get_settings,
@@ -296,6 +297,7 @@ def _cmd_repo(args: argparse.Namespace) -> int:
             )
             for note in added.notes:
                 print(f"  {note}")
+            print(f"  {_rules_summary(added.name)}")
             return 0
         if args.repo_cmd == "list":
             repos = list_repos()
@@ -311,6 +313,7 @@ def _cmd_repo(args: argparse.Namespace) -> int:
                     f"{r['origin']}  ->  {forge}"
                     + (f"  [{describe_sparse(sparse)}]" if sparse is not None else "")
                 )
+                print(f"    {_freshness(r)}; {_rules_summary(r['name'])}")
             return 0
         if args.repo_cmd == "sync":
             res = sync_repo(args.name, clean_stray_mm=args.clean_stray_mm)
@@ -325,14 +328,66 @@ def _cmd_repo(args: argparse.Namespace) -> int:
                     f"synced {args.name}: {res.default_branch} already at "
                     f"{res.base_sha[:8]} (nothing to fast-forward)"
                 )
+            where = f"{res.remote}/{res.default_branch}"
+            print(f"  before this sync: {describe_behind(res.behind, where=where)}")
+            if res.rules_summary:
+                print(f"  {res.rules_summary}")
             for note in res.notes:
                 print(f"  {note}")
             return 0
+        if args.repo_cmd == "rules":
+            return _cmd_repo_rules(args)
     except RepoError as exc:
         print(f"repo error: {exc}", file=sys.stderr)
         return 1
     print("no repo subcommand given", file=sys.stderr)
     return 2
+
+
+def _rules_summary(name: str) -> str:
+    """The one-line rule-file summary for a registered repo, read from the database only."""
+    from middle_manager import repo_rules
+    from middle_manager.state import init_db, store
+
+    conn = init_db()
+    row = store.get_repo(conn, name)
+    return repo_rules.summary_line(conn, row) if row is not None else "rules: unknown repo"
+
+
+def _freshness(row: dict) -> str:
+    """How far behind a base clone was at its last fetch. Never fetches."""
+    from middle_manager.repos import describe_behind
+
+    fetched = row.get("fetched_at")
+    if not fetched:
+        return f"base clone: freshness unknown until `mm repo sync {row['name']}`"
+    when = fetched[:16].replace("T", " ") + " UTC"
+    where = f"remote {row.get('default_branch') or 'default branch'}"
+    behind = describe_behind(row.get("behind_count"), where=where)
+    return f"base clone: {behind} at the last fetch ({when})"
+
+
+def _cmd_repo_rules(args: argparse.Namespace) -> int:
+    """`mm repo rules`: list a repo's rule files, or record reads and notes."""
+    from middle_manager import repo_rules
+    from middle_manager.repos import RepoError
+
+    if args.read is not None and args.read_all:
+        raise RepoError("--read and --read-all overlap; use one")
+    recorded: list[str] = []
+    if args.note is not None:
+        recorded.append(repo_rules.set_note(args.name, args.note[0], args.note[1]))
+    if args.read is not None or args.read_all:
+        recorded.extend(repo_rules.mark_read(args.name, None if args.read_all else args.read))
+    if args.note is not None or args.read is not None or args.read_all:
+        if args.json:
+            print(json.dumps({"repo": args.name, "recorded": recorded}, indent=2))
+        else:
+            print("\n".join(recorded))
+        return 0
+    report = repo_rules.check(args.name)
+    print(json.dumps(report.as_dict(), indent=2) if args.json else repo_rules.render(report))
+    return 0
 
 
 def _app_line(server) -> str:
@@ -2178,6 +2233,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="remove a stray .mm/ directory that an mm command created inside the base clone",
     )
+    rules = rsub.add_parser(
+        "rules",
+        help=(
+            "list the repo's own rule files (AGENTS.md, CONTRIBUTING, CODEOWNERS, CI, hooks, "
+            "...) at the remote default branch's tip, and which changed since you last read them"
+        ),
+    )
+    rules.add_argument("name", help="registered repository name")
+    rules.add_argument(
+        "--read",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help="record that you read these rule files, at the version the last scan listed",
+    )
+    rules.add_argument(
+        "--read-all",
+        dest="read_all",
+        action="store_true",
+        help="record every listed rule file as read",
+    )
+    rules.add_argument(
+        "--note",
+        nargs=2,
+        default=None,
+        metavar=("PATH", "TEXT"),
+        help="store a one-line note on what a rule file governs (empty text clears it)",
+    )
+    rules.add_argument("--json", action="store_true", help="print the result as JSON")
     prov = rsub.add_parser(
         "provision",
         help=(

@@ -143,6 +143,12 @@ class SyncResult:
     stray_mm: bool = False
     stray_mm_removed: bool = False
     notes: list[str] = field(default_factory=list)
+    #: Commits the base clone's default branch was behind the remote tip before
+    #: this sync moved it. None when that can't be counted (a shallow clone whose
+    #: history does not reach back to the old commit).
+    behind: int | None = 0
+    #: One line on the repository's rule files since they were last read.
+    rules_summary: str | None = None
 
 
 def _git(args: list[str], cwd: str | None = None) -> str:
@@ -811,6 +817,17 @@ def add_repo(
         forge_url=resolved_forge,
         sparse_paths=json.dumps(sparse) if sparse is not None else None,
     )
+    store.record_fetch(conn, repo_name, behind=0)
+    # Index the repository's own rule files now, so the first look at the repo
+    # already knows where its rules live (issue #148). Every file starts as new.
+    from middle_manager import repo_rules
+
+    tip = (remote_tip(str(dest), remote, default_branch) if default_branch else None) or base_sha
+    if tip:
+        try:
+            repo_rules.scan(conn, store.get_repo(conn, repo_name), tip)
+        except RepoError as exc:
+            notes.append(f"could not index the repository's rule files: {exc}")
     # Seed per-repo memory so learnings about this repo persist across sessions.
     seed_repo_memory(repo_name, origin=resolved_forge, default_branch=default_branch)
     return AddedRepo(
@@ -1138,6 +1155,63 @@ def _move_shallow(
     return after, after != before
 
 
+def fetch_default_branch(row) -> tuple[str, str, str | None]:
+    """Fetch the remote's default branch into a base clone. Moves no branch, touches no file.
+
+    Shallow and sparse aware, exactly as sync has always fetched: a shallow clone
+    fetches only the tip. Returns ``(remote, branch, forge_branch)``, where
+    ``forge_branch`` is the default branch the forge itself names (None when it
+    could not be asked) and ``branch`` is that or the recorded one.
+    """
+    local_path = row["local_path"]
+    remote = upstream_remote(row)
+    if row["default_branch"]:
+        align_shallow_remote(local_path, remote, row["default_branch"])
+    _git(["fetch", "--quiet", "--prune", *shallow_fetch_args(local_path), remote], cwd=local_path)
+    reconnect_shallow(local_path)
+    forge_branch = forge_default_branch(local_path, remote)
+    return remote, forge_branch or _default_branch(row, remote), forge_branch
+
+
+def remote_tip(local_path: str, remote: str, branch: str) -> str | None:
+    """The commit ``<remote>/<branch>`` names in the base clone after the last fetch."""
+    rc, out, _err = _git_ok(
+        ["rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}^{{commit}}"],
+        cwd=local_path,
+    )
+    return out if rc == 0 and out else None
+
+
+def commits_behind(local_path: str, branch: str, tip: str) -> int | None:
+    """How many commits the base clone's ``branch`` is behind ``tip``.
+
+    None when that can't be counted: the branch is missing, it holds commits the
+    tip does not (diverged), or it is a shallow clone whose history does not reach
+    back from the tip to the branch. Reads only commits already in the clone.
+    """
+    rc, before, _err = _git_ok(
+        ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], local_path
+    )
+    if rc != 0 or not before:
+        return None
+    if before == tip:
+        return 0
+    rc, _out, _err = _git_ok(["merge-base", "--is-ancestor", before, tip], cwd=local_path)
+    if rc != 0:
+        return None
+    rc, count, _err = _git_ok(["rev-list", "--count", f"{before}..{tip}"], cwd=local_path)
+    return int(count) if rc == 0 and count.isdigit() else None
+
+
+def describe_behind(behind: int | None, *, where: str) -> str:
+    """``behind`` in words, for sync and list."""
+    if behind is None:
+        return f"behind {where} by a number of commits the clone's history can't count"
+    if behind == 0:
+        return f"up to date with {where}"
+    return f"{behind} commit{'s' if behind != 1 else ''} behind {where}"
+
+
 def sync_repo(name: str, *, clean_stray_mm: bool = False) -> SyncResult:
     """Fetch, fast-forward the base clone's default branch, and record that commit.
 
@@ -1162,15 +1236,12 @@ def sync_repo(name: str, *, clean_stray_mm: bool = False) -> SyncResult:
             "remove these, then sync again."
         )
 
-    remote = upstream_remote(row)
-    if row["default_branch"]:
-        align_shallow_remote(local_path, remote, row["default_branch"])
-    _git(["fetch", "--quiet", "--prune", *shallow_fetch_args(local_path), remote], cwd=local_path)
-    reconnect_shallow(local_path)
-    forge_branch = forge_default_branch(local_path, remote)
-    branch = forge_branch or _default_branch(row, remote)
+    remote, branch, forge_branch = fetch_default_branch(row)
+    tip = remote_tip(local_path, remote, branch)
+    behind = commits_behind(local_path, branch, tip) if tip else None
     base_sha, moved = _fast_forward(local_path, branch, remote, recorded=previous)
     store.update_repo_base_sha(conn, name, base_sha)
+    store.record_fetch(conn, name, behind=0)
     notes: list[str] = []
     if row["default_branch"] != branch:
         store.update_repo_fields(conn, name, default_branch=branch)
@@ -1195,7 +1266,15 @@ def sync_repo(name: str, *, clean_stray_mm: bool = False) -> SyncResult:
         remote=remote,
         already_current=not moved,
         notes=notes,
+        behind=behind,
     )
+    from middle_manager import repo_rules
+
+    try:
+        repo_rules.scan(conn, store.get_repo(conn, name), base_sha)
+        result.rules_summary = repo_rules.summary_line(conn, store.get_repo(conn, name))
+    except RepoError as exc:
+        result.notes.append(f"could not index the repository's rule files: {exc}")
 
     stray = stray_mm_dir(local_path)
     if stray is not None:

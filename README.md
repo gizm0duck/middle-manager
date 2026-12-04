@@ -199,6 +199,8 @@ mm config claude --permission-mode auto # when a managed policy ignores the work
 mm tools install                       # download/verify pinned companions (setup does this)
 mm tools status                        # treehouse / lavish-axi / gh-axi availability
 mm repo add https://github.com/you/your-repo
+mm repo sync your-repo                 # catch up to the remote; says how far behind it was
+mm repo rules your-repo                # the repo's own rule files, and which changed since you read them
 mm supervisor start                    # per-task runners, durable state (detached)
 mm worktree list                       # every leased slot: task, state, size
 mm worktree prune --dry-run            # what finished work is still holding disk

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -55,7 +55,35 @@ CREATE TABLE IF NOT EXISTS repos (
     -- leased worktree materialize (an empty list is root files only). NULL: the
     -- whole repository, as before.
     sparse_paths TEXT,
+    -- How fresh the base clone is (issue #147): how many commits its default
+    -- branch was behind the remote tip at the last fetch (NULL: not counted,
+    -- for example when a shallow clone's history cannot reach back that far),
+    -- and when that fetch happened.
+    behind_count INTEGER,
+    fetched_at TEXT,
+    -- The commit whose tree the rule-file index below was last built from.
+    rules_commit TEXT,
     created_at TEXT NOT NULL
+);
+
+-- Where a registered repository keeps its own rules (issue #148): AGENTS.md,
+-- CONTRIBUTING, CODEOWNERS, CI workflows, hooks and the like. A reference, never
+-- a copy: the path, what kind of rule it is, and its git blob id at the commit
+-- scanned. ``read_blob`` is the blob the manager last read, so a later scan can
+-- say which files changed since then. ``note`` is the manager's one line on what
+-- the file governs. ``removed_at`` is set when the file left the tree.
+CREATE TABLE IF NOT EXISTS repo_rule_files (
+    repo_id INTEGER NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    blob TEXT NOT NULL,
+    note TEXT,
+    read_blob TEXT,
+    read_at TEXT,
+    scanned_commit TEXT NOT NULL,
+    scanned_at TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY (repo_id, path)
 );
 
 CREATE TABLE IF NOT EXISTS runs (
@@ -672,6 +700,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "sparse_paths" not in repo_cols:
         # Sparse checkout for a large repository; unset is a full checkout.
         conn.execute("ALTER TABLE repos ADD COLUMN sparse_paths TEXT")
+    for col, kind in (
+        ("behind_count", "INTEGER"),
+        ("fetched_at", "TEXT"),
+        ("rules_commit", "TEXT"),
+    ):
+        # How far behind the base clone was at the last fetch, and the commit the
+        # rule-file index was built from. Unset until the next sync or rules scan.
+        if col not in repo_cols:
+            conn.execute(f"ALTER TABLE repos ADD COLUMN {col} {kind}")
     for col, kind in (
         ("compose_stack", "TEXT"),
         ("db_port_base", "INTEGER"),

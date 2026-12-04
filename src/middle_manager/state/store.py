@@ -58,6 +58,11 @@ def update_repo_base_sha(conn: sqlite3.Connection, name: str, base_sha: str) -> 
     conn.commit()
 
 
+def record_fetch(conn: sqlite3.Connection, name: str, *, behind: int | None) -> None:
+    """Record a fetch of a repo's base clone and how far behind its default branch was left."""
+    update_repo_fields(conn, name, behind_count=behind, fetched_at=_now())
+
+
 def update_repo_fields(conn: sqlite3.Connection, name: str, **fields: object) -> None:
     if not fields:
         return
