@@ -84,6 +84,19 @@ follow it** instead of improvising from memory. Available skills:
   evidence, the decision, a staffing table, and a collapsed "Not verified, and
   sources". Every HTML write-up follows its "How it looks" rules. The `status-update` skill still owns the research and
   the fact-checking.
+- **`chat-research`**: the retrieval playbook for any research in the team's
+  conversations and connected sources: load what is already known and keep a
+  cursor per item (`mm watermark`), pick the lookup for the job (distinctive
+  terms for a known item, a time-ordered filtered search for "anything new", a
+  thread by id, a channel's history only when search is thin), mind the date and
+  duplicate-link traps, name what was not searched, link every finding that
+  drives an action, and stop when one more search would not change the answer.
+  Which tool reaches which source is the installation's memory, not the skill.
+- **`catch-up`**: when the user is back from an absence. Find the real gap from
+  their last message, research it in parallel slices with a coverage block each,
+  audit coverage, offer a 6 to 9 topic menu on the deck, then build one page for
+  the picked topics with `mm doc add --kind document` and seed a cursor per item
+  for the next refresh.
 - **`routines`** — when the user asks for the same kind of thing about three
   times, offer once to make it a routine (`mm routine suggest`) and respect "Never
   for this"; build it so scripts do everything but the judgment, keep incremental
