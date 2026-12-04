@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from middle_manager import decisions, memory, plan_review, repos
+from middle_manager import decisions, memory, plan_review, progress, repos
 from middle_manager.providers.base import TaskSpec
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import core
@@ -219,3 +219,246 @@ def test_an_auto_answer_records_the_decision_it_used(team) -> None:
     )["task_id"]
     _wait_for(lambda: bool(_events(task_id, "auto_answered")))
     assert _events(task_id, "auto_answered")[0]["decision_id"] == decision_id
+
+
+# --------------------------------------------------------------------------- #
+# Answering: only the newest turn's question, and the decision only after launch
+# --------------------------------------------------------------------------- #
+
+
+def _live(task_id: int) -> bool:
+    return bool(store.live_runners_for_task(init_db(), task_id))
+
+
+def _decisions() -> list[dict]:
+    return decisions.list_decisions(init_db())
+
+
+def _failed_after_a_blocked_note(supervisor, added, note: str = QUESTION) -> int:
+    """A turn that filed a blocked note and was then killed: it ends `failed`."""
+    task_id = supervisor.dispatch_task(
+        repo=added.name, title="asks then dies", instructions="HOLD:5 x", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _live(task_id))
+    progress.record(task_id, phase="blocked", note=note)
+    supervisor._runners[task_id].interrupt()
+    _wait_for(lambda: _settled(task_id) and not _live(task_id))
+    return task_id
+
+
+def test_the_decision_is_stored_only_after_the_resume_carrying_it_launched(
+    team, monkeypatch
+) -> None:
+    supervisor, added = team
+    task_id = _blocked_task(supervisor, added)
+
+    def refused(*_a, **_k):
+        raise SupervisorError("refused for the test")
+
+    with monkeypatch.context() as m:
+        m.setattr(supervisor, "resume_task", refused)
+        with pytest.raises(SupervisorError, match="refused for the test"):
+            supervisor.answer_question(task_id, "use /v2/users", scope="global")
+    assert _decisions() == [], "a refused resume stores nothing"
+
+    seen: list[int] = []
+    record = decisions.record_decision
+
+    def spy(conn, **kw):
+        seen.append(len(_events(task_id, "resumed")))
+        return record(conn, **kw)
+
+    monkeypatch.setattr(decisions, "record_decision", spy)
+    answered = supervisor.answer_question(task_id, "use /v2/users", scope="global")
+    assert seen == [1], "the resume was recorded before the decision"
+    assert [d["question"] for d in _decisions()] == [QUESTION]
+    assert answered["decision_id"] == _decisions()[0]["id"]
+    _wait_for(lambda: _status(task_id) == "worker_done")
+
+
+def test_an_answer_while_the_worker_has_not_ended_its_turn_is_refused_and_stores_nothing(
+    team,
+) -> None:
+    supervisor, added = team
+    task_id = supervisor.dispatch_task(
+        repo=added.name, title="asks", instructions="ASK:which endpoint?", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _status(task_id) == "blocked")
+    supervisor.answer_question(task_id, "HOLD:3 NODONE NOPUSH use /v2/users", scope="task")
+    _wait_for(lambda: _live(task_id))
+    progress.record(task_id, phase="blocked", note="May I drop the legacy table?")
+
+    with pytest.raises(SupervisorError, match="has not ended its turn") as refused:
+        supervisor.answer_question(task_id, "yes, drop it", scope="global")
+    assert "Nothing was recorded" in str(refused.value)
+    assert [d["question"] for d in _decisions()] == ["which endpoint?"], (
+        "the old question is never paired with the new answer"
+    )
+
+    _wait_for(lambda: _settled(task_id) and not _live(task_id))
+    assert _status(task_id) == "blocked"
+    supervisor.answer_question(task_id, "yes, drop it", scope="task")
+    assert _decisions()[-1]["question"] == "May I drop the legacy table?"
+    _wait_for(lambda: _settled(task_id) and not _live(task_id))
+
+
+def test_the_newest_turn_is_the_one_turn_end_draws(team, monkeypatch) -> None:
+    """An earlier turn's question is answered already; the boundary is turn_end's own."""
+    from middle_manager import turn_end
+
+    supervisor, added = team
+    task_id = _blocked_task(supervisor, added)
+    supervisor.resume_task(task_id, "FAIL")  # a later turn that asks nothing and fails
+    _wait_for(lambda: _status(task_id) == "failed" and not _live(task_id))
+
+    with pytest.raises(SupervisorError, match="nothing to answer"):
+        supervisor.answer_question(task_id, "use /v2/users")
+    assert _decisions() == []
+
+    # Move turn_end's boundary back to the start, and the earlier question is the
+    # newest turn's again: answering reads that one helper, not a copy of it.
+    monkeypatch.setattr(turn_end, "turn_boundary", lambda _conn, _task_id: 0)
+    assert turn_end.pending_question(init_db(), task_id) == QUESTION
+    supervisor.answer_question(task_id, "FAIL use /v2/users", scope="task")
+    assert _decisions()[0]["question"] == QUESTION
+    _wait_for(lambda: _settled(task_id) and not _live(task_id))
+
+
+# --------------------------------------------------------------------------- #
+# A blocked note then a failed or stopped turn
+# --------------------------------------------------------------------------- #
+
+
+def test_a_blocked_note_then_a_killed_turn_keeps_the_question_and_mm_answer_takes_it(
+    team,
+) -> None:
+    supervisor, added = team
+    task_id = _failed_after_a_blocked_note(supervisor, added)
+
+    assert _status(task_id) == "failed", "the status says how the turn ended"
+    assert _events(task_id, "question")[-1]["question"] == QUESTION
+    assert f'Blocked: "{QUESTION}"' in _events(task_id, "error")[-1]["summary"]
+    with pytest.raises(SupervisorError) as refused:
+        supervisor.resume_task(task_id)
+    assert f"Blocked: {QUESTION}" in str(refused.value)
+    assert not _events(task_id, "resumed"), "a bare resume never sends nothing"
+
+    supervisor.answer_question(task_id, "use /v2/users", scope="task")
+    message = _events(task_id, "resumed")[-1]["message"]
+    assert message.startswith("use /v2/users")
+    assert f'"{QUESTION}"' in message, "the answer carries the question it answers"
+    _wait_for(lambda: _settled(task_id) and not _live(task_id))
+
+
+def test_a_failed_task_whose_question_was_answered_refuses_a_second_answer(team) -> None:
+    supervisor, added = team
+    task_id = _failed_after_a_blocked_note(supervisor, added)
+    supervisor.answer_question(task_id, "FAIL use /v2/users", scope="task")
+    _wait_for(lambda: _status(task_id) == "failed" and not _live(task_id))
+
+    with pytest.raises(SupervisorError, match="nothing to answer"):
+        supervisor.answer_question(task_id, "use /v1/users", scope="task")
+    assert [d["answer"] for d in _decisions()] == ["FAIL use /v2/users"]
+    assert len(_events(task_id, "resumed")) == 1
+
+
+def test_an_answer_on_a_stopped_task_resumes_with_the_answer_and_the_question(team) -> None:
+    supervisor, added = team
+    task_id = _blocked_task(supervisor, added)
+    # A turn stopped after its note (a refused safety commit stops a turn that way).
+    store.set_task_status(init_db(), task_id, "worker_stopped")
+
+    supervisor.answer_question(task_id, "use /v2/users", scope="task")
+    message = _events(task_id, "resumed")[-1]["message"]
+    assert message and message.startswith("use /v2/users") and f'"{QUESTION}"' in message
+    _wait_for(lambda: _status(task_id) == "worker_done")
+
+
+# --------------------------------------------------------------------------- #
+# An empty note, and mm's placeholder for one
+# --------------------------------------------------------------------------- #
+
+
+def test_an_empty_blocked_note_is_refused(team) -> None:
+    supervisor, added = team
+    task_id = supervisor.dispatch_task(
+        repo=added.name, title="t", instructions="HOLD:1 x", provider="fake"
+    )["task_id"]
+    with pytest.raises(progress.ProgressError, match="blocked note needs its text"):
+        progress.record(task_id, phase="blocked", note="   ")
+    _wait_for(lambda: _settled(task_id) and not _live(task_id))
+
+
+def test_the_placeholder_is_never_stored_as_a_decision_nor_answered_from_one(team) -> None:
+    from middle_manager import turn_end
+
+    supervisor, added = team
+    task_id = _blocked_task(supervisor, added)
+    conn = init_db()
+    task = store.get_task(conn, task_id)
+    # A row written some other way than `mm progress`: its question is the placeholder.
+    store.append_event(
+        conn,
+        kind="question",
+        payload={"task_id": task_id, "question": turn_end.NO_REASON},
+        run_id=task["run_id"],
+        task_id=task_id,
+    )
+    answered = supervisor.answer_question(task_id, "skip the migration", scope="global")
+    assert answered["decision_id"] is None
+    assert _decisions() == [], "no decision, global or not, for mm's own placeholder"
+    _wait_for(lambda: _status(task_id) == "worker_done")
+
+    decisions.record_decision(
+        conn, question=turn_end.NO_REASON, answer="skip the migration", scope="global"
+    )
+    other = _blocked_task(supervisor, added)
+    resumed = len(_events(other, "resumed"))
+    supervisor._maybe_auto_answer(
+        TaskSpec(
+            task_id=other,
+            title="asks",
+            instructions="",
+            worktree_path="",
+            base_sha="",
+            provider="fake",
+            run_id=store.get_task(conn, other)["run_id"],
+        ),
+        turn_end.NO_REASON,
+    )
+    assert len(_events(other, "resumed")) == resumed
+    assert not _events(other, "auto_answered")
+
+
+# --------------------------------------------------------------------------- #
+# What mm says about a blocked or plan-stopped task
+# --------------------------------------------------------------------------- #
+
+
+def test_a_plan_start_on_a_blocked_task_says_mm_answer_not_mm_resume(team) -> None:
+    from middle_manager import plan_parts
+
+    supervisor, added = team
+    task_id = _blocked_task(supervisor, added)
+    said = plan_parts._how_on(init_db(), task_id)
+    assert f"mm answer {task_id}" in said and "mm resume" not in said
+
+
+def test_stop_and_flag_says_how_to_file_the_note_and_to_end_the_turn() -> None:
+    text = memory.worker_context("widgets", task_id=7, ends_at="done")
+    flag = text[text.index("Stop and flag") :].split("\n")[0]
+    assert "mm progress 7 --phase blocked --note" in flag
+    assert "then end your turn" in flag
+
+
+def test_a_forced_resume_past_an_unreviewed_plan_says_go_ahead(team) -> None:
+    supervisor, added = team
+    task_id = supervisor.dispatch_task(
+        repo=added.name, title="plans first", instructions="PLANNOTE", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _settled(task_id))
+
+    supervisor.resume_task(task_id, force_unreviewed="cannot review yet")
+    message = _events(task_id, "resumed")[-1]["message"]
+    assert message and "not reviewed (cannot review yet)" in message
+    _wait_for(lambda: _settled(task_id) and not _live(task_id))

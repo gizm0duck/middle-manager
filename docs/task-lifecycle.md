@@ -12,7 +12,7 @@ the manager schedules, nags, and reports off it, and the heartbeat treats
 | `in_progress` | A worker session is live, or is being started right now. |
 | `worker_done` | The worker finished a turn and reached its stored terminal phase. A `done` task also has nothing unpushed; a `review` task stays local for manager review and delivery. Neither may leave a backgrounded command hanging. |
 | `worker_stopped` | The turn ended mid-gate. Not terminal, not a failure — the work is there and unfinished, and `mm resume` picks it up. |
-| `blocked` | The worker asked a question and stopped: its newest note this turn is `--phase blocked`, and that note's text is the question. A bare `mm resume` is refused; `mm answer` (or a stored decision) resumes it. |
+| `blocked` | The worker filed a blocked note and ended its turn: its newest note this turn is `--phase blocked`, and that note's text (a question or a statement of what is in the way) is shown as "Blocked: <note>". A bare `mm resume` is refused; `mm answer` (or a stored decision) resumes it. |
 | `failed` | The worker's *current* session ended without a result. |
 | `needs_recovery` | The runner process vanished without recording a result. |
 | `delivered` | Pushed after an approved review, with its pull request open (or `--no-pr` said to deliver without one). A delivery that could not open the pull request it was asked for leaves the task where it was. |
@@ -103,14 +103,28 @@ A worker that needs a ruling files `mm progress <id> --phase blocked --note
 "<question>"` and ends its turn. Claude and Codex report only a completed or failed
 result, so that note is how a real worker asks: when the newest note of the turn is
 `blocked`, the task lands `blocked` and a `question` event carries the note's text
-word for word. The preamble tells workers what the note holds: the question, the
-options they see, and what they will do with each answer. `mm answer <id> --answer
-...` records the answer as a decision and resumes the worker with it; a stored
-decision that matches answers it on its own and records `auto_answered` with the
-decision's id. A question that comes back after its stored answer was sent goes to
-the manager instead of looping; that check reads the `auto_answered` events, so it
-holds across a supervisor restart. A bare `mm resume` of a blocked task is refused
-and names `mm answer`; `--message` still resumes it with something else.
+word for word. A blocked note with no text is refused. The preamble tells workers
+what the note holds: the question, the options they see, and what they will do with
+each answer. The task becomes `blocked` only when the turn ends; until then it is
+`in_progress` and nothing wakes the manager, which is why the worker is told to end
+its turn. A turn that fails or stops after its blocked note keeps that status, since
+it is how the turn ended, but its `question` event is still recorded and the
+failure or stop line quotes it.
+
+`mm answer <id> --answer ...` answers the unanswered question from the task's
+newest turn (the turn boundary is the latest `resumed` event, the same one the turn
+end uses) on a task that is `blocked`, `failed` or `worker_stopped`. It resumes the
+worker with the answer and the question quoted, and only once that resume has
+launched records the answer as a decision: a refused resume stores nothing. An
+answer while the worker has filed its note but not ended its turn is refused and
+stores nothing; so is a second answer, since the first answer's resume started a
+new turn. A stored decision that matches answers it on its own and records
+`auto_answered` with the decision's id. mm's placeholder for a note with no text is
+never stored as a decision or answered from one. A question that comes back after
+its stored answer was sent goes to the manager instead of looping; that check reads
+the `auto_answered` events, so it holds across a supervisor restart. A bare `mm
+resume` of a task with an unanswered question is refused and names `mm answer`;
+`--message` still resumes it with something else.
 
 Otherwise a completed turn is judged on evidence. Any of these means the task lands
 in `worker_stopped` instead:
@@ -309,7 +323,7 @@ for that first:
 | --- | --- |
 | The remote branch holds commits the worktree lacks, and the worktree holds nothing whose patch is not already upstream | The worktree is reset onto the remote branch and a `worktree_cascaded` event records both commits. |
 | Both sides hold commits nothing upstream matches | The command is **refused**, naming both commits. Nothing is force-pushed: which commits survive is a judgement call, not a default. |
-| The remote was rewritten, but the worktree holds uncommitted changes to tracked files (for example, work a refused auto-commit left behind) | The command is **refused**, naming the files. The move is a hard reset, which would throw them away; commit them or set them aside first. |
+| The remote was rewritten, but the worktree holds uncommitted changes to tracked files (for example, work a refused auto-commit left behind), or untracked files whose paths the remote now tracks | The command is **refused**, naming the files. The move is a hard reset, which would throw them away or overwrite them. To keep them: commit them, then `git -C <worktree> rebase <remote>/<branch>` (it drops the commits the remote already holds), then resume. |
 | Anything else | Nothing happens. |
 
 "Holds commits the remote lacks" is a question about *patches*, not SHAs

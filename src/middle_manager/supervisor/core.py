@@ -28,6 +28,10 @@ from middle_manager.state import init_db, store
 from middle_manager.supervisor.runner import RunnerGuardian
 from middle_manager.worktree import Lease, LeaseError, LeaseManager
 
+#: A task waits on an answer when its newest turn recorded a blocked note and ended:
+#: blocked, or failed or stopped after the note (the status says how it ended).
+ANSWERABLE_STATUSES = ("blocked", "failed", "worker_stopped")
+
 
 class SupervisorError(Exception):
     pass
@@ -873,7 +877,17 @@ class Supervisor:
                 f'`mm task set-status {task_id} worker_stopped --note "..."`'
             )
         if plan_gate:
+            from middle_manager import plan_review
+
+            unreviewed = plan_review.refusal(conn, task_id) is not None
             _require_plan_reviewed(conn, task_id, force_unreviewed, via="resume")
+            # Past an unreviewed plan there is no review to carry, and the worker was
+            # told to wait for one: say it goes ahead, rather than send it nothing.
+            if unreviewed and not (message or "").strip():
+                message = (
+                    "Your plan was not reviewed "
+                    f"({(force_unreviewed or '').strip()}); go ahead with it as planned."
+                )
         from middle_manager import environment
 
         resolved_ends_at = ends_at or (
@@ -885,17 +899,25 @@ class Supervisor:
             raise SupervisorError(str(exc)) from exc
         from middle_manager.config import default_worker_provider
 
-        # A blocked worker is waiting for an answer. A bare resume would send it
-        # back with nothing, so it is refused and pointed at the answer instead.
-        if task["status"] == "blocked" and not (message or "").strip() and continuation is None:
-            # The note can be a statement (a scope conflict, a missing prerequisite)
-            # as well as a question, so it is shown as what it is: why it is blocked.
-            note = _last_question(conn, task_id)
-            raise SupervisorError(
-                f"task {task_id} is waiting on you. Blocked: {note or 'no note given'}. "
-                f'Answer it with `mm answer {task_id} --answer "..."` (recorded and reused), '
-                "or resume with --message to say something else"
+        # A worker that is blocked on something (the task is blocked, or its turn
+        # failed or stopped after a blocked note) is waiting for an answer. A bare
+        # resume would send it back with nothing, so it is refused and pointed at the
+        # answer instead. The note can be a statement (a scope conflict, a missing
+        # prerequisite) as well as a question, so it is shown as "Blocked".
+        if not (message or "").strip() and continuation is None:
+            from middle_manager import turn_end
+
+            note = (
+                turn_end.pending_question(conn, task_id)
+                if task["status"] in ANSWERABLE_STATUSES
+                else None
             )
+            if task["status"] == "blocked" or note is not None:
+                raise SupervisorError(
+                    f"task {task_id} is waiting on you. Blocked: {note or 'no note given'}. "
+                    f'Answer it with `mm answer {task_id} --answer "..."` (recorded and '
+                    "reused), or resume with --message to say something else"
+                )
         provider = task["provider"] or default_worker_provider()
         model, reasoning = task["model"], task["reasoning"]
         if provider in ("claude", "codex"):
@@ -1763,7 +1785,11 @@ class Supervisor:
         autonomously. A question that reappears after we applied its stored answer
         is left actionable so the human is not looped.
         """
+        from middle_manager import turn_end
+
         conn = init_db()
+        if question == turn_end.NO_REASON:
+            return  # mm's placeholder is not a question a decision can answer
         if _auto_answered_before(conn, spec.task_id, question):
             store.append_event(
                 conn,
@@ -1821,26 +1847,51 @@ class Supervisor:
         scope: str = "run",
         rationale: str | None = None,
     ) -> dict:
-        """Record the user's answer as a durable decision and resume the task."""
+        """Resume the task with the user's answer, then record it as a durable decision.
+
+        Only the unanswered question from the task's newest turn is answered, on a
+        task whose turn has ended (blocked, or failed or stopped after its blocked
+        note). The decision is stored only once the resume carrying the answer has
+        launched: a refused resume stores nothing, so a stored decision never pairs
+        an answer with a question it was not given for.
+        """
+        from middle_manager import turn_end
+
         conn = init_db()
         task = store.get_task(conn, task_id)
         if task is None:
             raise SupervisorError(f"task {task_id} not found")
-        question = _last_question(conn, task_id)
-        if question is None:
-            raise SupervisorError(f"task {task_id} is not blocked: there is nothing to answer")
-        decision_id = decisions.record_decision(
-            conn,
-            question=question,
-            answer=answer,
-            scope=scope,
-            run_id=task["run_id"],
-            task_id=task_id,
-            rationale=rationale,
-            context=_task_context(conn, task_id),
+        status = task["status"]
+        question = (
+            turn_end.pending_question(conn, task_id) if status in ANSWERABLE_STATUSES else None
         )
-        resumed = self.resume_task(task_id, answer, plan_gate=False)
-        return {"task_id": task_id, "decision_id": decision_id, **resumed}
+        if question is None:
+            if status == "in_progress" and turn_end.turn_question(conn, task_id) is not None:
+                raise SupervisorError(
+                    f"task {task_id}'s worker has filed a blocked note but has not ended its "
+                    "turn; answer once it stops. Nothing was recorded"
+                )
+            raise SupervisorError(
+                f"task {task_id} has nothing to answer: no unanswered blocked note from its "
+                f"newest turn (it is {status}). Nothing was recorded"
+            )
+        message = f'{answer}\n\nThis answers what you were blocked on: "{question}"'
+        resumed = self.resume_task(task_id, message, plan_gate=False)
+        decision_id = None
+        # mm's own placeholder for an empty note would match every other empty note
+        # in every task, so it is never stored as a decision.
+        if question != turn_end.NO_REASON:
+            decision_id = decisions.record_decision(
+                conn,
+                question=question,
+                answer=answer,
+                scope=scope,
+                run_id=task["run_id"],
+                task_id=task_id,
+                rationale=rationale,
+                context=_task_context(conn, task_id),
+            )
+        return {"task_id": task_id, **resumed, "decision_id": decision_id}
 
     # ------------------------------------------------------------------ #
     # Status and wait
@@ -2271,19 +2322,3 @@ def _auto_answered_before(conn, task_id: int, question: str) -> bool:
         if asked and decisions.fingerprint(str(asked)) == fp:
             return True
     return False
-
-
-def _last_question(conn, task_id: int) -> str | None:
-    import json
-
-    row = conn.execute(
-        "SELECT payload FROM events WHERE task_id = ? AND kind IN ('question','blocked') "
-        "ORDER BY seq DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    try:
-        return json.loads(row["payload"]).get("question")
-    except (ValueError, KeyError, TypeError):
-        return None

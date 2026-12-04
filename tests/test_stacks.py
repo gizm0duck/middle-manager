@@ -468,6 +468,32 @@ def test_a_cascade_never_resets_over_uncommitted_work(server, source_repo) -> No
     assert _git(task["worktree_path"], "rev-parse", "HEAD") == head
     assert edited.read_text(encoding="utf-8") == "work a refused auto-commit left behind\n"
 
+    # The named remedy works: commit, rebase onto the remote, and the sync goes
+    # through rather than hitting "both moved".
+    rebase = f"git -C {task['worktree_path']} rebase origin/{task['branch']}"
+    assert rebase in str(exc.value)
+    wt = task["worktree_path"]
+    _git(wt, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "kept")
+    _git(wt, "-c", "user.name=t", "-c", "user.email=t@example.com", *rebase.split()[3:])
+    assert stacks.sync_worktree_with_remote(task["id"])["action"] == "none"
+    assert edited.read_text(encoding="utf-8") == "work a refused auto-commit left behind\n"
+
+
+def test_a_cascade_never_overwrites_an_untracked_file_the_remote_now_tracks(
+    server, source_repo
+) -> None:
+    """A hard reset overwrites an untracked file whose path the incoming commit tracks."""
+    srv, client = server
+    task = _task_on_a_pushed_branch(client, source_repo)
+    mine = Path(task["worktree_path"]) / "moved.txt"
+    mine.write_text("the worker's own untracked notes\n", encoding="utf-8")
+    _cascade_remote_branch(source_repo, task["branch"])  # the remote now tracks moved.txt
+
+    with pytest.raises(stacks.StackError) as exc:
+        stacks.sync_worktree_with_remote(task["id"])
+    assert "untracked files the remote now tracks: moved.txt" in str(exc.value)
+    assert mine.read_text(encoding="utf-8") == "the worker's own untracked notes\n"
+
 
 def test_a_diverged_worktree_is_refused_with_both_commits_named(server, source_repo) -> None:
     srv, client = server
