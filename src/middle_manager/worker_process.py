@@ -57,19 +57,41 @@ def command_refusal(argv: list[str]) -> str | None:
     command = argv[0]
     if command in WORKER_COMMANDS or command in SILENT_COMMANDS:
         return None
-    allowed = ", ".join(f"`mm {name}`" for name in sorted(WORKER_COMMANDS))
+    return _not_a_worker_command(f"mm {command}")
+
+
+def entry_point_refusal(name: str) -> str | None:
+    """Why a worker may not run the ``python -m`` entry point ``name``, or ``None``.
+
+    For entry points with a ``main`` of their own (the provider probes), which never
+    pass through ``mm``'s dispatch check.
+    """
+    return _not_a_worker_command(name) if is_worker() else None
+
+
+def _not_a_worker_command(name: str) -> str:
+    allowed = ", ".join(f"`mm {command}`" for command in sorted(WORKER_COMMANDS))
     return (
-        f"`mm {command}` is not a worker command: a worker runs only {allowed} for its "
+        f"`{name}` is not a worker command: a worker runs only {allowed} for its "
         "own task. If the work needs it, say so in your report for the manager."
     )
 
 
 def task_refusal(task_id: object) -> str | None:
-    """Why a worker may not write for ``task_id``, or ``None`` when it is its own task."""
-    if not is_worker():
+    """Why a worker may not write for ``task_id``, or ``None`` when it is its own task.
+
+    A worker process that names no task (``MM_TASK_ID`` missing or empty) may write for
+    none: an unset binding must not read as "any task".
+    """
+    if not is_worker() or task_id is None:
         return None
     bound = os.environ.get(TASK_ENV, "").strip()
-    if not bound or task_id is None or str(task_id) == bound:
+    if not bound:
+        return (
+            f"this worker process names no task ({TASK_ENV} is unset), so it may not "
+            f"report on task {task_id}"
+        )
+    if str(task_id) == bound:
         return None
     return (
         f"this worker serves task {bound}, not task {task_id}: a worker reports only on "

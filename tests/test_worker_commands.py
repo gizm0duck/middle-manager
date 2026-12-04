@@ -182,3 +182,26 @@ def test_the_runner_binds_each_worker_to_its_task(mm_home) -> None:
     assert env[worker_process.ENV] == "1"
     assert env[worker_process.TASK_ENV] == "12"
     assert worker_process.TASK_ENV not in worker_env({worker_process.TASK_ENV: "99"})
+
+
+def test_a_worker_may_not_run_the_provider_probes(as_worker, capsys) -> None:
+    """C1 re-review: the probes have their own main and skipped mm's dispatch check."""
+    from middle_manager.probes.__main__ import main as probes_main
+
+    assert probes_main(["run", "--provider", "claude"]) == 2
+    assert "`python -m middle_manager.probes` is not a worker command" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bound", [None, "", "  "])
+def test_a_worker_with_no_task_bound_may_write_for_none(
+    as_worker, monkeypatch, capsys, bound
+) -> None:
+    """C1 re-review: an empty MM_TASK_ID dropped the binding, so any task could be written."""
+    if bound is None:
+        monkeypatch.delenv(worker_process.TASK_ENV)
+    else:
+        monkeypatch.setenv(worker_process.TASK_ENV, bound)
+    assert cli.main(["progress", "12", "--phase", "implement", "--note", "x"]) == 2
+    assert "names no task" in capsys.readouterr().err
+    assert cli.main(["reflect", "12", "--self", "a", "--manager", "b"]) == 2
+    assert cli.main(["report", "12"]) == 2
