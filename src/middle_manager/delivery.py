@@ -388,13 +388,23 @@ def deliver(
     allowed = [path.strip() for path in (allow_files or []) if path.strip()]
     if allowed and not (allow_reason or "").strip():
         raise DeliveryError('--allow-file needs --reason "..." saying why the file belongs')
-    undecided, refused = file_gate.check_task_push(
+    check = file_gate.check_task_push(
         conn, task, worktree=worktree, remote=remote, allow_paths=allowed
     )
-    if refused:
-        raise DeliveryError(refused)
+    unmatched = sorted(set(allowed) - {item.path for item in check.caught})
+    if unmatched and not (check.refusal or "").startswith(
+        "refusing to push: the files this branch adds cannot be listed"
+    ):
+        raise DeliveryError(
+            "refusing to push: --allow-file names no file the secret-file gate caught on "
+            "this branch: "
+            + ", ".join(unmatched)
+            + " (give each caught file's exact path, as the refusal names it)"
+        )
+    if check.refusal:
+        raise DeliveryError(check.refusal)
     # Recorded by content: the same path with other content needs a new decision.
-    let_through = {item: why for item, why in undecided.items() if item.path in allowed}
+    let_through = {item: why for item, why in check.undecided.items() if item.path in allowed}
     if let_through:
         store.append_event(
             conn,

@@ -10,16 +10,18 @@ way, both reading the same rules:
    never refuses the turn over one. The file is not evidence, so ``mm worktree
    prune`` keeps the slot and names it; ``mm task close`` is the way out.
 2. **Every push mm makes** — the rescue push, ``mm task push`` and ``mm deliver``,
-   including a delivery of a branch that is already pushed — lists the files
-   *added* from the task's base to its head and refuses, pushing nothing, when one
-   is caught. ``mm deliver N --allow-file PATH --reason "..."`` lets a named file
-   through and records that it did; the rescue push has no override.
+   including a delivery of a branch that is already pushed — reads every commit
+   the forge's default branch does not hold (asked of the forge, never a local
+   ref) and each content those commits give a file, and refuses, pushing nothing,
+   when one is caught. ``mm deliver N --allow-file PATH --reason "..."`` lets that
+   path's content through and records it; the record holds for every later push
+   of the task and of the layers above it. The rescue push makes no decision.
 
 What counts, for an added file only (a file the repository already tracks is
 never caught):
 
-- its name (:data:`DEFAULT_SECRET_NAMES`, matched against the file's base name,
-  last match wins, ``!`` exempts);
+- its name (:data:`DEFAULT_SECRET_NAMES`, matched against the file's base name in
+  any letter case, last match wins, ``!`` exempts);
 - its content: a file under :data:`CONTENT_SCAN_BYTES` with a line that starts
   with ``-----BEGIN`` and contains ``PRIVATE KEY``;
 - its size: over :data:`DEFAULT_MAX_FILE_BYTES`.
@@ -117,11 +119,16 @@ def rules_for(repo_row=None, *, extra_names: Iterable[str] = ()) -> FileRules:
 
 
 def name_is_secret(path: str, names: Iterable[str]) -> bool:
-    base = posixpath.basename(path)
+    """Whether ``path``'s base name matches; letter case never matters.
+
+    ``.ENV`` is the same file as ``.env`` on macOS and Windows, and a secret
+    either way.
+    """
+    base = posixpath.basename(path).casefold()
     caught = False
     for rule in names:
         negated = rule.startswith("!")
-        pattern = rule[1:] if negated else rule
+        pattern = (rule[1:] if negated else rule).casefold()
         if pattern and fnmatch.fnmatchcase(base, pattern):
             caught = not negated
     return caught
@@ -197,7 +204,7 @@ class GateError(RuntimeError):
 
 @dataclass(frozen=True)
 class Added:
-    """One file a commit in the range added: its path and the content it added."""
+    """One content a commit in the range gave a file: its path and its blob id."""
 
     path: str
     blob: str
@@ -216,34 +223,45 @@ def _git(worktree: str, *args: str, stdin: bytes | None = None) -> subprocess.Co
         raise GateError(f"git could not list the files this push adds: {exc}") from exc
 
 
-def _paths(out: bytes) -> list[str]:
-    return [p.decode("utf-8", "surrogateescape") for p in out.split(b"\0") if p]
+def _chunks(items: list[str], size: int = 500):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
 
 
-def _present_in(worktree: str, ref: str, paths: list[str]) -> set[str]:
-    if not paths:
-        return set()
-    proc = _git(worktree, "ls-tree", "-r", "-z", "--name-only", ref, "--", *paths)
-    return set(_paths(proc.stdout)) if proc.returncode == 0 else set()
+def _tree_blobs(worktree: str, commit: str, paths: list[str]) -> dict[str, str]:
+    """``{path: blob}`` for those of ``paths`` the tree of ``commit`` holds.
+
+    500 paths per call, so a branch that adds thousands of files never overruns
+    the argument limit.
+    """
+    found: dict[str, str] = {}
+    for chunk in _chunks(sorted(set(paths))):
+        proc = _git(worktree, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *chunk)
+        if proc.returncode != 0:
+            raise GateError(f"git could not read the tree of {commit[:12]}")
+        for record in proc.stdout.split(b"\0"):
+            meta, _, name = record.partition(b"\t")
+            fields = meta.split()
+            if len(fields) == 3:
+                found[name.decode("utf-8", "surrogateescape")] = fields[2].decode()
+    return found
 
 
-def _ref_exists(worktree: str, ref: str) -> bool:
+def _commit_exists(worktree: str, ref: str) -> bool:
     return _git(worktree, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
 
 
 def added_blobs(
-    worktree: str, base: str, head: str, *, tracked_refs: Iterable[str] = ()
+    worktree: str, head: str, exclude: Iterable[str], *, tracked: str | None = None
 ) -> list[Added]:
-    """Every content any commit in ``base..head`` gave a file the repository lacks.
+    """Every content any commit in ``head --not exclude`` gave a file ``tracked`` lacks.
 
-    The whole history counts, not the head's tree: a secret added in one commit
-    and deleted in the next is still in what the push sends, and so is each later
-    version of an added file (an override covers one content only). Commits the
-    repository's default branch (``tracked_refs``) already holds are not the
-    branch's, and a path that branch tracks is never caught: a branch rebased onto,
-    or merged with, a newer main "adds" main's files, but it does not own them.
+    The commits count, not the head's tree: a secret added in one commit and
+    deleted in the next is still in what the push sends, and so is each later
+    version of an added file (an override covers one content). Rename detection is
+    off, so `git mv .env.example .env` adds ``.env``. A path the forge's default
+    branch (``tracked``) holds is never caught: the repository already tracks it.
     """
-    refs = [ref for ref in tracked_refs if ref and _ref_exists(worktree, ref)]
     proc = _git(
         worktree,
         "log",
@@ -255,14 +273,14 @@ def added_blobs(
         "--no-abbrev",
         "--format=",
         head,
-        f"^{base}",
-        *(f"^{ref}" for ref in refs),
+        "--not",
+        *[ref for ref in exclude if ref],
         "--",
     )
     if proc.returncode != 0:
         said = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         raise GateError(
-            f"git could not list the files {base[:12]}..{head[:12]} adds"
+            f"git could not list the files {head[:12]} adds"
             + (": " + " ".join(said) if said else "")
         )
     found: list[Added] = []
@@ -283,10 +301,9 @@ def added_blobs(
         if added not in seen:
             seen.add(added)
             found.append(added)
-    for ref in refs:
-        if found:
-            known = _present_in(worktree, ref, sorted({a.path for a in found}))
-            found = [a for a in found if a.path not in known]
+    if tracked and found:
+        known = _tree_blobs(worktree, tracked, [a.path for a in found])
+        found = [a for a in found if a.path not in known]
     return found
 
 
@@ -316,16 +333,8 @@ def _batch(worktree: str, blobs: list[str], *, contents: bool) -> dict:
     return found
 
 
-def check_range(
-    worktree: str,
-    base: str,
-    head: str,
-    rules: FileRules,
-    *,
-    tracked_refs: Iterable[str] = (),
-) -> dict[Added, str]:
-    """``{added: reason}`` for every file ``base..head`` adds that may not be pushed."""
-    added = added_blobs(worktree, base, head, tracked_refs=tracked_refs)
+def check_added(added: list[Added], worktree: str, rules: FileRules) -> dict[Added, str]:
+    """``{added: reason}`` for each content the rules catch, read by blob id."""
     blobs = sorted({a.blob for a in added})
     sizes = _batch(worktree, blobs, contents=False)
     small = [b for b in blobs if 0 < sizes.get(b, 0) < CONTENT_SCAN_BYTES]
@@ -344,6 +353,24 @@ def check_range(
     return caught
 
 
+def check_range(
+    worktree: str,
+    base: str,
+    head: str,
+    rules: FileRules,
+    *,
+    tracked_refs: Iterable[str] = (),
+) -> dict[Added, str]:
+    """``{added: reason}`` for every content ``base..head`` adds that may not be pushed.
+
+    ``tracked_refs`` are left out of the range too, and the first one is the tree
+    whose paths count as already tracked.
+    """
+    refs = [ref for ref in tracked_refs if ref]
+    added = added_blobs(worktree, head, [base, *refs], tracked=refs[0] if refs else None)
+    return check_added(added, worktree, rules)
+
+
 def by_path(caught: dict[Added, str]) -> dict[str, str]:
     """One reason per path, for the words a person reads."""
     named: dict[str, str] = {}
@@ -356,18 +383,30 @@ def describe(caught: dict[str, str]) -> str:
     return "; ".join(f"{path} ({reason})" for path, reason in sorted(caught.items()))
 
 
-def refusal(caught: dict[str, str], *, leaked: set[str], remote_ref: str, override: str) -> str:
+def refusal(
+    caught: dict[str, str],
+    *,
+    leaked: set[str],
+    remote_ref: str,
+    override: str,
+    history_only: set[str] = frozenset(),
+) -> str:
     """The words a refused push says: what, why, what is already out, what to do."""
     text = f"refusing to push: this branch adds {len(caught)} file(s) mm will not push: " + (
         describe(caught)
     )
+    if history_only:
+        text += (
+            f". Gone from the head but still in the branch's history, which a push sends: "
+            f"{', '.join(sorted(history_only))}"
+        )
     if leaked:
         text += (
             f". Already on the forge ({remote_ref}): {', '.join(sorted(leaked))} — treat "
             "any secret in it as leaked and rotate it; removing the file now does not "
             "unpublish it"
         )
-    text += f". Remove the file from the branch's history, or {override}"
+    text += f". Rewrite the branch's history without it, or {override}"
     return text
 
 
@@ -416,70 +455,151 @@ def recorded_overrides(conn, task) -> set[Added]:
     return allowed
 
 
+def forge_tips(worktree: str, remote: str, branches: Iterable[str]) -> dict[str, str]:
+    """``{branch: sha}`` as the forge reports them now, each commit fetched here.
+
+    Asked of the forge itself (``ls-remote``), never read from a local ref: a
+    worker shares the clone's refs and could move any of them. A branch the forge
+    does not have is left out. A forge that cannot be asked is a :class:`GateError`.
+    """
+    from middle_manager import repos
+
+    wanted = [b for b in dict.fromkeys(branches) if b]
+    for _attempt in range(3):
+        proc = _git(worktree, "ls-remote", remote, *(f"refs/heads/{b}" for b in wanted))
+        if proc.returncode != 0:
+            said = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-2:]
+            raise GateError(
+                f"the forge ({remote}) could not be asked for its branches"
+                + (": " + " ".join(said) if said else "")
+            )
+        tips: dict[str, str] = {}
+        for line in proc.stdout.decode("utf-8", "replace").splitlines():
+            sha, _, ref = line.partition("\t")
+            name = ref.removeprefix("refs/heads/")
+            if ref.startswith("refs/heads/") and name in wanted:
+                tips[name] = sha.strip()
+        missing = [b for b, sha in tips.items() if not _commit_exists(worktree, sha)]
+        if not missing:
+            return tips
+        shallow = repos.is_shallow(worktree)
+        fetched = _git(
+            worktree,
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            *(["--depth", "1"] if shallow else []),
+            remote,
+            *(f"refs/heads/{b}" for b in missing),
+        )
+        if fetched.returncode != 0:
+            raise GateError(f"the forge's {', '.join(missing)} could not be fetched to compare")
+        if shallow:
+            repos.reconnect_shallow(worktree)
+    raise GateError("the forge's branches kept moving while mm read them; try again")
+
+
+@dataclass
+class PushCheck:
+    """What the gate found for one push of a task's branch."""
+
+    #: Every content the rules catch in the range, decided or not.
+    caught: dict[Added, str]
+    #: The caught contents no recorded override covers.
+    undecided: dict[Added, str]
+    #: Why the push is refused, or None when it may go.
+    refusal: str | None
+
+
 def check_task_push(
     conn, task, *, worktree: str, remote: str, allow_paths: Iterable[str] = ()
-) -> tuple[dict[Added, str], str | None]:
-    """``(undecided, refusal)`` for pushing ``task``'s branch from ``worktree`` to ``remote``.
+) -> PushCheck:
+    """Check the commits a push of ``task``'s branch would carry.
 
-    ``undecided`` is every caught file no recorded override covers (see
-    :func:`recorded_overrides`); ``refusal`` is the message to refuse with, or None
-    when the push may go: nothing undecided, or every undecided file sits at a path
-    in ``allow_paths`` (the caller records that decision). A range git cannot read
-    is a refusal too: nobody knows what it adds.
+    The range is every commit reachable from the head that the forge's default
+    branch does not hold, as the forge reports it now (never a local branch, never
+    the recorded base). That covers commits the forge has nowhere, the layers below
+    a stacked task, and a branch the worker already pushed itself, which delivery
+    must still refuse. A plain starting branch (not a task) the forge holds is left
+    out too. A caught content is let through only by a recorded override for that
+    path and content, on this task or a layer below, or, for the caller to record,
+    by a path in ``allow_paths``. A range that cannot be read refuses.
     """
     from middle_manager import repos
 
     head_proc = _git(worktree, "rev-parse", "HEAD")
     head = head_proc.stdout.decode().strip() if head_proc.returncode == 0 else ""
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
-    # What the repository already tracks: its default branch, on the forge and here.
-    tracked = (
-        [f"refs/remotes/{remote}/{default_branch}", f"refs/heads/{default_branch}"]
-        if default_branch
-        else []
-    )
-    # A stacked layer's push carries the layers below it, so its range starts where
-    # the bottom layer left the default branch: a parent's caught file counts here too.
-    base = (_layers(conn, task)[-1]["base_sha"] or "").strip()
-    if base and not _ref_exists(worktree, base):
-        base = ""  # recorded, but this clone does not have it (shallow, or collected)
-    # A task with no usable base on record is checked from where it left the
-    # default branch, however the clone names that branch.
-    for ref in tracked if not base else []:
-        merge_base = _git(worktree, "merge-base", "HEAD", ref)
-        if merge_base.returncode == 0 and merge_base.stdout.strip():
-            base = merge_base.stdout.decode().strip()
-            break
-    if not head or not base:
-        return {}, (
-            "refusing to push: the files this branch adds cannot be listed (no base commit "
-            "on record), so they cannot be checked for secrets"
-        )
-    repo_row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+    plain_base = task["stacked_on"] if not task["stacked_on_task"] else None
+    if not head or not default_branch:
+        return PushCheck({}, {}, _unlistable("no head or no default branch on record"))
     try:
-        caught = check_range(worktree, base, head, rules_for(repo_row), tracked_refs=tracked)
+        tips = forge_tips(worktree, remote, [default_branch, plain_base or "", task["branch"]])
+        if default_branch not in tips:
+            raise GateError(f"the forge ({remote}) has no {default_branch} to compare with")
+        exclude = [tips[default_branch]] + ([tips[plain_base]] if plain_base in tips else [])
+        added = added_blobs(worktree, head, exclude, tracked=tips[default_branch])
+        repo_row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+        caught = check_added(added, worktree, rules_for(repo_row))
+        decided = recorded_overrides(conn, task)
+        undecided = {item: why for item, why in caught.items() if item not in decided}
+        allow = set(allow_paths)
+        blocking = {item: why for item, why in undecided.items() if item.path not in allow}
+        if not blocking:
+            return PushCheck(caught, undecided, None)
+        at_head = _tree_blobs(worktree, head, [item.path for item in blocking])
+        history_only = {item.path for item in blocking if at_head.get(item.path) != item.blob}
+        leaked: set[str] = set()
+        published = tips.get(task["branch"])
+        if published:
+            out = set(added_blobs(worktree, published, exclude))
+            leaked = {item.path for item in blocking if item in out}
     except GateError as exc:
-        return {}, f"refusing to push: {exc}"
-    decided = recorded_overrides(conn, task)
-    undecided = {item: why for item, why in caught.items() if item not in decided}
-    allow = set(allow_paths)
-    blocking = {item: why for item, why in undecided.items() if item.path not in allow}
-    if not blocking:
-        return undecided, None
-    remote_ref = f"{remote}/{task['branch']}"
-    leaked: set[str] = set()
-    if _ref_exists(worktree, f"refs/remotes/{remote_ref}"):
-        try:
-            published = set(
-                added_blobs(worktree, base, f"refs/remotes/{remote_ref}", tracked_refs=tracked)
-            )
-        except GateError:
-            published = set()
-        leaked = {item.path for item in blocking if item in published}
+        return PushCheck({}, {}, _unlistable(str(exc)))
     override = (
         f"if it truly belongs on the branch, `mm deliver {task['id']} --allow-file <path> "
         '--reason "..."` lets that content through and records that you did'
     )
-    return undecided, refusal(
-        by_path(blocking), leaked=leaked, remote_ref=remote_ref, override=override
+    return PushCheck(
+        caught,
+        undecided,
+        refusal(
+            by_path(blocking),
+            leaked=leaked,
+            remote_ref=f"{remote}/{task['branch']}",
+            override=override,
+            history_only=history_only,
+        ),
     )
+
+
+def _unlistable(why: str) -> str:
+    return (
+        f"refusing to push: the files this branch adds cannot be listed ({why}), so they "
+        "cannot be checked for secrets"
+    )
+
+
+#: One example per default name pattern: :func:`name_gate_off` asks whether the
+#: rules still catch any of them.
+_NAME_SAMPLES = (
+    ".env",
+    ".env.local",
+    "server.pem",
+    "tls.key",
+    "a.p12",
+    "a.pfx",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "credentials.json",
+    "release.keystore",
+)
+
+
+def name_gate_off(rules: FileRules) -> bool:
+    """True when the names catch none of the default secret-file names any more."""
+    return not any(name_is_secret(sample, rules.names) for sample in _NAME_SAMPLES)

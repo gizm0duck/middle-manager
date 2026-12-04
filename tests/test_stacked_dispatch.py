@@ -177,7 +177,9 @@ def test_deliver_defaults_the_pr_base_to_the_recorded_stack(mm_home, monkeypatch
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
     # The worktree is a stand-in, not a git repository, so the secret-file gate has
     # nothing to read; tests/test_file_gate.py covers it.
-    monkeypatch.setattr(file_gate, "check_task_push", lambda *a, **kw: ({}, None))
+    monkeypatch.setattr(
+        file_gate, "check_task_push", lambda *a, **kw: file_gate.PushCheck({}, {}, None)
+    )
 
     res = delivery.deliver(task_id)
     pr_argv = next(a for a in calls if a[:3] == ["gh", "pr", "create"])

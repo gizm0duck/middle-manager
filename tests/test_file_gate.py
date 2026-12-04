@@ -507,9 +507,7 @@ def test_an_override_on_a_lower_layer_covers_the_same_content_above_it(
     # Before any decision, the layer above carries the parent's .env and is refused.
     upper_row = dict(store.get_task(conn, lower))
     upper_row.update(id=lower + 1000, stacked_on_task=lower)
-    _undecided, refused = file_gate.check_task_push(
-        conn, upper_row, worktree=lower_wt, remote="origin"
-    )
+    refused = file_gate.check_task_push(conn, upper_row, worktree=lower_wt, remote="origin").refusal
     assert refused and ".env (its name" in refused
 
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
@@ -533,9 +531,9 @@ def test_an_override_on_a_lower_layer_covers_the_same_content_above_it(
 
     _write(task["worktree_path"], ".env", "API_TOKEN=changed-in-the-layer-above\n")
     _commit(task["worktree_path"], "change the token")
-    _undecided, refused = file_gate.check_task_push(
+    refused = file_gate.check_task_push(
         init_db(), task, worktree=task["worktree_path"], remote="origin"
-    )
+    ).refusal
     assert refused and ".env (its name" in refused, "new content needs a new decision"
 
 

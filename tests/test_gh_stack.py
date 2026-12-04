@@ -21,7 +21,7 @@ import subprocess
 import pytest
 
 from conftest import approve_pinned
-from middle_manager import delivery, gh_stack, repos, stack_merge, stacks
+from middle_manager import delivery, file_gate, gh_stack, repos, stack_merge, stacks
 from middle_manager.config import MERGE_OFF, MMConfig, save_config
 from middle_manager.state import init_db, store
 
@@ -659,6 +659,13 @@ def _deliverable(monkeypatch, fake: FakeGh, *, create_fails_as_existing: bool = 
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
     monkeypatch.setattr(stacks, "sync_worktree_with_remote", lambda task_id: {"action": "none"})
     monkeypatch.setattr(delivery, "composition_tasks", lambda *a, **kw: [])
+    # These layers' worktree is the source repository itself and their forge is a
+    # fake gh, so the secret-file gate asks that repository ("."), standing in for
+    # the forge; the gate itself still runs.
+    real_tips = file_gate.forge_tips
+    monkeypatch.setattr(
+        file_gate, "forge_tips", lambda wt, _remote, branches: real_tips(wt, ".", branches)
+    )
     return calls
 
 

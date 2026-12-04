@@ -918,46 +918,59 @@ that see one slice with no context.
 - **Secret-shaped and oversized files never ride an mm commit or push.** Both
   gates look only at files a task *adds*; a file the repository already tracks
   (a test fixture key, say) is never caught. A file is caught by:
-  - **its name**, matched against the base name, last match wins, `!` exempts:
-    `.env` and `.env.*` (except `*.example`, `*.sample`, `*.template` and
-    `*.dist`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`,
-    `id_ecdsa*`, `.netrc`, `.npmrc`, `.pypirc`, `credentials.json` and
-    `*.keystore`;
+  - **its name**, matched against the base name whatever its letter case (`.ENV`
+    is `.env`), last match wins, `!` exempts: `.env` and `.env.*` (except
+    `*.example`, `*.sample`, `*.template` and `*.dist`), `*.pem`, `*.key`,
+    `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `.npmrc`,
+    `.pypirc`, `credentials.json` and `*.keystore`;
   - **its content**: a file under 64 KB with a line that starts with
-    `-----BEGIN` and contains `PRIVATE KEY`;
+    `-----BEGIN` and contains `PRIVATE KEY` (a key indented, behind a byte-order
+    mark, in UTF-16 or escaped inside JSON is outside this rule);
   - **its size**: over 5 MB.
 
   The names and the cap are the `[files]` table of `.mm/config.toml`
   (`secret_names`, `max_file_bytes`) with those defaults. A repository adds names,
   or exempts one with `!name`, through `mm repo set <repo> --secret-names
   "*.secret, !.npmrc"` (empty clears them); its names apply after the config's.
+  Switching every name off (`!*`, or an empty config list) is allowed, and
+  `mm doctor` then says the name check is off for that repository.
   - **The auto-commit** holds such a file back, commits everything else, and
-    never refuses the turn because of it. The `autocommit` event names each file
-    and why (`held_files`), and the end-of-turn line says so in one sentence. The
-    file stays in the worktree and is not evidence, so `mm worktree prune` keeps
-    the slot and names it; `mm task close N` is the way out.
+    never refuses the turn because of it. Rename detection is off and an
+    intent-to-add file (`git add -N`) counts as added, so `git mv .env.example
+    .env` is a new `.env`. The `autocommit` event names each file and why
+    (`held_files`), and the end-of-turn line says so in one sentence. The file
+    stays in the worktree and is not evidence, so `mm worktree prune` keeps the
+    slot and names it; `mm task close N` is the way out.
   - **Every push mm makes** — the rescue push after a turn, `mm task push`, and
     `mm deliver`, including a delivery of a branch that is already pushed — reads
-    every commit in the range, not just the head's tree: each file a commit adds,
-    and every later version of it, counts, so a secret added in one commit and
-    deleted in the next is still caught. The range starts at the task's base (a
-    stacked layer's starts at the bottom layer's, because its push carries the
-    layers below), and commits already on the default branch are left out. If a
-    file is caught, mm refuses, names the files and pushes nothing (`mm deliver`
-    opens no pull request either). `mm deliver N --allow-file <path> --reason
-    "..."` lets the file through and records a `file_gate_override` event with
-    each file's path, its content (git blob id) and the reason. That decision
-    covers the same path with the same content on every later push of the task,
-    and of the stack layers above it; other content at that path needs a new
-    decision. The rescue push makes no decision of its own: when nothing recorded
-    covers a file, the turn lands `worker_stopped` with the file names.
+    the commits, not two trees. The range is every commit reachable from the head
+    that the forge's default branch does not hold, as the forge reports it at that
+    moment (`git ls-remote`, the commit fetched if missing); a local branch or
+    remote-tracking ref is never trusted, because a worker shares the clone's refs,
+    and the base recorded at dispatch is not used either. A stacked layer's range
+    therefore includes the layers below it. Each content any of those commits gives
+    a file (with rename detection off) is read by its blob id, so a secret added in
+    one commit and deleted, or overwritten, in a later one is still caught: the
+    refusal says it is still in the branch's history and that the way out is to
+    rewrite the branch or `--allow-file`. If a file is caught, mm refuses, names
+    the files and pushes nothing (`mm deliver` opens no pull request either).
+    `mm deliver N --allow-file <path> --reason "..."` lets the file through and
+    records a `file_gate_override` event with each file's path, its content (git
+    blob id) and the reason; an `--allow-file` that names no caught file (a typo,
+    a directory, a glob) is refused. That decision covers the same path with the
+    same content on every later push of the task — rescue, `mm task push` and
+    deliver alike — and of the stack layers above it; other content at that path
+    needs a new decision. The rescue push makes no decision of its own: when
+    nothing recorded covers a file, the turn lands `worker_stopped` with the file
+    names. A forge that cannot be asked refuses the push.
 
   Workers do not push: their command rules say to commit and file the report, and
   mm pushes the branch at turn end and at delivery, through this gate. Two limits.
-  A worker that runs `git push` anyway is **not stopped at push time**; `mm deliver` still refuses that branch, so a person hears about it
-  before any merge. And when the file is **already on the forge**, the refusal
-  says so: treat the secret as leaked and rotate it, because removing the file
-  from the branch does not unpublish it.
+  A worker that runs `git push` anyway is **not stopped at push time**; `mm
+  deliver` still refuses that branch, so a person hears about it before any
+  merge. And when the file is **already on the forge**, the refusal says so: treat
+  the secret as leaked and rotate it, because removing the file from the branch
+  does not unpublish it.
 
 ### Work in several parts: one plan, approved once, started by itself
 

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import make_git_repo
-from middle_manager import delivery, final_report, pr_body
+from middle_manager import delivery, file_gate, final_report, pr_body
 from middle_manager.cli import main
 from middle_manager.state import init_db, store
 
@@ -279,6 +279,13 @@ def _fake_forge(monkeypatch, head: str, calls: list) -> None:
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: head)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
+    # The worktree is a standalone repository with no forge remote (the forge is
+    # faked above), so the secret-file gate asks that repository (".") instead;
+    # the gate itself still runs.
+    real_tips = file_gate.forge_tips
+    monkeypatch.setattr(
+        file_gate, "forge_tips", lambda wt, _remote, branches: real_tips(wt, ".", branches)
+    )
 
 
 @pytest.mark.strict_report

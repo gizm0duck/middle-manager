@@ -406,6 +406,14 @@ def test_delivery_pushes_and_opens_the_pr_on_the_registered_forge(
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
+    # The forge is the local fixture, as for the clone above: the secret-file gate
+    # asks it rather than the real host.
+    from middle_manager import file_gate
+
+    real_tips = file_gate.forge_tips
+    monkeypatch.setattr(
+        file_gate, "forge_tips", lambda wt, _remote, branches: real_tips(wt, source, branches)
+    )
 
     delivery.deliver(task_id)
     push_argv = next(a for a in calls if a[:2] == ["git", "push"])

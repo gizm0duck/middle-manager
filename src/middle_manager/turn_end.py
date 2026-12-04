@@ -467,7 +467,7 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
 
     # A secret-shaped or oversized file this branch adds is never pushed on the
     # worker's behalf. There is no override here: the turn stops and names it.
-    _caught, refused = file_gate.check_task_push(conn, task, worktree=worktree, remote=remote)
+    refused = file_gate.check_task_push(conn, task, worktree=worktree, remote=remote).refusal
     if refused:
         return PushResult(
             task_id=task_id, pushed=False, branch=branch, remote=remote, sha=sha, stderr=refused

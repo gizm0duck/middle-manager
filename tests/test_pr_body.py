@@ -247,7 +247,9 @@ def _fake_gh(monkeypatch, calls: list[list[str]]) -> None:
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
     # The worktree is a stand-in, not a git repository, so the secret-file gate has
     # nothing to read; tests/test_file_gate.py covers it.
-    monkeypatch.setattr(file_gate, "check_task_push", lambda *a, **kw: ({}, None))
+    monkeypatch.setattr(
+        file_gate, "check_task_push", lambda *a, **kw: file_gate.PushCheck({}, {}, None)
+    )
 
 
 def test_deliver_opens_the_pull_request_with_the_composed_body(task, monkeypatch) -> None:

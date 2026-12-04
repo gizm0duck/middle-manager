@@ -275,9 +275,41 @@ def gated_files(worktree: str, file_rules) -> dict[str, str]:
     """
     from middle_manager import file_gate
 
-    entries = _status(worktree) or []
-    new = [path for code, path in entries if code[0] in ("?", "A")]
-    return file_gate.check_worktree(worktree, new, file_rules)
+    return file_gate.check_worktree(worktree, new_files(worktree), file_rules)
+
+
+def new_files(worktree: str) -> list[str]:
+    """The files git does not track yet: untracked, staged as added, or intent-to-add.
+
+    Rename detection is off, so ``git mv .env.example .env`` reads as a new
+    ``.env`` (and a deleted template), not as a rename of a tracked file.
+    """
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            worktree,
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    found: list[str] = []
+    for record in proc.stdout.split("\0"):
+        if len(record) < 4:
+            continue
+        code, path = record[:2], record[3:]
+        # "??" untracked, "A?" staged as added, " A" intent-to-add (`git add -N`).
+        if code[0] in ("?", "A") or code[1] == "A":
+            found.append(path)
+    return found
 
 
 def stage(
@@ -318,7 +350,12 @@ def stage(
     excluded: list[str] = []
     for _code, path in entries:
         (excluded if path in held else staged).append(path)
-    in_index = [path for code, path in entries if path in held and code[0] not in (" ", "?")]
+    # An intent-to-add entry (" A", from `git add -N`) is in the index too.
+    in_index = [
+        path
+        for code, path in entries
+        if path in held and (code[0] not in (" ", "?") or code[1] == "A")
+    ]
     if in_index:
         proc = subprocess.run(
             ["git", "-C", worktree, "restore", "--staged", "--", *in_index],
