@@ -112,10 +112,10 @@ def test_the_phase_is_written_while_the_workers_pid_still_answers(team, monkeypa
     seen = []
     real = store.mark_finishing
 
-    def mark(conn, runner_id):
+    def mark(conn, runner_id, **owner):
         pid = store.get_runner(conn, runner_id)["pid"]
         seen.append(health._pid_alive(pid))
-        return real(conn, runner_id)
+        return real(conn, runner_id, **owner)
 
     monkeypatch.setattr(store, "mark_finishing", mark)
     task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
@@ -125,10 +125,12 @@ def test_the_phase_is_written_while_the_workers_pid_still_answers(team, monkeypa
 
 
 def test_a_finishing_turn_is_finishing_to_health_reconcile_and_a_resume(team, held_turn_end):
+    sup, _ = team
     task_id = _finishing_task(team, held_turn_end)
     try:
         row = _row(task_id)
         assert row["phase"] == "finishing" and row["status"] == "running"
+        assert row["phase_owner_pid"] == os.getpid()
         assert not health._pid_alive(row["pid"])
 
         [entry] = health.check(init_db())
@@ -136,13 +138,12 @@ def test_a_finishing_turn_is_finishing_to_health_reconcile_and_a_resume(team, he
         assert "finishing its turn" in health.describe(entry)
         assert "DEAD" not in health.describe(entry)
 
-        # A reconcile that cannot see the runner thread (another process).
-        assert Supervisor().reconcile()["reconciled"] == []
+        assert sup.reconcile()["reconciled"] == []
         assert _status(task_id) == "in_progress"
         assert _row(task_id)["status"] == "running"
 
         with pytest.raises(LaunchRefused, match="still being recorded"):
-            Supervisor().resume_task(task_id, "more")
+            sup.resume_task(task_id, "more")
     finally:
         _let_go(team, held_turn_end, task_id)
     assert _status(task_id) == "worker_done"
@@ -490,10 +491,221 @@ def test_a_row_a_live_thread_holds_is_never_closed_as_gone(team, held_turn_end):
     try:
         row = _row(task_id)
         # Its process is gone, but its own runner thread is recording the turn.
-        for resume in (sup.resume_task, Supervisor().resume_task):
-            with pytest.raises(LaunchRefused, match="still being recorded"):
-                resume(task_id, "more")
+        with pytest.raises(LaunchRefused, match="still being recorded"):
+            sup.resume_task(task_id, "more")
         assert store.get_runner(init_db(), row["id"])["status"] == "running"
     finally:
         _let_go(team, held_turn_end, task_id)
     assert _status(task_id) == "worker_done"
+
+
+# --------------------------------------------------------------------------- #
+# `mm deliver` asks about a worker process, never the status alone
+# --------------------------------------------------------------------------- #
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    proc.wait()
+    return proc.pid
+
+
+@pytest.mark.parametrize("status", ["requested", "in_progress"])
+@pytest.mark.parametrize("gone_row", [False, True])
+def test_deliver_is_not_refused_on_a_status_with_no_live_worker(team, status, gone_row):
+    _sup, added = team
+    conn = init_db()
+    run_id = store.create_run(conn, "deliver")
+    repo_row = store.get_repo(conn, added.name)
+    task_id = store.add_task(conn, run_id=run_id, title="ship it", repo_id=repo_row["id"])
+    store.update_task_fields(conn, task_id, worktree_path=added.local_path, branch="mm/x")
+    store.set_task_status(conn, task_id, status)
+    if gone_row:
+        # A row whose process is gone names no worker either.
+        store.register_runner(conn, runner_id="r-gone", task_id=task_id, provider="fake")
+        store.update_runner(conn, "r-gone", pid=_dead_pid(), status="running")
+
+    with pytest.raises(delivery.DeliveryError) as refused:
+        delivery.deliver(task_id)
+    # It goes on to the next gate, the review.
+    assert "worker running" not in str(refused.value)
+    assert "no review recorded" in str(refused.value)
+
+
+# --------------------------------------------------------------------------- #
+# A runner's crash is written by the same compare-and-set as its turn's end
+# --------------------------------------------------------------------------- #
+
+
+def test_a_crash_in_a_runner_a_close_retired_is_not_a_failure(team, monkeypatch):
+    from middle_manager.providers.fake import FakeProvider
+
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="live", instructions="HOLD:30", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _has_session(task_id))
+
+    def boom(self, events, exit_code):
+        raise RuntimeError("crash while recording the turn")
+
+    monkeypatch.setattr(FakeProvider, "result", boom)
+    # A close stops the worker first and writes `closed` once the stop returns.
+    assert sup.stop_task(task_id, reason="task closed: dropped")["stopped"] is True
+    _wait_for(lambda: not sup._threads[task_id].is_alive())
+
+    assert _status(task_id) == "in_progress"  # the close writes `closed` next
+    assert _events(task_id, "error") == []
+    [event] = _events(task_id, "runner_superseded")
+    assert event["reason_code"] == "task_over"
+    assert event["found_status"] == "closed"
+    assert "crashed" in event["summary"]
+    assert _row(task_id)["status"] == "superseded"
+
+
+def test_a_crash_after_the_turn_was_recorded_keeps_its_status(team, monkeypatch):
+    sup, added = team
+    real = store.append_event
+
+    def boom(conn, *, kind, payload, **k):
+        if kind == "worker_done":
+            raise RuntimeError("crash after the status was written")
+        return real(conn, kind=kind, payload=payload, **k)
+
+    monkeypatch.setattr(store, "append_event", boom)
+    task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
+    _wait_for(lambda: task_id in sup._threads and not sup._threads[task_id].is_alive())
+
+    assert _status(task_id) == "worker_done"
+    assert _row(task_id)["status"] == "exited"
+    [error] = _events(task_id, "error")
+    assert "after its turn was recorded" in error["summary"]
+
+
+# --------------------------------------------------------------------------- #
+# `finishing` belongs to the supervisor running now
+# --------------------------------------------------------------------------- #
+
+
+def _done_task(team) -> int:
+    sup, added = team
+    task_id = sup.dispatch_task(repo=added.name, title="earlier", provider="fake")["task_id"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and not sup._threads[task_id].is_alive())
+    return task_id
+
+
+def _left_finishing(task_id: int, runner_id: str = "r-left") -> None:
+    """What a supervisor killed or restarted while it recorded a turn leaves behind."""
+    conn = init_db()
+    store.register_runner(conn, runner_id=runner_id, task_id=task_id, provider="fake")
+    store.update_runner(conn, runner_id, pid=_dead_pid(), status="running")
+    store.mark_finishing(
+        conn, runner_id, owner_pid=_dead_pid(), owner_started="Thu Jan  1 00:00:00 2026"
+    )
+    store.set_task_status(conn, task_id, "in_progress")
+
+
+def test_a_finishing_row_left_by_a_gone_supervisor_is_an_orphan_at_once(team):
+    task_id = _done_task(team)
+    _left_finishing(task_id)
+    restarted = Supervisor()
+
+    [entry] = health.check(init_db())
+    assert entry["verdict"] == "dead"
+    with pytest.raises(delivery.DeliveryError) as refused:
+        delivery.deliver(task_id)
+    assert "finishing" not in str(refused.value)
+    assert "worker running" not in str(refused.value)
+
+    [finding] = restarted.reconcile()["reconciled"]
+    assert finding["action"] == "orphaned->needs_recovery"
+    assert _status(task_id) == "needs_recovery"
+    assert store.get_runner(init_db(), "r-left")["status"] == "orphaned"
+
+
+def test_a_resume_and_a_steer_carry_on_past_a_gone_supervisors_finishing_row(team):
+    task_id = _done_task(team)
+    _left_finishing(task_id)
+    restarted = Supervisor()
+
+    resumed = restarted.resume_task(task_id, "carry on")
+    assert resumed["status"] == "in_progress"
+    assert store.get_runner(init_db(), "r-left")["status"] == "superseded"
+    _wait_for(
+        lambda: _status(task_id) == "worker_done" and not restarted._threads[task_id].is_alive()
+    )
+
+    _left_finishing(task_id, "r-left-2")
+    steered = Supervisor().steer_task(task_id, "one more thing")
+    assert steered["mode"] == "resume"
+    assert store.get_runner(init_db(), "r-left-2")["status"] == "superseded"
+
+
+# --------------------------------------------------------------------------- #
+# The reason code says what retired the runner
+# --------------------------------------------------------------------------- #
+
+
+def test_a_close_of_a_running_worker_is_task_over_and_not_news(team):
+    from middle_manager import watch
+
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="live", instructions="HOLD:30", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _has_session(task_id))
+    since = watch.max_event_id(init_db())
+
+    # As `mm task close` does: stop the worker, then write the status.
+    assert sup.stop_task(task_id, reason="task closed: dropped")["stopped"] is True
+    store.set_task_status(init_db(), task_id, "closed")
+    _wait_for(lambda: not sup._threads[task_id].is_alive())
+
+    [event] = _events(task_id, "runner_superseded")
+    assert event["reason_code"] == "task_over"
+    assert event["found_status"] == "closed"
+    assert "newer" not in event["summary"]
+    snapshot = watch.tick(init_db(), since_event_id=since, announce=False)
+    assert "runner_superseded" not in snapshot["new_events"]
+
+
+# --------------------------------------------------------------------------- #
+# A steer during `finishing` has nothing to interrupt
+# --------------------------------------------------------------------------- #
+
+
+def test_an_interrupt_steer_during_finishing_is_queued_and_the_turn_is_kept(
+    team, held_turn_end, monkeypatch
+):
+    from middle_manager.providers.fake import FakeProvider
+
+    monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
+    sup, _ = team
+    task_id = _finishing_task(team, held_turn_end)
+
+    steer = sup.steer_task(task_id, "change course")
+    assert steer["mode"] == "checkpoint_pending"
+    assert "nothing left to interrupt" in steer["note"]
+    assert not store.is_runner_superseded(init_db(), _row(task_id)["id"])
+
+    held_turn_end[1].set()
+    _wait_for(lambda: bool(_events(task_id, "steer_applied")), timeout=20)
+    assert _events(task_id, "worker_done")  # the finished turn is recorded
+    assert _events(task_id, "runner_superseded") == []
+    assert _events(task_id, "error") == []
+    _wait_for(lambda: len(store.task_runners(init_db(), task_id)) == 2)
+    _wait_for(lambda: _status(task_id) == "worker_done", timeout=20)
+
+
+def test_an_interrupt_that_finds_the_output_ended_queues_instead(team, held_turn_end):
+    sup, _ = team
+    task_id = _finishing_task(team, held_turn_end)
+    try:
+        conn = init_db()
+        # The steer looked before the worker's output ended; the interrupt finds it ended.
+        steer = sup._interrupt_steer(conn, store.get_task(conn, task_id), "change course")
+        assert steer["mode"] == "checkpoint_pending"
+        assert not store.is_runner_superseded(init_db(), _row(task_id)["id"])
+    finally:
+        _let_go(team, held_turn_end, task_id)
+    assert _events(task_id, "worker_done")

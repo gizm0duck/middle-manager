@@ -273,19 +273,30 @@ again.
   refused with reason code `releasing` and a text that says to run it again (a
   continuation refused this way stays queued and is retried).
 - **A turn being recorded is visible.** From the end of the worker's output,
-  before its process is reaped, the runner row's phase is `finishing`, with a
-  timestamp the runner refreshes every minute while it commits, pushes and
-  judges the turn. Every command that asks "is a worker running?" reads it:
-  `mm health` and `mm status` say "finishing its turn" (never DEAD), `mm
-  reconcile` leaves the row alone, a resume is refused as a duplicate with "its
-  turn is still being recorded; `mm wait N`", and `mm deliver` refuses until
-  the turn is recorded. A `finishing` row nobody refreshed for 10 minutes lost
-  its supervisor and is recoverable like any other.
+  before its process is reaped, the runner row's phase is `finishing`, with the
+  supervisor process recording it (its pid and start time) and a timestamp the
+  runner refreshes every minute while it commits, pushes and judges the turn.
+  Every command that asks "is a worker running?" reads it: `mm health` and `mm
+  status` say "finishing its turn" (never DEAD), a resume is refused as a
+  duplicate with "its turn is still being recorded; `mm wait N`", `mm deliver`
+  refuses until the turn is recorded, and a steer, even one that would
+  interrupt, is queued: the worker has exited, so there is nothing left to
+  interrupt, and the steer travels with the resume that follows the recorded
+  turn.
+- **`finishing` belongs to the supervisor running now.** A `finishing` row whose
+  owner is gone (a supervisor killed or restarted while it recorded the turn)
+  is an orphan at once, not finishing: `mm health` says DEAD, `mm reconcile`
+  closes it and marks the task `needs_recovery`, and `mm resume`, `mm answer`,
+  `mm steer` and `mm deliver` carry on as for any gone runner row. Inside the
+  supervisor, a row is `finishing` only while one of its own runner threads is
+  recording it. The 10-minute staleness bound is only for that thread being
+  alive and stuck: a row nobody refreshed for 10 minutes is recoverable.
 - **`mm reconcile`** leaves a runner alone while this supervisor's thread is still
-  finishing it, or while its row is `finishing` and fresh. Its process has
-  exited, but the thread is still committing, pushing and judging the turn. Only
-  a runner nobody is finishing, whose process is gone, is marked
-  `needs_recovery`. Every git call at the end of a turn
+  finishing it. Its process has exited, but the thread is still committing,
+  pushing and judging the turn. A runner nobody here is finishing, whose process
+  is gone, is marked `needs_recovery`, through the same compare-and-set as a
+  turn's end, so a task closed, delivered or taken over meanwhile keeps its
+  status. Every git call at the end of a turn
   (commit, add, status, the worktree checks, the shallow clone's fetch before a
   push, the push) gives up after 5 minutes and reads as a failure. The push is
   the exception where a repository's pre-push hook runs the full suite
@@ -359,7 +370,7 @@ process group if it has not exited after 20 seconds. The interrupted turn is
 recorded as `runner_superseded`, never as `failed`. A worker that outlived a
 supervisor restart has no runner in the new supervisor, only its runner row:
 its process group (a worker runs in its own session, so that is its pid) is
-interrupted and killed the same way, and the row is closed out. Only a process that provably is the worker its row started is ever signalled, and it is proven again before the kill: the runner row keeps the worker's start time from launch, and the pid's start time must match it. A row naming a dead process, or a live one whose start time differs (the pid was reused), is closed without a signal, and a live stranger is said in an `error` event. A live process that cannot be compared (no start time on the row, or `ps` unreadable) is not signalled and the close is refused, naming the pid; `mm task close --not-the-worker <pid>` goes through once a person has checked it. A row whose process is gone (a worker the person then killed, or one that died with an earlier supervisor), that no runner thread here holds and that is not `finishing`, is closed by the next `mm resume`, `mm answer` or `mm steer`, which carry on; `--not-the-worker` naming such a gone pid says "pid N is gone; run `mm resume N`". With a worker running and no supervisor to stop it, the close
+interrupted and killed the same way, and the row is closed out. Only a process that provably is the worker its row started is ever signalled, and it is proven again before the kill: the runner row keeps the worker's start time from launch, and the pid's start time must match it. A row naming a dead process, or a live one whose start time differs (the pid was reused), is closed without a signal, and a live stranger is said in an `error` event. A live process that cannot be compared (no start time on the row, or `ps` unreadable) is not signalled and the close is refused, naming the pid; `mm task close --not-the-worker <pid>` goes through once a person has checked it. A row whose process is gone (a worker the person then killed, or one that died with an earlier supervisor) and that no live runner thread here holds, `finishing` or not, is closed by the next `mm resume`, `mm answer` or `mm steer`, which carry on; `--not-the-worker` naming such a gone pid says "pid N is gone; run `mm resume N`". With a worker running and no supervisor to stop it, the close
 is refused and the task is unchanged.
 
 A close can land while a launch is still leasing or starting its worker. The
@@ -378,12 +389,18 @@ turn commits and pushes nothing more. Its status write is a compare-and-set
 from the `in_progress` its launch set, made only while its runner is still the
 task's session, and it closes the runner row in the same write; when it changes
 nothing, the turn records one `runner_superseded` event with the reason and no
-verdict. Its `reason_code` is `task_over` (with the status it found) when the
-task was ended, or `retired` when a newer session took it over (a steer, a
-resume, a stop); a `task_over` one is recorded once per turn and is not news
-for the heartbeat, because the close or delivery already was. A delivery, close or cancel that lands while the turn is recorded
-keeps its status (and a recorded merge its commit). A crash in a runner whose
-task is over is recorded the same way, not as an `error`. `mm resume` and `mm steer` refuse a
+verdict. Its `reason_code` says what retired the runner: `task_over` (with the
+status the task is at or going to) when the task was ended, by a close's stop,
+a delivery, a cancel or a status set by hand, and `retired` only when a newer
+session took the turn over (a steer's interrupt or a resume). It is recorded
+once per runner, and a `task_over` one is not news for the heartbeat, because
+the close or delivery already was. A delivery, close or cancel that lands while
+the turn is recorded keeps its status (and a recorded merge its commit). A
+runner that crashes writes `failed` through the same compare-and-set (and only
+when no other runner of the task is live); a crash in a runner a close retired,
+or whose task is over, is recorded as `runner_superseded` with `task_over`,
+never as an `error`, and a crash after the turn was recorded keeps the status
+it recorded. `mm resume` and `mm steer` refuse a
 `closed` or `cancelled` task; `mm task set-status` reopens one on purpose.
 
 Releasing a slot (`mm lease release`, or the release inside `mm task close`)

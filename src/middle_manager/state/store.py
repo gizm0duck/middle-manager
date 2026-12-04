@@ -457,6 +457,8 @@ def supersede_runners(
     *,
     reason: str,
     except_runner_id: str | None = None,
+    ending: str | None = None,
+    keep_finishing: bool = False,
 ) -> list[dict]:
     """Retire a task's live runners so their late exit cannot rewrite task status.
 
@@ -464,18 +466,34 @@ def supersede_runners(
     ``1`` from the interrupt that ended it) arrives afterwards and used to overwrite
     ``in_progress`` with ``failed`` while the resumed worker was still running.
     Superseded runners are recorded by session id and ignored at finalization.
+
+    ``ending`` is the status the task is going to when a stop retires its runner
+    (a close: ``closed``); the turn's ending then says the task is over. A
+    takeover (a resume, a steer's interrupt) leaves it None. ``keep_finishing``
+    leaves a row whose worker already exited and whose turn is being recorded:
+    there is nothing left in it to interrupt.
     """
     retired: list[dict] = []
     for row in live_runners_for_task(conn, task_id):
         if except_runner_id is not None and row["id"] == except_runner_id:
             continue
-        conn.execute(
-            "UPDATE runners SET superseded_at = ?, supersede_reason = ? WHERE id = ?",
-            (_now(), reason, row["id"]),
-        )
+        sql = "UPDATE runners SET superseded_at = ?, supersede_reason = ?, supersede_ending = ? "
+        sql += "WHERE id = ?"
+        if keep_finishing:
+            sql += " AND phase IS NOT ?"
+        params: tuple = (_now(), reason, ending, row["id"])
+        if keep_finishing:
+            params += (FINISHING,)
+        if conn.execute(sql, params).rowcount == 0:
+            continue
         retired.append({"runner": row["id"], "session_id": row["session_id"], "pid": row["pid"]})
     conn.commit()
     return retired
+
+
+#: The supersede reasons that mean a newer session took the task over. Any other
+#: reason (a close's stop, a launch that found its task over) means the task is over.
+TAKEOVER_REASONS = ("resume", "steer-interrupt")
 
 
 #: The phase a runner row is in from the end of its worker's output until the
@@ -488,7 +506,14 @@ FINISHING_STALE_SECONDS = 600
 
 
 def finishing_since(row, *, now: datetime | None = None) -> datetime | None:
-    """When a live row's turn began being recorded, or None if it is not (or stale)."""
+    """When a live row's turn began being recorded, or None if it is not.
+
+    ``finishing`` belongs to the supervisor recording the turn, and only while
+    that supervisor is the one running now: a row whose owner process is gone
+    (a supervisor killed or restarted mid-recording) is an orphan at once, not
+    finishing. A row nobody refreshed for ``FINISHING_STALE_SECONDS`` lost its
+    recording thread although its supervisor lives (a thread stuck or dead).
+    """
     if row is None or row["status"] not in ("starting", "running"):
         return None
     if row["phase"] != FINISHING or not row["phase_at"]:
@@ -497,13 +522,29 @@ def finishing_since(row, *, now: datetime | None = None) -> datetime | None:
     refreshed = datetime.fromisoformat(row["phase_at"])
     if (now - refreshed).total_seconds() > FINISHING_STALE_SECONDS:
         return None
+    from middle_manager.supervisor import procs
+
+    if not procs.still_running(row["phase_owner_pid"], row["phase_owner_started"]):
+        return None
     return refreshed
 
 
-def mark_finishing(conn: sqlite3.Connection, runner_id: str) -> None:
-    """Say the runner's worker output ended and its turn is being recorded."""
+def mark_finishing(
+    conn: sqlite3.Connection,
+    runner_id: str,
+    *,
+    owner_pid: int | None = None,
+    owner_started: str | None = None,
+) -> None:
+    """Say the runner's worker output ended and its turn is being recorded.
+
+    ``owner_pid`` and ``owner_started`` name the supervisor process recording
+    it; a row that names none has no owner anyone can find, so it is an orphan.
+    """
     conn.execute(
-        "UPDATE runners SET phase = ?, phase_at = ? WHERE id = ?", (FINISHING, _now(), runner_id)
+        "UPDATE runners SET phase = ?, phase_at = ?, phase_owner_pid = ?, "
+        "phase_owner_started = ? WHERE id = ?",
+        (FINISHING, _now(), owner_pid, owner_started, runner_id),
     )
     conn.commit()
 
@@ -520,30 +561,47 @@ def end_turn(
     conn: sqlite3.Connection,
     *,
     task_id: int,
-    runner_id: str,
+    runner_id: str | None,
     status: str,
     exit_code: int,
+    over: tuple[str, ...] = ("in_progress",),
+    row_status: str = "exited",
+    sole: bool = False,
 ) -> bool:
     """Record a turn's ending status and close its runner row, in one transaction.
 
-    A compare-and-set: the status is written only over the `in_progress` the
-    launch set, and only while this runner is still the task's session. A task
-    closed, cancelled, delivered or resumed meanwhile is left as it is, and
-    False says the turn was superseded. The row is closed in the same write, so
+    A compare-and-set, and the only way a status is written once a worker has
+    started: its normal end, a crash of its runner, a reconcile of its vanished
+    process. The status is written only over one of ``over`` (the `in_progress`
+    the launch set), only while this runner is still the task's session (not
+    retired by a close, a resume or a steer) and only once (its result is not
+    yet recorded). ``sole`` also asks that no other runner of the task is live.
+    A task closed, cancelled, delivered or resumed meanwhile is left as it is,
+    and False says so. The row is closed (``row_status``) in the same write, so
     no reader sees a finished task with a running row, or the reverse.
     """
-    cur = conn.execute(
-        "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'in_progress' "
-        "AND NOT EXISTS (SELECT 1 FROM runners WHERE id = ? AND superseded_at IS NOT NULL)",
-        (status, _now(), task_id, runner_id),
+    marks = ",".join("?" for _ in over)
+    sql = (
+        f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status IN ({marks}) "
+        "AND NOT EXISTS (SELECT 1 FROM runners WHERE id = ? "
+        "AND (superseded_at IS NOT NULL OR result_recorded = 1))"
     )
+    params: tuple = (status, _now(), task_id, *over, runner_id)
+    if sole:
+        sql += (
+            " AND NOT EXISTS (SELECT 1 FROM runners WHERE task_id = ? AND id IS NOT ? "
+            "AND status IN ('starting','running'))"
+        )
+        params += (task_id, runner_id)
+    cur = conn.execute(sql, params)
     if cur.rowcount == 0:
         conn.commit()
         return False
-    conn.execute(
-        "UPDATE runners SET status = 'exited', exit_code = ?, result_recorded = 1 WHERE id = ?",
-        (exit_code, runner_id),
-    )
+    if runner_id is not None:
+        conn.execute(
+            "UPDATE runners SET status = ?, exit_code = ?, result_recorded = 1 WHERE id = ?",
+            (row_status, exit_code, runner_id),
+        )
     row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is not None:
         sync_run_status(conn, int(row["run_id"]))

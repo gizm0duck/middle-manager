@@ -264,7 +264,14 @@ CREATE TABLE IF NOT EXISTS runners (
     -- recorded (commit, push, verdict); `phase_at` is refreshed while it lasts,
     -- so a reader without the runner thread can tell finishing from vanished.
     phase TEXT,
-    phase_at TEXT
+    phase_at TEXT,
+    -- The supervisor process recording a `finishing` turn (its pid and start
+    -- time). A row whose owner is not running is an orphan, not finishing.
+    phase_owner_pid INTEGER,
+    phase_owner_started TEXT,
+    -- The status a stop retired this runner for (`closed`): its turn's ending
+    -- is then "the task is over", not "a newer session took it over".
+    supersede_ending TEXT
 );
 
 CREATE TABLE IF NOT EXISTS todos (
@@ -754,10 +761,17 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # A row from before start times were kept proves nothing about its pid,
         # so nothing is signalled through it.
         _add_column(conn, "ALTER TABLE runners ADD COLUMN pid_started TEXT")
-    for col in ("phase", "phase_at"):
-        # A turn being recorded after its worker exited is not a vanished runner.
+    for col, kind in (
+        ("phase", "TEXT"),
+        ("phase_at", "TEXT"),
+        ("phase_owner_pid", "INTEGER"),
+        ("phase_owner_started", "TEXT"),
+        ("supersede_ending", "TEXT"),
+    ):
+        # A turn being recorded after its worker exited is not a vanished runner,
+        # as long as the supervisor recording it is the one running now.
         if col not in runner_cols:
-            _add_column(conn, f"ALTER TABLE runners ADD COLUMN {col} TEXT")
+            _add_column(conn, f"ALTER TABLE runners ADD COLUMN {col} {kind}")
     repo_cols = _column_names(conn, "repos")
     for col in ("provision_command", "provision_venv"):
         # Opt-in worktree provisioning; a repo with neither set behaves as before.

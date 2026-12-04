@@ -26,6 +26,7 @@ from middle_manager.router import CeilingError, WorkerProfile, choose_worker, en
 from middle_manager.schemas import SchemaError, validate_task
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import procs
+from middle_manager.supervisor import runner as runner_mod
 from middle_manager.supervisor.runner import RunnerGuardian
 from middle_manager.supervisor.threads import guarded_thread
 from middle_manager.worktree import Lease, LeaseError, LeaseManager
@@ -934,7 +935,7 @@ class Supervisor:
     def _duplicate_refusal(self, task_id: int, live) -> str | None:
         """Why a resume of ``task_id`` would duplicate an execution, or None."""
         mine = [row for row in live if row["task_id"] == task_id]
-        if any(store.finishing_since(row) is not None for row in mine):
+        if any(self._recording_here(row, locked=True) for row in mine):
             return (
                 f"task {task_id}'s worker exited and its turn is still being recorded "
                 f"(committing, pushing); refusing a duplicate resume. `mm wait {task_id}`, "
@@ -1622,6 +1623,8 @@ class Supervisor:
                 "the supervisor is stopping, so the turn was not interrupted; the steer is "
                 "queued, and the next supervisor delivers it by resuming the session"
             )
+        elif self._turn_being_recorded(conn, task_id):
+            held = _RECORDING_NOT_INTERRUPTED.format(task_id=task_id)
         elif unproven:
             held = (
                 f"{_pids(unproven)} on task {task_id}'s runner row is alive but cannot be proven "
@@ -1661,6 +1664,21 @@ class Supervisor:
             )
             return self._interrupt_steer(conn, task, message, min_free_gb=min_free_gb)
 
+        return self._queue_steer(
+            conn,
+            task,
+            message,
+            delivery=delivery,
+            why=held or _why_checkpoint(provider, drifted, task_id),
+        )
+
+    def _turn_being_recorded(self, conn, task_id: int) -> bool:
+        """True while this supervisor records the task's finished turn (`finishing`)."""
+        return any(self._recording_here(row) for row in store.live_runners_for_task(conn, task_id))
+
+    def _queue_steer(self, conn, task, message: str, *, delivery: str, why: str) -> dict:
+        """Queue a checkpoint steer; the resume after the current turn carries the queue."""
+        task_id = int(task["id"])
         # Checkpoint steering: queue the message; the checkpoint delivers the queue.
         event_id = store.append_event(
             conn,
@@ -1706,7 +1724,7 @@ class Supervisor:
             "delivery": delivery,
             "queue": queue,
             "note": (
-                f"{held or _why_checkpoint(provider, drifted, task_id)}; {what}. If that resume is "
+                f"{why}; {what}. If that resume is "
                 "refused (capacity, the model ceiling, or a launch gate: tools, disk, worktree "
                 "pool), the queue stays and is retried when a slot frees, on reconcile, and "
                 "every minute"
@@ -1729,7 +1747,21 @@ class Supervisor:
         task_id = int(task["id"])
         with self._lock:
             runner = self._runners.get(task_id)
-        superseded = store.supersede_runners(conn, task_id, reason="steer-interrupt")
+        # A worker whose output ended since the steer looked is not interrupted:
+        # its row is `finishing`, is left unretired, and the steer is queued for
+        # the resume that follows the turn being recorded (never discarding it).
+        superseded = store.supersede_runners(
+            conn, task_id, reason="steer-interrupt", keep_finishing=True
+        )
+        kept = runner is not None and not any(r["runner"] == runner.runner_id for r in superseded)
+        if kept and self._turn_being_recorded(conn, task_id):
+            return self._queue_steer(
+                conn,
+                task,
+                message,
+                delivery="append",
+                why=_RECORDING_NOT_INTERRUPTED.format(task_id=task_id),
+            )
         if not store.set_task_status(conn, task_id, "in_progress"):
             # Closed or cancelled since the steer was read: the close stops the
             # worker; nothing is interrupted, queued or resumed for a task that is over.
@@ -1926,17 +1958,22 @@ class Supervisor:
             if row is not None and who in (procs.GONE, procs.STRANGER):
                 self._close_leftover(conn, task, row, reason="steer-interrupt", who=who)
 
-    def _close_leftover(self, conn, task, row, *, reason: str, who: str) -> None:
+    def _close_leftover(
+        self, conn, task, row, *, reason: str, who: str, ending: str | None = None
+    ) -> None:
         """Close a runner row that no runner thread here will close.
 
         ``who`` is what the row's pid turned out to be: ``gone`` (the worker
         exited), or ``stranger`` (a live process that is not the worker the row
-        started, which is never signalled, and is said).
+        started, which is never signalled, and is said). ``ending`` is the status
+        a close is giving the task, when a close is what closes the row.
         """
         if row is None or row["status"] not in ("starting", "running"):
             return
         task_id = int(task["id"])
         store.update_runner(conn, row["id"], status="superseded", exit_code=-1, result_recorded=1)
+        if store.runner_superseded_recorded(conn, row["id"]):
+            return  # already said, by its own runner thread: once per runner
         store.append_event(
             conn,
             kind="runner_superseded",
@@ -1945,6 +1982,11 @@ class Supervisor:
                 "runner": row["id"],
                 "session_id": row["session_id"],
                 "reason": reason,
+                **(
+                    {"reason_code": runner_mod.TASK_OVER, "found_status": ending}
+                    if ending is not None
+                    else {}
+                ),
                 "orphaned": True,
             },
             run_id=task["run_id"],
@@ -2010,17 +2052,19 @@ class Supervisor:
 
         A worker a person killed (as an unproven pid's message tells them to), or
         one that died with an earlier supervisor, leaves its row `running`; a resume
-        then read it as a live execution. A row this supervisor's runner thread
-        holds is its thread's to close, and a row still being recorded (`finishing`,
-        refreshed) may be held by a thread elsewhere: both are left alone.
+        then read it as a live execution. A row a live runner thread of this
+        supervisor holds is its thread's to close, and is left alone. A `finishing`
+        row no thread here holds was left by a supervisor that is gone (one killed
+        or restarted while it recorded the turn), so it is closed like the rest.
         """
         task_id = int(task["id"])
         with self._lock:
             runner = self._runners.get(task_id)
             thread = self._threads.get(task_id)
-        own = runner.runner_id if runner is not None and thread is not None else None
+        held = runner is not None and thread is not None and thread.is_alive()
+        own = runner.runner_id if held else None
         for row in store.live_runners_for_task(conn, task_id):
-            if row["id"] == own or not row["pid"] or store.finishing_since(row) is not None:
+            if row["id"] == own or not row["pid"]:
                 continue
             if procs.row_identity(row) == procs.GONE:
                 self._close_leftover(conn, task, row, reason="its process is gone", who=procs.GONE)
@@ -2269,54 +2313,7 @@ class Supervisor:
         except Exception as exc:  # noqa: BLE001 - record, never crash the supervisor
             conn = init_db()
             runner.interrupt()
-            if runner.runner_id is not None:
-                row = store.get_runner(conn, runner.runner_id)
-                if row is not None and row["status"] in ("starting", "running"):
-                    store.update_runner(
-                        conn,
-                        runner.runner_id,
-                        status="failed",
-                        exit_code=-1,
-                        result_recorded=1,
-                    )
-            # Only stamp the task when this runner is still the task's session; a
-            # crash in a session that a resume already replaced says nothing about
-            # the worker now running, and a task already closed, cancelled or
-            # delivered keeps the status the manager gave it.
-            # A task that is over says nothing actionable about a runner of a turn
-            # it no longer has: that crash is recorded against the session only.
-            if _is_over(conn, spec.task_id):
-                found = (store.get_task(conn, spec.task_id) or {"status": "gone"})["status"]
-                if runner.runner_id is None or not store.runner_superseded_recorded(
-                    conn, runner.runner_id
-                ):
-                    store.append_event(
-                        conn,
-                        kind="runner_superseded",
-                        payload={
-                            "task_id": spec.task_id,
-                            "runner": runner.runner_id,
-                            "reason_code": "task_over",
-                            "found_status": found,
-                            "reason": f"the task is over; its runner then crashed: {exc!r}",
-                            "summary": (
-                                f"task {spec.task_id} was already {found}; a runner of a turn "
-                                f"it no longer has crashed: {exc!r}"
-                            ),
-                        },
-                        run_id=spec.run_id,
-                        task_id=spec.task_id,
-                    )
-            else:
-                if not store.live_runners_for_task(conn, spec.task_id):
-                    store.set_task_status_unless_over(conn, spec.task_id, "failed")
-                store.append_event(
-                    conn,
-                    kind="error",
-                    payload={"task_id": spec.task_id, "summary": f"runner crashed: {exc!r}"},
-                    run_id=spec.run_id,
-                    task_id=spec.task_id,
-                )
+            self._record_crash(conn, runner, spec, exc)
         else:
             if runner.superseded:
                 # A retired session's ending is not this task's checkpoint.
@@ -2341,6 +2338,65 @@ class Supervisor:
         # earlier gets its one try now.
         with contextlib.suppress(Exception):
             self.retry_deferred_continuations()
+
+    def _record_crash(self, conn, runner: RunnerGuardian, spec: TaskSpec, exc: Exception) -> None:
+        """Record a runner that raised, with the same compare-and-set as a turn's end.
+
+        `failed` is written only while this runner is still the task's session,
+        its result is not yet recorded, the task is still the working status its
+        launch left and no other runner of it is live. A runner retired by a close
+        (which retires it before it writes `closed`) or a task already over says
+        `runner_superseded` with `task_over`, never an actionable `error`; one a
+        resume or a steer took over says `retired`.
+        """
+        runner_id = runner.runner_id
+        if store.end_turn(
+            conn,
+            task_id=spec.task_id,
+            runner_id=runner_id,
+            status="failed",
+            exit_code=-1,
+            over=store.RUNNING_STATUSES,
+            row_status="failed",
+            sole=True,
+        ):
+            store.append_event(
+                conn,
+                kind="error",
+                payload={"task_id": spec.task_id, "summary": f"runner crashed: {exc!r}"},
+                run_id=spec.run_id,
+                task_id=spec.task_id,
+            )
+            return
+        row = store.get_runner(conn, runner_id) if runner_id is not None else None
+        recorded = row is not None and bool(row["result_recorded"])
+        over = None if recorded else runner_mod.turn_over(conn, spec.task_id, runner_id)
+        if row is not None and row["status"] in ("starting", "running"):
+            store.update_runner(
+                conn,
+                runner_id,
+                status="superseded" if over is not None else "failed",
+                exit_code=-1,
+                result_recorded=1,
+            )
+        if over is not None:
+            runner.superseded = True
+            runner_mod.record_superseded(conn, spec, runner_id, over, crashed=repr(exc))
+            return
+        # Still the task's session, but its turn was already recorded, or another
+        # runner of the task is live: the crash is said, and no status is written.
+        why = (
+            "after its turn was recorded; the task keeps its status"
+            if recorded
+            else "beside another live runner of the task; the task keeps its status"
+        )
+        store.append_event(
+            conn,
+            kind="error",
+            payload={"task_id": spec.task_id, "summary": f"runner crashed {why}: {exc!r}"},
+            run_id=spec.run_id,
+            task_id=spec.task_id,
+        )
 
     def _release_lease_if_pristine(self, task_id: int) -> None:
         """Release a failed task's lease when its worktree holds no work.
@@ -2656,17 +2712,27 @@ class Supervisor:
                 if finishing > self.FINISHING_LIMIT_SECONDS:
                     findings.append(self._stuck_finishing(conn, row, finishing))
                 continue
-            if store.finishing_since(row) is not None:
-                # Being recorded by a runner thread this process cannot see (a
-                # reconcile from the command line): its row is refreshed while
-                # that lasts. Only a row nobody refreshed for ten minutes is lost.
-                continue
+            # A `finishing` row no thread here holds is an orphan: `finishing`
+            # belongs to the supervisor running now, and this is it (reconcile
+            # runs in the supervisor). One left by a supervisor killed or restarted
+            # mid-recording is closed at once, like any vanished runner.
             if not _pid_alive(pid):
                 # Process is gone but no result was recorded: never assume success.
-                store.update_runner(conn, row["id"], status="orphaned")
+                # The status is written by the same compare-and-set as a turn's end,
+                # so a task closed, delivered or taken over meanwhile keeps its own.
                 task = store.get_task(conn, row["task_id"])
-                if task and task["status"] in store.RUNNING_STATUSES:
-                    store.set_task_status(conn, row["task_id"], "needs_recovery")
+                recovered = store.end_turn(
+                    conn,
+                    task_id=int(row["task_id"]),
+                    runner_id=row["id"],
+                    status="needs_recovery",
+                    exit_code=-1,
+                    over=store.RUNNING_STATUSES,
+                    row_status="orphaned",
+                )
+                if not recovered:
+                    store.update_runner(conn, row["id"], status="orphaned")
+                if recovered:
                     store.append_event(
                         conn,
                         kind="error",
@@ -2700,8 +2766,12 @@ class Supervisor:
         running (the row is live for the ordinary reason).
         """
         with self._lock:
-            runner = self._runners.get(int(row["task_id"]))
-            thread = self._threads.get(int(row["task_id"]))
+            return self._finishing_for_locked(row)
+
+    def _finishing_for_locked(self, row) -> float | None:
+        """`_finishing_for`, for a caller that already holds ``self._lock``."""
+        runner = self._runners.get(int(row["task_id"]))
+        thread = self._threads.get(int(row["task_id"]))
         if (
             runner is None
             or runner.runner_id != row["id"]
@@ -2711,6 +2781,18 @@ class Supervisor:
             return None
         exited = runner.exited_at
         return 0.0 if exited is None else time.monotonic() - exited
+
+    def _recording_here(self, row, *, locked: bool = False) -> bool:
+        """True while a runner thread of this supervisor records ``row``'s finished turn.
+
+        That is what `finishing` means: the worker exited and the supervisor
+        running now is committing, pushing and judging its turn. A `finishing`
+        row no thread here holds was left by a supervisor that is gone.
+        """
+        if row["phase"] != store.FINISHING or row["status"] not in ("starting", "running"):
+            return False
+        held = self._finishing_for_locked(row) if locked else self._finishing_for(row)
+        return held is not None
 
     def _stuck_finishing(self, conn, row, seconds: float) -> dict:
         minutes = int(seconds // 60)
@@ -2746,8 +2828,19 @@ class Supervisor:
     STOP_DRAIN_SECONDS = 20.0
     STOP_KILL_SECONDS = 5.0
 
-    def stop_task(self, task_id: int, *, reason: str, not_the_worker: int | None = None) -> dict:
+    def stop_task(
+        self,
+        task_id: int,
+        *,
+        reason: str,
+        not_the_worker: int | None = None,
+        ending: str = "closed",
+    ) -> dict:
         """Stop the task's worker and retire its session, without touching its status.
+
+        ``ending`` is the status the caller is about to give the task (a close:
+        ``closed``). The retired turn's ending says the task is over, with that
+        status, not that a newer session took it over: no newer session exists.
 
         Used by `mm task close`: a task the manager ends must not keep a worker
         running in a worktree that is about to be removed. The runner is marked
@@ -2820,7 +2913,7 @@ class Supervisor:
             with self._lock:
                 runner = self._runners.get(task_id)
                 thread = self._threads.get(task_id)
-        retired = store.supersede_runners(conn, task_id, reason=reason)
+        retired = store.supersede_runners(conn, task_id, reason=reason, ending=ending)
         own = runner.runner_id if runner is not None else None
         orphans = []
         for entry in retired:
@@ -2833,7 +2926,7 @@ class Supervisor:
             if who == procs.WORKER:
                 orphans.append({**entry, "pid_started": row["pid_started"]})
             else:
-                self._close_leftover(conn, task, row, reason=reason, who=who)
+                self._close_leftover(conn, task, row, reason=reason, who=who, ending=ending)
         was_running = (runner is not None and runner.is_running()) or bool(orphans)
         killed = False
         if runner is not None:
@@ -2878,6 +2971,8 @@ class Supervisor:
             store.update_runner(
                 conn, orphan["runner"], status="superseded", exit_code=-1, result_recorded=1
             )
+            if store.runner_superseded_recorded(conn, orphan["runner"]):
+                continue  # its own runner thread already said it: once per runner
             store.append_event(
                 conn,
                 kind="runner_superseded",
@@ -2886,6 +2981,8 @@ class Supervisor:
                     "runner": orphan["runner"],
                     "session_id": orphan["session_id"],
                     "reason": reason,
+                    "reason_code": runner_mod.TASK_OVER,
+                    "found_status": ending,
                     "orphaned": True,
                 },
                 run_id=task["run_id"],
@@ -3083,6 +3180,14 @@ class Supervisor:
                 task_id=task_id,
             )
         return tasks
+
+
+#: Why a steer during `finishing` is queued, not sent as an interrupt.
+_RECORDING_NOT_INTERRUPTED = (
+    "task {task_id}'s worker already exited and its turn is being recorded "
+    "(committing, pushing), so there is nothing left to interrupt: the turn is recorded "
+    "and the steer travels with the resume that follows it"
+)
 
 
 def _is_over(conn, task_id: int) -> bool:

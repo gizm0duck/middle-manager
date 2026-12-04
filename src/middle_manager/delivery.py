@@ -312,7 +312,7 @@ def deliver(
     # A turn still running, or still committing and pushing after its worker
     # exited, would be retired by the delivery: no commit, no push, a worker
     # nobody can steer. Nothing is delivered until the turn has ended.
-    live = live_worker(conn, task)
+    live = worker_process(conn, task)
     if live:
         raise DeliveryError(refusal_for_live_worker(task, live, action="deliver it"))
     forge_remote, forge_slug = _forge_for_task(conn, task)
@@ -696,6 +696,32 @@ FINISHING_TURN = (
     "finishing its turn: its worker exited and the turn is still being recorded "
     "(committing, pushing)"
 )
+
+
+def worker_process(conn, task) -> str | None:
+    """Which worker process of ``task`` a delivery would collide with, or None.
+
+    Asked of runner rows, never of the task's status: a ``requested`` or
+    ``in_progress`` task with no live row has no process to retire. A row
+    counts while its turn is being recorded (``finishing``, by the supervisor
+    running now), while it is still starting (no pid yet), and while its pid is
+    proven to be the worker or is alive and cannot be proven otherwise. A row
+    whose process is gone, or whose pid now belongs to another process, is left
+    to `mm reconcile` and the next resume, and does not hold the delivery.
+    """
+    from middle_manager.supervisor import procs
+
+    rows = store.live_runners_for_task(conn, int(task["id"]))
+    if any(store.finishing_since(row) is not None for row in rows):
+        return FINISHING_TURN
+    live = [
+        row
+        for row in rows
+        if not row["pid"] or procs.row_identity(row) in (procs.WORKER, procs.UNKNOWN)
+    ]
+    if live:
+        return f"status {task['status']}, {len(live)} live runner(s)"
+    return None
 
 
 def live_worker(conn, task) -> str | None:

@@ -379,7 +379,9 @@ class RunnerGuardian:
             self.interrupt()
         elif ended is not None:
             self.kill()
-            store.supersede_runners(conn, spec.task_id, reason=ended)
+            store.supersede_runners(
+                conn, spec.task_id, reason=ended, ending=_ending_of(conn, spec.task_id)
+            )
         else:
             store.set_task_status(conn, spec.task_id, "in_progress")
 
@@ -434,7 +436,8 @@ class RunnerGuardian:
         # other command takes the gone pid for a vanished worker: health, reconcile,
         # a resume and `mm deliver` read the phase. It is refreshed while the
         # recording lasts, which a commit hook or a pre-push suite can make long.
-        store.mark_finishing(conn, runner_id)
+        owner_pid, owner_started = procs.this_process()
+        store.mark_finishing(conn, runner_id, owner_pid=owner_pid, owner_started=owner_started)
         refresher = _FinishingRefresher(runner_id, spec)
         refresher.start()
         try:
@@ -445,23 +448,8 @@ class RunnerGuardian:
             refresher.stop()
 
     def _turn_over(self, conn, task_id: int, runner_id: str) -> TurnOver | None:
-        """Why this turn is no longer the task's, or None while it still is.
-
-        The launch set the task `in_progress`; anything else since (a close, a
-        delivery, a cancel, a status set by hand) means the task is over for this
-        turn, and a retired runner (a resume, a steer, a stop of the task) means a
-        newer session owns it. Asked again before each outward step, not once.
-        """
-        row = store.get_runner(conn, runner_id)
-        if row is not None and row["superseded_at"]:
-            return TurnOver(
-                RETIRED, f"retired: {row['supersede_reason'] or 'replaced'}", found_status=None
-            )
-        task = store.get_task(conn, task_id)
-        status = task["status"] if task is not None else "gone"
-        if status != "in_progress":
-            return TurnOver(TASK_OVER, f"task {status}", found_status=status)
-        return None
+        """Why this turn is no longer the task's, or None while it still is (`turn_over`)."""
+        return turn_over(conn, task_id, runner_id)
 
     def _record_superseded(
         self, conn, spec: TaskSpec, runner_id: str, exit_code, session_id, result, over: TurnOver
@@ -484,32 +472,16 @@ class RunnerGuardian:
             exit_code=exit_code if exit_code is not None else -1,
             result_recorded=1,
         )
-        if not store.runner_superseded_recorded(conn, runner_id):
-            if over.code == TASK_OVER:
-                summary = (
-                    f"task {spec.task_id} was already {over.found_status} when this turn "
-                    "ended, so its ending is not recorded over that"
-                )
-            else:
-                summary = f"this turn's runner was {over.reason}; a newer session owns the task"
-            store.append_event(
-                conn,
-                kind="runner_superseded",
-                payload={
-                    "task_id": spec.task_id,
-                    "runner": runner_id,
-                    "session_id": session_id,
-                    "exit_code": exit_code,
-                    "worker_status": result.status,
-                    "worker_summary": result.summary,
-                    "reason_code": over.code,
-                    "found_status": over.found_status,
-                    "reason": over.reason,
-                    "summary": summary,
-                },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
-            )
+        record_superseded(
+            conn,
+            spec,
+            runner_id,
+            over,
+            session_id=session_id,
+            exit_code=exit_code,
+            worker_status=result.status,
+            worker_summary=result.summary,
+        )
         self._proc = None
         return result
 
@@ -635,8 +607,8 @@ class RunnerGuardian:
                 turn_over=lambda: _reason(self._turn_over(conn, spec.task_id, runner_id)),
             )
             if pushed is not None and pushed.over is not None:
-                over = self._turn_over(conn, spec.task_id, runner_id) or TurnOver(
-                    TASK_OVER, pushed.over, found_status=None
+                over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(
+                    conn, spec.task_id
                 )
                 return self._record_superseded(
                     conn, spec, runner_id, exit_code, session_id, result, over
@@ -674,9 +646,7 @@ class RunnerGuardian:
             status=task_status,
             exit_code=exit_code if exit_code is not None else -1,
         ):
-            over = self._turn_over(conn, spec.task_id, runner_id) or TurnOver(
-                TASK_OVER, "the task moved on", found_status=None
-            )
+            over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(conn, spec.task_id)
             return self._record_superseded(
                 conn, spec, runner_id, exit_code, session_id, result, over
             )
@@ -784,6 +754,97 @@ class TurnOver:
 
 def _reason(over: TurnOver | None) -> str | None:
     return over.reason if over is not None else None
+
+
+def _ending_of(conn, task_id: int) -> str | None:
+    """The task's status when it is over (delivered, closed, cancelled), else None."""
+    from middle_manager.lifecycle import TERMINAL_STATUSES
+
+    task = store.get_task(conn, task_id)
+    if task is not None and task["status"] in TERMINAL_STATUSES:
+        return task["status"]
+    return None
+
+
+def _moved_on(conn, task_id: int) -> TurnOver:
+    """A compare-and-set that changed nothing although a second look finds no reason."""
+    task = store.get_task(conn, task_id)
+    status = task["status"] if task is not None else "gone"
+    return TurnOver(TASK_OVER, f"task {status}", found_status=status)
+
+
+def turn_over(conn, task_id: int, runner_id: str | None) -> TurnOver | None:
+    """Why a turn is no longer its task's, or None while it still is.
+
+    The reason comes from what retired the runner, not from the order of two
+    writes: a resume or a steer's interrupt is a takeover (``retired``, a newer
+    session owns the task); a stop for a close, or a launch that found its task
+    over, is ``task_over`` with the status the task is going to. A runner not
+    retired whose task is no longer the `in_progress` its launch set (a close, a
+    delivery, a status set by hand) is ``task_over`` too. Asked again before each
+    outward step of a turn's ending, and by a runner that crashed.
+    """
+    row = store.get_runner(conn, runner_id) if runner_id else None
+    task = store.get_task(conn, task_id)
+    status = task["status"] if task is not None else "gone"
+    if row is not None and row["superseded_at"]:
+        why = row["supersede_reason"] or "replaced"
+        if why in store.TAKEOVER_REASONS:
+            return TurnOver(RETIRED, f"retired: {why}", found_status=None)
+        going = row["supersede_ending"] or _ending_of(conn, task_id) or status
+        return TurnOver(TASK_OVER, why, found_status=going)
+    if status != "in_progress":
+        return TurnOver(TASK_OVER, f"task {status}", found_status=status)
+    return None
+
+
+def record_superseded(
+    conn,
+    spec: TaskSpec,
+    runner_id: str | None,
+    over: TurnOver,
+    *,
+    session_id: str | None = None,
+    exit_code: int | None = None,
+    worker_status: str | None = None,
+    worker_summary: str | None = None,
+    crashed: str | None = None,
+) -> None:
+    """Say once, as `runner_superseded`, that a turn's ending was kept off its task."""
+    if runner_id is not None and store.runner_superseded_recorded(conn, runner_id):
+        return
+    if over.code == TASK_OVER:
+        task = store.get_task(conn, spec.task_id)
+        now = task["status"] if task is not None else "gone"
+        if over.found_status == now:
+            summary = f"task {spec.task_id} was already {now} when this turn ended"
+        else:
+            summary = f"task {spec.task_id} is being {over.found_status} ({over.reason})"
+        summary += ", so its ending is not recorded over that"
+    else:
+        summary = f"this turn's runner was {over.reason}; a newer session owns the task"
+    reason = over.reason
+    if crashed:
+        summary += f"; its runner then crashed: {crashed}"
+        reason += f"; its runner then crashed: {crashed}"
+    store.append_event(
+        conn,
+        kind="runner_superseded",
+        payload={
+            "task_id": spec.task_id,
+            "runner": runner_id,
+            "session_id": session_id,
+            "exit_code": exit_code,
+            "worker_status": worker_status,
+            "worker_summary": worker_summary,
+            "reason_code": over.code,
+            "found_status": over.found_status,
+            "reason": reason,
+            "summary": summary,
+        },
+        run_id=spec.run_id,
+        task_id=spec.task_id,
+    )
 
 
 class _FinishingRefresher:
