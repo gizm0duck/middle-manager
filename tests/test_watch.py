@@ -479,6 +479,32 @@ def test_idle_means_every_reason_to_tick_is_absent() -> None:
     assert watch.is_idle({**IDLE, "prs": [{"ci": "pass"}]}) is True
     assert watch.is_idle({**IDLE, "prs": [{"ci": "unknown"}]}) is True
     assert watch.is_idle({**IDLE, "open_todos": 4}) is True
+    # A schedule runs only when a tick tells the manager to start it.
+    assert watch.is_idle({**IDLE, "routines_due": ["check"]}) is False
+
+
+def test_a_due_routine_is_named_on_the_tick(home) -> None:
+    from middle_manager.command_center import routines
+
+    folder = routines.routines_dir() / "check"
+    (folder / "scripts").mkdir(parents=True)
+    (folder / "SKILL.md").write_text("# Check\n")
+    (folder / "scripts" / "collect.py").write_text("print('ok')\n")
+    spec = {
+        "name": "check",
+        "title": "Check",
+        "goal": "Check.",
+        "steps": [{"id": "collect", "type": "script", "run": ["python3", "scripts/collect.py"]}],
+        "outputs": {"summary": "string"},
+        "view": {"sections": [{"type": "text", "path": "summary"}]},
+        "efficiency": {"expected_seconds": 5, "model_tier": "small"},
+        "schedule": {"every": "10m"},
+    }
+    (folder / "routine.json").write_text(json.dumps(spec))
+    routines.load("check")  # the manifest is valid
+    snapshot = watch.tick(home, since_event_id=watch.max_event_id(home))
+    assert snapshot["routines_due"] == ["check"] and snapshot["idle"] is False
+    assert "routines due: check (`mm routine due --start`)" in watch.render(snapshot)
 
 
 def clock_from(start, step_minutes: int = 1):

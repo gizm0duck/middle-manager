@@ -1139,6 +1139,57 @@ def _abandon_stale(conn: sqlite3.Connection, routine: Routine) -> None:
         (now_iso(), routine.name, cutoff),
     )
     conn.commit()
+    _abandon_missed(conn, routine)
+
+
+#: A scheduled run waits on the manager's judgment at most this long, or its interval if longer.
+WAITING_PATIENCE = timedelta(hours=1)
+
+
+def _abandon_missed(conn: sqlite3.Connection, routine: Routine) -> None:
+    """A scheduled routine never stays blocked by a judgment step nobody came back to.
+
+    A waiting run holds its schedule back (see :func:`due_status`). Once it has
+    waited longer than the interval (and at least :data:`WAITING_PATIENCE`), the
+    turn that owed the judgment is gone: the run is closed as missed, its request
+    is settled, and the schedule moves on to a fresh run.
+    """
+    schedule = routine.manifest.get("schedule")
+    if not schedule:
+        return
+    patience = max(timedelta(seconds=schedule["seconds"]), WAITING_PATIENCE)
+    cutoff = (datetime.now(UTC) - patience).isoformat(timespec="seconds")
+    for row in conn.execute(
+        "SELECT * FROM routine_runs WHERE routine = ? AND status = 'waiting' AND updated_at < ?",
+        (routine.name, cutoff),
+    ).fetchall():
+        _close_unjudged(
+            conn,
+            row,
+            "missed: nobody did its judgment step before its next scheduled run, "
+            "so the schedule moved on",
+        )
+
+
+def _close_unjudged(conn: sqlite3.Connection, row: sqlite3.Row, error: str) -> sqlite3.Row:
+    """Close a waiting run as failed: its judgment step and every later one are skipped."""
+    steps = steps_of(row)
+    for step in steps[int(row["current_step"]) :]:
+        step["status"] = "skipped"
+    return _fail(conn, row, steps, error)
+
+
+def set_aside(conn: sqlite3.Connection, run_id: str, note: str | None = None) -> sqlite3.Row | None:
+    """The manager drops a run waiting on its judgment (``mm app ack`` on its request).
+
+    Returns the closed run, or None when the run is no longer waiting.
+    """
+    row = get_run(conn, run_id)
+    if row["status"] != "waiting":
+        return None
+    why = "set aside by the manager without its judgment step"
+    note = (note or "").strip()
+    return _close_unjudged(conn, row, f"{why}: {note}" if note else why)
 
 
 def running_run(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
@@ -1403,8 +1454,10 @@ def advance(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
             steps[i].update(status="waiting", started_at=now_iso())
             _update(conn, run_id, status="waiting", steps=steps, current_step=i)
             row = get_run(conn, run_id)
-            if row["started_by"] == "app":
-                _raise_wake(conn, routine, row, step)
+            # Every waiting run is recorded where the manager looks (`mm app pending`,
+            # session start, the heartbeat), not only in one command's output: a turn
+            # that is compacted or interrupted must not lose the judgment it owes.
+            _raise_wake(conn, routine, row, step)
             return row
         steps[i].update(status="running", started_at=now_iso())
         _update(conn, run_id, steps=steps, current_step=i)
@@ -1749,6 +1802,18 @@ def next_open(between: dict[str, str] | None, at: datetime) -> datetime:
     return candidate.astimezone(UTC)
 
 
+def window_opened(between: dict[str, str], at: datetime) -> datetime:
+    """When the window last opened at or before ``at``, in UTC."""
+    tz = ZoneInfo(between["tz"])
+    local = at.astimezone(tz)
+    opened = datetime.combine(local.date(), _clock(between["start"]), tzinfo=tz)
+    if opened > local:
+        opened = datetime.combine(
+            local.date() - timedelta(days=1), _clock(between["start"]), tzinfo=tz
+        )
+    return opened.astimezone(UTC)
+
+
 def _slack(seconds: int) -> timedelta:
     return timedelta(seconds=min(seconds / 10, MAX_SLACK_SECONDS))
 
@@ -1762,8 +1827,11 @@ def due_status(
     the manager, its window (if any) is open now, and its interval has passed
     since the last run started, scheduled or by hand (a tenth of the interval
     early, at most :data:`MAX_SLACK_SECONDS`, so a heartbeat on the same interval
-    doesn't skip every other beat). ``next_at`` is when it will next be due (None
-    while paused or a run is in progress).
+    doesn't skip every other beat). A daily or longer schedule with a window counts
+    from when the window opened for the last run. ``next_at`` is when it will next
+    be due (None while paused or a run is in progress). A run left waiting past its
+    next scheduled run is closed as missed before this is asked (see
+    :func:`_abandon_missed`).
     """
     now = (now or datetime.now(UTC)).astimezone(UTC)
     schedule = routine.manifest.get("schedule")
@@ -1804,6 +1872,11 @@ def due_status(
         out["in_progress"] = {"run_id": busy["run_id"], "status": busy["status"]}
     every = timedelta(seconds=schedule["seconds"])
     started = wake.parse_time(last_row["started_at"]) if last_row is not None else None
+    if started is not None and schedule["between"] and every >= timedelta(days=1):
+        # A daily (or longer) windowed routine counts from the window its last run
+        # belonged to, so a late or by-hand run never pushes the next one out of
+        # tomorrow's window and skips a day.
+        started = window_opened(schedule["between"], started)
     ready = started is None or now >= started + every - _slack(schedule["seconds"])
     target = now if ready or started is None else started + every
     target = next_open(schedule["between"], target)

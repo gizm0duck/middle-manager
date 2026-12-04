@@ -139,7 +139,8 @@ a `SKILL.md` template and a default view to start from.
   file, decide, write the output file, then
   `mm routine continue RUN_ID --tokens N --cost USD --model M` (when steps remain)
   or `mm routine finish RUN_ID --output <file> --summary "<one sentence>" --tokens N
-  --cost USD --model M` (when the judgment is the last step).
+  --cost USD --model M` (when the judgment is the last step). The waiting run is
+  also on `mm app pending`, so a turn that loses the printout still finds it.
 - **From the app:** the Run button on a routine's page runs the scripts. For a
   routine with a judgment step it then raises `app_routine_run`; `mm app pending`
   lists it with the files to read and write and the command that finishes it.
@@ -186,7 +187,11 @@ makes sense on request. Add to `routine.json`:
 
 A routine is **due** when it isn't paused, its window is open, its interval has
 passed since the last run started (scheduled or by hand), and no run is running
-or waiting on you.
+or waiting on you. A daily (or longer) schedule with a window counts from when the
+window opened for its last run, so a late or by-hand run never skips the next
+day. A scheduled run left waiting on you past its next run (at least an hour) is
+closed as missed and the schedule starts a fresh one. To drop a waiting run
+yourself, `mm app ack <id> --note "<why>"` on its request closes it as failed.
 
 **The heartbeat pattern.** There is no daemon. One harness timer drives every
 schedule: on each heartbeat tick, run

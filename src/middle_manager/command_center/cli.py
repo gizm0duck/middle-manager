@@ -193,7 +193,7 @@ def add_parsers(sub) -> None:
 
 def _cmd_app(args: argparse.Namespace) -> int:
     from middle_manager import worker_process
-    from middle_manager.command_center import server, signin, wake
+    from middle_manager.command_center import routines, server, signin, wake
     from middle_manager.config import app_policy
     from middle_manager.state import init_db
 
@@ -230,6 +230,17 @@ def _cmd_app(args: argparse.Namespace) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         print(f"handled #{row['id']}: {row['subject']}")
+        if row["kind"] == wake.ROUTINE_RUN:
+            run_id = json.loads(row["payload"] or "{}").get("run")
+            try:
+                dropped = routines.set_aside(conn, str(run_id), args.note) if run_id else None
+            except routines.RoutineError:
+                dropped = None
+            if dropped is not None:
+                print(
+                    f"routine run {dropped['run_id']} closed without its judgment step; "
+                    "its schedule can start a fresh run"
+                )
         note = (args.note or "").strip()
         if note:
             print(f"the user sees: {note}")

@@ -291,7 +291,8 @@ def test_a_run_stops_at_judgment_then_finishes(conn, capsys) -> None:
     assert "read the input: " + str(Path(row["run_dir"]) / "collect.json") in printed
     assert "write the result to: " + str(Path(row["run_dir"]) / "sorted.json") in printed
     assert f"mm routine finish {row['run_id']}" in printed
-    assert wake.pending(conn) == [], "a run the manager started itself raises no wake"
+    (req,) = wake.pending(conn)
+    assert req["kind"] == wake.ROUTINE_RUN, "a turn that loses the printout still finds it"
 
     out = Path(row["run_dir"]) / "mine.json"
     out.write_text(json.dumps({"summary": "x", "items": [{"name": "b"}]}))
@@ -315,6 +316,7 @@ def test_a_run_stops_at_judgment_then_finishes(conn, capsys) -> None:
     assert code == 0
     row = routines.get_run(conn, row["run_id"])
     assert row["status"] == "succeeded" and row["summary"] == "Two sorted"
+    assert wake.pending(conn) == [], "finishing the run handles its request"
     assert (row["tokens"], row["cost"], row["model"]) == (1200, 0.002, "small-one")
     assert routines.output_of(row)["items"] == [{"name": "b"}]
     assert [s["status"] for s in routines.steps_of(row)] == ["ok", "ok"]
@@ -370,6 +372,22 @@ def test_one_run_at_a_time(conn) -> None:
     routines.start_run(conn, routine)
     with pytest.raises(routines.RoutineBusy, match="already running"):
         routines.start_run(conn, routine)
+
+
+def test_acking_a_waiting_run_drops_it_instead_of_leaving_it_waiting(conn, capsys) -> None:
+    _judgment_routine()
+    assert cli.main(["routine", "run", "check"]) == 0
+    (req,) = wake.pending(conn)
+    capsys.readouterr()
+    assert cli.main(["app", "ack", str(req["id"]), "--note", "no longer needed"]) == 0
+    out = capsys.readouterr().out
+    row = routines.runs_of(conn, "check")[0]
+    assert f"routine run {row['run_id']} closed without its judgment step" in out
+    assert row["status"] == "failed"
+    assert row["error"] == "set aside by the manager without its judgment step: no longer needed"
+    assert [s["status"] for s in routines.steps_of(row)] == ["ok", "skipped"]
+    assert wake.pending(conn) == []
+    assert routines.set_aside(conn, row["run_id"]) is None, "only a waiting run is dropped"
 
 
 def test_new_scaffolds_a_runnable_routine(conn, capsys) -> None:
@@ -839,6 +857,58 @@ def test_due_start_prints_the_judgment_the_manager_owes(conn, capsys) -> None:
     assert "waits on you at the judgment step" in out and "mm routine finish" in out
     assert cli.main(["routine", "due", "--start", "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"started": []}, "a waiting run holds it back"
+
+
+def test_a_scheduled_run_nobody_judged_is_missed_and_the_schedule_moves_on(conn, capsys) -> None:
+    routine = _judgment_routine()
+    spec = json.loads((routine.folder / "routine.json").read_text())
+    spec["schedule"] = {"every": "10m"}
+    (routine.folder / "routine.json").write_text(json.dumps(spec))
+    assert cli.main(["routine", "due", "--start"]) == 0
+    (first,) = routines.runs_of(conn, "check")
+    assert len(wake.pending(conn)) == 1, "a scheduled run's judgment is on the manager's list"
+
+    def waited(minutes: int) -> None:
+        stamp = (dt.now(UTC) - td(minutes=minutes)).isoformat(timespec="seconds")
+        conn.execute(
+            "UPDATE routine_runs SET started_at = ?, updated_at = ? WHERE run_id = ?",
+            (stamp, stamp, first["run_id"]),
+        )
+        conn.commit()
+
+    waited(50)  # past its 10-minute interval, but a judgment gets at least an hour
+    capsys.readouterr()
+    assert cli.main(["routine", "due", "--start", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"started": []}
+    assert routines.get_run(conn, first["run_id"])["status"] == "waiting"
+
+    waited(61)
+    assert cli.main(["routine", "due", "--start"]) == 0
+    missed = routines.get_run(conn, first["run_id"])
+    assert missed["status"] == "failed" and missed["error"].startswith("missed: nobody did")
+    assert [s["status"] for s in routines.steps_of(missed)] == ["ok", "skipped"]
+    latest = routines.runs_of(conn, "check")[0]
+    assert latest["run_id"] != first["run_id"] and latest["status"] == "waiting"
+    (req,) = wake.pending(conn)
+    assert json.loads(req["payload"])["run"] == latest["run_id"], "the missed one is settled"
+
+
+def test_a_daily_window_counts_from_the_window_so_no_day_is_skipped(conn) -> None:
+    routine = _scheduled(every="1d", between={"start": "07:00", "end": "08:00", "tz": "UTC"})
+    day2 = dt(2026, 6, 2, 7, 5, tzinfo=UTC)
+    for last in (dt(2026, 6, 1, 7, 58, tzinfo=UTC), dt(2026, 6, 1, 20, 0, tzinfo=UTC)):
+        conn.execute("DELETE FROM routine_runs")
+        _ran(conn, last)
+        assert routines.due_status(conn, routine, day2)["due"], last
+        assert not routines.due_status(conn, routine, day2 - td(minutes=10))["due"]
+    conn.execute("DELETE FROM routine_runs")
+    _ran(conn, dt(2026, 6, 2, 7, 1, tzinfo=UTC))
+    status = routines.due_status(conn, routine, day2)
+    assert not status["due"] and status["next_at"] == "2026-06-03T07:00:00+00:00"
+    night = {"start": "22:00", "end": "06:00", "tz": "UTC"}
+    assert routines.window_opened(night, dt(2026, 6, 2, 2, 0, tzinfo=UTC)) == dt(
+        2026, 6, 1, 22, 0, tzinfo=UTC
+    )
 
 
 def test_pause_and_resume_from_the_cli(conn, capsys) -> None:
