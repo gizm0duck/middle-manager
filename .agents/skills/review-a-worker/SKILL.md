@@ -74,8 +74,8 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
   back for evidence it had already filed.
 - `mm review show <id>` prints the latest report above the diffstat. The diff you
   review is the one at the exact head the worker named; if the head moved, start
-  over. Approve with `--head <sha>` (the head `mm review show` printed) and `mm`
-  refuses the approval when a commit has landed since.
+  over. Approve with `--head <sha>` (the full head `mm review show` printed, the
+  worktree's HEAD) and `mm` refuses the approval when a commit has landed since.
 - **Check that the worker read the versions the task named.** When the task names
   a commit, branch or tag (a pull request's source and destination, a commit
   pinned in its description), the report must show that exact ref was read: the

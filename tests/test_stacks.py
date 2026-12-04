@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import approve_pinned, make_git_repo
 from middle_manager import delivery, gh_stack, repos, stack_merge, stacks
 from middle_manager.config import MMConfig, save_config
 from middle_manager.review import record_review
@@ -286,11 +287,16 @@ def test_layer_by_layer_stack_merge_retargets_then_stops_on_the_next_red_check(
         stacked_on="stack/middle",
         stacked_on_task=middle,
     )
-    for layer in (bottom, middle, top):  # delivered layers: no worker is running
+    for number, layer in enumerate((bottom, middle, top), start=11):
+        # Delivered layers: no worker is running, and each head was approved, pinned.
         store.set_task_status(conn, layer, "delivered")
+        approve_pinned(conn, layer, f"{number:040x}")
+    # The heads and bases are in no repository; where each range starts is not asked.
+    monkeypatch.setattr(stack_merge, "_contains", lambda *_args: True, raising=False)
     prs = {
         "stack/bottom": {
             "number": 11,
+            "headRefOid": f"{11:040x}",
             "baseRefName": "main",
             "state": "OPEN",
             "mergedAt": None,
@@ -298,6 +304,7 @@ def test_layer_by_layer_stack_merge_retargets_then_stops_on_the_next_red_check(
         },
         "stack/middle": {
             "number": 12,
+            "headRefOid": f"{12:040x}",
             "baseRefName": "stack/bottom",
             "state": "OPEN",
             "mergedAt": None,
@@ -305,6 +312,7 @@ def test_layer_by_layer_stack_merge_retargets_then_stops_on_the_next_red_check(
         },
         "stack/top": {
             "number": 13,
+            "headRefOid": f"{13:040x}",
             "baseRefName": "stack/middle",
             "state": "OPEN",
             "mergedAt": None,
@@ -784,7 +792,12 @@ def _merged_parent_stack(source_repo, monkeypatch, *, closed_first: bool = False
     store.set_task_status(conn, bottom, "delivered")
     prs = {
         "stack/bottom": {"number": 11, "baseRefName": "main", "state": "MERGED"},
-        "stack/top": {"number": 12, "baseRefName": "stack/bottom", "state": "OPEN"},
+        "stack/top": {
+            "number": 12,
+            "baseRefName": "stack/bottom",
+            "state": "OPEN",
+            "headRefOid": "e" * 40,
+        },
     }
     if closed_first:
         closed = store.add_task(conn, run_id=run_id, title="top, closed", repo_id=repo["id"])
@@ -808,6 +821,9 @@ def _merged_parent_stack(source_repo, monkeypatch, *, closed_first: bool = False
         stacked_on_task=bottom,
     )
     store.set_task_status(conn, top, "delivered")
+    approve_pinned(conn, top, "e" * 40)  # the head on the forge is the one reviewed
+    # Its heads are in no repository, so where the reviewed range starts is not asked.
+    monkeypatch.setattr(stack_merge, "_contains", lambda *_args: True, raising=False)
     by_number = {pr["number"]: branch for branch, pr in prs.items()}
     calls: list[list[str]] = []
 
@@ -1015,3 +1031,158 @@ def test_a_run_shown_as_a_stack_leaves_closed_tasks_out(mm_home, monkeypatch) ->
     monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
 
     assert [layer.task_id for layer in stacks.stack_layers(run_id)] == [bottom]
+
+
+def _push_from_elsewhere(source_repo, branch: str) -> str:
+    """Someone with push access adds one commit on top of the delivered head."""
+    other = f"{source_repo}-other"
+    _git(source_repo, "worktree", "add", "-q", other, branch)
+    with open(f"{other}/unreviewed.txt", "w", encoding="utf-8") as fh:
+        fh.write("never reviewed\n")
+    _git(other, "add", "-A")
+    _git(other, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "unreviewed")
+    sha = _git(other, "rev-parse", "HEAD")
+    _git(source_repo, "worktree", "remove", "--force", other)
+    return sha
+
+
+@pytest.mark.parametrize("via", ["deliver", "rebuild"])
+def test_a_plain_push_after_review_is_never_laundered_as_a_cascade(
+    server, source_repo, monkeypatch, via
+) -> None:
+    """Review 7, item 1 (reproduced): a fast-forward push after review was synced into
+    the worktree as a "cascade" by `mm deliver` (even when it then refused) or `mm stack
+    rebuild`, and the next `mm stack merge` merged it. A cascade needs a fresh review."""
+    from test_gh_stack import FakeGh, _install, _no_sleep
+
+    _srv, client = server
+    cfg = MMConfig()
+    cfg.authority.merge = True
+    save_config(cfg)
+    task = _task_on_a_pushed_branch(client, source_repo)
+    reviewed = _git(task["worktree_path"], "rev-parse", "HEAD")
+    record_review(task["id"], "approved", head=reviewed, pinned=True)
+    delivery.deliver(task["id"], open_pr=False)
+
+    pushed = _push_from_elsewhere(source_repo, task["branch"])
+    fake = FakeGh([task["branch"]])
+    fake.prs[task["branch"]]["headRefOid"] = pushed
+    _install(monkeypatch, fake)
+
+    first = stack_merge.merge_stack(task["id"], sleep=_no_sleep)
+    assert "landed after review" in (first.stopped or "")
+
+    if via == "deliver":
+        with pytest.raises(delivery.DeliveryError):
+            delivery.deliver(task["id"], open_pr=False)
+    else:
+        stacks.rebuild_layer(task["id"])
+
+    second = stack_merge.merge_stack(task["id"], sleep=_no_sleep)
+    assert "landed after review" in (second.stopped or "")
+    assert fake.prs[task["branch"]]["state"] == "OPEN"
+
+
+def test_a_branch_that_diverged_from_the_forge_needs_a_look_by_hand(
+    server, source_repo, monkeypatch
+) -> None:
+    """Ruling 4: when a fast-forward pull would fail, the refusal says the worker's
+    branch and the forge disagree and need a look by hand, and suggests no reset."""
+    from test_gh_stack import FakeGh, _install, _no_sleep
+
+    _srv, client = server
+    cfg = MMConfig()
+    cfg.authority.merge = True
+    save_config(cfg)
+    task = _task_on_a_pushed_branch(client, source_repo)
+    reviewed = _git(task["worktree_path"], "rev-parse", "HEAD")
+    record_review(task["id"], "approved", head=reviewed, pinned=True)
+    delivery.deliver(task["id"], open_pr=False)
+
+    pushed = _push_from_elsewhere(source_repo, task["branch"])
+    worktree = task["worktree_path"]
+    with open(f"{worktree}/local.txt", "w", encoding="utf-8") as fh:
+        fh.write("the worker's own\n")
+    _git(worktree, "add", "-A")
+    _git(worktree, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", "local")
+
+    fake = FakeGh([task["branch"]])
+    fake.prs[task["branch"]]["headRefOid"] = pushed
+    _install(monkeypatch, fake)
+
+    stopped = stack_merge.merge_stack(task["id"], sleep=_no_sleep).stopped or ""
+    assert "disagree" in stopped and "need a look by hand" in stopped
+    assert "reset" not in stopped and "--head" not in stopped
+    assert fake.prs[task["branch"]]["state"] == "OPEN"
+
+
+def test_only_the_clean_merge_mm_computes_is_taken_as_its_update(tmp_path) -> None:
+    """Ruling 3: parents are not proof. mm computes the clean merge of the two heads it
+    accepted with `git merge-tree --write-tree` and takes the forge's commit only when
+    its tree is that tree; a hand-made merge with the same parents is refused."""
+    repo = str(tmp_path / "repo")
+    make_git_repo(tmp_path / "repo")
+    base = _git(repo, "rev-parse", "HEAD")
+
+    def commit(name: str, parent: str) -> str:
+        _git(repo, "checkout", "-q", "--detach", parent)
+        with open(f"{repo}/{name}.txt", "w", encoding="utf-8") as fh:
+            fh.write(name + "\n")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=x", "-c", "user.email=x@x", "commit", "-qm", name)
+        return _git(repo, "rev-parse", "HEAD")
+
+    reviewed = commit("upper", base)
+    lower = commit("lower", base)
+    _git(repo, "checkout", "-q", "--detach", reviewed)
+    _git(repo, "-c", "user.name=x", "-c", "user.email=x@x", "merge", "-q", "--no-edit", lower)
+    honest = _git(repo, "rev-parse", "HEAD")
+
+    evil_tree = _git(repo, "rev-parse", f"{commit('evil', honest)}^{{tree}}")
+    evil = _git(
+        repo,
+        "-c",
+        "user.name=x",
+        "-c",
+        "user.email=x@x",
+        "commit-tree",
+        evil_tree,
+        "-p",
+        reviewed,
+        "-p",
+        lower,
+        "-m",
+        "Merge",
+    )
+
+    def check(made: str, before: str = reviewed, tip: str = lower) -> bool:
+        return stack_merge._clean_merge(
+            made, before, tip, cwd=repo, remote="nowhere", branches=["b"]
+        )
+
+    assert check(honest)
+    assert not check(evil)  # same two parents, another tree
+    assert not check(honest, tip=base)  # not a merge of the heads mm accepted
+    assert not check("d" * 40)  # a commit mm can't read
+
+
+def test_a_delivery_refused_for_want_of_review_resets_nothing(server, source_repo) -> None:
+    """A delivery whose worktree head isn't approved is refused before the remote sync,
+    so the worktree stays where it is and no cascade is recorded."""
+    _srv, client = server
+    task = _task_on_a_pushed_branch(client, source_repo)
+    before = _git(task["worktree_path"], "rev-parse", "HEAD")
+    _cascade_remote_branch(source_repo, task["branch"])
+
+    with pytest.raises(delivery.DeliveryError) as exc:
+        delivery.deliver(task["id"], open_pr=False)
+    assert "refusing to deliver" in str(exc.value)
+    assert _git(task["worktree_path"], "rev-parse", "HEAD") == before
+    rows = (
+        init_db()
+        .execute(
+            "SELECT 1 FROM events WHERE task_id = ? AND kind = 'worktree_cascaded'", (task["id"],)
+        )
+        .fetchall()
+    )
+    assert rows == []

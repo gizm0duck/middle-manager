@@ -22,7 +22,9 @@ all completed, none failing.
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field
 
@@ -236,6 +238,351 @@ def _not_green(checks: list[dict]) -> tuple[list[str], list[str]]:
     return sorted(red), sorted(running)
 
 
+_FULL_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def _full(sha: object) -> str | None:
+    """A full 40-character SHA, lower-cased, or ``None``: a short one names nothing here."""
+    value = str(sha or "").strip().lower()
+    return value if _FULL_SHA.fullmatch(value) else None
+
+
+def _sha_words(sha: str | None) -> str:
+    """A commit as a line names it: its first 12 characters, or that it could not be read."""
+    return sha[:12] if sha else "a head the forge did not report"
+
+
+def _same_commit(a: object, b: object) -> bool:
+    """Two full SHAs naming the same commit. A short SHA on either side matches nothing."""
+    full_a, full_b = _full(a), _full(b)
+    return full_a is not None and full_a == full_b
+
+
+def _approved_head(conn, task_id: int) -> tuple[str | None, int, str | None]:
+    """The head the task's newest review approved, the id of that review's event, or why not.
+
+    The newest verdict wins: a later "changes requested" withdraws an earlier approval.
+    The approval must be pinned to the commit the reviewer read (`mm review approve
+    --head`); one that took whatever the worktree held when it ran proves nothing
+    about the commit about to merge.
+    """
+    review = conn.execute(
+        "SELECT verdict, head_sha FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if review is None:
+        return None, 0, "has no review on record"
+    head = _full(review["head_sha"])
+    if review["verdict"] != "approved":
+        at = f" at {head[:12]}" if head else ""
+        return None, 0, f"has a newer review that requests changes{at}"
+    if head is None:
+        return None, 0, "has an approval that names no full commit"
+    event = conn.execute(
+        "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'reviewed' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    try:
+        payload = json.loads(event["payload"] or "{}") if event is not None else {}
+    except ValueError:
+        payload = {}
+    if not (_same_commit(payload.get("head_sha"), head) and payload.get("pinned") is True):
+        return None, 0, f"has an approval of {head[:12]} that was not pinned to it"
+    return head, int(event["id"]), None
+
+
+def _updated_heads(conn, task_id: int, reviewed: str, after_event: int) -> set[str]:
+    """The reviewed head and every head mm's own `gh pr update-branch` made from it.
+
+    Each update records the exact commit it produced (``to``), checked when it was made
+    to be a merge of the base branch's tip into the head it updated (``from``). Only a
+    chain that starts at the reviewed head counts, so a second update is accepted too.
+    """
+    accepted = {reviewed}
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'pr_branch_updated' "
+        "AND id > ? ORDER BY id",
+        (task_id, after_event),
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}") or {}
+        except ValueError:
+            continue
+        start, made = _full(payload.get("from")), _full(payload.get("to"))
+        if start in accepted and made:
+            accepted.add(made)
+    return accepted
+
+
+def _full_head(layer, *, cwd) -> str | None:
+    """The layer's forge head as a full SHA.
+
+    GitHub reports full SHAs. Bitbucket reports 12 characters, so the branch tip is
+    read from the forge with `git ls-remote` and must start with them; a prefix
+    alone is never matched against a commit mm already has.
+    """
+    raw = str(layer.pr_head or "").strip().lower()
+    if _full(raw):
+        return raw
+    if not raw or not layer.branch or not cwd:
+        return None
+    from middle_manager.repos import FORGE_REMOTE
+
+    for remote in (FORGE_REMOTE, "origin"):
+        proc = subprocess.run(
+            ["git", "-C", cwd, "ls-remote", remote, f"refs/heads/{layer.branch}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        tip = _full((proc.stdout or "").split("\t", 1)[0]) if proc.returncode == 0 else None
+        if tip and tip.startswith(raw):
+            return tip
+    return None
+
+
+def forge_head(conn, task) -> str | None:
+    """The full head of the task's pull request on the forge, or ``None``."""
+    from types import SimpleNamespace
+
+    if task is None or not task["branch"]:
+        return None
+    slug, _default, cwd = stacks._repo_context(conn, task)
+    pr = stacks.pull_request_for(task["branch"], cwd=cwd, slug=slug)
+    if not pr:
+        return None
+    layer = SimpleNamespace(pr_head=pr.get("headRefOid"), branch=task["branch"])
+    return _full_head(layer, cwd=cwd or task["worktree_path"])
+
+
+def _worktree_head(worktree: str | None) -> str | None:
+    if not worktree:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
+    )
+    return _full(proc.stdout) if proc.returncode == 0 else None
+
+
+def _forge_remote(task) -> str:
+    """The git remote this task's repository reaches its forge through."""
+    from middle_manager.delivery import _forge_for_task
+
+    try:
+        return _forge_for_task(init_db(), task)[0] or "origin"
+    except Exception:  # noqa: BLE001 - a remote that can't be named is the default one
+        return "origin"
+
+
+def _fast_forward(
+    worktree: str, remote_name: str, branch: str | None, local: str, remote: str
+) -> bool | None:
+    """Would `git pull --ff-only` take the worktree from ``local`` to ``remote``?
+
+    ``None`` when it can't be told (the forge commit can't be fetched).
+    """
+    if branch:
+        subprocess.run(
+            ["git", "-C", worktree, "fetch", "--quiet", remote_name, branch],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    proc = subprocess.run(
+        ["git", "-C", worktree, "merge-base", "--is-ancestor", local, remote],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {0: True, 1: False}.get(proc.returncode)
+
+
+def worktree_gone(task) -> str | None:
+    """Why there is no worktree to review from, or ``None`` when there is one."""
+    path = task["worktree_path"]
+    if path and os.path.isdir(path):
+        return None
+    return (
+        f"task {task['id']} has no worktree (it was pruned or closed), so there is no "
+        "commit `mm review show` can display and nothing to approve. No mm command "
+        f"brings a worktree back for branch {task['branch'] or '(none)'} on its own today; "
+        f"`mm resume {task['id']}` rebuilds one, but it also starts the worker. A head "
+        "on the forge is never approved in its place"
+    )
+
+
+def _path_to_merge(task, forge_sha: str) -> str:
+    """The commands that get this forge head reviewed, in order, with the head filled in.
+
+    An approval names the worktree's HEAD and nothing else, so a forge head the
+    worktree isn't at is pulled first, then reviewed, then approved.
+    """
+    task_id = int(task["id"])
+    gone = worktree_gone(task)
+    if gone:
+        return gone
+    worktree = task["worktree_path"]
+    remote = _forge_remote(task)
+    local = _worktree_head(worktree)
+    steps = []
+    once = ""
+    if local != forge_sha:
+        if local and _fast_forward(worktree, remote, task["branch"], local, forge_sha) is False:
+            return (
+                f"the worker's branch in the worktree ({local[:12]}) and the forge "
+                f"({forge_sha[:12]}) disagree: a fast-forward pull would not bring the "
+                "worktree to the forge's head, so they need a look by hand before anything "
+                "is reviewed"
+            )
+        steps.append(
+            f"pull it into the worktree (`git -C {worktree} pull --ff-only {remote} "
+            f"{task['branch'] or '<branch>'}`)"
+        )
+        once = " once the worktree is at this commit"
+    steps.append(f"review it (`mm review show {task_id}`)")
+    steps.append(f"approve it with `mm review approve {task_id} --head {forge_sha}`{once}")
+    return ", ".join(steps[:-1]) + ", then " + steps[-1]
+
+
+def _unreviewed_head(conn, layer, *, cwd, slug) -> tuple[str | None, str | None]:
+    """The full head this layer may merge at, or why its pull request must not merge.
+
+    The forge head has to be the head the newest review approved, pinned. The only
+    move accepted on top of it is the base merge `mm stack merge` itself asked for
+    with `gh pr update-branch`, by the exact commit that call produced. A rebuilt or
+    cascaded branch is new code and needs a fresh review. Every refusal that a
+    review can clear names the approve command with the forge's head filled in.
+    """
+    del slug  # the forge's view is the layer's head; nothing else is asked
+    task = store.get_task(conn, layer.task_id)
+    worktree = task["worktree_path"] if task is not None else None
+    where = f"task {layer.task_id} PR #{layer.pr_number}"
+    forge_sha = _full_head(layer, cwd=cwd or worktree)
+    if not forge_sha:
+        return None, (
+            f"{where}: the forge did not say which full commit the pull request is at "
+            f"({layer.pr_head or 'no head'})"
+        )
+    reviewed, approved_at, why = _approved_head(conn, layer.task_id)
+    if why:
+        if task is None:
+            path = ""
+        elif "requests changes" in why:
+            path = (
+                f". Resume its worker with those findings (`mm resume {layer.task_id}`), "
+                f"then review its new head (`mm review show {layer.task_id}`) and approve "
+                f"that one (`mm review approve {layer.task_id} --head <the head it shows>`)"
+            )
+        else:
+            path = f". It is at {forge_sha[:12]} on the forge: " + _path_to_merge(task, forge_sha)
+        return None, f"{where} {why}, so no reviewed head matches the forge's head{path}"
+    if forge_sha in _updated_heads(conn, layer.task_id, reviewed, approved_at):
+        return forge_sha, None
+    path = _path_to_merge(task, forge_sha) if task is not None else ""
+    return None, (
+        f"{where} is at {forge_sha[:12]} on the forge, but the head that was reviewed "
+        f"is {reviewed[:12]}: a commit landed after review. To merge it, {path}"
+    )
+
+
+def _contains(cwd: str | None, ancestor: str | None, head: str | None) -> bool | None:
+    """Is ``ancestor`` in ``head``'s history? ``None`` when git can't tell."""
+    if not cwd or not ancestor or not head:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", cwd, "merge-base", "--is-ancestor", ancestor, head],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {0: True, 1: False}.get(proc.returncode)
+
+
+def _default_tip(cwd: str | None, remote: str, branch: str) -> str | None:
+    """The default branch's head as the forge reports it, fetched here; ``None`` if unread.
+
+    Asked of the forge, not read from a local ref: refs are shared with every
+    worker's worktree, so a local branch proves nothing.
+    """
+    if not cwd:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", cwd, "ls-remote", remote, f"refs/heads/{branch}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    tip = _full((proc.stdout or "").split("\t", 1)[0]) if proc.returncode == 0 else None
+    if tip:
+        subprocess.run(
+            ["git", "-C", cwd, "fetch", "--quiet", remote, branch],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return tip
+
+
+def _reviewed_base(conn, task) -> str | None:
+    """The commit the newest review measured this task's work from."""
+    row = conn.execute(
+        "SELECT base_sha FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (int(task["id"]),),
+    ).fetchone()
+    return _full(row["base_sha"] if row is not None else None) or _full(task["base_sha"])
+
+
+def base_below(
+    conn,
+    task,
+    below: str | None,
+    *,
+    cwd: str | None,
+    default_branch: str,
+    base: str | None = None,
+) -> tuple[bool | None, str]:
+    """Does this layer's reviewed range start inside the accepted layer below it?
+
+    A review shows ``base..head``. When ``base`` is not in the layer below (the
+    accepted head of the layer under it, or the default branch for the bottom
+    layer), whatever sits between them merges inside this layer and no review
+    listed it: a lower layer that dropped a commit by a reset after this one was
+    built on it leaves exactly that. ``below=None`` means the default branch, read
+    from the forge. Returns whether it does (``None``: can't tell) and what to say.
+    """
+    task_id = int(task["id"])
+    base = _full(base) or _reviewed_base(conn, task)
+    lower_id = task["stacked_on_task"]
+    # The worktree holds the task's commits; the base clone shares them with it.
+    cwd = stacks.existing_dir(task["worktree_path"], cwd)
+    if below is None:
+        below = _default_tip(cwd, _forge_remote(task), default_branch)
+        under = f"the default branch {default_branch}"
+        again = f"on {default_branch} (`mm dispatch`)"
+    else:
+        under = f"the reviewed head {below[:12]} of the layer below (task {lower_id})"
+        again = f"stacked on task {lower_id} (`mm dispatch --stack-on {lower_id}`)"
+    inside = _contains(cwd, base, below)
+    if inside:
+        return True, ""
+    where = f"task {task_id}'s work was reviewed from {_sha_words(base)}"
+    rebuild = (
+        f"This layer must be rebuilt and reviewed again: close it (`mm task close {task_id} "
+        f'--reason "rebuilt"`), dispatch its work again {again}, and review the new layer'
+    )
+    if inside is None:
+        return None, (
+            f"{where}, and mm could not tell whether that commit is in {under}, so it "
+            f"can't show that everything under this layer was reviewed. {rebuild}"
+        )
+    return False, (
+        f"{where}, which is not in {under}: the layer below was rewritten after this "
+        f"layer was built on it, so a commit under this layer is in no review. {rebuild}"
+    )
+
+
 def _repo_facts(conn, task) -> tuple[bool, str]:
     """Whether the task's repo declared it has no CI, and the repo's name."""
     from middle_manager import repos
@@ -348,8 +695,60 @@ def _first_out_of_order(pending: list, *, cwd: str | None, slug: str | None) -> 
     return None
 
 
+def _git_out(cwd: str, *args: str) -> str | None:
+    proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=False)
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _clean_merge(
+    made: str, before: str, base_tip: str, *, cwd: str | None, remote: str, branches: list[str]
+) -> bool:
+    """Is ``made`` exactly the clean merge of ``base_tip`` into ``before``?
+
+    Parents alone prove nothing: a hand-made merge with the same two parents can
+    carry any tree. So mm fetches the commit, computes the clean merge of the two
+    heads it already accepted (`git merge-tree --write-tree`), and takes ``made``
+    only when its parents are those two and its tree is that tree. A merge that
+    can't be computed (old git, a conflict, a failed fetch) answers no.
+    """
+    if not cwd:
+        return False
+    subprocess.run(
+        ["git", "-C", cwd, "fetch", "--quiet", remote, *[b for b in branches if b]],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    parents = _git_out(cwd, "rev-list", "--parents", "-n", "1", made)
+    if parents is None or parents.split()[1:] != [before, base_tip]:
+        return False
+    computed = _git_out(cwd, "merge-tree", "--write-tree", before, base_tip)
+    tree = _git_out(cwd, "rev-parse", f"{made}^{{tree}}")
+    return bool(computed and tree) and computed.splitlines()[0] == tree
+
+
+def _head_after_update(layer, before: str, *, cwd, slug, sleep, attempts: int = 20) -> str | None:
+    """The head `gh pr update-branch` moved the pull request to (it answers before it lands)."""
+    for attempt in range(attempts):
+        pr = stacks.pull_request_for(layer.branch or "", cwd=cwd, slug=slug)
+        head = _full((pr or {}).get("headRefOid"))
+        if head and head != before:
+            return head
+        if attempt + 1 < attempts:
+            sleep(0.5)
+    return None
+
+
 def _repair_order(
-    result: StackMergeResult, identifier: int, pending: list, start: int, why: str, ctx
+    result: StackMergeResult,
+    identifier: int,
+    pending: list,
+    start: int,
+    why: str,
+    ctx,
+    *,
+    sleep,
+    checked: dict[int, str],
 ) -> StackMergeResult:
     """Bring layers ``start``.. back onto the layer below each, bottom-up, and stop.
 
@@ -357,14 +756,31 @@ def _repair_order(
     force-push. Every layer above a repaired one is behind it afterwards, so all of
     them are updated. Their CI then re-runs, which the running-checks guard waits
     out on the next ``mm stack merge``.
+
+    Each update records the exact commit it produced, and only when it is the clean
+    merge (by a tree mm computed itself) of two heads mm had accepted: the head it
+    updated and the tip of the layer below. ``checked`` holds the heads accepted at
+    the start; a layer whose update can't be confirmed has no accepted head, so the
+    layer above it can't be confirmed against it either. The next ``mm stack merge``
+    accepts a confirmed commit, and nothing else, without a new review.
     """
     tool = stacks._pr_tool()
+    heads = {layer.task_id: _full(layer.pr_head) for layer in pending}
+    accepted: dict[int, str | None] = {
+        layer.task_id: checked.get(layer.task_id) for layer in pending
+    }
+    conn = init_db()
     updated: list = []
+    unconfirmed: list[str] = []
     failure = None
-    for layer in pending[start:]:
+    for index in range(start, len(pending)):
+        layer = pending[index]
         if tool is None:
             failure = "plain `gh` is unavailable"
             break
+        before = accepted.get(layer.task_id)
+        lower = pending[index - 1] if index else None
+        base_tip = accepted.get(lower.task_id) if lower is not None else None
         argv = [tool, "pr", "update-branch", str(layer.pr_number)] + _repo_flag(ctx.slug)
         proc = stacks._run_forge(argv, cwd=ctx.cwd)
         if proc.returncode != 0:
@@ -372,19 +788,66 @@ def _repair_order(
             failure = f"`gh pr update-branch {layer.pr_number}` failed: {detail}"
             break
         updated.append(layer)
+        made = (
+            _head_after_update(layer, before, cwd=ctx.cwd, slug=ctx.slug, sleep=sleep)
+            if before
+            else None
+        )
+        task = store.get_task(conn, layer.task_id)
+        own = bool(
+            made
+            and before
+            and base_tip
+            and task is not None
+            and _clean_merge(
+                made,
+                before,
+                base_tip,
+                cwd=ctx.cwd,
+                remote=_forge_remote(task),
+                branches=[layer.branch, lower.branch if lower is not None else None],
+            )
+        )
+        if made:
+            heads[layer.task_id] = made
+        accepted[layer.task_id] = made if own else None
+        if not own:
+            unconfirmed.append(f"PR #{layer.pr_number}")
+        store.append_event(
+            conn,
+            kind="pr_branch_updated",
+            payload={
+                "task_id": layer.task_id,
+                "pr": layer.pr_number,
+                "from": before,
+                # Only a commit checked to be this call's merge of the base is accepted.
+                "to": made if own else None,
+                "base": base_tip,
+                "seen": made,
+            },
+            run_id=task["run_id"] if task is not None else None,
+            task_id=layer.task_id,
+        )
     names = ", ".join(f"task {layer.task_id} (PR #{layer.pr_number})" for layer in updated)
     result.repaired = [{"task_id": layer.task_id, "pr": layer.pr_number} for layer in updated]
+    doubt = (
+        f" mm could not confirm the commit the update made on {', '.join(unconfirmed)} "
+        "(it is not the clean merge of two heads mm accepted), so that layer needs a "
+        "fresh review of its new head before it merges."
+        if unconfirmed
+        else ""
+    )
     if failure:
         result.stopped = (
             f"the stack's layers are out of order ({why}); updated {names or 'no layer'} "
-            f"before {failure}. Nothing was merged"
+            f"before {failure}. Nothing was merged.{doubt}"
         )
     else:
         result.stopped = (
             f"the stack's layers are out of order ({why}); updated layers {names} with "
             "`gh pr update-branch` (a merge push, never a force-push). CI is re-running on "
             f"them: run `mm stack merge {identifier}` again when they are green. "
-            "Nothing was merged"
+            f"Nothing was merged.{doubt}"
         )
     return result
 
@@ -480,6 +943,26 @@ def _merge_atomically(
         )
         return result
     ctx = gh_stack.repo_context(conn, top)
+    checked: dict[int, str] = {}
+    moved = []
+    for layer in pending:
+        head, reason = _unreviewed_head(conn, layer, cwd=ctx.cwd, slug=ctx.slug)
+        if reason:
+            moved.append(reason)
+        elif head:
+            checked[layer.task_id] = head
+    if moved:
+        result.stopped = "nothing was merged: " + "; ".join(moved)
+        return result
+    # Each layer's reviewed range must start inside the accepted layer below it, the
+    # bottom one inside the default branch; otherwise a commit merges unreviewed.
+    for index, layer in enumerate(pending):
+        task = store.get_task(conn, layer.task_id)
+        below = checked[pending[index - 1].task_id] if index else None
+        inside, why = base_below(conn, task, below, cwd=ctx.cwd, default_branch=ctx.base)
+        if not inside:
+            result.stopped = f"nothing was merged: {why}"
+            return result
 
     # A bottom layer that took the default branch in (a repository that requires
     # up-to-date branches) leaves every layer above it off the chain, and GitHub
@@ -491,7 +974,9 @@ def _merge_atomically(
             f"PR #{upper.pr_number}'s branch no longer contains PR #{lower.pr_number}'s, "
             "so it is not a linear descendant of it"
         )
-        return _repair_order(result, identifier, pending, out_of_order, why, ctx)
+        return _repair_order(
+            result, identifier, pending, out_of_order, why, ctx, sleep=sleep, checked=checked
+        )
 
     no_ci, repo_name = _repo_facts(conn, top)
     blocked = []
@@ -518,6 +1003,20 @@ def _merge_atomically(
     result.notes.append(
         f"linked {len(pending)} pull requests as a GitHub stack on {linked['base']}"
     )
+    # `gh stack merge` cannot be pinned to commits, so every head is read again right
+    # before it runs; a push since the check stops the merge.
+    moved = []
+    for layer in pending:
+        pr = stacks.pull_request_for(layer.branch or "", cwd=ctx.cwd, slug=ctx.slug)
+        now = _full((pr or {}).get("headRefOid"))
+        if now != checked[layer.task_id]:
+            moved.append(
+                f"task {layer.task_id} PR #{layer.pr_number} moved from the checked head "
+                f"{checked[layer.task_id][:12]} to {_sha_words(now)}"
+            )
+    if moved:
+        result.stopped = "nothing was merged: " + "; ".join(moved)
+        return result
     call = gh_stack.merge(pending[-1].pr_number, cwd=ctx.cwd, slug=ctx.slug)
     if not call.ok:
         if _OUT_OF_ORDER.search(call.detail):
@@ -531,11 +1030,14 @@ def _merge_atomically(
                 1,
             )
             why = call.detail.splitlines()[0].strip()
-            return _repair_order(result, identifier, pending, start, why, ctx)
+            return _repair_order(
+                result, identifier, pending, start, why, ctx, sleep=sleep, checked=checked
+            )
         result.stopped = f"the forge refused the stack merge, so nothing was merged: {call.detail}"
         return result
 
     confirmed: dict[int, str] = {}
+    unchecked: list[str] = []
     for attempt in range(confirm_attempts):
         for layer in pending:
             if layer.task_id not in confirmed:
@@ -543,6 +1045,9 @@ def _merge_atomically(
                 merged_sha = _merge_sha(pr)
                 if merged_sha:
                     confirmed[layer.task_id] = merged_sha
+                    landed = _full((pr or {}).get("headRefOid"))
+                    if landed != checked[layer.task_id]:
+                        unchecked.append(_unchecked_merge(layer, checked, landed))
         if len(confirmed) == len(pending):
             break
         if attempt + 1 < confirm_attempts:
@@ -564,7 +1069,49 @@ def _merge_atomically(
             + ", ".join(f"task {layer.task_id} PR #{layer.pr_number}" for layer in missing)
             + "; check them, then record each with `mm deliver <task> --merged <sha>`"
         )
+    if unchecked:
+        result.stopped = "; ".join([*unchecked, *([result.stopped] if result.stopped else [])])
     return result
+
+
+#: The event a pull request that merged at a head the check never saw leaves.
+UNCHECKED_MERGE_EVENT = "merged_unchecked_head"
+
+
+def _unchecked_merge(layer, checked: dict[int, str], landed: str | None) -> str:
+    """The loud line for a pull request that merged at a head the check never saw.
+
+    It is also recorded, as an event and a to-do, so the heartbeat and the next
+    session say it; a line on one terminal is easily lost.
+    """
+    said = (
+        f"ALREADY MERGED AT AN UNCHECKED HEAD: task {layer.task_id} PR #{layer.pr_number} "
+        f"merged at {_sha_words(landed)}, not the reviewed head "
+        f"{checked[layer.task_id][:12]}; a commit landed between the check and the merge. "
+        "Review what merged now and tell the user"
+    )
+    try:
+        from middle_manager import board
+
+        conn = init_db()
+        task = store.get_task(conn, layer.task_id)
+        store.append_event(
+            conn,
+            kind=UNCHECKED_MERGE_EVENT,
+            payload={
+                "task_id": layer.task_id,
+                "pr": layer.pr_number,
+                "checked": checked[layer.task_id],
+                "merged_head": landed,
+                "said": said,
+            },
+            run_id=task["run_id"] if task is not None else None,
+            task_id=layer.task_id,
+        )
+        board.add(said, conn=conn)
+    except Exception:  # noqa: BLE001 - the line is still said if the record fails
+        pass
+    return said
 
 
 def _retarget_children(conn, task, *, new_base: str) -> list[dict]:
@@ -603,8 +1150,12 @@ def _retarget_children(conn, task, *, new_base: str) -> list[dict]:
     return changed
 
 
-def _merge_one(pr_number: int, *, cwd: str | None, slug: str | None) -> str | None:
-    """Merge one pull request with a merge commit. Returns why it was not merged, or None."""
+def _merge_one(pr_number: int, head: str, *, cwd: str | None, slug: str | None) -> str | None:
+    """Merge one pull request at ``head`` with a merge commit; why not, or None.
+
+    GitHub refuses the merge if the head moved (``--match-head-commit``). Bitbucket's
+    merge has no such pin, so the head is checked again just before it and after it.
+    """
     from middle_manager import forge
 
     if forge.is_bitbucket():
@@ -613,7 +1164,15 @@ def _merge_one(pr_number: int, *, cwd: str | None, slug: str | None) -> str | No
     tool = stacks._pr_tool()
     if tool is None:
         return "cannot merge because plain `gh` is unavailable"
-    argv = [tool, "pr", "merge", str(pr_number), "--merge"] + _repo_flag(slug)
+    argv = [
+        tool,
+        "pr",
+        "merge",
+        str(pr_number),
+        "--merge",
+        "--match-head-commit",
+        head,
+    ] + _repo_flag(slug)
     proc = stacks._run_forge(argv, cwd=cwd)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "forge refused").strip()[:240]
@@ -629,6 +1188,26 @@ def _targets_a_merged_parent(conn, layer, default_branch: str) -> bool:
     if parent is None or not (parent["merged_sha"] or parent["merged_at"]):
         return False
     return layer.pr_base == parent["branch"]
+
+
+def _merged_at(head: str, landed: str) -> bool:
+    """Did the pull request merge at ``head``, by the head the forge reports after merging?
+
+    This is a check after the fact, not the gate: Bitbucket may delete the source branch
+    on merge, so its 12-character head is compared as the prefix it is.
+    """
+    if _full(landed):
+        return landed == head
+    return len(landed) >= 12 and head.startswith(landed)
+
+
+def _with_head(layer, *, pr: dict | None = None, cwd=None, slug=None):
+    """The layer with its pull request's head as the forge reports it now (or in ``pr``)."""
+    from dataclasses import replace
+
+    if pr is None:
+        pr = stacks.pull_request_for(layer.branch or "", cwd=cwd, slug=slug)
+    return replace(layer, pr_head=(pr or {}).get("headRefOid"))
 
 
 def _merge_layer_by_layer(
@@ -684,6 +1263,15 @@ def _merge_layer_by_layer(
                 f"{default_branch}; run `mm stack merge` again once its checks have run there."
             )
             return result
+        head, moved = _unreviewed_head(conn, layer, cwd=cwd, slug=slug)
+        if not moved and head:
+            # The lowest unmerged layer sits on the default branch.
+            inside, why = base_below(conn, task, None, cwd=cwd, default_branch=default_branch)
+            moved = None if inside else why
+        if moved or not head:
+            more = " more" if result.merged else ""
+            result.stopped = f"{moved}. Nothing{more} was merged"
+            return result
         no_ci, repo_name = _repo_facts(conn, task)
         try:
             checks = layer_checks(layer.pr_number, cwd=cwd, slug=slug)
@@ -694,13 +1282,23 @@ def _merge_layer_by_layer(
         if reason:
             result.stopped = reason
             return result
-        refused = _merge_one(layer.pr_number, cwd=cwd, slug=slug)
+        now = _full_head(_with_head(layer, cwd=cwd, slug=slug), cwd=cwd)
+        if now != head:
+            more = " more" if result.merged else ""
+            result.stopped = (
+                f"task {layer.task_id} PR #{layer.pr_number} moved from the checked head "
+                f"{head[:12]} to {_sha_words(now)}. Nothing{more} was merged"
+            )
+            return result
+        refused = _merge_one(layer.pr_number, head, cwd=cwd, slug=slug)
         if refused:
             result.stopped = refused
             return result
         merged_sha = None
+        pr = None
         for attempt in range(confirm_attempts):
-            merged_sha = _merge_sha(stacks.pull_request_for(layer.branch or "", cwd=cwd, slug=slug))
+            pr = stacks.pull_request_for(layer.branch or "", cwd=cwd, slug=slug)
+            merged_sha = _merge_sha(pr)
             if merged_sha:
                 break
             if attempt + 1 < confirm_attempts:
@@ -714,6 +1312,10 @@ def _merge_layer_by_layer(
         if not _record(
             result, layer, merged_sha, f"mm stack merge merged pull request #{layer.pr_number}"
         ):
+            return result
+        landed = str((pr or {}).get("headRefOid") or "").lower()
+        if not _merged_at(head, landed):
+            result.stopped = _unchecked_merge(layer, {layer.task_id: head}, landed or None)
             return result
         try:
             result.retargeted.extend(_retarget_children(conn, task, new_base=default_branch))

@@ -132,15 +132,18 @@ def test_approve_with_head_refuses_a_commit_that_landed_after_the_review(
         check=True,
     )
 
-    assert main(["review", "approve", str(task_id), "--head", reviewed[:12]]) == 1
+    assert main(["review", "approve", str(task_id), "--head", reviewed]) == 1
     assert "head moved" in capsys.readouterr().err
     assert is_approved_at_head(task_id)[0] is False
 
     assert main(["review", "approve", str(task_id), "--head", "zz"]) == 1
-    assert "7-40 hex" in capsys.readouterr().err
+    assert "full 40-character commit" in capsys.readouterr().err
 
+    # Only the full commit counts: a prefix can be made to match another commit.
     current = build_bundle(task_id).head_sha
-    assert main(["review", "approve", str(task_id), "--head", current[:8]]) == 0
+    assert main(["review", "approve", str(task_id), "--head", current[:12]]) == 1
+    assert "full 40-character commit" in capsys.readouterr().err
+    assert main(["review", "approve", str(task_id), "--head", current]) == 0
     assert is_approved_at_head(task_id)[0] is True
 
     from middle_manager.state import init_db

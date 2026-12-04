@@ -1346,6 +1346,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 f"task {bundle.task_id}: {bundle.base_sha[:8]}..{bundle.head_sha[:8]} "
                 f"({bundle.files_changed} file(s))"
             )
+            print(
+                f"head: {bundle.head_sha} (approve exactly this commit: `mm review approve "
+                f"{bundle.task_id} --head {bundle.head_sha}`)"
+            )
             print(bundle.diffstat or "(no changes)")
             return 0
         if args.review_cmd == "approve":
@@ -1355,22 +1359,34 @@ def _cmd_review(args: argparse.Namespace) -> int:
 
             conn = init_db()
             task = store.get_task(conn, args.task_id)
+            gone = _worktree_gone(task)
+            if gone:
+                print(f"review error: {gone}", file=sys.stderr)
+                return 1
             head = head_sha(task["worktree_path"]) if task is not None else ""
             expected = (args.head or "").strip().lower()
-            if args.head is not None and not re.fullmatch(r"[0-9a-f]{7,40}", expected):
+            if args.head is not None and not re.fullmatch(r"[0-9a-f]{40}", expected):
                 print(
-                    f"review error: --head wants the commit you reviewed (7-40 hex "
-                    f"characters); {args.head!r} is not one",
+                    f"review error: --head wants the full 40-character commit `mm review "
+                    f"show {args.task_id}` printed; {args.head!r} is not one",
                     file=sys.stderr,
                 )
                 return 1
-            if expected and not head.lower().startswith(expected):
+            if expected and expected != head.lower():
+                # The approval names the commit `mm review show` displays, which is the
+                # worktree's HEAD. Nothing else counts: not the forge's head, not a commit
+                # fetched but not checked out.
                 print(
-                    f"review error: task {args.task_id}'s head moved: you reviewed "
-                    f"{expected[:8]}, it is now {head[:8] or 'unknown'}. Review it again "
-                    f"(`mm review show {args.task_id}`) before approving.",
+                    f"review error: task {args.task_id}'s head moved: you named "
+                    f"{expected[:12]}, but the worktree is at {head[:12] or 'unknown'}. "
+                    f"Review the worktree's head (`mm review show {args.task_id}`) and "
+                    "approve that one.",
                     file=sys.stderr,
                 )
+                return 1
+            outside = _base_outside_below(conn, task)
+            if outside:
+                print(f"review error: {outside}", file=sys.stderr)
                 return 1
             try:
                 # Check every override (and that there is a report to override) before
@@ -1391,6 +1407,9 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 pinned=bool(expected),
             )
             print(f"approved task {args.task_id} at {res['head_sha'][:8]}")
+            elsewhere = _forge_elsewhere(conn, task, res["head_sha"])
+            if elsewhere:
+                print(elsewhere)
             if not expected:
                 print(
                     f"warning: approved without --head: bound to {res['head_sha'][:8]}, the "
@@ -3674,6 +3693,77 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     if len(argv) >= 2 and argv[0] == "plan" and argv[1].isdigit():
         return [argv[0], "rollout", *argv[1:]]
     return argv
+
+
+def _has_pull_request(conn, task) -> bool:
+    """Whether a delivery of this task opened (or found) a pull request."""
+    row = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'delivered' "
+        "ORDER BY id DESC LIMIT 1",
+        (task["id"],),
+    ).fetchone()
+    try:
+        payload = json.loads(row["payload"] or "{}") if row is not None else {}
+    except ValueError:
+        return False
+    return bool(payload.get("pr_url") or payload.get("pr_exists"))
+
+
+def _base_outside_below(conn, task) -> str | None:
+    """Why this approval's range would leave a commit below it unreviewed, or None.
+
+    Said at approve time so it is heard early; `mm stack merge` refuses it anyway.
+    Only a definite answer refuses here: with no reviewed head below yet, or a
+    forge that can't be read, the merge decides.
+    """
+    from middle_manager import gh_stack, stack_merge
+    from middle_manager.review import ReviewError, _recorded_base
+    from middle_manager.state import store
+
+    try:
+        base = _recorded_base(conn, task)
+    except ReviewError:
+        return None  # the approval itself says so
+    lower_id = task["stacked_on_task"]
+    lower = store.get_task(conn, int(lower_id)) if lower_id else None
+    below = None
+    if lower is not None and not (lower["merged_sha"] or lower["merged_at"]):
+        below, _event, _why = stack_merge._approved_head(conn, int(lower_id))
+        if below is None:
+            return None
+    try:
+        ctx = gh_stack.repo_context(conn, task)
+    except Exception:  # noqa: BLE001 - no context, no early word; the merge checks
+        return None
+    inside, why = stack_merge.base_below(
+        conn, task, below, cwd=ctx.cwd, default_branch=ctx.base, base=base
+    )
+    return why if inside is False else None
+
+
+def _worktree_gone(task) -> str | None:
+    """Why there is no worktree to approve from, or ``None`` when there is one."""
+    if task is None:
+        return None
+    from middle_manager.stack_merge import worktree_gone
+
+    return worktree_gone(task)
+
+
+def _forge_elsewhere(conn, task, approved: str) -> str | None:
+    """One line when the pull request on the forge is at another commit than the approval."""
+    if task is None or not _has_pull_request(conn, task):
+        return None
+    from middle_manager.stack_merge import forge_head
+
+    on_forge = forge_head(conn, task)
+    if not on_forge or on_forge == approved.lower():
+        return None
+    return (
+        f"note: the pull request on the forge is at {on_forge[:12]}, not the approved "
+        f"{approved[:12]}; `mm stack merge` will refuse until that commit is pulled into "
+        "the worktree and reviewed"
+    )
 
 
 def _record_merge_authority(allow: bool, quote: str) -> int:
