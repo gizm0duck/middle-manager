@@ -36,7 +36,8 @@ commands, and moments, not feelings.
 **`--self` — your own assessment**
 - What did you learn that the next person should know? (Put durable facts in the
   repo's `notes.md` too; the reflection is for the *lesson*, the note is for the
-  *fact*.)
+  *fact*. Your manager confirms a lesson at the source before it becomes a
+  learning that every later worker in this repository is given.)
 - What went well, and what did you do that caused it?
 - What went badly or cost time, and what would you do differently?
 - What would have made this task easier — a tool, a fixture, a fact in the brief?

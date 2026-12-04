@@ -100,13 +100,19 @@ works end to end right now:
   next cycle actually got better. If I want to change a model ceiling, config,
   authority, or another structural boundary, it remains a proposal until you approve
   it. Performance reviews. Apparently management applies to management too.
-- **I remember — at two levels, and I keep a board.** Every instance keeps durable
-  notes under `.mm/memory/`: an **instance level** that spans all your repos (your
-  preferences, how the repos relate, *my own work board* of what's delegated and
-  done, and the improvement experiments we've aligned on) and a **per-repo level**
-  on top (`repos/<name>/` with the build/test
-  incantations, conventions, gotchas, and a progress log). Learn it once and I've got
-  it; I don't make you re-explain your own codebase every session. The per-repo files
+- **I remember what lasts, and I forget what's done.** I keep two kinds of memory
+  and tell them apart when you tell me something. A **learning** changes how I work
+  from now on, for you, one repository or one workflow (`mm learn`). It comes only
+  from your own corrections, quoted and dated, or from a problem I solved with the
+  evidence to show for it. A **note** serves one piece of work and retires itself
+  when that work is over (`mm note`): "finish what's running, then stop" doesn't
+  haunt me next month. I say in one line which one I picked, so you can correct me.
+  Once a week I sweep for stale notes and learnings that contradict each other, and
+  put them on your desk to settle; nothing is deleted, only archived. Each repo
+  also has a reference sheet (`repos/<name>/` with the build/test incantations, key
+  paths, and a progress log), and I keep a board of what's delegated and done.
+  Learn it once and I've got it; I don't make you re-explain your own codebase every
+  session, and my session start stays small. The per-repo files
   double as a back channel — my workers post their plan up front and log progress there,
   so I can review the approach *early*, catch a wrong turn while it's still cheap to fix,
   and nudge them back on course — all without breaking their concentration or bugging you
@@ -269,12 +275,13 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
 - `routines/` — the routines I built for the work you ask for again and again:
   each one's manifest, scripts, skill, state and every run. Local to this machine
   and never committed (`mm hygiene check` refuses them even under `git add -f`).
-- `memory/` — durable, human-readable notes in two tiers: per-instance/manager
-  (`preferences.md`, `relationships.md`, `tasks.md` — the manager's work board — and
-  `improvements.md` — aligned performance experiments)
-  and the per-repo shared worker workspace (`repos/<name>/notes.md`, and `tasks.md`
-  for the repo's durable follow-ups; live progress is `mm progress`, in state) so
-  learnings survive sessions.
+- `memory/`: human-readable files beside the state, namely the generated work board
+  (`tasks.md`), the latest handoff snapshot (`handoff.md`), the curated history of
+  performance reviews (`improvements.md`), and the per-repo shared worker workspace
+  (`repos/<name>/notes.md`, and `tasks.md` for the repo's durable follow-ups; live
+  progress is `mm progress`, in state). Learnings and notes themselves live in the
+  state database (`mm learn`, `mm note`); older `preferences.md` and
+  `relationships.md` files are kept until `mm memory triage` sorts them.
 - `tools/`, `worktree-pools/`, `run/` — companions, task worktrees, and supervisor
   sockets.
 - `probes/` — raw provider-probe evidence.

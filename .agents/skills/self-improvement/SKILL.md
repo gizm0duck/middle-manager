@@ -7,7 +7,9 @@ description: >-
   assess your own performance from durable evidence, propose measurable
   improvements, and align them with the user. Use when something looks degraded or
   stuck, when you notice you're repeating an inefficient path, or when `mm` surfaces
-  a due assessment. Mechanics live in `mm`; this skill owns the judgment and the
+  a due assessment, which also sweeps memory (`mm memory sweep`), checks active
+  learnings for promotion to the runtime (`mm learn promote`), and records the
+  experiments. Mechanics live in `mm`; this skill owns the judgment and the
   guardrails.
 user-invocable: false
 ---
@@ -42,9 +44,15 @@ Prefer the reversible repair over stopping to ask.
 
 Notice inefficiency and adjust, staying inside the stated objective:
 
-- **Reuse memory before re-asking.** Check durable decisions (`mm decision list`) — a
-  still-valid decision beats another escalation. When the user resolves something
-  reusable, record it (`mm answer ... --scope task|run|global`).
+- **Reuse memory before re-asking.** Check learnings, active notes and durable
+  decisions (`mm learn list`, `mm note list`, `mm decision list`). A still-valid one
+  beats another escalation. When the user resolves something reusable, record it
+  (`mm answer ... --scope task|run|global`), and when it changes how you work from
+  now on, record it as a learning too (the `durable-memory` skill).
+- **Turn a solved problem into a learning.** When you find why a gate kept failing,
+  a repository quirk that cost a cycle, or how a tool really behaves, record it
+  with its evidence (`mm learn add ... --source problem --evidence ...`) at the
+  narrowest true scope, so no worker pays for it twice.
 - **Right-size the worker.** If the evidence shows a task didn't need the big model,
   route the next like it to the smallest eligible worker. Don't pay senior rates for
   junior work.
@@ -86,19 +94,38 @@ retrospective.
   decisions that actually require their authority. Model/reasoning/spend ceilings,
   config, standing authority, framework code, hooks, skills, and safety boundaries
   are proposals until the user approves them.
+- **Sweep memory at every review.** Run `mm memory sweep` (it also runs weekly
+  from the heartbeat). It puts likely-stale notes on the deck as one batch card and
+  each possible conflict between learnings (with each other, with the runtime, or
+  with a repository's own rules) as its own card, with your recommendation
+  preselected. It retires nothing itself; carry out the user's answers. Each answer
+  is recorded as a decision, so the same conflict never comes back.
+- **Check learnings for promotion.** Read the active learnings (`mm learn list`)
+  for ones that would help every installation, not just this user and these
+  repositories. Each is a proposal for the runtime: an issue, or a pull request
+  when the user has you change mm, written by the `improve-middle-manager` rules
+  and with the user's approval. Once the runtime says it, mark the learning with
+  `mm learn promote ID --ref <issue or PR url>` so it stops loading.
+- **Record the experiments.** `mm assessment complete` and `mm assessment align`
+  hold them, and SQLite is authoritative. While an aligned experiment runs, its
+  behavior change is a note that ends at the next review (`mm note add "..."
+  --until date:YYYY-MM-DD`), so it loads only while it is being tested. One that
+  worked becomes a learning with the review as its evidence; one that did not is
+  retired. `.mm/memory/improvements.md` keeps the curated history.
 - **Make alignment durable and contextual.** Record the user's approval, revision,
-  or dismissal and the premises behind it; keep the curated plan in
-  `.mm/memory/improvements.md` while SQLite remains authoritative. Reuse it while
-  those premises still hold; do not relitigate an unchanged decision. If material
-  evidence, scope, constraints, or product direction has changed, explain the delta
-  and align again rather than treating a one-off answer as permanent policy.
+  or dismissal and the premises behind it. Reuse it while those premises still
+  hold; do not relitigate an unchanged decision. If material evidence, scope,
+  constraints, or product direction has changed, explain the delta and align again
+  rather than treating a one-off answer as permanent policy.
 
 ## Guardrails (hard)
 
 - **Never edit this framework's own source, contract, config, or skills to
   "optimize."** That is out of scope for you and would undercut the safety model.
-  Your improvements live in durable decisions, in how you route and sequence work,
-  and in proposals to the user — not in the machinery you run on.
+  Your improvements live in learnings, in durable decisions, in how you route and
+  sequence work, and in proposals to the user, not in the machinery you run on. A
+  learning reaches the runtime only by promotion, through an issue or pull request
+  the user approves.
 - **What you propose for Middle Manager carries nothing private.** Middle Manager
   is public; the repositories you manage usually aren't. When the user does have
   you change mm, or you write up an improvement for them to contribute back, keep
