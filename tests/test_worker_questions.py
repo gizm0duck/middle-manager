@@ -63,6 +63,17 @@ def _settled(task_id: int) -> bool:
     return _status(task_id) in ("blocked", "worker_stopped", "worker_done", "failed")
 
 
+def _turn_recorded(supervisor, task_id: int) -> bool:
+    """The turn's runner thread has finished, its tail included.
+
+    A failed turn hands back an untouched worktree after its status is written,
+    and a resume asked for meanwhile is refused (`releasing`) rather than
+    launched into a worktree being removed.
+    """
+    thread = supervisor._threads.get(task_id)
+    return thread is None or not thread.is_alive()
+
+
 def _blocked_task(supervisor, added) -> int:
     task_id = supervisor.dispatch_task(
         repo=added.name, title="asks", instructions=f"BLOCKNOTE:{QUESTION}", provider="fake"
@@ -239,10 +250,12 @@ def _failed_after_a_blocked_note(supervisor, added, note: str = QUESTION) -> int
     task_id = supervisor.dispatch_task(
         repo=added.name, title="asks then dies", instructions="HOLD:5 x", provider="fake"
     )["task_id"]
-    _wait_for(lambda: _live(task_id))
+    # A row is live from registration, before its process starts; kill() before
+    # the process exists does nothing, and the worker then finishes its turn.
+    _wait_for(lambda: supervisor._runners[task_id].is_running())
     progress.record(task_id, phase="blocked", note=note)
     supervisor._runners[task_id].kill()
-    _wait_for(lambda: _settled(task_id) and not _live(task_id))
+    _wait_for(lambda: _settled(task_id) and _turn_recorded(supervisor, task_id))
     return task_id
 
 
@@ -309,7 +322,7 @@ def test_the_newest_turn_is_the_one_turn_end_draws(team, monkeypatch) -> None:
     supervisor, added = team
     task_id = _blocked_task(supervisor, added)
     supervisor.resume_task(task_id, "FAIL")  # a later turn that asks nothing and fails
-    _wait_for(lambda: _status(task_id) == "failed" and not _live(task_id))
+    _wait_for(lambda: _status(task_id) == "failed" and _turn_recorded(supervisor, task_id))
 
     with pytest.raises(SupervisorError, match="nothing to answer"):
         supervisor.answer_question(task_id, "use /v2/users")
