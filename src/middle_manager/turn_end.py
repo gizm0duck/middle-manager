@@ -328,6 +328,9 @@ class PushResult:
     held_for_review: str | None = None
     #: The push was cut at its time limit and the remote does not show the commit.
     timed_out: bool = False
+    #: Not pushed because the turn stopped being the task's: closed, delivered or
+    #: resumed while it was being recorded. Why, in words.
+    over: str | None = None
 
     @property
     def note(self) -> str:
@@ -445,7 +448,7 @@ def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
     return first[0] if first else ""
 
 
-def push_lease_branch(conn, task_id: int) -> PushResult:
+def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     """Push a task's worktree head to its own lease branch. Never forces.
 
     The branch is named after the task and nothing else writes to it, so this is
@@ -456,12 +459,25 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
     A branch that backs an open pull request is not pushed at all: the commits
     would land on that pull request unreviewed. The result says so, and an event
     records that they wait for ``mm review approve`` and ``mm deliver``.
+
+    ``turn_over``, from the end of a worker's turn, says why the turn is no
+    longer the task's (or None). It is asked again before each outward step, the
+    fetch and the push with its hooks: a task closed or delivered meanwhile gets
+    nothing pushed onto its branch.
     """
     from middle_manager import lifecycle, stacks
+
+    def over() -> PushResult | None:
+        why = turn_over() if turn_over is not None else None
+        if why is None:
+            return None
+        return PushResult(task_id=task_id, pushed=False, stderr=f"not pushed: {why}", over=why)
 
     task = store.get_task(conn, task_id)
     if task is None:
         return PushResult(task_id=task_id, pushed=False, stderr="there is no such task")
+    if (stop := over()) is not None:
+        return stop
     try:
         lifecycle.require_live_lease(conn, task_id)
     except lifecycle.LifecycleError as exc:
@@ -556,11 +572,15 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
             sha=sha,
             stderr=refused or "the worktree has no head commit to push",
         )
+    if (stop := over()) is not None:
+        return stop
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     repos.prepare_shallow_push(
         worktree, remote, [default_branch, branch], timeout=stacks.GIT_TIMEOUT_SECONDS
     )
     limit = push_time_limit(conn, task)
+    if (stop := over()) is not None:
+        return stop
     proc = _run_push(["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"], limit)
     if proc is None:
         # Cut at the limit: the remote may have taken it all the same (a slow
@@ -616,7 +636,7 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
 
 
 def rescue_unpushed(
-    conn, task_id: int, verdict: StopVerdict
+    conn, task_id: int, verdict: StopVerdict, *, turn_over=None
 ) -> tuple[StopVerdict, PushResult | None]:
     """Push for a worker that said it finished, and judge the turn again.
 
@@ -645,7 +665,9 @@ def rescue_unpushed(
     unpushed = stacks.unpushed_commits(conn, task) if task is not None else 0
     if unpushed <= 0:
         return verdict, None
-    pushed = push_lease_branch(conn, task_id)
+    pushed = push_lease_branch(conn, task_id, turn_over=turn_over)
+    if pushed.over is not None:
+        return verdict, pushed
     if pushed.pushed:
         return why_stopped(conn, task_id), pushed
     if verdict.unpushed:

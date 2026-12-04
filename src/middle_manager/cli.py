@@ -1991,7 +1991,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
         return 0 if tools["ok"] else 1
     for e in entries:
         print(health.describe(e))
-    troubled = [e for e in entries if e["verdict"] != "alive"]
+    troubled = [e for e in entries if e["verdict"] not in ("alive", "finishing")]
     return 1 if troubled or not tools["ok"] else 0
 
 
@@ -2758,6 +2758,10 @@ def _cmd_status(args: argparse.Namespace) -> int:
         entries = health.check(init_db(), quiet_after=health.quiet_threshold())
         dead = [e for e in entries if e["verdict"] == "dead"]
         quiet = [e for e in entries if e["verdict"] == "quiet"]
+        finishing = [e for e in entries if e["verdict"] == "finishing"]
+        if finishing:
+            ids = ", ".join(str(e["task_id"]) for e in finishing)
+            print(f"health:  finishing its turn (committing, pushing) — task(s) {ids}")
         if dead:
             ids = ", ".join(str(e["task_id"]) for e in dead)
             print(

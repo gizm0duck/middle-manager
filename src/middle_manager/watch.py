@@ -489,12 +489,17 @@ def tick(
     new_events: dict[str, int] = {}
     last_id = since_event_id
     for row in conn.execute(
-        "SELECT id, kind FROM events WHERE id > ? ORDER BY id", (since_event_id,)
+        "SELECT id, kind, json_extract(payload, '$.reason_code') AS reason_code "
+        "FROM events WHERE id > ? ORDER BY id",
+        (since_event_id,),
     ).fetchall():
         last_id = int(row["id"])
         kind = str(row["kind"])
         if kind.startswith(NOISE_PREFIXES) or kind == health.DRIFT_EVENT:
             continue  # drift has its own line, so it isn't counted twice
+        if kind == "runner_superseded" and row["reason_code"] == "task_over":
+            # The close, delivery or cancel that ended the task was the news.
+            continue
         new_events[kind] = new_events.get(kind, 0) + 1
     # Plan news and what retired are read over exactly the events this tick counted,
     # so a line that lands mid-tick is said on the next tick rather than passed by
