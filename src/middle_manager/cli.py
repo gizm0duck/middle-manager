@@ -716,7 +716,25 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
             "worker resumes with its full brief (`mm resume <id>`).",
             file=err,
         )
-        return 1, None
+        # Unknown, not refused: a plan part keeps its claim on this (plan_parts.py).
+        return 1, {"ok": False, "unknown": True}
+    except (OSError, json.JSONDecodeError) as exc:
+        # The request went out and the connection broke before a whole answer came
+        # (a truncated reply too): as unknown as a timeout, since the supervisor may
+        # have made the task.
+        print(
+            f"dispatch: the connection to the supervisor broke before it answered ({exc}); "
+            "it may still be starting the task. Check `mm status` before dispatching again.",
+            file=err,
+        )
+        return 1, {"ok": False, "unknown": True}
+    if not resp:
+        print(
+            "dispatch: the supervisor closed the connection without an answer; it may still "
+            "be starting the task. Check `mm status` before dispatching again.",
+            file=err,
+        )
+        return 1, {"ok": False, "unknown": True}
     if not resp.get("ok"):
         print(f"dispatch failed: {resp.get('error')}", file=err)
         return 1, None
