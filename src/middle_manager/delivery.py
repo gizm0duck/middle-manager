@@ -496,7 +496,13 @@ def deliver(
     return DeliveryResult(task_id, branch, head, pushed, pr_url, note, pr_exists=pr_exists)
 
 
-def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> DeliveryResult:
+def record_merged(
+    task_id: int,
+    merged_sha: str,
+    *,
+    note: str | None = None,
+    refuse_live_worker: bool = False,
+) -> DeliveryResult:
     """Record delivery against a commit that is already merged upstream. Pushes nothing.
 
     When the manager merges a task's PR on GitHub outside ``mm deliver``, the task
@@ -506,9 +512,11 @@ def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> 
     pure bookkeeping: it names the merge commit and closes the task out.
 
     A squash or rebase merge produces a *new* commit that the task's worktree has
-    never seen, so the SHA is validated by shape only and taken at its word. A task
-    whose worker is still running is refused: recording it over would tear down the
-    database that worker is using.
+    never seen, so the SHA is validated by shape only and taken at its word.
+
+    A task whose worker is still running is refused when ``refuse_live_worker`` is
+    set (`mm deliver --merged`, typed by hand). Callers that saw the merge on the
+    forge record it anyway and leave the worker's compose stack up.
     """
     if not _SHA_RE.match((merged_sha or "").strip()):
         raise DeliveryError(
@@ -543,17 +551,13 @@ def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> 
             note=f"merge {recorded[:8]} was already recorded; nothing changed",
         )
     # A worker that is still running would keep editing a task this marks over, and
-    # the compose teardown below would pull its database out from under it. A wrong
-    # task id must not be able to do that.
-    live = store.live_runners_for_task(conn, task_id)
-    if live or task["status"] in ("requested", "in_progress"):
+    # the compose teardown below would pull its database out from under it. Typed by
+    # hand, that is most likely a wrong task id, so it is refused. A merge the
+    # forge reports is a fact and is recorded, but the worker's database stays up.
+    live = live_worker(conn, task)
+    if live and refuse_live_worker:
         conn.rollback()
-        raise DeliveryError(
-            f"task {task_id} still has a worker running (status {task['status']}"
-            f"{', ' + str(len(live)) + ' live runner(s)' if live else ''}); refusing to record "
-            "it merged. Check the task id; if it is right, let the turn end first. If no "
-            "worker is really running, run `mm reconcile` and try again."
-        )
+        raise DeliveryError(refusal_for_live_worker(task, live, action="record it merged"))
     # Record the landing on the task, not only in the event stream: a delivered
     # task never leaves that status, so without a merge on the row the heartbeat
     # would re-ask the forge about this branch on every tick, forever.
@@ -571,10 +575,25 @@ def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> 
             "pr_url": None,
             "merged_outside_mm": True,
             "note": note or "recorded against an already-merged commit; nothing was pushed",
+            "compose_teardown_skipped": (
+                f"a worker is still running ({live}); its compose stack was left up"
+                if live
+                else None
+            ),
         },
         run_id=task["run_id"],
         task_id=task_id,
     )
+    summary = f"recorded as delivered at {merged_sha[:8]} (already merged; nothing pushed)"
+    if live:
+        return DeliveryResult(
+            task_id=task_id,
+            branch=branch,
+            head_sha=merged_sha,
+            pushed=False,
+            pr_url=None,
+            note=f"{summary}; a worker is still running ({live}), so its compose stack was left up",
+        )
     # The task is over, so the database it brought up for itself is over too. This
     # is the last moment anything knows the stack belongs to this task.
     torn_down = compose.teardown_for_task(task_id, trigger="deliver --merged", conn=conn)
@@ -584,8 +603,33 @@ def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> 
         head_sha=merged_sha,
         pushed=False,
         pr_url=None,
-        note=f"recorded as delivered at {merged_sha[:8]} (already merged; nothing pushed)",
+        note=summary,
         compose=torn_down,
+    )
+
+
+def live_worker(conn, task) -> str | None:
+    """Why ``task`` still has a worker running, or None when it has none.
+
+    A live runner row is a running process; a ``requested`` or ``in_progress``
+    status is a dispatch or a turn the runtime believes is under way, even when the
+    supervisor that owned it is gone.
+    """
+    live = store.live_runners_for_task(conn, int(task["id"]))
+    if live:
+        return f"status {task['status']}, {len(live)} live runner(s)"
+    if task["status"] in ("requested", "in_progress"):
+        return f"status {task['status']}"
+    return None
+
+
+def refusal_for_live_worker(task, live: str, *, action: str) -> str:
+    task_id = int(task["id"])
+    return (
+        f"task {task_id} still has a worker running ({live}); refusing to {action}. Check "
+        "the task id; if it is right, let the turn end first. If no worker is really "
+        f"running: `mm reconcile` clears a dead runner, and when there is no runner at "
+        f'all, `mm task set-status {task_id} <status> --note "..."` repairs the status.'
     )
 
 

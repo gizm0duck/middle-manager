@@ -1315,8 +1315,16 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 args.findings or "",
                 head=head if expected else None,
                 note=args.note or "",
+                pinned=bool(expected),
             )
             print(f"approved task {args.task_id} at {res['head_sha'][:8]}")
+            if not expected:
+                print(
+                    f"warning: approved without --head: bound to {res['head_sha'][:8]}, the "
+                    "head right now; pass the head `mm review show` printed so a commit "
+                    "that lands in between is never approved unseen",
+                    file=sys.stderr,
+                )
             if res["note"]:
                 print(f"note recorded with the approval: {res['note']}")
             if args.risk:
@@ -1362,7 +1370,7 @@ def _cmd_deliver(args: argparse.Namespace) -> int:
 
     try:
         if args.merged:
-            res = record_merged(args.task_id, args.merged)
+            res = record_merged(args.task_id, args.merged, refuse_live_worker=True)
             print(f"task {res.task_id}: {res.note}")
             line = compose.describe(res.compose)
             if line:

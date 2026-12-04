@@ -161,6 +161,8 @@ def _stack(source_repo, layers: int) -> tuple[list[int], list[str]]:
         if ids:
             fields.update(stacked_on=branches[-1], stacked_on_task=ids[-1])
         store.update_task_fields(conn, task_id, **fields)
+        # A layer with a pull request has been delivered; its worker is done.
+        store.set_task_status(conn, task_id, "delivered")
         ids.append(task_id)
         branches.append(branch)
     return ids, branches
@@ -457,6 +459,25 @@ def test_merging_names_a_layer_merges_up_to_it_when_the_layers_above_have_no_pr(
     assert [item["task_id"] for item in result.merged] == ids[:2]
     assert any(f"merging up to task {ids[1]}" in note for note in result.notes)
     assert not store.get_task(init_db(), ids[2])["merged_sha"]
+
+
+def test_a_layer_with_a_live_worker_refuses_the_merge_before_any_forge_call(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """Once a layer merges its merge is recorded, so the only safe stop is before it."""
+    ids, branches = _stack(source_repo, 3)
+    conn = init_db()
+    store.register_runner(conn, runner_id="r-live", task_id=ids[1], provider="fake", pid=1)
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+
+    for layer_by_layer in (False, True):
+        with pytest.raises(stacks.StackError) as refused:
+            stack_merge.merge_stack(ids[2], layer_by_layer=layer_by_layer, sleep=_no_sleep)
+        assert f"layer task {ids[1]} still has a worker running" in str(refused.value)
+        assert "Nothing was merged" in str(refused.value)
+    assert fake.calls == [], "the forge was never asked anything"
+    assert all(not store.get_task(init_db(), task_id)["merged_sha"] for task_id in ids)
 
 
 def test_merging_without_merge_authority_raises_and_touches_nothing(

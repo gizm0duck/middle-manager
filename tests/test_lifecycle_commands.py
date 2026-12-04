@@ -256,9 +256,11 @@ def test_deliver_merged_refuses_a_task_whose_worker_is_running(mm_home, capsys):
     task_id = store.add_task(conn, run_id=run_id, title="still working")
     store.set_task_status(conn, task_id, "in_progress")
     sha = "0123456789abcdef0123456789abcdef01234567"
-    with pytest.raises(DeliveryError) as exc:
-        record_merged(task_id, sha)
-    assert "still has a worker running" in str(exc.value)
+    assert main(["deliver", str(task_id), "--merged", sha]) == 1
+    err = capsys.readouterr().err
+    assert "still has a worker running" in err
+    # No runner row is something `mm reconcile` cannot see; the repair is named.
+    assert f"mm task set-status {task_id}" in err
     assert _status(task_id) == "in_progress"
     assert store.get_task(init_db(), task_id)["merged_sha"] is None
     assert _events(task_id, "delivered") == []
@@ -266,9 +268,26 @@ def test_deliver_merged_refuses_a_task_whose_worker_is_running(mm_home, capsys):
     # A live runner row refuses too, whatever the status says.
     store.set_task_status(conn, task_id, "worker_done")
     store.register_runner(conn, runner_id="r-live", task_id=task_id, provider="fake", pid=1)
-    assert main(["deliver", str(task_id), "--merged", sha]) == 1
-    assert "still has a worker running" in capsys.readouterr().err
+    with pytest.raises(DeliveryError) as exc:
+        record_merged(task_id, sha, refuse_live_worker=True)
+    assert "1 live runner(s)" in str(exc.value)
     assert _status(task_id) == "worker_done"
+
+
+def test_a_merge_seen_on_the_forge_is_recorded_but_a_live_workers_stack_stays_up(mm_home):
+    """The heartbeat and `mm stack merge` report a fact: record it, keep the database."""
+    conn = init_db()
+    run_id = store.create_run(conn, "objective")
+    task_id = store.add_task(conn, run_id=run_id, title="merged while reworking")
+    store.set_task_status(conn, task_id, "in_progress")
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    res = record_merged(task_id, sha, note="mm watch observed pull request #9 merged")
+    assert res.compose is None
+    assert "compose stack was left up" in res.note
+    assert store.get_task(init_db(), task_id)["merged_sha"] == sha
+    delivered = _events(task_id, "delivered")
+    assert delivered[-1]["compose_teardown_skipped"].startswith("a worker is still running")
+    assert _events(task_id, "compose_down") == []
 
 
 def test_deliver_merged_does_not_need_an_approved_review(server, source_repo):

@@ -142,3 +142,22 @@ def test_approve_with_head_refuses_a_commit_that_landed_after_the_review(
     current = build_bundle(task_id).head_sha
     assert main(["review", "approve", str(task_id), "--head", current[:8]]) == 0
     assert is_approved_at_head(task_id)[0] is True
+
+    from middle_manager.state import init_db
+
+    def _reviewed_payloads() -> list[dict]:
+        import json
+
+        rows = init_db().execute(
+            "SELECT payload FROM events WHERE task_id = ? AND kind = 'reviewed' ORDER BY id",
+            (task_id,),
+        )
+        return [json.loads(row["payload"]) for row in rows]
+
+    assert _reviewed_payloads()[-1]["pinned"] is True
+    capsys.readouterr()
+
+    # Without --head it still approves, but says what it bound to and records that.
+    assert main(["review", "approve", str(task_id)]) == 0
+    assert f"approved without --head: bound to {current[:8]}" in capsys.readouterr().err
+    assert _reviewed_payloads()[-1]["pinned"] is False
