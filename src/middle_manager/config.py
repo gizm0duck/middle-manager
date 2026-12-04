@@ -11,6 +11,7 @@ known, flat-ish schema.
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
@@ -169,6 +170,9 @@ class HealthPolicy:
     plan_minutes: int = 10
     # Finished task stacks still consume Docker networks and database ports.
     max_stale_stacks: int = 4
+    #: The free disk space, in GB, a launch that creates or rebuilds a worktree
+    #: needs. `MM_MIN_FREE_GB` on a single command overrides it for that launch.
+    min_free_gb: float = 5.0
 
 
 @dataclass
@@ -306,6 +310,13 @@ class MMConfig:
             raise ConfigError("health.plan_minutes must be at least 1")
         if self.health.max_stale_stacks < 0:
             raise ConfigError("health.max_stale_stacks must be zero or greater")
+        if (
+            isinstance(self.health.min_free_gb, bool)
+            or not isinstance(self.health.min_free_gb, int | float)
+            or not math.isfinite(self.health.min_free_gb)
+            or self.health.min_free_gb < 0
+        ):
+            raise ConfigError("health.min_free_gb must be a finite number of GB, zero or greater")
         for name in ("input_ceiling_per_task", "input_ceiling_per_review"):
             value = getattr(self.usage, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:

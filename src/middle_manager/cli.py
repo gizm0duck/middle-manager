@@ -219,11 +219,14 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 cfg.health.plan_minutes = args.plan_minutes
             if args.max_stale_stacks is not None:
                 cfg.health.max_stale_stacks = args.max_stale_stacks
+            if getattr(args, "min_free_gb", None) is not None:
+                cfg.health.min_free_gb = args.min_free_gb
             save_config(cfg)
             print(
                 f"worker health: flag a worker after {cfg.health.quiet_minutes}m of silence, "
                 f"or {cfg.health.plan_minutes}m without a plan; refuse dispatch above "
-                f"{cfg.health.max_stale_stacks} stale compose stack(s)"
+                f"{cfg.health.max_stale_stacks} stale compose stack(s); a new worktree needs "
+                f"{cfg.health.min_free_gb:g} GB free"
             )
             return 0
         if args.config_cmd == "assessments":
@@ -764,7 +767,7 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
         )
         return 1, {"ok": False, "unknown": True}
     if not resp.get("ok"):
-        print(f"dispatch failed: {resp.get('error')}", file=err)
+        print(_launch_failed("dispatch", resp), file=err)
         return 1, None
     print(
         f"dispatched task {resp['task_id']} in run {resp['run_id']} (branch {resp['branch']})",
@@ -1159,6 +1162,33 @@ _FORCE_UNREVIEWED_HELP = (
 )
 
 
+def _launch_failed(verb: str, resp: dict) -> str:
+    """A supervisor refusal as the CLI says it, with what only a person asking needs.
+
+    The disk gate in the supervisor leaves out how much `mm worktree prune` would
+    reclaim: measuring it walks every worktree, too dear for a retry loop.
+    """
+    line = f"{verb} failed: {resp.get('error')}"
+    if resp.get("code") == "disk":
+        from middle_manager import preflight
+
+        line += f" {preflight.reclaim_hint()}"
+    return line
+
+
+def _floor_gb(raw: str) -> float:
+    """``--min-free-gb``: a finite number of GB, zero or more."""
+    from middle_manager import preflight
+
+    try:
+        value = preflight.parse_floor(raw, where="--min-free-gb")
+    except preflight.FloorError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if value is None:
+        raise argparse.ArgumentTypeError("--min-free-gb needs a number of GB")
+    return value
+
+
 def _cmd_resume(args: argparse.Namespace) -> int:
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
 
@@ -1174,7 +1204,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     if not resp.get("ok"):
-        print(f"resume failed: {resp.get('error')}", file=sys.stderr)
+        print(_launch_failed("resume", resp), file=sys.stderr)
         return 1
     print(
         f"resuming task {args.task_id} (session {resp.get('resumed_session')}) — "
@@ -1212,7 +1242,11 @@ def _cmd_steer(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     if not resp.get("ok"):
-        print(f"steer failed: {resp.get('error')}", file=sys.stderr)
+        print(
+            f"{_launch_failed('steer', resp)}\nYour message was not queued; send it again "
+            "once that is fixed.",
+            file=sys.stderr,
+        )
         return 1
     status = resp.get("status")
     line = f"steer task {args.task_id}: mode={resp.get('mode')}"
@@ -1239,7 +1273,7 @@ def _cmd_answer(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     if not resp.get("ok"):
-        print(f"answer failed: {resp.get('error')}", file=sys.stderr)
+        print(_launch_failed("answer", resp), file=sys.stderr)
         return 1
     if resp.get("decision_id") is None:
         print(f"resuming task {args.task_id}; no decision stored (the note had no text)")
@@ -2650,6 +2684,15 @@ def build_parser() -> argparse.ArgumentParser:
     health_cfg.add_argument("--quiet-minutes", dest="quiet_minutes", type=int, default=None)
     health_cfg.add_argument("--plan-minutes", dest="plan_minutes", type=int, default=None)
     health_cfg.add_argument("--max-stale-stacks", dest="max_stale_stacks", type=int, default=None)
+    health_cfg.add_argument(
+        "--min-free-gb",
+        dest="min_free_gb",
+        type=_floor_gb,
+        default=None,
+        help="free disk space (GB) a launch that creates or rebuilds a worktree needs "
+        "(default 5; every launch needs 1 GB whatever this says); MM_MIN_FREE_GB on one "
+        "command overrides it for that command",
+    )
     config.set_defaults(func=_cmd_config)
 
     repo = sub.add_parser("repo", help="register and sync repositories")

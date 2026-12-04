@@ -195,7 +195,8 @@ def test_dispatch_refuses_a_claude_worker_with_no_tools(server, source_repo, mon
 
     message = str(exc.value)
     assert "no tools at all" in message
-    assert "mm config claude --reset" in message
+    # The empty list is the supervisor's own environment: the config cannot fix it.
+    assert "mm supervisor stop" in message and "MM_CLAUDE_ALLOWED_TOOLS" in message
     # Refused before any state existed: no task row, no lease.
     from middle_manager.state import init_db
 

@@ -13,6 +13,7 @@ starting point and the gate a worker is handed are checked, not assumed.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -79,15 +80,78 @@ def title_from_brief(text: str) -> str | None:
     return None
 
 
-def min_free_gb() -> float:
-    """The free-space floor a dispatch requires, in gigabytes (env-overridable)."""
-    raw = os.environ.get(MIN_FREE_GB_ENV)
-    if not raw:
-        return DEFAULT_MIN_FREE_GB
+#: What a launch into a worktree that already exists needs: nothing is checked
+#: out, so the full floor would only stop the manager answering a blocked worker
+#: on a nearly full disk.
+HARD_FLOOR_GB = 1.0
+
+
+class FloorError(PreflightError):
+    """A disk floor that is not a finite number of GB, zero or more."""
+
+
+def parse_floor(raw: object, *, where: str) -> float | None:
+    """``raw`` as a floor in GB; None when unset. Anything else is refused, by name.
+
+    A floor of ``nan``, ``-3`` or ``junk`` used to read as zero or as unset: the
+    first two removed the floor altogether, the last was dropped without a word.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    value: float | None = None
+    if not isinstance(raw, bool):
+        try:
+            value = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            value = None
+    if value is None or not math.isfinite(value) or value < 0:
+        raise FloorError(
+            f"{where} is {raw!r}; a disk floor must be a number of GB, zero or more "
+            f"(the {HARD_FLOOR_GB:g} GB every launch needs is fixed)"
+        )
+    return value
+
+
+def disk_floor(requested: object = None) -> tuple[float, str]:
+    """The free-space floor for a new worktree, in GB, and where it came from.
+
+    ``requested`` is the ``MM_MIN_FREE_GB`` of the command a person ran, carried
+    to the supervisor with the request, so the override works where the check
+    runs. Then this process's own environment, then the standing
+    ``health.min_free_gb`` setting, then the default. The source is one of
+    ``command``, ``environment``, ``config`` or ``default``. An override lowers
+    this floor only down to :data:`HARD_FLOOR_GB`, which every launch needs.
+    Raises :class:`FloorError` for a value that is not a finite number >= 0.
+    """
+    value = parse_floor(requested, where=f"the command's {MIN_FREE_GB_ENV}")
+    if value is not None:
+        return max(value, HARD_FLOOR_GB), "command"
+    value = parse_floor(
+        os.environ.get(MIN_FREE_GB_ENV), where=f"{MIN_FREE_GB_ENV} in this process's environment"
+    )
+    if value is not None:
+        return max(value, HARD_FLOOR_GB), "environment"
+    from middle_manager.config import ConfigError, load_config
+
     try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return DEFAULT_MIN_FREE_GB
+        configured = parse_floor(load_config().health.min_free_gb, where="health.min_free_gb")
+    except ConfigError:
+        configured = None
+    if configured is not None:
+        return max(configured, HARD_FLOOR_GB), "config"
+    return DEFAULT_MIN_FREE_GB, "default"
+
+
+def min_free_gb() -> float:
+    """The free-space floor a dispatch requires, in gigabytes."""
+    return disk_floor()[0]
+
+
+def free_space(path: str | Path | None = None) -> tuple[float, Path]:
+    """Free gigabytes on the volume holding ``path`` (the instance root by default)."""
+    target = Path(path) if path is not None else mm_home()
+    probe = target if target.exists() else target.parent
+    return shutil.disk_usage(probe).free / 1e9, probe
 
 
 def check_disk(path: str | Path | None = None, *, floor_gb: float | None = None) -> float:
@@ -97,16 +161,15 @@ def check_disk(path: str | Path | None = None, *, floor_gb: float | None = None)
     gigabytes on a real repository. Dispatching below the floor produces a
     half-created checkout that also blocks the pool until someone removes it.
     """
-    target = Path(path) if path is not None else mm_home()
-    probe = target if target.exists() else target.parent
-    usage = shutil.disk_usage(probe)
-    free_gb = usage.free / 1e9
+    free_gb, probe = free_space(path)
     floor = min_free_gb() if floor_gb is None else floor_gb
     if free_gb < floor:
         raise PreflightError(
             f"only {free_gb:.1f} GB free on the volume holding {probe} (floor {floor:g} GB; "
-            f"set {MIN_FREE_GB_ENV} to change it) — free space before dispatching; a "
-            f"worktree checkout plus a dependency install needs several GB. {reclaim_hint()}"
+            f"`{MIN_FREE_GB_ENV}=<gb>` in front of the command changes it for that command, "
+            "`mm config health --min-free-gb <gb>` for every launch) — free space before "
+            "dispatching; a worktree checkout plus a dependency install needs several GB. "
+            f"{reclaim_hint()}"
         )
     return free_gb
 

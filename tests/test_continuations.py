@@ -204,11 +204,11 @@ def test_an_interrupted_worker_whose_resume_is_refused_is_worker_stopped_not_in_
     real_resume = supervisor._resume_after_interrupt
     taken: list[int] = []
 
-    def steal_then_resume(tid, message, runner_ids):
+    def steal_then_resume(tid, message, runner_ids, *rest):
         _wait_for(lambda: supervisor._active_executions() == [])
         if not taken:
             taken.append(competitor())
-        return real_resume(tid, message, runner_ids)
+        return real_resume(tid, message, runner_ids, *rest)
 
     monkeypatch.setattr(supervisor, "_resume_after_interrupt", steal_then_resume)
     resp = supervisor.steer_task(task_id, "turn left")

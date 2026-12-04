@@ -321,8 +321,9 @@ manager-owned supervisor; it counts active provider executions, not completed
 worktrees awaiting review. The manager should serialize dispatch and resume calls,
 never issue a duplicate resume for a live task, and keep one writer per shared module.
 If a launch failure leaves stale runner state, check worker health and reconcile it
-before retrying. An automatic continuation that loses a capacity race stays queued
-and is retried when a slot frees or on `mm reconcile`; you may also resume it by hand.
+before retrying. An automatic continuation refused at launch (a capacity race, or a
+gate: no tools, low disk, a full pool) stays queued, is said once, and is retried when
+a slot frees, on `mm reconcile` and every minute; you may also resume it by hand.
 
 One supervisor per `.mm` home is enforced by an exclusive lock; a second one refuses
 and changes nothing. There is no distributed scheduler. The cap is an operational

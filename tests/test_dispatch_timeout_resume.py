@@ -38,6 +38,16 @@ def _wait_for(predicate, timeout: float = 15.0) -> None:
     raise AssertionError("timed out waiting")
 
 
+def _turns_recorded(supervisor: Supervisor) -> None:
+    """Wait until every runner thread of ``supervisor`` has finished its turn's tail.
+
+    The status says `failed` before the thread has handed a pristine lease back,
+    which removes the worktree. A second supervisor resuming meanwhile ran its
+    worker in a worktree being removed under it (one run in eight).
+    """
+    _wait_for(lambda: not any(t.is_alive() for t in list(supervisor._threads.values())))
+
+
 def _status(task_id: int) -> str:
     return store.get_task(init_db(), task_id)["status"]
 
@@ -131,7 +141,8 @@ def test_a_first_launch_that_died_before_a_session_resumes_with_its_brief(
 
     monkeypatch.setattr(core, "_adapter_for", lambda _provider: DiesFirst())
     added = repos.add_repo(source_repo)
-    task_id = Supervisor().dispatch_task(
+    first = Supervisor()
+    task_id = first.dispatch_task(
         repo=added.name, title="Add the widget", instructions=BRIEF, provider="fake"
     )["task_id"]
     try:
@@ -156,6 +167,7 @@ def test_a_first_launch_that_died_before_a_session_resumes_with_its_brief(
     assert conn.execute("SELECT 1 FROM runners WHERE task_id = ?", (task_id,)).fetchone()
     assert not conn.execute("SELECT 1 FROM sessions WHERE task_id = ?", (task_id,)).fetchone()
 
+    _turns_recorded(first)
     Supervisor().resume_task(task_id, "try again")
     _wait_for(lambda: len(specs) == 2)
     spec = specs[-1]

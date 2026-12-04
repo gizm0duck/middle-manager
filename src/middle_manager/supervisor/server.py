@@ -329,6 +329,7 @@ class SupervisorServer:
                         starting_sha=request.get("starting_sha"),
                         accepted_preflight=request.get("accepted_preflight"),
                         preflight_reason=request.get("preflight_reason"),
+                        min_free_gb=request.get("min_free_gb"),
                     ),
                 }
             if cmd == "task_status":
@@ -352,6 +353,7 @@ class SupervisorServer:
                         request.get("message"),
                         ends_at=request.get("ends_at"),
                         force_unreviewed=request.get("force_unreviewed"),
+                        min_free_gb=request.get("min_free_gb"),
                     ),
                 }
             if cmd == "steer_task":
@@ -363,6 +365,7 @@ class SupervisorServer:
                         delivery=request.get("delivery") or "append",
                         force_unreviewed=request.get("force_unreviewed"),
                         interrupt_reason=request.get("interrupt_reason"),
+                        min_free_gb=request.get("min_free_gb"),
                     ),
                 }
             if cmd == "answer_question":
@@ -373,6 +376,7 @@ class SupervisorServer:
                         request["answer"],
                         scope=request.get("scope", "run"),
                         rationale=request.get("rationale"),
+                        min_free_gb=request.get("min_free_gb"),
                     ),
                 }
             if cmd == "stop_task":
@@ -388,7 +392,12 @@ class SupervisorServer:
                 return {"ok": True, "shutdown": True}
             return {"ok": False, "error": f"unknown command {cmd!r}"}
         except (SupervisorError, KeyError, ValueError) as exc:
-            return {"ok": False, "error": str(exc)}
+            refused = {"ok": False, "error": str(exc)}
+            # Which launch gate refused, so the CLI can add what only a person
+            # asking needs (the disk refusal's reclaimable figure).
+            if getattr(exc, "code", None):
+                refused["code"] = exc.code
+            return refused
 
     def stop(self) -> None:
         self._stop.set()
