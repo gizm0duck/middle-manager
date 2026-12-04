@@ -53,6 +53,22 @@ def test_worker_context_points_at_absolute_repo_memory(mm_home) -> None:
     assert "plan" in ctx.lower()
 
 
+def test_worker_context_carries_the_protocol_briefs_no_longer_restate(mm_home) -> None:
+    """Issue #149: the how lives in the preamble and the repo's rules, once for every task."""
+    flat = " ".join(memory.worker_context("widgets", task_id=7).split())
+    # The repo's own rules come first, and the plan says how the work is verified.
+    assert "Before you plan, read the repo's rule files" in flat
+    assert "Say how you will verify the work, citing the repo rule or command" in flat
+    assert flat.index("rule files") < flat.index("--phase plan")
+    # A wrong brief or out-of-scope work stops the worker; scope never widens quietly.
+    assert "If the brief turns out wrong" in flat
+    assert '"Flagged, not done"' in flat and "Never widen scope silently" in flat
+    assert '"Outside scope, required to build"' in flat
+    # A gate that fails twice is the user's call, and no gate is loosened.
+    assert "fails twice with a fix in between" in flat and "the user's call" in flat
+    assert "Never loosen or skip a gate" in flat
+
+
 def test_ensure_layout_is_idempotent_and_preserves_edits(mm_home) -> None:
     memory.ensure_memory_layout()
     memory.preferences_path().write_text("# Preferences\n\n- likes terse updates\n")

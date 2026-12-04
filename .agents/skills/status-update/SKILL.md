@@ -123,7 +123,9 @@ stripes, tinted panels, chips, all-caps or matching cards; color only for troubl
    what was not searched.
 2. **Check open pull request and ticket states at the source** (the forge, the
    tracker), not from a summary, a chat message or a helper's paraphrase. States
-   change between the research and the meeting.
+   change between the research and the meeting. A claim about a registered
+   repository's code is read at its latest remote: `mm repo sync <name>` first,
+   unless a ref is named, and the update says which commit was read.
 3. **Before stating that something has not happened** (not sent, not merged, not
    shipped, not decided), confirm it at the system of record or with the owner.
    Absence of evidence in a chat search is not evidence. If you cannot confirm it,

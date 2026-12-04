@@ -2406,8 +2406,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="COMMAND",
         help=(
-            "the scoped suite a worker runs before reporting done, e.g. "
-            '"make test-backend"; the full suite is CI\'s; empty string clears it'
+            "the repo's usual local check, offered to workers as a hint their plan may use, "
+            'e.g. "make test-backend"; the full suite is CI\'s; empty string clears it'
         ),
     )
     rset.add_argument(

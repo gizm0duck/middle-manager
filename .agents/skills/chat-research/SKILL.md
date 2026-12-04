@@ -89,7 +89,9 @@ expensive lookup and mostly noise.
 - **Cross-check facts between sources.** When the chat says one thing and the
   tracker or the doc wiki says another, trust the one you can link and point at,
   and check the system of record before saying something has not happened (the
-  `status-update` skill's rule).
+  `status-update` skill's rule). When the system of record is a registered
+  repository, read it at its latest remote and name the commit, as the runtime
+  contract's "Read a repository at its latest remote" says.
 
 ## 5. Stop when one more search won't change the answer
 

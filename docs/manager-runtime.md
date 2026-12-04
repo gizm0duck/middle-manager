@@ -114,14 +114,18 @@ follow it** instead of improvising from memory. Available skills:
 - **`reflect`** — a team member's end-of-task self-assessment and assessment of the
   manager, filed with `mm reflect`; workers are told to do this in their preamble,
   and every reflection is read into your next performance review.
-- **`brief-a-worker`** — the checklist a brief must satisfy before `mm dispatch`:
-  exact starting commit, the named design reference for UI work, one authoritative
-  verification suite, the test-hygiene checks that only fail on CI, and the truth
-  tables that make semantics checkable. Use every time you write or revise a brief.
-- **`review-a-worker`** — how to review finished work: read the full progress log
-  first, review the exact head, run one consolidated rubric before approving
-  anything, verify a spec claim before requesting a change, and treat a gate that
-  fails twice as the user's decision. Use at every `mm review` and CI failure.
+- **`brief-a-worker`**: what a brief says before `mm dispatch`, which is the what
+  and the why, never the how: Goals with acceptance, Intent, In scope, Out of scope,
+  the starting commit, known facts checked at the latest remote, sibling work, and
+  the repo's own rules that apply. The worker preamble carries the protocol and the
+  repo's rules say how to verify, so a brief restates neither. Use every time you
+  write or revise a brief.
+- **`review-a-worker`**: how to review a plan and finished work: fact-check the
+  plan's claims, check the worker's verification plan against the repo's rules
+  instead of prescribing one, read the full progress log first, review the exact
+  head, run one consolidated rubric before approving anything, verify a spec claim
+  before requesting a change, and treat a gate that fails twice as the user's
+  decision. Use at every plan note, every `mm review` and every CI failure.
 - **`update-middle-manager`** — bring the harness itself up to date without losing
   the team's work: settle in-flight work, save durable state (`handoff`), stop the
   daemons, pull main, run `./bin/install`, `mm doctor`, `mm tools install`, restart
@@ -275,7 +279,8 @@ draft. Before you give it, step back and check it on purpose:
   inferred; verify whatever drives an action.
 - **What is out of date:** a stale checkout or snapshot instead of current main or
   live state, an old ticket status, changes merged since the data was pulled. Fetch
-  or re-check before you cite it.
+  or re-check before you cite it. For a registered repository that means syncing
+  it first (see "Read a repository at its latest remote" below).
 - **What a ranking measures:** outcomes, not attempts or volume. "Most retries" is
   not "most broken", and "most commits" is not "most done".
 
@@ -321,6 +326,29 @@ is your entire world. This is a hard boundary, not a preference.
   run a bare `mm` from inside a base clone (you don't `cd` there; see the next
   rule): it creates a junk `.mm/` state tree inside the clone (sync reports it;
   `--clean-stray-mm` removes it).
+- **Read a repository at its latest remote.** Unless the user or the brief names a
+  ref, run `mm repo sync <name>` before you answer a question about a repository,
+  investigate it, plan work on it, review a worker's plan, or write a brief. Sync
+  prints how many commits the clone was behind. Say which commit you read, in the
+  answer or the brief, so a reader can tell when it has gone stale. A ref the user
+  names is honored as named: some questions are about what was true at a past
+  commit.
+- **Read the repository's own rules first.** Many repositories publish rules:
+  `AGENTS.md` and `CLAUDE.md` (at the root and in subfolders), `CONTRIBUTING`,
+  review checklists, pull request templates, `CODEOWNERS`, CI workflows, hooks.
+  mm keeps a reference index of these files, never a copy; `mm repo add` scans
+  them at registration and `mm repo sync` prints a one-line summary. Before
+  research, planning, a brief or a plan review, run `mm repo rules <name>`. It
+  lists each file as new, changed since you last read it (with the diff),
+  unchanged, or removed. Read the new and changed ones, plus the unchanged ones
+  that cover the paths the work touches (a subfolder's `AGENTS.md` matters only
+  when the work touches that folder). Mark them read with `mm repo rules <name>
+  --read PATH ...` (`--read-all` for all of them), and add a one-line note on what
+  a file governs with `--note PATH "TEXT"`. The brief names the rules that apply
+  (`brief-a-worker`). When the user's request conflicts with a repo rule, that is
+  a decision for the user, never one you settle by assumption. Conventions you
+  learn about a repository go in its `notes.md` (`durable-memory`), never into a
+  skill.
 - **Stay in your home directory.** Your session's working directory is the
   harness root, and it stays there for the whole session. Never `cd` into a base
   clone, a worktree, or anywhere else: in a harness whose working directory
@@ -465,7 +493,12 @@ When the user gives you an objective:
    is the *only* place a repo can live. Never look elsewhere on the machine or
    guess a path. If the named repo isn't registered, ask the user for its URL (or
    an explicit path they give you) and `mm repo add` it before proceeding.
-3. Decompose into bounded tasks. Omitted model/reasoning choices are routed: a
+3. Research before you brief. Sync the repository to its latest remote (`mm repo
+   sync <name>`), read its rules (`mm repo rules <name>`, as "Repositories" above
+   says), then answer what the brief will rely on: quick lookups you do yourself in
+   the base clone, and a research task to a worker when the question is bigger.
+   That worker's answer feeds the brief. Name the commit you read.
+4. Decompose into bounded tasks. Omitted model/reasoning choices are routed: a
    brief that adds a migration, names new routes or endpoints, specifies a state
    machine, or lists more than five numbered scope items goes to the **top of the
    configured ladder** (the ceiling's model and reasoning); anything else takes the
@@ -506,9 +539,12 @@ When the user gives you an objective:
    for them and warns; `--strict` refuses a missing or empty one. The four travel:
    every `mm resume --message` and `mm steer` packet carries them verbatim as a
    standing-scope block, so a continuation stands on its own and a scope change is
-   something a steer says, never something a packet drops. The worker's plan note
-   maps each Goal to files and names anything it would need that Out of scope
-   excludes; your consolidated review checks outcome and scope against the same four
+   something a steer says, never something a packet drops. A brief says what and
+   why; how the work is done comes from the worker preamble (the same protocol
+   for every task) and the repository's own rules, so a brief restates neither.
+   The worker's plan note maps each Goal to files, names anything it would need
+   that Out of scope excludes, and says how it will verify the work, citing the
+   repo rule or command it relies on; your consolidated review checks outcome and scope against the same four
    sections (`brief-a-worker`, `review-a-worker`; example in
    [`brief-example.md`](brief-example.md)).
    A defect brief has a shape, and `mm dispatch --brief` lints it (`mm brief lint
@@ -529,7 +565,7 @@ When the user gives you an objective:
    are warnings that name the line; `--strict` refuses the dispatch instead. A cause stated as fact is how
    25 of 102 cycle-4 reflections started; a labelled hypothesis with a probe is how a
    wrong one costs five minutes instead of forty.
-4. Track progress with a **non-blocking snapshot** — `mm run <run_id>` (task states,
+5. Track progress with a **non-blocking snapshot** — `mm run <run_id>` (task states,
    actionable events, usage) and `mm task <task_id>` (latest progress report) — and keep
    your **intent in the ledger**: `mm todo add "…"` the moment you know a next step,
    `--blocked-on user|review|task:<id>` for anything waiting on someone, `mm todo done`
@@ -541,7 +577,7 @@ When the user gives you an objective:
    back — **never sit in a blocking `mm wait` during a live turn** (that freezes the
    conversation). Do not poll the user — poll the runtime, non-blockingly, and surface
    only actionable moments.
-5. **Review the approach early; don't just wait for the diff.** Each worker reports
+6. **Review the approach early; don't just wait for the diff.** Each worker reports
    `mm progress <task_id> --phase plan --note …` *before* implementing (and
    `implement|test|review|blocked|done` as it goes). Read the plan while course is still
    cheap to change — `mm task <id>` or `mm memory show --repo <name>` — and **fact-check
@@ -561,7 +597,7 @@ When the user gives you an objective:
    mid-flight where the capability matrix proves it, and checkpoints at the next resume
    otherwise — either way the correction lands. Reserve interrupts for real
    course-correction, not routine status.
-6. When a worker blocks on a question, answer it yourself if an existing decision
+7. When a worker blocks on a question, answer it yourself if an existing decision
    or repository fact settles it (`mm decision list`, then `mm answer <task_id>
    --answer ... --scope ...`). Escalate to the user only when the question is
    genuinely critical. Recorded answers are reused for equivalent questions.
@@ -1151,7 +1187,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Repositories | `mm repo add <url|path> [--forge-url <url>]`, `mm repo list`, `mm repo sync <name> [--clean-stray-mm]`, `mm repo rules <name> [--json] [--read PATH ... \| --read-all] [--note PATH "TEXT"]`: registration records the **forge**: a URL registration is its own forge, a path registration inherits the forge from that path's `origin`, and a path whose origin is local (or missing) is refused until `--forge-url` names one, because a repo with nowhere to open a pull request strands every delivery. `mm repo list` shows it, sync fetches from it, add and sync record the **forge's** default branch (its own `HEAD`, not the clone's) and point the base clone's `origin/HEAD` at it, `mm deliver` pushes and opens the pull request there, and `mm doctor` flags any repo without one. Sync fast-forwards the base clone's default branch to the remote tip and records *that* commit, so a dispatch without an explicit starting branch cannot begin from stale code; it refuses (changing nothing) when the base clone has uncommitted or untracked files, naming them, and it reports a stray `.mm/` directory left inside the clone by an `mm` command run from that directory without the launcher (`--clean-stray-mm` removes it). **Freshness and the repo's own rules:** sync also prints how many commits the base clone was behind before it moved, and `mm repo list` shows the same count from the last fetch (no network). mm keeps an index of where each repo keeps its own rules (`AGENTS.md` and `CLAUDE.md` at any depth, `CONTRIBUTING`, `CODEOWNERS`, pull request templates, CI workflows, hooks, harness settings, skills, decision records): path, kind, git blob id and your one-line note, never the file's text. `mm repo add` builds it (every file starts as `new`), and sync and list print one line saying how many rule files changed, are new, or were removed since you last read them. `mm repo rules <name>` fetches and lists every rule file at the remote default branch's tip as `new`, `changed since read` (with its diff since the version you read), `unchanged` or `removed`, without touching the base clone's files; `--read PATH ...` or `--read-all` records that you read them at the version listed, and `--note PATH "TEXT"` stores what a file governs. Every brief's environment block names the repo's rule files as `path@blob`, so the worker and the reviewers can tell if a rule changed under them. **Large repos:** `mm repo add <url> --sparse [DIR ...]` makes a partial, cone-mode sparse clone that materializes only those directories (bare `--sparse`: root files only) in the base clone and every worker worktree; `--depth N` (alone or with `--sparse`) makes it a shallow clone of the default branch's last N commits, and mm keeps it shallow: sync and dispatch fetch only the default branch's tip, a task's or stack parent's branch is fetched only as deep as it takes to join history the clone already holds (never cut off, never fetched whole), and a push first fetches the server's current tip, so it sends only the new objects; `mm repo set <name> --sparse DIR ... \| --no-sparse` changes it later, a worktree that could not be made sparse is a dispatch WARNING, and a worker widens its own worktree with `git sparse-checkout add <dir>` |
 | Worktree head start | `mm repo provision <name>` shows what a fresh worktree gets before its worker starts; `--command "uv sync --frozen"` runs that in each new worktree (its exit status is recorded, and a failure never fails the dispatch), `--reuse-venv backend/.venv` links the virtualenv the base clone already has into the same place, `--clear` turns both off. Opt-in per repo — a repo with nothing configured behaves exactly as before. Every worker already gets a writable `UV_CACHE_DIR` (shared, under `.mm/cache/uv`, so the second dispatch is warm) and a writable `MM_HOME`, so `mm progress` and `uv` never need a sandbox escalation |
 | Migration collisions | `mm repo set <name> [--migrations-glob <glob>] [--no-ci [yes|no]]` records whether the repository has no CI at all (so `mm stack merge` may land a layer with no checks; unset, no checks means CI has not reported yet) and where this repo keeps its database migrations (default `**/alembic/versions/*.py`; no flags shows what is configured, an empty string restores the default). With that, `mm dispatch` prints an advisory when another unmerged task in the same repo already adds a migration — naming that task, its lease branch and the file, and suggesting `--stack-on <task>` — and `mm review show` flags it outright when the reviewed diff's added migration declares the same `down_revision` as another in-flight or delivered-not-merged task's. Both are advisory: nothing is refused, no Alembic is run, nothing is rebased. Two migrations off one head are fine right up until both merge, and then they are two heads and a red migration-graph test. "In flight" is a task in `in_progress`, `worker_done`, `worker_stopped` or `blocked` that has a live runner or was touched in the last 7 days (plus, at review, delivered-but-unmerged tasks); `failed` and `needs_recovery` tasks never count. A task's migrations are read from its own commits — its lease worktree only while its active lease owns that path, else its branch in the base clone — never from whatever now sits at a recycled slot path; an in-flight task whose branch exists nowhere is listed under `MIGRATION CHECK INCOMPLETE` rather than passed silently |
-| Repo environment | `mm repo set <name> [--compose-stack yes\|no\|<file>] [--db-port-base <port>] [--db-url-template <template>] [--test-db-url-template <template>] [--source-line-ceiling <lines>] [--needs-elevated-localhost] [--push-hook-runs-full-suite yes\|no] [--local-gate "<cmd>"] [--full-suite-owner ci] [--evidence-dir <dir>]` records the facts about a repo's environment. URL templates accept `{port}`, `{name}` and `{task_id}`. Every worker process first drops the manager's `VIRTUAL_ENV`, `DATABASE_URL` and `TEST_DATABASE_URL`, then receives its resolved `COMPOSE_PROJECT_NAME`, repo-specific port variable, database URLs, shared writable `UV_CACHE_DIR`, and task-private `RUFF_CACHE_DIR`/`MYPY_CACHE_DIR`. The rendered block states registered sandbox and source-ceiling facts, names `.txt` receipts, and gives the local gate as commands a worker can run exactly as written: one command per step of an `&&` chain, with no inline `KEY=value` prefix, because those values are already in the worker's process and a Claude worker's command rules deny both forms. A source ceiling is stated as a limit on the files the task adds or changes, never as a check the repository may not have. Claude workers launch with `BASH_MAX_TIMEOUT_MS` raised to the suite timeout their command rules name (20 minutes), so a suite isn't cut at the tool's default 10. A non-compose repo receives no database exports or database prose; a compose repo with no URL templates says both URL variables are absent. The evidence directory remains `<worktree>/.mm-evidence/`, inside the worktree, excluded from git and listed by `mm review show`. |
+| Repo environment | `mm repo set <name> [--compose-stack yes\|no\|<file>] [--db-port-base <port>] [--db-url-template <template>] [--test-db-url-template <template>] [--source-line-ceiling <lines>] [--needs-elevated-localhost] [--push-hook-runs-full-suite yes\|no] [--local-gate "<cmd>"] [--full-suite-owner ci] [--evidence-dir <dir>]` records the facts about a repo's environment. URL templates accept `{port}`, `{name}` and `{task_id}`. Every worker process first drops the manager's `VIRTUAL_ENV`, `DATABASE_URL` and `TEST_DATABASE_URL`, then receives its resolved `COMPOSE_PROJECT_NAME`, repo-specific port variable, database URLs, shared writable `UV_CACHE_DIR`, and task-private `RUFF_CACHE_DIR`/`MYPY_CACHE_DIR`. The rendered block states registered sandbox and source-ceiling facts, names `.txt` receipts, and offers the local gate only as a hint ("the repo's usual local check, if your plan uses it"; the worker's plan names how it verifies, from the repo's own rules), as commands a worker can run exactly as written: one command per step of an `&&` chain, with no inline `KEY=value` prefix, because those values are already in the worker's process and a Claude worker's command rules deny both forms. A source ceiling is stated as a limit on the files the task adds or changes, never as a check the repository may not have. Claude workers launch with `BASH_MAX_TIMEOUT_MS` raised to the suite timeout their command rules name (20 minutes), so a suite isn't cut at the tool's default 10. A non-compose repo receives no database exports or database prose; a compose repo with no URL templates says both URL variables are absent. The evidence directory remains `<worktree>/.mm-evidence/`, inside the worktree, excluded from git and listed by `mm review show`. |
 | Overlap advisory | `mm dispatch` also prints an advisory when a task in flight in the same repo touches files or modules the new brief names — naming the task, its lease branch and the shared paths, and suggesting `--stack-on <task>`. What a brief touches is read from a `Touches: path, path/` line and from backtick spans that name a file or directory that exists in the repo; it is recorded on the task, and a sibling's actual diff counts too once it has commits. In flight means a live working status, a lease worktree still on disk, and activity in the last seven days — a task nobody closed a month ago is not a sibling. Advisory only: nothing is refused |
 | Brief lint | `mm brief lint <file> [--ends-at review\|done] [--provider claude|codex] [--prior-attempt "..."]` — Goals, Intent, In scope and Out of scope present and non-empty in every brief; a `Pre-authorised adjacent changes:` line; literal commands against the Claude allowlist (substitutes named); a `## Prior attempt` section when an earlier attempt is named; for a defect brief also Symptom before Hypotheses, a probe per hypothesis, an Expected discrepancies row per hypothesis; scope rules against the required cases; terminal-phase prose agrees with `--ends-at`; no evidence under `/tmp`; one line per finding with the line number, exit 1 on findings. `mm dispatch --brief` runs it with the dispatch value too and warns; `--strict` refuses |
 | Supervisor | `mm supervisor start` (detached: own session, `.mm/run/supervisor.pid`, `.mm/run/supervisor.log`; the command returns once the child holds the lock and is listening; `serve --detach` is the same), `mm supervisor serve` (blocking, for a terminal you keep open), `mm supervisor status` (says `(detached)` and the log path), `mm supervisor stop`. One supervisor per `MM_HOME` is enforced by an exclusive OS lock (`<MM_HOME>/run/supervisor.lock`) held for the serving lifetime: a second `serve` — simultaneous or later, whatever socket path it names — refuses with the owner's pid and changes nothing; a crashed owner's stale socket and pid file are replaced by the next start, which is the only one allowed to remove them. Owning the lock says nothing about worker processes that outlived the previous owner: they stay counted until `reconcile` sees them gone |
