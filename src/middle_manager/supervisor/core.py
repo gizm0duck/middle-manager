@@ -557,6 +557,8 @@ class Supervisor:
             reasoning=reasoning,
             ends_at=ends_at,
         )
+        with self._lock:
+            execution.task_id = task_id  # so a stop can name a launch still in flight
         # Everything durable about the task is settled before the lease, which on a
         # large sparse repository can outlast the caller's socket timeout. On
         # 2026-12-02 a dispatch timed out while leasing and the supervisor never
@@ -940,7 +942,26 @@ class Supervisor:
             return f"task {task_id} already has a live execution; refusing a duplicate resume"
         return None
 
-    def _admit(self, conn, *, limit: int, task_id: int | None) -> _Execution:
+    def _admit_resume(self, conn, *, limit: int, task_id: int, **kwargs) -> _Execution:
+        """Admit a resume, waiting out a pristine release that began meanwhile."""
+        deadline = time.monotonic() + self.RELEASE_WAIT_SECONDS
+        while True:
+            try:
+                return self._admit(conn, limit=limit, task_id=task_id, **kwargs)
+            except LaunchRefused as exc:
+                if exc.code != "releasing" or time.monotonic() >= deadline:
+                    raise
+                self._wait_for_release(task_id, deadline=deadline)
+
+    def _admit(
+        self,
+        conn,
+        *,
+        limit: int,
+        task_id: int | None,
+        ignore_runner_ids: frozenset = frozenset(),
+        then=None,
+    ) -> _Execution:
         """Atomically admit one execution, or refuse with nothing changed.
 
         Normal operation uses one manager-owned :class:`Supervisor` per
@@ -950,6 +971,8 @@ class Supervisor:
         are counted conservatively until reconciliation marks them otherwise.
         A resume names its task at admission, so a second resume of the same
         task — pending or live — is refused here, before any side effect.
+        ``ignore_runner_ids`` are rows ``then`` closes once every check has passed
+        (a pid a person said is not the worker), still under the lock.
         """
         with self._lock:
             if self._stopping.is_set():
@@ -965,7 +988,7 @@ class Supervisor:
                     "resume rebuilds the worktree",
                     code="releasing",
                 )
-            live = store.live_runners(conn)
+            live = [r for r in store.live_runners(conn) if r["id"] not in ignore_runner_ids]
             if task_id is not None:
                 refused = self._duplicate_refusal(task_id, live)
                 if refused is not None:
@@ -986,6 +1009,8 @@ class Supervisor:
                     "exits",
                     code="capacity",
                 )
+            if then is not None:
+                then()
             execution = _Execution(token=uuid.uuid4().hex[:12], task_id=task_id)
             self._executions[execution.token] = execution
             return execution
@@ -1009,8 +1034,9 @@ class Supervisor:
     #: How long a resume waits for a pristine release of its task to finish.
     RELEASE_WAIT_SECONDS = 10.0
 
-    def _wait_for_release(self, task_id: int) -> None:
-        deadline = time.monotonic() + self.RELEASE_WAIT_SECONDS
+    def _wait_for_release(self, task_id: int, *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + self.RELEASE_WAIT_SECONDS
         while time.monotonic() < deadline:
             with self._lock:
                 if task_id not in self._releasing:
@@ -1119,16 +1145,21 @@ class Supervisor:
         # while it is still marked, so a hung git ends in a refusal, not a hang.
         self._wait_for_release(task_id)
         # A live process that cannot be proven to be the worker may still be it:
-        # nothing is resumed beside it until a person has checked the pid.
-        unproven = self._unproven_rows(conn, task, not_the_worker=not_the_worker, command="resume")
+        # nothing is resumed beside it until a person has checked the pid. A pid
+        # the person names is cleared only once every other check has passed,
+        # inside admission, so a refused resume changes nothing.
+        unproven, cleared = self._find_unproven(conn, task, not_the_worker=not_the_worker)
         if unproven:
             raise LaunchRefused(
                 _unproven_refusal(task_id, unproven, "nothing was resumed beside it"),
                 code="unproven",
             )
+        ignore = frozenset({cleared["id"]}) if cleared is not None else frozenset()
         # A live execution is the truest answer to a duplicate resume, and costs
         # nothing, so it comes before the gates. `_admit` checks it again, atomically.
-        duplicate = self._duplicate_refusal(task_id, store.live_runners(conn))
+        duplicate = self._duplicate_refusal(
+            task_id, [r for r in store.live_runners(conn) if r["id"] not in ignore]
+        )
         if duplicate is not None:
             raise LaunchRefused(duplicate, code="duplicate")
         # Every launch passes the gates a dispatch does: a resume, a steer and the
@@ -1144,7 +1175,19 @@ class Supervisor:
         )
         # Admission names the task: a second resume of this task is refused right
         # here, before the worktree is rebuilt or synced, before any status write.
-        execution = self._admit(conn, limit=self._max_concurrent(provider), task_id=task_id)
+        then = None
+        if cleared is not None:
+
+            def then() -> None:
+                self._clear_unproven(conn, task, cleared, command="resume")
+
+        execution = self._admit_resume(
+            conn,
+            limit=self._max_concurrent(provider),
+            task_id=task_id,
+            ignore_runner_ids=ignore,
+            then=then,
+        )
         try:
             launched = self._launch_resumed(
                 conn,
@@ -1530,8 +1573,9 @@ class Supervisor:
         # the only way the message can land is by resuming the session with it.
         # (Queueing it "for the checkpoint" of a turn that already ended is how a
         # steer silently vanished on 2026-08-31.)
-        unproven = self._unproven_rows(conn, task, not_the_worker=not_the_worker, command="steer")
-        if not self._has_live_turn(conn, task):
+        unproven, cleared = self._find_unproven(conn, task, not_the_worker=not_the_worker)
+        ignored = cleared["id"] if cleared is not None and not unproven else None
+        if not self._has_live_turn(conn, task, ignore_runner=ignored):
             try:
                 resumed = self.resume_task(
                     task_id,
@@ -1539,6 +1583,7 @@ class Supervisor:
                     force_unreviewed=force_unreviewed,
                     plan_via="steer",
                     min_free_gb=min_free_gb,
+                    not_the_worker=not_the_worker if ignored is not None else None,
                 )
             except LaunchRefused as exc:
                 if exc.code != "stopping":
@@ -1585,6 +1630,8 @@ class Supervisor:
             )
         if forced is not None:
             _record_forced(conn, task_id, forced, via="steer")
+        if cleared is not None and not unproven:
+            self._clear_unproven(conn, task, cleared, command="steer")
         if held is None and can_interrupt:
             return self._interrupt_steer(conn, task, message, min_free_gb=min_free_gb)
         if held is None and reason:
@@ -1899,52 +1946,53 @@ class Supervisor:
                 task_id=task_id,
             )
 
-    def _unproven_rows(self, conn, task, *, not_the_worker: int | None, command: str) -> list:
-        """The task's live runner rows on a pid that is alive and cannot be proven.
+    def _find_unproven(self, conn, task, *, not_the_worker: int | None) -> tuple[list, object]:
+        """The task's live rows on a pid that is alive and cannot be proven, and the
+        one of them a person named with ``not_the_worker``. Writes nothing.
 
-        This supervisor's own runner is never one: its process is here. A pid a
-        person has checked and names with ``not_the_worker`` has its row closed,
-        unsignalled, and the clearance recorded; a pid that names no such row is
-        refused, so a typo changes nothing.
+        This supervisor's own runner is never one: its process is here. A pid that
+        names no such row is refused, so a typo changes nothing.
         """
         task_id = int(task["id"])
         with self._lock:
             runner = self._runners.get(task_id)
         own = runner.runner_id if runner is not None else None
-        unproven, cleared = [], False
+        unproven, cleared = [], None
         for row in store.live_runners_for_task(conn, task_id):
             if row["id"] == own or procs.row_identity(row) != procs.UNKNOWN:
                 continue
             if not_the_worker is not None and int(row["pid"]) == int(not_the_worker):
-                store.append_event(
-                    conn,
-                    kind="unproven_worker_cleared",
-                    payload={
-                        "task_id": task_id,
-                        "runner": row["id"],
-                        "pid": row["pid"],
-                        "command": command,
-                        "summary": (
-                            f"a person checked pid {row['pid']} and said it is not task "
-                            f"{task_id}'s worker (--not-the-worker on {command}); its row is "
-                            "closed and nothing was signalled"
-                        ),
-                    },
-                    run_id=task["run_id"],
-                    task_id=task_id,
-                )
-                self._close_leftover(
-                    conn, task, row, reason=f"not the worker ({command})", who=procs.GONE
-                )
-                cleared = True
+                cleared = row
                 continue
             unproven.append(row)
-        if not_the_worker is not None and not cleared:
+        if not_the_worker is not None and cleared is None:
             raise SupervisorError(
                 f"--not-the-worker {not_the_worker}: no runner row of task {task_id} names a live "
                 f"pid {not_the_worker} that could not be proven; nothing was changed"
             )
-        return unproven
+        return unproven, cleared
+
+    def _clear_unproven(self, conn, task, row, *, command: str) -> None:
+        """Close the row of a pid a person checked and said is not the worker; record it."""
+        task_id = int(task["id"])
+        store.append_event(
+            conn,
+            kind="unproven_worker_cleared",
+            payload={
+                "task_id": task_id,
+                "runner": row["id"],
+                "pid": row["pid"],
+                "command": command,
+                "summary": (
+                    f"a person checked pid {row['pid']} and said it is not task "
+                    f"{task_id}'s worker (--not-the-worker on {command}); its row is "
+                    "closed and nothing was signalled"
+                ),
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
+        self._close_leftover(conn, task, row, reason=f"not the worker ({command})", who=procs.GONE)
 
     NO_LIVE_TURN_STATUSES = (
         "worker_done",
@@ -1957,13 +2005,14 @@ class Supervisor:
         "needs_recovery",
     )
 
-    def _has_live_turn(self, conn, task) -> bool:
+    def _has_live_turn(self, conn, task, *, ignore_runner: str | None = None) -> bool:
         """True only while a worker process is actually running a turn for the task."""
         if task["status"] in self.NO_LIVE_TURN_STATUSES:
             return False
         runner = conn.execute(
-            "SELECT status FROM runners WHERE task_id = ? ORDER BY started_at DESC LIMIT 1",
-            (task["id"],),
+            "SELECT status FROM runners WHERE task_id = ? AND id IS NOT ? "
+            "ORDER BY started_at DESC LIMIT 1",
+            (task["id"], ignore_runner),
         ).fetchone()
         return bool(runner) and runner["status"] in ("starting", "running")
 
@@ -2228,6 +2277,12 @@ class Supervisor:
         if self._stopping.is_set():
             # A stop removes no worktree: whatever the turn left is there to resume.
             return
+        # Only a failed turn hands its worktree back, so only a failed task is
+        # marked: a blocked, finished or stopped turn's end must not make a
+        # resume sent the moment it reads so wait or be refused.
+        task = store.get_task(init_db(), task_id)
+        if task is None or task["status"] != "failed":
+            return
         # A resume admitted once the worker exited (an `mm answer`, an `mm
         # resume`) runs in this worktree, and releasing it then removed the
         # checkout under that launch. So the decision is taken under the admission
@@ -2370,6 +2425,7 @@ class Supervisor:
         scope: str = "run",
         rationale: str | None = None,
         min_free_gb: object = None,
+        not_the_worker: int | None = None,
     ) -> dict:
         """Resume the task with the user's answer, then record it as a durable decision.
 
@@ -2400,7 +2456,13 @@ class Supervisor:
                 f"newest turn (it is {status}). Nothing was recorded"
             )
         message = f'{answer}\n\nThis answers what you were blocked on: "{question}"'
-        resumed = self.resume_task(task_id, message, plan_gate=False, min_free_gb=min_free_gb)
+        resumed = self.resume_task(
+            task_id,
+            message,
+            plan_gate=False,
+            min_free_gb=min_free_gb,
+            not_the_worker=not_the_worker,
+        )
         decision_id = None
         # mm's own placeholder for an empty note would match every other empty note
         # in every task, so it is never stored as a decision.
@@ -2623,7 +2685,9 @@ class Supervisor:
         task = store.get_task(conn, task_id)
         if task is None:
             raise SupervisorError(f"task {task_id} not found")
-        unproven = self._unproven_rows(conn, task, not_the_worker=not_the_worker, command="close")
+        unproven, cleared = self._find_unproven(conn, task, not_the_worker=not_the_worker)
+        if cleared is not None and not unproven:
+            self._clear_unproven(conn, task, cleared, command="close")
         if unproven:
             # It may be the worker: nothing is signalled, the row is kept, and the
             # caller (close) refuses, so no worktree is removed from under it.
@@ -2774,27 +2838,28 @@ class Supervisor:
         """
         self._stopping.set()
         drain_deadline = time.monotonic() + self.STOP_DRAIN_SECONDS
+        # The running workers are interrupted first, so they get the whole drain.
+        interrupted = self._interrupt_running(set())
         # A launch admitted before the flag went up may still be leasing, syncing
         # or provisioning, and is in no snapshot yet. Wait for each to start its
-        # runner thread (which then refuses to start the worker, and is joined
-        # below) or to give its slot back.
+        # runner thread (which then refuses to start the worker) or to give its
+        # slot back; then look again, so those threads are joined too, and a
+        # worker that started across the flag is interrupted.
         while self._admissions_in_flight() and time.monotonic() < drain_deadline:
             time.sleep(0.05)
+        interrupted = self._interrupt_running(interrupted)
         with self._lock:
-            runners = dict(self._runners)
             threads = dict(self._threads)
             side = list(self._side_threads)
-        live = {task_id: r for task_id, r in runners.items() if r.is_running()}
-        for runner in live.values():
-            runner.interrupt()
         waiting = [*threads.values(), *side]
-        deadline = drain_deadline
         for thread in waiting:
             if thread.is_alive():
-                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                thread.join(timeout=max(0.0, drain_deadline - time.monotonic()))
         killed = []
-        for task_id, runner in live.items():
-            if runner.is_running():
+        with self._lock:
+            runners = dict(self._runners)
+        for task_id, runner in runners.items():
+            if runner.is_running():  # every runner now, not only those first seen
                 runner.kill()
                 killed.append(task_id)
         deadline = time.monotonic() + self.STOP_KILL_SECONDS
@@ -2802,10 +2867,76 @@ class Supervisor:
             if thread.is_alive():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
         return {
-            "interrupted": sorted(live),
+            "interrupted": sorted(interrupted),
             "killed": sorted(killed),
             "unfinished": sorted(t for t, thread in threads.items() if thread.is_alive()),
+            "launching": self._record_launches_cut_short(),
         }
+
+    def _interrupt_running(self, already: set[int]) -> set[int]:
+        """Interrupt every running worker not interrupted yet; return all interrupted."""
+        with self._lock:
+            runners = dict(self._runners)
+        done = set(already)
+        for task_id, runner in runners.items():
+            if task_id not in done and runner.is_running():
+                runner.interrupt()
+                done.add(task_id)
+        return done
+
+    def _record_launches_cut_short(self) -> list[int]:
+        """Tasks whose launch was still being prepared when the drain ran out.
+
+        No worker of theirs will start (the runner checks the stopping flag), but
+        nothing else would say so: the task stays `requested` holding a lease. Each
+        is recorded `worker_stopped` here, for `mm resume`.
+        """
+        with self._lock:
+            tasks = sorted(
+                {
+                    e.task_id
+                    for e in self._executions.values()
+                    if e.task_id is not None
+                    and (
+                        not e.bound
+                        or (
+                            self._threads.get(e.task_id) is not None
+                            and self._threads[e.task_id].ident is None
+                        )
+                    )
+                }
+            )
+        if not tasks:
+            return []
+        from middle_manager import turn_end
+
+        conn = init_db()
+        for task_id in tasks:
+            task = store.get_task(conn, task_id)
+            if task is None:
+                continue
+            summary = (
+                "the supervisor stopped while this launch was still being prepared, so no "
+                f"worker started; `mm resume {task_id}` starts it once the supervisor is running"
+            )
+            if task["status"] in ("requested", "in_progress"):
+                store.set_task_status(conn, task_id, turn_end.WORKER_STOPPED)
+            store.append_event(
+                conn,
+                kind=turn_end.WORKER_STOPPED,
+                payload={
+                    "task_id": task_id,
+                    "head_sha": None,
+                    "session_id": None,
+                    "summary": summary,
+                    "reasons": [summary],
+                    "unpushed": 0,
+                    "phase": "not_started",
+                },
+                run_id=task["run_id"],
+                task_id=task_id,
+            )
+        return tasks
 
 
 def _still_the_worker(orphan: dict) -> bool:

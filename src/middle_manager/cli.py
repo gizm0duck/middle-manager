@@ -1211,6 +1211,13 @@ def _drained(resp: dict) -> str:
         f"worker_stopped, for `mm resume`); killed after ignoring the interrupt: "
         f"{tasks(resp.get('killed') or [])}"
     )
+    if resp.get("launching"):
+        line += (
+            f"; still preparing a launch when the drain ran out, so no worker started: "
+            f"{tasks(resp['launching'])} (each recorded worker_stopped; "
+            + ", ".join(f"`mm resume {i}`" for i in resp["launching"])
+            + " once the supervisor is running)"
+        )
     if resp.get("unfinished"):
         line += (
             f"; still recording its turn when the supervisor exited: "
@@ -1299,7 +1306,11 @@ def _cmd_answer(args: argparse.Namespace) -> int:
     client = SupervisorClient()
     try:
         resp = client.answer_question(
-            args.task_id, args.answer, scope=args.scope, rationale=args.rationale
+            args.task_id,
+            args.answer,
+            scope=args.scope,
+            rationale=args.rationale,
+            not_the_worker=args.not_the_worker,
         )
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -3361,6 +3372,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="how widely the decision applies (default: run)",
     )
     answer.add_argument("--rationale", default=None, help="why this answer was chosen")
+    answer.add_argument(
+        "--not-the-worker", type=int, default=None, metavar="PID", help=_NOT_THE_WORKER_HELP
+    )
     answer.set_defaults(func=_cmd_answer)
 
     review = sub.add_parser("review", help="review a task's work (exact-HEAD gate)")

@@ -240,6 +240,7 @@ def test_stopping_the_supervisor_records_each_interrupted_turn(
         "interrupted": [task_id],
         "killed": [task_id] if ignores_interrupt else [],
         "unfinished": [],
+        "launching": [],
     }
     assert _status(task_id) == "worker_stopped"
     [stopped] = _events(task_id, "worker_stopped")
@@ -344,7 +345,12 @@ def test_stopping_with_a_queued_steer_starts_no_new_worker(team, monkeypatch):
     try:
         drained = sup.shutdown()
 
-        assert drained == {"interrupted": [task_id], "killed": [], "unfinished": []}
+        assert drained == {
+            "interrupted": [task_id],
+            "killed": [],
+            "unfinished": [],
+            "launching": [],
+        }
         assert _events(task_id, "resumed") == []
         assert not _live(task_id)
         assert _status(task_id) == "worker_stopped"
@@ -901,6 +907,260 @@ def test_a_hung_end_of_turn_git_call_times_out(tmp_path, monkeypatch):
     monkeypatch.setattr(stacks.subprocess, "run", hung)
     assert stacks._git(str(tmp_path), "fetch") == (124, "")
     assert calls == [stacks.GIT_TIMEOUT_SECONDS]
+
+
+def _held_provisioning(monkeypatch):
+    from middle_manager.worktree import provision
+
+    entered, hold = threading.Event(), threading.Event()
+    real = provision.provision_worktree
+
+    def slow(*a, **k):
+        entered.set()
+        hold.wait(60)
+        return real(*a, **k)
+
+    monkeypatch.setattr(provision, "provision_worktree", slow)
+    return entered, hold
+
+
+def _dispatch_in_background(sup, added, box: dict) -> threading.Thread:
+    def go():
+        try:
+            box["task"] = sup.dispatch_task(
+                repo=added.name, title="late", instructions="HOLD:20", provider="fake"
+            )["task_id"]
+        except Exception as exc:  # noqa: BLE001 - the test reads it
+            box["error"] = repr(exc)
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    return thread
+
+
+def _kill_task_workers(task_id: int) -> None:
+    import os
+    import signal
+
+    from middle_manager.supervisor.core import _worker_group_alive
+
+    for row in store.task_runners(init_db(), task_id):
+        if row["pid"] and _worker_group_alive(row["pid"]):
+            os.killpg(row["pid"], signal.SIGKILL)
+
+
+def test_a_launch_in_flight_costs_the_running_workers_none_of_their_drain(team, monkeypatch):
+    from middle_manager.supervisor import runner as runner_mod
+
+    sup, added = team
+    monkeypatch.setattr(sup, "STOP_DRAIN_SECONDS", 3.0)
+    monkeypatch.setattr(sup, "STOP_KILL_SECONDS", 3.0)
+    live = sup.dispatch_task(
+        repo=added.name, title="live", instructions="HOLD:60", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: bool(_events(live, "worker_progress")))
+    entered, hold = _held_provisioning(monkeypatch)
+    box: dict = {}
+    launch = _dispatch_in_background(sup, added, box)
+    assert entered.wait(15)
+    signals: list[tuple[str, float]] = []
+    real_interrupt, real_kill = runner_mod.RunnerGuardian.interrupt, runner_mod.RunnerGuardian.kill
+    started = time.monotonic()
+
+    def interrupt(self):
+        signals.append(("interrupt", time.monotonic() - started))
+        return real_interrupt(self)
+
+    def kill(self):
+        signals.append(("kill", time.monotonic() - started))
+        return real_kill(self)
+
+    monkeypatch.setattr(runner_mod.RunnerGuardian, "interrupt", interrupt)
+    monkeypatch.setattr(runner_mod.RunnerGuardian, "kill", kill)
+    try:
+        drained = sup.shutdown()
+
+        assert signals and signals[0][0] == "interrupt" and signals[0][1] < 1.0
+        assert live in drained["interrupted"] and live not in drained["killed"]
+        assert _status(live) == "worker_stopped"
+    finally:
+        hold.set()
+        launch.join(15)
+        for thread in list(sup._threads.values()):
+            _wait_for(lambda t=thread: not t.is_alive())
+        for row in init_db().execute("SELECT id FROM tasks").fetchall():
+            _kill_task_workers(row["id"])
+
+
+def test_a_launch_still_in_flight_when_the_drain_runs_out_is_named_and_recorded(team, monkeypatch):
+    from middle_manager import cli
+
+    sup, added = team
+    monkeypatch.setattr(sup, "STOP_DRAIN_SECONDS", 0.5)
+    monkeypatch.setattr(sup, "STOP_KILL_SECONDS", 0.2)
+    entered, hold = _held_provisioning(monkeypatch)
+    box: dict = {}
+    launch = _dispatch_in_background(sup, added, box)
+    assert entered.wait(15)
+    try:
+        drained = sup.shutdown()
+
+        [task_id] = drained["launching"]
+        assert _status(task_id) == "worker_stopped"
+        assert _events(task_id, "worker_stopped")[-1]["phase"] == "not_started"
+        assert f"`mm resume {task_id}`" in cli._drained(drained)
+    finally:
+        hold.set()
+        launch.join(15)
+        thread = sup._threads.get(task_id)
+        _wait_for(lambda: thread is None or not thread.is_alive())
+    assert all(not r["pid"] for r in store.task_runners(init_db(), task_id))
+    assert _status(task_id) == "worker_stopped"
+
+
+def test_a_worker_started_across_the_stop_that_ignores_the_interrupt_is_killed(team, monkeypatch):
+    from middle_manager.supervisor import runner as runner_mod
+
+    sup, added = team
+    monkeypatch.setattr(FakeProvider, "interrupt_signal", lambda self: 0, raising=False)
+    monkeypatch.setattr(sup, "STOP_DRAIN_SECONDS", 2.0)
+    monkeypatch.setattr(sup, "STOP_KILL_SECONDS", 1.0)
+    passed, hold = threading.Event(), threading.Event()
+    real = runner_mod.RunnerGuardian._ended
+    calls = {"n": 0}
+
+    def ended(self, conn, task_id, runner_id):
+        calls["n"] += 1
+        why = real(self, conn, task_id, runner_id)
+        if calls["n"] == 1:  # said "go"; the process is not started yet
+            passed.set()
+            hold.wait(30)
+        return why
+
+    monkeypatch.setattr(runner_mod.RunnerGuardian, "_ended", ended)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="across", instructions="HOLD:40", provider="fake"
+    )["task_id"]
+    assert passed.wait(15)
+    box: dict = {}
+    stop = threading.Thread(target=lambda: box.update(drained=sup.shutdown()), daemon=True)
+    stop.start()
+    time.sleep(0.5)  # the first look found nothing running
+    hold.set()
+    stop.join(20)
+    try:
+        assert task_id in box["drained"]["killed"]
+        _wait_for(lambda: not any(_worker_alive(r["pid"]) for r in _pids_of(task_id)), timeout=5)
+    finally:
+        _kill_task_workers(task_id)
+
+
+def _pids_of(task_id: int):
+    return [r for r in store.task_runners(init_db(), task_id) if r["pid"]]
+
+
+def test_a_blocked_turns_end_does_not_mark_its_task_as_releasing(team, monkeypatch):
+    sup, added = team
+    calls = []
+    real = Supervisor._release_pristine
+    monkeypatch.setattr(
+        Supervisor, "_release_pristine", lambda self, t: calls.append(t) or real(self, t)
+    )
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="BLOCKNOTE:which endpoint?", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _status(task_id) == "blocked" and not sup._threads[task_id].is_alive())
+    assert calls == []
+
+
+def test_resumes_sent_the_moment_a_task_reads_blocked_are_never_refused(team):
+    from middle_manager.supervisor.core import LaunchRefused
+
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="BLOCKNOTE:which endpoint?", provider="fake"
+    )["task_id"]
+    refused = []
+    for _ in range(20):
+        _wait_for(lambda: _status(task_id) == "blocked", timeout=20)
+        before = len(store.task_runners(init_db(), task_id))
+        try:
+            sup.resume_task(task_id, "BLOCKNOTE:which endpoint?")
+        except LaunchRefused as exc:
+            refused.append(exc.code)
+            _wait_for(lambda: not sup._threads[task_id].is_alive())
+            sup.resume_task(task_id, "BLOCKNOTE:which endpoint?")
+        _wait_for(lambda n=before: len(store.task_runners(init_db(), task_id)) > n)
+    _wait_for(lambda: _status(task_id) == "blocked" and not sup._threads[task_id].is_alive())
+    assert refused == []
+
+
+def test_admission_refusing_a_release_in_progress_waits_and_admits(team):
+    sup, added = team
+    task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and not sup._threads[task_id].is_alive())
+    real_wait = sup._wait_for_release
+    first = {"skipped": False}
+
+    def wait_once_skipped(tid, *, deadline=None):
+        # The first look happens before the mark; admission then sees it.
+        if not first["skipped"]:
+            first["skipped"] = True
+            with sup._lock:
+                sup._releasing.add(tid)
+            threading.Timer(0.3, lambda: sup._releasing.discard(tid)).start()
+            return None
+        return real_wait(tid, deadline=deadline)
+
+    sup._wait_for_release = wait_once_skipped
+    resumed = sup.resume_task(task_id, "more")
+    assert resumed["status"] == "in_progress"
+    _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
+
+
+def test_a_refused_command_never_clears_the_pid_a_person_named(team):
+    from middle_manager.supervisor.core import LaunchRefused
+
+    task_id, process = _unproven_worker(team)
+    sup = Supervisor()
+    sup._stopping.set()
+    try:
+        with pytest.raises(LaunchRefused) as refused:
+            sup.resume_task(task_id, "more", not_the_worker=process.pid)
+        assert refused.value.code == "stopping"
+        assert store.get_runner(init_db(), "r-left-over")["status"] == "running"
+        assert not _events(task_id, "unproven_worker_cleared")
+    finally:
+        process.kill()
+
+
+def test_mm_answer_takes_the_flag_its_refusal_names(team):
+    from middle_manager.cli import build_parser
+
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="BLOCKNOTE:which endpoint?", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _status(task_id) == "blocked" and not sup._threads[task_id].is_alive())
+    process = _stranger()
+    try:
+        conn = init_db()
+        store.register_runner(conn, runner_id="r-left-over", task_id=task_id, provider="fake")
+        store.update_runner(conn, "r-left-over", pid=process.pid, status="running")
+        with pytest.raises(Exception, match=f"--not-the-worker {process.pid}"):
+            Supervisor().answer_question(task_id, "use /v2", scope="task")
+
+        Supervisor().answer_question(task_id, "use /v2", scope="task", not_the_worker=process.pid)
+
+        assert process.poll() is None
+        assert _events(task_id, "unproven_worker_cleared")[-1]["command"] == "resume"
+        assert _events(task_id, "resumed")
+        args = build_parser().parse_args(
+            ["answer", str(task_id), "--answer", "x", "--not-the-worker", str(process.pid)]
+        )
+        assert args.not_the_worker == process.pid
+    finally:
+        process.kill()
 
 
 def test_the_shallow_fetch_before_a_push_gives_up_at_the_time_limit(tmp_path, monkeypatch):

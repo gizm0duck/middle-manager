@@ -233,7 +233,8 @@ kept and nothing runs beside it: the steer is queued as a checkpoint steer,
 `mm resume` is refused (reason code `unproven`), and `mm task close` refuses.
 Each names the pid and says to check it with `ps -p <pid>`. If it is the
 worker, kill it and run the command again; if it is not, run the same command
-with `--not-the-worker <pid>`, which closes the row without a signal and records
+(`mm resume`, `mm answer`, `mm steer` or `mm task close`) with
+`--not-the-worker <pid>`, which closes the row without a signal and records
 an `unproven_worker_cleared` event. `mm health` lists every such pid.
 
 While the supervisor is stopping, a steer of a live turn is queued as a
@@ -246,12 +247,14 @@ again.
 - **Stopping the supervisor** first stops it starting workers: from then on
   every launch is refused, the end of an interrupted turn starts nothing (a
   queued steer, a stored answer or a deferred continuation stays queued and the
-  next supervisor delivers it on its first tick), and no worktree is removed. A
-  launch admitted just before the stop, still leasing or syncing its worktree,
-  is waited for; its worker is never started, and the task is recorded
-  `worker_stopped` ("the supervisor stopped before this worker started"). It
+  next supervisor delivers it on its first tick), and no worktree is removed. It
   then interrupts every running worker, waits up to 20 seconds in all, kills one
-  that ignores the interrupt, and records each turn. A cut-short turn lands
+  that ignores the interrupt, and records each turn. A launch admitted just
+  before the stop, still leasing or syncing its worktree, is waited for within
+  that drain; its worker is never started, and the task is recorded
+  `worker_stopped` ("the supervisor stopped before this worker started"). One
+  still being prepared when the drain runs out is recorded `worker_stopped` as
+  well, and `mm supervisor stop` names it with `mm resume <id>`. A cut-short turn lands
   `worker_stopped` ("the supervisor was stopped and interrupted this turn"), so
   `mm resume` picks it up. `mm supervisor stop`, and Ctrl-C on `mm supervisor
   serve`, print the tasks interrupted, the ones killed, and any turn still being

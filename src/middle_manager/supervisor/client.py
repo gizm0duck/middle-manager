@@ -108,7 +108,12 @@ class SupervisorClient:
         )
 
     def answer_question(
-        self, task_id: int, answer: str, scope: str = "run", rationale: str | None = None
+        self,
+        task_id: int,
+        answer: str,
+        scope: str = "run",
+        rationale: str | None = None,
+        not_the_worker: int | None = None,
     ) -> dict:
         return self._call(
             {
@@ -117,6 +122,7 @@ class SupervisorClient:
                 "answer": answer,
                 "scope": scope,
                 "rationale": rationale,
+                "not_the_worker": not_the_worker,
             }
         )
 

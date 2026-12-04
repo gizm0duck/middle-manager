@@ -395,6 +395,7 @@ class SupervisorServer:
                         scope=request.get("scope", "run"),
                         rationale=request.get("rationale"),
                         min_free_gb=request.get("min_free_gb"),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
                     ),
                 }
             if cmd == "stop_task":
