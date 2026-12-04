@@ -915,6 +915,41 @@ that see one slice with no context.
   file your own rule held back, counts as uncommitted work and keeps it, because
   the worktree may hold its only copy; a link into scratch space is named in the
   reason. Prune never reads `MM_AUTOCOMMIT_EXCLUDE`.
+- **Secret-shaped and oversized files never ride an mm commit or push.** Both
+  gates look only at files a task *adds*; a file the repository already tracks
+  (a test fixture key, say) is never caught. A file is caught by:
+  - **its name**, matched against the base name, last match wins, `!` exempts:
+    `.env` and `.env.*` (except `*.example`, `*.sample`, `*.template` and
+    `*.dist`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`,
+    `id_ecdsa*`, `.netrc`, `.npmrc`, `.pypirc`, `credentials.json` and
+    `*.keystore`;
+  - **its content**: a file under 64 KB with a line that starts with
+    `-----BEGIN` and contains `PRIVATE KEY`;
+  - **its size**: over 5 MB.
+
+  The names and the cap are the `[files]` table of `.mm/config.toml`
+  (`secret_names`, `max_file_bytes`) with those defaults. A repository adds names,
+  or exempts one with `!name`, through `mm repo set <repo> --secret-names
+  "*.secret, !.npmrc"` (empty clears them); its names apply after the config's.
+  - **The auto-commit** holds such a file back, commits everything else, and
+    never refuses the turn because of it. The `autocommit` event names each file
+    and why (`held_files`), and the end-of-turn line says so in one sentence. The
+    file stays in the worktree and is not evidence, so `mm worktree prune` keeps
+    the slot and names it; `mm task close N` is the way out.
+  - **Every push mm makes** — the rescue push after a turn, `mm task push`, and
+    `mm deliver`, including a delivery of a branch that is already pushed — lists
+    the files added from the task's base to its head and, if one is caught,
+    refuses, names the files and pushes nothing (`mm deliver` opens no pull
+    request either). `mm deliver N --allow-file <path> --reason "..."` lets a
+    named file through and records a `file_gate_override` event with the files and
+    the reason. The rescue push has no override: the turn lands `worker_stopped`
+    with the file names.
+
+  Two limits. A worker that runs `git push` itself is **not stopped at push
+  time**; `mm deliver` still refuses that branch, so a person hears about it
+  before any merge. And when the file is **already on the forge**, the refusal
+  says so: treat the secret as leaked and rotate it, because removing the file
+  from the branch does not unpublish it.
 
 ### Work in several parts: one plan, approved once, started by itself
 

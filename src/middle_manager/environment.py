@@ -75,6 +75,7 @@ REPO_COLUMNS = (
     "test_db_url_template",
     "source_line_ceiling",
     "needs_elevated_localhost",
+    "secret_names",
 )
 
 MAX_PORT = 65535
@@ -282,6 +283,9 @@ class RepoEnvironment:
     test_db_url_template: str | None = None
     source_line_ceiling: int | None = None
     needs_elevated_localhost: bool = False
+    #: The repository's own file-name patterns for the secret-file gates, after the
+    #: config's (``!name`` exempts one). See :mod:`middle_manager.file_gate`.
+    secret_names: tuple[str, ...] = ()
 
     @property
     def compose_file(self) -> str | None:
@@ -322,6 +326,8 @@ class RepoEnvironment:
             f"source line ceiling: {self.source_line_ceiling or 'not set'}",
             "elevated localhost path: "
             + ("needed" if self.needs_elevated_localhost else "not set"),
+            "secret-file names beyond the config's: "
+            + (", ".join(self.secret_names) if self.secret_names else "none"),
         ]
 
 
@@ -337,7 +343,11 @@ def for_repo(row) -> RepoEnvironment:
     db_url_template = str(_cell(row, "db_url_template") or "").strip()
     test_db_url_template = str(_cell(row, "test_db_url_template") or "").strip()
     source_line_ceiling = _cell(row, "source_line_ceiling")
+    from middle_manager.file_gate import parse_names
+
+    secret_names = parse_names(_cell(row, "secret_names"))
     return RepoEnvironment(
+        secret_names=secret_names,
         repo=name,
         compose_stack=stack or None,
         db_port_base=int(base) if base else None,
@@ -372,6 +382,10 @@ def set_fields(conn: sqlite3.Connection, name: str, **values) -> None:
             fields[key] = 1 if parsed else None
         elif key in ("db_url_template", "test_db_url_template"):
             fields[key] = parse_url_template(value, "--" + key.replace("_", "-"))
+        elif key == "secret_names":
+            from middle_manager.file_gate import parse_names
+
+            fields[key] = ",".join(parse_names(str(value))) or None
         elif key == "evidence_dir":
             row = store.get_repo(conn, name)
             fields[key] = parse_evidence_dir(

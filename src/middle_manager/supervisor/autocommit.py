@@ -37,6 +37,7 @@ import contextlib
 import os
 import subprocess
 import tempfile
+from collections.abc import Iterable
 
 EXCLUDE_ENV = "MM_AUTOCOMMIT_EXCLUDE"
 
@@ -266,8 +267,25 @@ def _tracked(worktree: str, paths: list[str]) -> set[str]:
     return {p for p in proc.stdout.split("\0") if p} if proc.returncode == 0 else set()
 
 
+def gated_files(worktree: str, file_rules) -> dict[str, str]:
+    """``{path: reason}`` for the new files the secret-file gate keeps off the branch.
+
+    Only files git does not track yet count (untracked, or staged as added): a file
+    the repository already tracks is never caught. See :mod:`middle_manager.file_gate`.
+    """
+    from middle_manager import file_gate
+
+    entries = _status(worktree) or []
+    new = [path for code, path in entries if code[0] in ("?", "A")]
+    return file_gate.check_worktree(worktree, new, file_rules)
+
+
 def stage(
-    worktree: str, *, rules: list[str] | None = None, evidence_dir: str | None = None
+    worktree: str,
+    *,
+    rules: list[str] | None = None,
+    evidence_dir: str | None = None,
+    also_hold: Iterable[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Stage everything eligible; return ``(staged, excluded)``, both repo-relative.
 
@@ -283,6 +301,7 @@ def stage(
         held = held_back(worktree, entries, rules=rules, evidence_dir=evidence_dir)
     except RulesError as exc:
         raise StageError([path for _code, path in entries], [], str(exc)) from exc
+    held.update(set(also_hold) & {path for _code, path in entries})
     # A rename or copy is one change: hold both its paths or neither. Its record is
     # the destination followed by the source, both carrying the same code.
     index = 0

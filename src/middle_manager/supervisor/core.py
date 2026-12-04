@@ -685,6 +685,7 @@ class Supervisor:
             evidence_dir=environment.task_evidence_dir(
                 conn, task_id, repo_row, checkout=lease.worktree_path
             ),
+            secret_names=environment.for_repo(repo_row).secret_names,
             process_env=prepared.process_env or {},
         )
         adapter = _adapter_for(provider)
@@ -1062,6 +1063,7 @@ class Supervisor:
             evidence_dir=environment.task_evidence_dir(
                 conn, task_id, repo_row, checkout=task["worktree_path"] or None
             ),
+            secret_names=environment.for_repo(repo_row).secret_names if repo_row else (),
             process_env=process_env,
         )
         if fresh is not None:

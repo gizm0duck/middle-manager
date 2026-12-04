@@ -301,6 +301,8 @@ def deliver(
     base: str | None = None,
     title: str | None = None,
     body_file: str | None = None,
+    allow_files: list[str] | None = None,
+    allow_reason: str | None = None,
 ) -> DeliveryResult:
     conn = init_db()
     task = store.get_task(conn, task_id)
@@ -376,6 +378,39 @@ def deliver(
         final_report.require_for_delivery(task_id, head)
     except final_report.ReportError as exc:
         raise DeliveryError(f"refusing to deliver: {exc}") from exc
+
+    # Never push, or open a pull request for, a branch that adds a secret-shaped or
+    # oversized file — including a branch the worker already pushed itself, which
+    # is how a person hears about it before any merge. `--allow-file` lets a named
+    # file through, with a reason, and that is recorded.
+    from middle_manager import file_gate
+
+    allowed = [path.strip() for path in (allow_files or []) if path.strip()]
+    if allowed and not (allow_reason or "").strip():
+        raise DeliveryError('--allow-file needs --reason "..." saying why the file belongs')
+    caught, refused = file_gate.check_task_push(
+        conn, task, worktree=worktree, remote=remote, allowed=allowed
+    )
+    if refused:
+        raise DeliveryError(refused)
+    let_through = {path: why for path, why in caught.items() if path in allowed}
+    if let_through:
+        store.append_event(
+            conn,
+            kind=file_gate.OVERRIDE_EVENT,
+            payload={
+                "task_id": task_id,
+                "head_sha": head,
+                "files": [{"path": p, "reason": why} for p, why in sorted(let_through.items())],
+                "reason": allow_reason.strip(),
+                "summary": (
+                    f"delivered task {task_id} with {file_gate.describe(let_through)} on the "
+                    f"branch, allowed by the manager: {allow_reason.strip()}"
+                ),
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
 
     pushed = False
     if push:

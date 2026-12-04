@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from middle_manager import delivery, pr_body, preflight, progress, review
+from middle_manager import delivery, file_gate, pr_body, preflight, progress, review
 from middle_manager.state import init_db, store
 
 BRIEF = """# Rebuild the review surface
@@ -245,6 +245,9 @@ def _fake_gh(monkeypatch, calls: list[list[str]]) -> None:
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
+    # The worktree is a stand-in, not a git repository, so the secret-file gate has
+    # nothing to read; tests/test_file_gate.py covers it.
+    monkeypatch.setattr(file_gate, "check_task_push", lambda *a, **kw: ({}, None))
 
 
 def test_deliver_opens_the_pull_request_with_the_composed_body(task, monkeypatch) -> None:

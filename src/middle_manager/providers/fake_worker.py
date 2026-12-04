@@ -227,6 +227,10 @@ def _work(spec: dict, session_id: str) -> int:
         fh.write(f"work for task {spec['task_id']}: {spec['title']}\n")
         if steer:
             fh.write(f"steer: {steer}\n")
+    if "SECRETFILE" in instructions:
+        # A worker that wrote an un-ignored secrets file next to its work.
+        with open(f"{worktree}/.env", "w", encoding="utf-8") as fh:
+            fh.write("API_TOKEN=not-a-real-token\n")
     if "NOCOMMIT" in instructions:
         # A worker that left review evidence behind and never committed: the
         # supervisor's end-of-task auto-commit decides what belongs on the branch.

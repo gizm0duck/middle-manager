@@ -464,8 +464,15 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
             ),
             held_for_review=pull_request,
         )
-    from middle_manager import repos
+    from middle_manager import file_gate, repos
 
+    # A secret-shaped or oversized file this branch adds is never pushed on the
+    # worker's behalf. There is no override here: the turn stops and names it.
+    _caught, refused = file_gate.check_task_push(conn, task, worktree=worktree, remote=remote)
+    if refused:
+        return PushResult(
+            task_id=task_id, pushed=False, branch=branch, remote=remote, sha=sha, stderr=refused
+        )
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     repos.prepare_shallow_push(worktree, remote, [default_branch, branch])
     proc = subprocess.run(
