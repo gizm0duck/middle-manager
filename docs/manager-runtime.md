@@ -893,16 +893,21 @@ part when its turn comes.
   path as `mm dispatch --brief <part brief> --strict`, with `--stack-on` the part
   below when stacked: the same lint, preflight, model routing and ceilings. A
   refused start (the part below has no commits yet, no capacity) leaves the part
-  ready with the refusal recorded, and the next heartbeat tries again. A start the
-  supervisor did not answer in time is not a refusal: the part stays claimed, is
-  linked to the task the supervisor made once it appears, and goes back to ready
-  (said once) only if no task appears within 15 minutes. Each start and each new
-  refusal is an event and a `plans:` segment on the heartbeat line, whether the
-  heartbeat or the supervisor got there first; relay them. Plan reviews and merges still go through you and the merge card:
+  ready with the refusal recorded, and the next heartbeat tries again. A start with
+  no answer (a timeout, a broken connection, an empty reply) is not a refusal: the
+  part stays claimed and is linked to the task the supervisor made once it appears,
+  and goes back to ready (said once) only if no task appears within 15 minutes.
+  Every start first looks for such a task, so a part is never started twice; a
+  linked task that already failed is said as failed, with the `mm resume` that
+  continues it. Each start and each new refusal is an event and a `plans:` segment
+  on the heartbeat line, whether the heartbeat or the supervisor got there first;
+  relay them. Plan reviews and merges still go through you and the merge card:
   nothing merges by itself.
 - **User steps** become ordinary deck cards (`plan-step:K:<step>`) once the plan is
-  approved, or once part `after`'s plan is approved (or gone past with
-  `--force-unreviewed`, or its work has already passed review). "It's done" marks the step
+  approved, or once part `after`'s plan is settled: the newest verdict on it is an
+  approval or `--force-unreviewed` rather than a request for changes, or its work
+  has already passed review (the only way for a worker that never posts a plan;
+  `mm plan show` says so). The same holds for a `plan_approved` need. "It's done" marks the step
   done and starts what was waiting on it; if they answer in their own words, record
   it with `mm plan step-done K <step>`.
 - **`mm plan show K`** says where each part stands and what it waits for, in plain

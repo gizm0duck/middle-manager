@@ -618,7 +618,7 @@ def test_a_start_the_supervisor_did_not_answer_is_linked_to_its_task_not_restart
     _one_part_plan(conn, tmp_path, slow, monkeypatch)
     now = datetime.now(UTC)
     said = plan_parts.advance(conn, now=now)
-    assert any("part A's start was not confirmed in time" in s for s in said)
+    assert any("part A's start was not confirmed;" in s for s in said)
     row = _part_row(conn, "A")
     assert row["state"] == "starting" and row["task_id"] is None
     assert "has not confirmed it yet" in plan_parts.describe(conn, "saved-searches")
@@ -656,7 +656,7 @@ def test_an_unanswered_start_that_made_no_task_is_released_once_after_the_stale_
 def test_a_dispatch_timeout_is_reported_as_unknown_not_refused(conn, tmp_path, monkeypatch):
     def timed_out(args, *, out, err):
         print("dispatch: the supervisor did not answer in time", file=err)
-        return 1, {"ok": False, "timed_out": True}
+        return 1, {"ok": False, "unknown": True}
 
     monkeypatch.setattr(cli, "run_dispatch", timed_out)
     plan, _ = _add(conn, tmp_path, {"parts": [_part(tmp_path, "A")]})
@@ -679,21 +679,161 @@ def test_the_heartbeat_relays_plan_news_the_supervisor_said_first(conn, tmp_path
     assert quiet["plans"] == []
 
 
-def test_a_plan_gone_past_unreviewed_counts_as_approved_for_what_waits_on_it(conn, tmp_path, fake):
+def test_two_dispatchers_linking_the_same_part_announce_it_once(conn, tmp_path, monkeypatch):
+    slow = SlowDispatch(makes=True)
+    _one_part_plan(conn, tmp_path, slow, monkeypatch)
+    now = datetime.now(UTC)
+    plan_parts.advance(conn, now=now)
+    stale = _part_row(conn, "A")  # what the second dispatcher read before the first linked
+    plan_parts.advance(conn, now=now)
+    made = _part_row(conn, "A")["task_id"]
+    plan = plan_parts.load(conn, "saved-searches")[1]
+    plan_id = conn.execute("SELECT id FROM plans").fetchone()["id"]
+    said: list[str] = []
+    plan_parts._record_start(conn, said, plan, plan_id, plan.parts[0], stale, made, None, None, now)
+    assert said == []
+    assert len(_events(conn, "plan_part_started")) == 1
+
+
+def _make_task(conn, title: str, *, status: str, brief: str | None = None) -> int:
+    from middle_manager import prior_attempts
+
+    run = store.create_run(conn, title)
+    tid = store.add_task(
+        conn, run_id=run, title=title, repo_id=store.get_repo(conn, "web-app")["id"]
+    )
+    store.update_task_fields(conn, tid, status=status)
+    if brief:
+        prior_attempts.record_brief_path(conn, tid, brief)
+    return tid
+
+
+def test_a_ready_part_links_a_task_an_earlier_unanswered_start_left_failed(conn, tmp_path, fake):
+    _add(conn, tmp_path, {"parts": [_part(tmp_path, "A")]})
+    conn.execute("UPDATE plans SET status = 'approved', approved_at = ?", (plan_parts._now(),))
+    conn.commit()
+    plan_id = conn.execute("SELECT id FROM plans").fetchone()["id"]
+    conn.execute(
+        "INSERT INTO plan_parts (plan_id, part, position, state, last_error, updated_at) "
+        "VALUES (?, 'A', 0, 'ready', 'dispatch failed: None', ?)",
+        (plan_id, plan_parts._now()),
+    )
+    conn.commit()
+    brief = plan_parts.load(conn, "saved-searches")[1].parts[0].brief
+    tid = _make_task(conn, "Part A title", status="failed", brief=brief)
+    said = plan_parts.advance(conn)
+    assert said == [
+        f"plan saved-searches: started part A (Part A title) as task {tid}, which is failed: "
+        f"`mm resume {tid}` continues it"
+    ]
+    assert fake.calls == []
+    assert _part_row(conn, "A")["task_id"] == tid
+
+
+def test_a_task_with_the_same_title_but_another_brief_is_not_taken_for_the_part(
+    conn, tmp_path, fake
+):
+    _add(conn, tmp_path, {"parts": [_part(tmp_path, "A")]})
+    plan_parts.approve(conn, "saved-searches")
+    other = _brief(tmp_path, "someone-elses")
+    _make_task(conn, "Part A title", status="in_progress", brief=str(tmp_path / other))
+    plan_parts.advance(conn)
+    assert [c[0] for c in fake.calls] == ["A"]  # dispatched, not adopted
+    hand = _make_task(conn, "Part A title", status="in_progress")
+    assert _part_row(conn, "A")["task_id"] != hand
+
+
+@pytest.mark.parametrize("reply", ["empty", "reset", "timeout"])
+def test_a_real_dispatch_with_no_answer_is_linked_not_dispatched_again(
+    mm_home, source_repo, tmp_path, monkeypatch, reply
+):
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100e9, 20e9, 80e9))
+    added = repos.add_repo(source_repo)
+    conn = init_db()
+    sent: list[dict] = []
+
+    class NoAnswer:
+        def __init__(self, *a, **k):
+            pass
+
+        def dispatch_task(self, **kwargs):
+            sent.append(kwargs)
+            c = init_db()
+            run = store.create_run(c, kwargs["title"])
+            repo = store.get_repo(c, kwargs["repo"])
+            store.add_task(c, run_id=run, title=kwargs["title"], repo_id=repo["id"])
+            if reply == "reset":
+                raise ConnectionResetError("peer went away")
+            if reply == "timeout":
+                raise TimeoutError
+            return {}
+
+    import middle_manager.supervisor.client as client_mod
+
+    monkeypatch.setattr(client_mod, "SupervisorClient", NoAnswer)
+    _add(conn, tmp_path, {"parts": [{**_part(tmp_path, "A"), "repo": added.name}]})
+    plan_parts.approve(conn, "saved-searches")
+    plan_parts.advance(conn)
+    assert _part_row(conn, "A")["state"] == "starting"
+    said = plan_parts.advance(conn)
+    made = conn.execute("SELECT MAX(id) AS id FROM tasks").fetchone()["id"]
+    assert any(f"started part A (Part A title) as task {made}" in s for s in said)
+    assert len(sent) == 1
+
+
+def _verdict(conn, task_id: int, kind: str, at: str) -> None:
+    if kind == "forced":
+        eid = store.append_event(
+            conn, kind="plan_review_forced", payload={"task_id": task_id}, task_id=task_id
+        )
+        conn.execute("UPDATE events SET created_at = ? WHERE id = ?", (at, eid))
+    else:
+        conn.execute(
+            "INSERT INTO plan_reviews (task_id, progress_event_id, verdict, checked, "
+            "findings, created_at) VALUES (?, 0, ?, '[]', 'x', ?)",
+            (task_id, kind, at),
+        )
+    conn.commit()
+
+
+@pytest.mark.parametrize(
+    ("history", "settled"),
+    [
+        (["forced"], True),
+        (["forced", "changes_requested"], False),
+        (["forced", "changes_requested", "approved"], True),
+        (["approved", "changes_requested"], False),
+        (["changes_requested", "forced"], True),
+    ],
+)
+def test_the_newest_verdict_on_a_plan_decides_what_waits_on_it(
+    conn, tmp_path, fake, history, settled
+):
     _add(conn, tmp_path, _sample(tmp_path))
     plan_parts.approve(conn, "saved-searches")
     plan_parts.advance(conn)
     a = _part_row(conn, "A")["task_id"]
-    assert _part_row(conn, "C")["state"] == "waiting"
     assert plan_parts.advance(conn) == []  # the step waits for A's plan
-    store.append_event(
-        conn,
-        kind="plan_review_forced",
-        payload={"task_id": a, "reason": "the plan was agreed in person"},
-        task_id=a,
-    )
+    for i, kind in enumerate(history):
+        _verdict(conn, a, kind, f"2026-01-01T00:00:0{i}+00:00")
     said = plan_parts.advance(conn)
-    assert any("asked you on the deck: Add the staging credential" in s for s in said)
+    asked = any("asked you on the deck: Add the staging credential" in s for s in said)
+    assert asked is settled
+
+
+def test_a_part_whose_worker_never_posted_a_plan_waits_for_its_review_and_says_so(
+    conn, tmp_path, fake
+):
+    raw = _sample(tmp_path)
+    raw["parts"][2]["needs"] = [{"part": "A", "when": "plan_approved"}]
+    _add(conn, tmp_path, raw)
+    plan_parts.approve(conn, "saved-searches")
+    plan_parts.advance(conn)
+    a = _part_row(conn, "A")["task_id"]
+    text = plan_parts.describe(conn, "saved-searches")
+    assert "no plan was posted; this waits for the work to pass review" in text
+    _pass_review(conn, a)
+    assert any("started part C" in s for s in plan_parts.advance(conn))
 
 
 def test_the_heartbeat_starts_ready_parts_and_says_so(conn, tmp_path, fake):

@@ -60,13 +60,19 @@ it says something new), and the next heartbeat tries again. An `empty-parent`
 refusal is the usual one for a stacked part whose parent has not committed yet; it
 clears on the parent's first commit. A part that starts is linked to its task, with
 `task_deps` rows to the parts it waited on and `stacked_on_task` when it is stacked
-(a `plan_part_started` event). A start the supervisor did not answer in time
-(`mm dispatch`'s client timeout) is unknown, not refused: the part stays `starting`
-(a `plan_part_unconfirmed` event), the next heartbeats link it to the task the
-supervisor made (same repository and title, or the same brief file, created after
-the claim), and if none appears within 15 minutes it goes back to `ready`, said once.
-Every plan event carries the line the heartbeat relays, so news the supervisor's own
-tick produced is relayed too.
+(a `plan_part_started` event). A start with no answer (`mm dispatch`'s client
+timeout, a connection broken after the request, an empty reply) is unknown, not
+refused: the part stays `starting` (a `plan_part_unconfirmed` event), and if no task
+appears within 15 minutes it goes back to `ready`, said once. Before any start, from
+`ready` or `starting`, the heartbeat looks for a live task in the part's repository,
+made since the plan was approved and linked to no part, that is this part's: its
+recorded brief file is the part's brief, or, when it has recorded none yet, its title
+is the part's title. Such a task is linked instead of starting another; one that is
+`failed` or `needs_recovery` is said so, with `mm resume <id>`. Every change to a part
+after its claim is conditional on the part still being where the caller left it, so
+the heartbeat and the supervisor never announce one start twice, and every plan event
+carries the line the heartbeat relays, so news the supervisor's own tick produced is
+relayed too.
 
 Every fresh lease is moved onto its starting branch before the `lease` check:
 the `--base` / `--stack-on` branch when one is named, and otherwise the repo's
