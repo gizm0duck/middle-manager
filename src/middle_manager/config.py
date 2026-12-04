@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 import tomllib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from middle_manager.paths import config_path
@@ -352,8 +352,49 @@ class MMConfig:
         return data
 
 
+#: Each table in the config file and the dataclass it loads into.
+_SECTIONS: dict[str, type] = {
+    "manager": ManagerProfile,
+    "worker": WorkerCeiling,
+    "authority": Authority,
+    "tools": ToolsPolicy,
+    "assessments": AssessmentPolicy,
+    "health": HealthPolicy,
+    "usage": UsagePolicy,
+    "claude": ClaudeProfile,
+    "forge": ForgePolicy,
+    "app": AppPolicy,
+}
+_TOP_LEVEL = {"cost_posture", *_SECTIONS}
+
+
+def unknown_keys(data: dict) -> list[str]:
+    """Settings in ``data`` this version does not know, as ``table.key`` names.
+
+    An update that renames or removes a setting leaves the old key behind in a file
+    people are told not to hand-edit. Loading skips it and `mm doctor` names it,
+    rather than every command refusing to start.
+    """
+    found: list[str] = []
+    for key, value in data.items():
+        if key not in _TOP_LEVEL:
+            found.append(key)
+        elif key in _SECTIONS and isinstance(value, dict):
+            known = {f.name for f in fields(_SECTIONS[key])}
+            found.extend(f"{key}.{name}" for name in value if name not in known)
+    return found
+
+
+def _known(section: str, data: dict) -> dict:
+    table = data.get(section, {})
+    if not isinstance(table, dict):
+        raise ConfigError(f"[{section}] must be a table of settings, not {table!r}")
+    known = {f.name for f in fields(_SECTIONS[section])}
+    return {k: v for k, v in table.items() if k in known}
+
+
 def _from_dict(data: dict) -> MMConfig:
-    worker = dict(data.get("worker", {}))
+    worker = _known("worker", data)
     # A pre-defaults config inherits its former ceiling explicitly. That keeps old
     # custom-model configs loadable and deterministic without guessing a rank. A
     # config that names no ceiling gets the schema defaults, worker default included.
@@ -363,32 +404,53 @@ def _from_dict(data: dict) -> MMConfig:
         worker.setdefault("default_reasoning", worker["max_reasoning"])
     worker.setdefault("max_concurrent", LEGACY_MAX_CONCURRENT)
     cfg = MMConfig(
-        manager=ManagerProfile(**data.get("manager", {})),
+        manager=ManagerProfile(**_known("manager", data)),
         worker=WorkerCeiling(**worker),
         cost_posture=data.get("cost_posture", "lean"),
-        authority=Authority(**data.get("authority", {})),
-        tools=ToolsPolicy(**data.get("tools", {})),
-        assessments=AssessmentPolicy(**data.get("assessments", {})),
-        health=HealthPolicy(**data.get("health", {})),
-        usage=UsagePolicy(**data.get("usage", {})),
-        claude=ClaudeProfile(**data.get("claude", {})),
-        forge=ForgePolicy(**data.get("forge", {})),
-        app=AppPolicy(**data.get("app", {})),
+        authority=Authority(**_known("authority", data)),
+        tools=ToolsPolicy(**_known("tools", data)),
+        assessments=AssessmentPolicy(**_known("assessments", data)),
+        health=HealthPolicy(**_known("health", data)),
+        usage=UsagePolicy(**_known("usage", data)),
+        claude=ClaudeProfile(**_known("claude", data)),
+        forge=ForgePolicy(**_known("forge", data)),
+        app=AppPolicy(**_known("app", data)),
     )
     return cfg
 
 
-def load_config(path: Path | None = None) -> MMConfig:
+def load_config(path: Path | None = None, *, validate: bool = True) -> MMConfig:
+    """Read the config. ``validate=False`` is for the commands that repair a field:
+    they load an invalid config, change what they were asked to, and `save_config`
+    validates the result before it writes."""
     p = path or config_path()
     if not p.exists():
         raise ConfigError(
             f"no config at {p}; run `mm setup` to create the manager profile and worker ceiling"
         )
-    with open(p, "rb") as fh:
-        data = tomllib.load(fh)
-    cfg = _from_dict(data)
-    cfg.validate()
+    try:
+        with open(p, "rb") as fh:
+            data = tomllib.load(fh)
+        cfg = _from_dict(data)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{p} is not valid TOML: {exc}") from exc
+    except TypeError as exc:
+        # A required setting is missing. Say which file, so `mm doctor` reports it
+        # instead of crashing.
+        raise ConfigError(f"{p} has a setting in a shape this version cannot read: {exc}") from exc
+    if validate:
+        cfg.validate()
     return cfg
+
+
+def config_warnings(path: Path | None = None) -> list[str]:
+    """Settings in the config file that loading skipped, for `mm doctor` to name."""
+    p = path or config_path()
+    try:
+        with open(p, "rb") as fh:
+            return unknown_keys(tomllib.load(fh))
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
 
 
 def default_worker_provider() -> str:

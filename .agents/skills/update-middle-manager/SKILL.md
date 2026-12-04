@@ -69,8 +69,9 @@ are the record of *why* each change was made and what it changes for you.
 Every step is idempotent; run all of them, in order:
 
 1. `./bin/install` — new or changed dependencies (`uv sync`).
-2. `mm doctor` — validates `.mm/config.toml` against the new schema and reports any
-   field the update added or renamed; fix with `mm setup` or `mm config …`, never by
+2. `mm doctor` — validates `.mm/config.toml` against the new schema. A setting the
+   update added takes its default; one it renamed or removed is named as skipped.
+   Fix an invalid value with the `mm config …` command that owns it, never by
    hand-editing the file. A harness that lost auth shows here too.
 3. `mm tools install` — companions at the versions the new `tools.lock` pins.
 4. `mm status` — any `mm` command migrates `.mm/state.db` forward; this is the one
