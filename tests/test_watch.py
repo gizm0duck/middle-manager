@@ -610,3 +610,31 @@ def test_cli_watch_exits_when_idle(home, capsys) -> None:
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 2
     assert lines[1].endswith("idle; watch exiting (--exit-when-idle)")
+
+
+def test_a_once_look_beside_the_heartbeat_does_not_take_its_merge_line(
+    home, tmp_path, monkeypatch
+) -> None:
+    """D1: `--once` recorded the merge itself, so the heartbeat's log, the channel that
+    wakes the manager, never said `merged:`. A look does none of the tick-driven work."""
+    conn = home
+    task_id = delivered_task(conn, tmp_path, "harness/landing")
+    merge_sha = "b" * 40
+    fake_forge(
+        monkeypatch,
+        pr={
+            **OPEN_PR,
+            "state": "MERGED",
+            "mergedAt": "2026-12-04T18:00:00Z",
+            "mergeCommit": {"oid": merge_sha},
+        },
+    )
+
+    out = io.StringIO()
+    assert watch.run(interval=1, once=True, out=out) == 0
+    assert "recorded merged" not in out.getvalue()
+    assert not store.get_task(conn, task_id)["merged_sha"]
+
+    heartbeat = watch.tick(conn)
+    assert "recorded merged" in watch.render(heartbeat)
+    assert store.get_task(conn, task_id)["merged_sha"] == merge_sha

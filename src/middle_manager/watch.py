@@ -25,6 +25,8 @@ every one of those ticks woke the manager to relay nothing.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -33,9 +35,11 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, TextIO
 
 from middle_manager import board, companions, health
+from middle_manager.paths import mm_home, run_dir
 from middle_manager.state import init_db
 
 DEFAULT_INTERVAL_SECONDS = 300.0
@@ -340,8 +344,17 @@ def tick(
     now: datetime | None = None,
     previous_prs: dict[str, dict[str, Any]] | None = None,
     settled_prs: dict[str, dict[str, Any]] | None = None,
+    announce: bool = True,
 ) -> dict[str, Any]:
-    """One snapshot of team state, plus the events that arrived since ``since_event_id``."""
+    """One snapshot of team state, plus the events that arrived since ``since_event_id``.
+
+    ``announce`` is the heartbeat's own tick: it does the tick-driven work whose
+    news is said once (recording merges the forge reports, starting plan parts,
+    retiring notes, sweeping memory) and marks an expired note as said. Only the one
+    long-running watch passes it, because only its log is the announcement channel.
+    Without it the tick is a look (`--once`): it reports state and takes no news
+    away from the heartbeat.
+    """
     conn = conn or init_db()
     now = now or datetime.now(UTC)
     in_flight = health.check(conn, now=now)
@@ -356,7 +369,7 @@ def tick(
         if entry.get("known") and entry.get("pr") is not None:
             merge_card.record_observation(conn, int(entry["task_id"]), entry)
     recorded_merges: list[dict[str, Any]] = []
-    for entry in prs:
+    for entry in prs if announce else []:
         if entry.get("state") != "MERGED" or entry.get("merged") is not True:
             continue
         merged_sha = entry.get("merge_commit")
@@ -382,35 +395,36 @@ def tick(
             }
         )
     # Parts of an approved plan start themselves here, through `mm dispatch`'s own
-    # path, once what they wait on has happened (see plan_parts.py).
-    # The supervisor advances plans on its own tick too, so the news is read from
-    # the events either call left, not from this call's return value.
-    plan_news: list[str] = []
+    # path, once what they wait on has happened (see plan_parts.py). The supervisor
+    # advances plans on its own tick too, so the news is read from the events either
+    # call left (below, with the event scan), not from this call's return value.
     try:
         from middle_manager import plan_parts
 
-        plan_parts.advance(conn)
-        plan_news = plan_parts.news_since(conn, since_event_id)
+        if announce:
+            plan_parts.advance(conn)
     except Exception:  # noqa: BLE001 - a plan must never take the heartbeat down
-        plan_news = []
+        pass
     # Notes whose work has ended retire here, and to-dos tied to that work close.
-    # A note that merely expired is named once, so the manager can renew it.
-    retired: list[dict[str, Any]] = []
+    # The supervisor retires on its own tick too, so what retired is read from the
+    # events either left, not from this call's return value. A note that merely
+    # expired is named once, so the manager can renew it.
     expired: list[dict[str, Any]] = []
     try:
         from middle_manager import memory_items
 
-        retired = memory_items.retire_due(conn, now=now)
-        expired = memory_items.unannounced_expiries(conn)
+        if announce:
+            memory_items.retire_due(conn, now=now)
+        expired = memory_items.unannounced_expiries(conn, mark=announce)
     except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
-        retired, expired = [], []
+        expired = []
     # Memory is swept for stale notes and conflicting learnings at most once every
     # SWEEP_DAYS; what it finds goes on the deck (see memory_sweep.py).
     memory_news: list[str] = []
     try:
         from middle_manager import memory_sweep
 
-        memory_news = memory_sweep.maybe_sweep(conn, now=now)
+        memory_news = memory_sweep.maybe_sweep(conn, now=now) if announce else []
     except Exception:  # noqa: BLE001 - a sweep must never take the heartbeat down
         memory_news = []
     marks = ",".join("?" for _ in NEEDS_ME)
@@ -431,6 +445,23 @@ def tick(
         if kind.startswith(NOISE_PREFIXES):
             continue
         new_events[kind] = new_events.get(kind, 0) + 1
+    # Plan news and what retired are read over exactly the events this tick counted,
+    # so a line that lands mid-tick is said on the next tick rather than passed by
+    # the cursor, and never said twice.
+    plan_news: list[str] = []
+    try:
+        from middle_manager import plan_parts
+
+        plan_news = plan_parts.news_since(conn, since_event_id, upto=last_id)
+    except Exception:  # noqa: BLE001 - a plan must never take the heartbeat down
+        plan_news = []
+    retired: list[str] = []
+    try:
+        from middle_manager import memory_items
+
+        retired = memory_items.retirement_news_since(conn, since_event_id, upto=last_id)
+    except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
+        retired = []
     snapshot = {
         "at": now.isoformat(timespec="seconds"),
         "in_flight": in_flight,
@@ -441,7 +472,7 @@ def tick(
         "prs": prs,
         "recorded_merges": recorded_merges,
         "plans": plan_news,
-        "retired": [r for r in retired if r.get("reason") != "expired"],
+        "retired": retired,
         "notes_expired": expired,
         "memory": memory_news,
         "usage_advisories": health.usage_advisories(conn),
@@ -540,10 +571,7 @@ def render(snapshot: dict[str, Any]) -> str:
         named = "; ".join(f'#{n["id"]} "{_short(n["text"])}"' for n in snapshot["notes_expired"])
         line += f" | notes expired: {named} (`mm note renew ID` keeps one)"
     if snapshot.get("retired"):
-        notes = sum(1 for r in snapshot["retired"] if r["kind"] == "note")
-        todos = sum(1 for r in snapshot["retired"] if r["kind"] == "todo")
-        done = [f"{notes} note(s)" if notes else "", f"{todos} todo(s)" if todos else ""]
-        line += " | retired with their work: " + ", ".join(d for d in done if d)
+        line += " | " + "; ".join(snapshot["retired"])
     if snapshot.get("memory"):
         line += " | " + "; ".join(snapshot["memory"])
     if snapshot.get("browser"):
@@ -558,6 +586,187 @@ def render(snapshot: dict[str, Any]) -> str:
     return line + f" | open todos: {snapshot['open_todos']}"
 
 
+# --------------------------------------------------------------------------- #
+# One heartbeat per MM_HOME, and the listener that wakes the manager
+# --------------------------------------------------------------------------- #
+
+#: The name a listener (`mm watch --follow`) records its pid under in ``run/``.
+FOLLOWER = "watch-follow"
+
+
+#: What a look says when no heartbeat is running to do the work it does not do.
+NOT_RUNNING_NOTE = (
+    "heartbeat not running: this look recorded no merge, started no plan part and "
+    "retired nothing, and nothing else will until it runs; `mm watch --follow` starts "
+    "it and wakes you on its ticks"
+)
+
+
+class WatchOwned(Exception):
+    """Another long-running watch already serves this ``MM_HOME``."""
+
+
+def owner_lock_path() -> Path:
+    return run_dir() / "watch.lock"
+
+
+def cursor_path() -> Path:
+    """The newest event the heartbeat has printed, so a restart says nothing twice."""
+    return run_dir() / "watch.cursor"
+
+
+def acquire_owner_lock() -> int:
+    """Become the one long-running watch for this ``MM_HOME``, or refuse.
+
+    The same OS lock the supervisor holds for its home: ``flock`` on
+    ``run/watch.lock`` for the life of the process, released by the kernel when it
+    exits however it exits. Two watches would split the news between them, and a
+    line the manager never reads is a line that was never said.
+    """
+    path = owner_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        owner = None
+        with contextlib.suppress(OSError, ValueError):
+            owner = int(path.read_text(encoding="utf-8").strip() or 0) or None
+        os.close(fd)
+        raise WatchOwned(
+            f"a watch already runs for {mm_home()}"
+            + (f" (pid {owner})" if owner else "")
+            + "; follow it with `mm watch --follow`, or stop it with `mm watch --stop`"
+        ) from exc
+    os.ftruncate(fd, 0)
+    os.write(fd, str(os.getpid()).encode())
+    return fd
+
+
+def _read_cursor() -> int | None:
+    try:
+        return int(cursor_path().read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_cursor(event_id: int) -> None:
+    path = cursor_path()
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(str(event_id), encoding="utf-8")
+        tmp.replace(path)
+
+
+#: The most a listener replays when it comes back, so a week away is not a flood.
+REPLAY_CAP_BYTES = 64 * 1024
+
+
+def follow_offset_path() -> Path:
+    """Where the listener keeps how far into the heartbeat's log it has printed."""
+    return run_dir() / "watch.follow.offset"
+
+
+def follow_start(log: Path) -> tuple[int, int]:
+    """Where a listener starts reading ``log``, and how many bytes it skips to get there.
+
+    The skipped range is ``[start - skipped, start)``; the listener names it, with the
+    log's path, so the manager can read what was cut there.
+
+    A listener the harness dropped (at a compaction, at task cleanup) must not lose
+    what the heartbeat said while it was gone: the heartbeat says each item once, so
+    a line printed with nobody listening is otherwise never read. It resumes from the
+    offset it saved, as long as the log is the same file (same inode, not shorter);
+    a first listener starts at the end, and a replaced log is read from its start.
+    At most ``REPLAY_CAP_BYTES`` are replayed; the rest is skipped and counted.
+    """
+    try:
+        info = log.stat()
+    except OSError:
+        return 0, 0
+    try:
+        saved = json.loads(follow_offset_path().read_text(encoding="utf-8"))
+        inode, offset = int(saved["inode"]), int(saved["offset"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return info.st_size, 0
+    start = offset if inode == info.st_ino and offset <= info.st_size else 0
+    skipped = max(0, info.st_size - start - REPLAY_CAP_BYTES)
+    return start + skipped, skipped
+
+
+def save_follow_offset(log: Path, offset: int) -> None:
+    with contextlib.suppress(OSError):
+        inode = log.stat().st_ino
+        path = follow_offset_path()
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"inode": inode, "offset": offset}), encoding="utf-8")
+        tmp.replace(path)
+
+
+def duties(conn: sqlite3.Connection) -> list[str]:
+    """Work that only moves when the heartbeat ticks, even with no worker in flight.
+
+    A pull request waits for the tick that records its merge, an approved plan for
+    the tick that starts its next part, and a scheduled routine for the tick that
+    says it is due. While any of these exist, a heartbeat nobody listens to is a
+    stall, just as it is with a worker in flight.
+    """
+    found: list[str] = []
+    marks = ",".join("?" for _ in PR_TRACKED)
+    from middle_manager import merge_card
+
+    rows = conn.execute(
+        f"SELECT id FROM tasks WHERE status IN ({marks}) AND branch IS NOT NULL "
+        "AND branch != '' AND (merged_sha IS NULL OR merged_sha = '')",
+        PR_TRACKED,
+    ).fetchall()
+    # A pull request last seen merged or closed has nothing left for a tick to record.
+    waiting_merge = sum(
+        1
+        for row in rows
+        if str(merge_card.observed(conn, int(row["id"])).get("state") or "").upper()
+        not in ("MERGED", "CLOSED")
+    )
+    if waiting_merge:
+        found.append(f"{waiting_merge} branch(es) waiting to merge")
+    with contextlib.suppress(sqlite3.Error):
+        # Plans never leave `approved`: count one only while a part is still to finish.
+        plans = conn.execute(
+            "SELECT COUNT(DISTINCT p.id) FROM plans p JOIN plan_parts pp ON pp.plan_id = p.id "
+            "WHERE p.status = 'approved' AND pp.state != 'done'"
+        ).fetchone()[0]
+        if plans:
+            found.append(f"{plans} plan(s) with parts to start or finish")
+    with contextlib.suppress(Exception):
+        from middle_manager.command_center import routines
+
+        scheduled = sum(1 for r in routines.scheduled() if not routines.schedule_state(r)["paused"])
+        if scheduled:
+            found.append(f"{scheduled} scheduled routine(s)")
+    return found
+
+
+def heartbeat_running() -> bool:
+    """Does a long-running watch hold this ``MM_HOME``'s lock right now?
+
+    Asked of the lock, which the kernel keeps honest, not of a pid file.
+    """
+    try:
+        fd = acquire_owner_lock()
+    except WatchOwned:
+        return True
+    os.close(fd)
+    return False
+
+
+def listening() -> bool:
+    """Is a listener (`mm watch --follow`) alive to wake the manager on a tick?"""
+    from middle_manager import daemon
+
+    return daemon.running_pid(FOLLOWER) is not None
+
+
 def run(
     interval: float = DEFAULT_INTERVAL_SECONDS,
     *,
@@ -567,6 +776,7 @@ def run(
     out: TextIO | None = None,
     sleep=time.sleep,
     clock=None,
+    detached: bool = False,
 ) -> int:
     """Print a tick now and then every ``interval`` seconds until interrupted.
 
@@ -578,18 +788,57 @@ def run(
     runs this under a persistent monitor, and a silent process keeps that monitor
     armed with nothing to re-arm. ``--exit-when-idle`` is the opt-out for scripts
     that want a process that ends.
+
+    A long-running watch is the only one for its ``MM_HOME`` (``acquire_owner_lock``;
+    ``detached`` when the detached launcher already took it and its stdout is the
+    log) and keeps a cursor of the newest event it printed, so a restarted
+    heartbeat picks up what happened while it was down instead of losing it. A
+    watch in a terminal is the same heartbeat: it records its pid and appends its
+    ticks to the same log, so `mm status`, `--detach`, `--stop` and `--follow` all
+    find it. ``--once`` is a look: it takes no lock, moves no cursor, does none of
+    the tick-driven work and marks nothing said.
     """
     out = out or sys.stdout  # resolved per call so harness capture sees the ticks
+    if once:
+        return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, None)
+    from middle_manager import daemon
+
+    lock_fd = None if detached else acquire_owner_lock()
+    me = os.getpid()
+    tee: TextIO | None = None
+    try:
+        daemon.pid_path("watch").write_text(str(me), encoding="utf-8")
+        if not detached:
+            tee = open(daemon.log_path("watch"), "a", encoding="utf-8")  # noqa: SIM115
+        return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee)
+    finally:
+        if tee is not None:
+            tee.close()
+        if daemon.running_pid("watch") == me:
+            with contextlib.suppress(OSError):
+                daemon.pid_path("watch").unlink()
+        if lock_fd is not None:
+            os.close(lock_fd)  # closing drops the flock
+
+
+def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int:
     conn = init_db()
-    # The first tick reports the current state, not the whole event history.
-    since = max_event_id(conn)
+    newest = max_event_id(conn)
+    # A first heartbeat reports the current state, not the whole event history; a
+    # restarted one resumes after the last event it printed (never past the newest,
+    # in case the database was replaced).
+    cursor = None if once else _read_cursor()
+    since = newest if cursor is None else min(cursor, newest)
     previous: dict[str, dict[str, Any]] | None = None
     settled: dict[str, dict[str, Any]] = {}
     idle_ticks = 0
 
     def emit(snapshot: dict[str, Any], text: str) -> None:
-        print(json.dumps(snapshot, default=str) if as_json else text, file=out)
-        out.flush()
+        line = json.dumps(snapshot, default=str) if as_json else text
+        for stream in (out, tee):
+            if stream is not None:
+                print(line, file=stream)
+                stream.flush()
 
     while True:
         snapshot = tick(
@@ -598,20 +847,29 @@ def run(
             previous_prs=previous,
             settled_prs=settled,
             now=clock() if clock else None,
+            announce=not once,
         )
         since = snapshot["last_event_id"]
         previous = pr_index(snapshot["prs"])
         settled = settled_index(settled, snapshot["prs"])
         if once:  # a single tick is always spoken, idle or not
-            emit(snapshot, render(snapshot))
+            line = render(snapshot)
+            if not heartbeat_running():
+                # A look moves nothing; with no heartbeat, nothing else does either.
+                snapshot["heartbeat"] = "not running"
+                line += " | " + NOT_RUNNING_NOTE
+            emit(snapshot, line)
             return 0
         idle_ticks = idle_ticks + 1 if snapshot["idle"] else 0
         if idle_ticks >= 2 and exit_when_idle:
             emit(snapshot, f"TEAM {_when(snapshot)} — idle; watch exiting (--exit-when-idle)")
+            _write_cursor(since)
             return 0
         if idle_ticks < 2:
             emit(snapshot, render(snapshot))
         elif idle_ticks == 2:
             emit(snapshot, f"TEAM {_when(snapshot)} — idle; watch quiet until something changes")
         # Past that, an idle tick says nothing at all: silence is the report.
+        # Only after the line is out is its news counted as said.
+        _write_cursor(since)
         sleep(interval)

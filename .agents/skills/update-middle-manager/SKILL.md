@@ -32,7 +32,8 @@ either except through `mm` commands.
 2. **Live turns.** A worker mid-turn is cheapest to let finish. If `mm health` shows
    workers alive and their last plan or progress note suggests the turn ends soon
    (a Codex worker at its gate, a Claude worker writing its done note), wait for it —
-   `mm watch --once` every few minutes, not a blocking `mm wait` in a live turn. If a
+   the heartbeat's ticks through your listener (`mm watch --follow`) say when it lands,
+   not a blocking `mm wait` in a live turn. If a
    worker is early in a long turn, decide with the user whether to wait or accept a
    resume after the update; say which workers and roughly how far along.
 3. **Questions.** Answer anything `blocked` that an existing decision settles
@@ -91,8 +92,10 @@ Every step is idempotent; run all of them, in order:
 ## 6. Restart, detached
 
 `mm supervisor start` (never `serve` in a harness background task) and
-`mm watch --detach`. Confirm with `mm supervisor status` — it says `(detached)` and
-names the log.
+`mm watch --detach`, then re-arm `mm watch --follow` as your harness background
+monitor (stopping the watch in step 3 left the old listener saying `HEARTBEAT
+STOPPED`; stop it). Confirm with `mm supervisor status` — it says `(detached)` and
+names the log — and `mm status`, whose heartbeat line says the listener is armed.
 
 ## 7. Pick back up where the work was paused
 
