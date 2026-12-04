@@ -716,7 +716,8 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
             "worker resumes with its full brief (`mm resume <id>`).",
             file=err,
         )
-        return 1, None
+        # Unknown, not refused: a plan part keeps its claim on this (plan_parts.py).
+        return 1, {"ok": False, "timed_out": True}
     if not resp.get("ok"):
         print(f"dispatch failed: {resp.get('error')}", file=err)
         return 1, None

@@ -500,7 +500,9 @@ def test_a_later_block_can_be_an_outline_until_its_turn(conn, tmp_path, fake, ca
     assert plan_parts.advance(conn) == [], "nothing is asked for before its turn"
     _pass_review(conn, _part_row(conn, "A")["task_id"])
     said = plan_parts.advance(conn)
-    assert len(said) == 1 and "mm plan brief saved-searches B --file" in said[0]
+    # Work that passed review is past its plan, so the step after A is asked too.
+    assert len(said) == 2 and "mm plan brief saved-searches B --file" in said[1]
+    assert "asked you on the deck: Add the staging credential" in said[0]
     assert plan_parts.advance(conn) == [] and len(_events(conn, "plan_part_needs_brief")) == 1
     assert "part B can start once it has its brief" in plan_parts.describe(conn, "saved-searches")
     thin = tmp_path / _brief(tmp_path, "thin", "# Thin\n\nJust do it.\n")
@@ -586,6 +588,112 @@ def test_a_part_another_dispatcher_is_starting_is_not_started_twice(conn, tmp_pa
     # A claim left by a dispatcher that died is taken over once it is stale.
     plan_parts.advance(conn, now=now + plan_parts.STALE_CLAIM + timedelta(seconds=1))
     assert [c[0] for c in fake.calls][:1] == ["A"]
+
+
+class SlowDispatch(FakeDispatch):
+    """The supervisor did not answer in time; ``makes`` says whether it made the task."""
+
+    def __init__(self, makes: bool):
+        super().__init__()
+        self.makes = makes
+
+    def __call__(self, plan, part, *, stack_on_task, run_id):
+        if self.makes:
+            super().__call__(plan, part, stack_on_task=stack_on_task, run_id=run_id)
+        else:
+            self.calls.append((part.id, stack_on_task, run_id))
+        return True, None, "dispatch: the supervisor did not answer in time"
+
+
+def _one_part_plan(conn, tmp_path, dispatcher, monkeypatch):
+    monkeypatch.setattr(plan_parts, "dispatch_part", dispatcher)
+    _add(conn, tmp_path, {"parts": [_part(tmp_path, "A")]})
+    plan_parts.approve(conn, "saved-searches")
+
+
+def test_a_start_the_supervisor_did_not_answer_is_linked_to_its_task_not_restarted(
+    conn, tmp_path, monkeypatch
+):
+    slow = SlowDispatch(makes=True)
+    _one_part_plan(conn, tmp_path, slow, monkeypatch)
+    now = datetime.now(UTC)
+    said = plan_parts.advance(conn, now=now)
+    assert any("part A's start was not confirmed in time" in s for s in said)
+    row = _part_row(conn, "A")
+    assert row["state"] == "starting" and row["task_id"] is None
+    assert "has not confirmed it yet" in plan_parts.describe(conn, "saved-searches")
+    said = plan_parts.advance(conn, now=now + timedelta(minutes=1))
+    made = conn.execute("SELECT id FROM tasks").fetchone()["id"]
+    assert any(f"started part A (Part A title) as task {made}" in s for s in said)
+    assert _part_row(conn, "A")["state"] == "dispatched"
+    assert _part_row(conn, "A")["task_id"] == made
+    assert [c[0] for c in slow.calls] == ["A"]  # never dispatched a second time
+    assert len(_events(conn, "plan_part_refused")) == 0
+
+
+def test_an_unanswered_start_that_made_no_task_is_released_once_after_the_stale_window(
+    conn, tmp_path, monkeypatch
+):
+    slow = SlowDispatch(makes=False)
+    _one_part_plan(conn, tmp_path, slow, monkeypatch)
+    now = datetime.now(UTC)
+    plan_parts.advance(conn, now=now)
+    assert plan_parts.advance(conn, now=now + timedelta(minutes=5)) == []
+    assert [c[0] for c in slow.calls] == ["A"]
+    later = now + plan_parts.STALE_CLAIM + timedelta(seconds=1)
+    said = plan_parts.advance(conn, now=later)
+    assert said == [
+        "plan saved-searches: part A's start was never confirmed and no task appeared "
+        "within 15 minutes; it is ready again"
+    ]
+    assert _part_row(conn, "A")["state"] == "ready"
+    assert [c[0] for c in slow.calls] == ["A"]
+    slow.makes = True  # the next tick tries again, and this time it starts
+    plan_parts.advance(conn, now=later + timedelta(minutes=1))
+    assert [c[0] for c in slow.calls] == ["A", "A"]
+
+
+def test_a_dispatch_timeout_is_reported_as_unknown_not_refused(conn, tmp_path, monkeypatch):
+    def timed_out(args, *, out, err):
+        print("dispatch: the supervisor did not answer in time", file=err)
+        return 1, {"ok": False, "timed_out": True}
+
+    monkeypatch.setattr(cli, "run_dispatch", timed_out)
+    plan, _ = _add(conn, tmp_path, {"parts": [_part(tmp_path, "A")]})
+    ok, task_id, text = plan_parts.dispatch_part(
+        plan, plan.parts[0], stack_on_task=None, run_id=None
+    )
+    assert (ok, task_id) == (True, None)
+    assert "did not answer in time" in text
+
+
+def test_the_heartbeat_relays_plan_news_the_supervisor_said_first(conn, tmp_path, fake):
+    _add(conn, tmp_path, _sample(tmp_path))
+    plan_parts.approve(conn, "saved-searches")
+    before = watch.max_event_id(conn)
+    plan_parts.advance(conn)  # the supervisor's own tick gets there first
+    snapshot = watch.tick(conn, since_event_id=before)
+    assert any("started part A" in s for s in snapshot["plans"])
+    assert not snapshot["idle"]
+    quiet = watch.tick(conn, since_event_id=snapshot["last_event_id"])
+    assert quiet["plans"] == []
+
+
+def test_a_plan_gone_past_unreviewed_counts_as_approved_for_what_waits_on_it(conn, tmp_path, fake):
+    _add(conn, tmp_path, _sample(tmp_path))
+    plan_parts.approve(conn, "saved-searches")
+    plan_parts.advance(conn)
+    a = _part_row(conn, "A")["task_id"]
+    assert _part_row(conn, "C")["state"] == "waiting"
+    assert plan_parts.advance(conn) == []  # the step waits for A's plan
+    store.append_event(
+        conn,
+        kind="plan_review_forced",
+        payload={"task_id": a, "reason": "the plan was agreed in person"},
+        task_id=a,
+    )
+    said = plan_parts.advance(conn)
+    assert any("asked you on the deck: Add the staging credential" in s for s in said)
 
 
 def test_the_heartbeat_starts_ready_parts_and_says_so(conn, tmp_path, fake):

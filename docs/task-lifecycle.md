@@ -60,7 +60,13 @@ it says something new), and the next heartbeat tries again. An `empty-parent`
 refusal is the usual one for a stacked part whose parent has not committed yet; it
 clears on the parent's first commit. A part that starts is linked to its task, with
 `task_deps` rows to the parts it waited on and `stacked_on_task` when it is stacked
-(a `plan_part_started` event).
+(a `plan_part_started` event). A start the supervisor did not answer in time
+(`mm dispatch`'s client timeout) is unknown, not refused: the part stays `starting`
+(a `plan_part_unconfirmed` event), the next heartbeats link it to the task the
+supervisor made (same repository and title, or the same brief file, created after
+the claim), and if none appears within 15 minutes it goes back to `ready`, said once.
+Every plan event carries the line the heartbeat relays, so news the supervisor's own
+tick produced is relayed too.
 
 Every fresh lease is moved onto its starting branch before the `lease` check:
 the `--base` / `--stack-on` branch when one is named, and otherwise the repo's

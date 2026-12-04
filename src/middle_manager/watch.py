@@ -383,11 +383,14 @@ def tick(
         )
     # Parts of an approved plan start themselves here, through `mm dispatch`'s own
     # path, once what they wait on has happened (see plan_parts.py).
+    # The supervisor advances plans on its own tick too, so the news is read from
+    # the events either call left, not from this call's return value.
     plan_news: list[str] = []
     try:
         from middle_manager import plan_parts
 
-        plan_news = plan_parts.advance(conn)
+        plan_parts.advance(conn)
+        plan_news = plan_parts.news_since(conn, since_event_id)
     except Exception:  # noqa: BLE001 - a plan must never take the heartbeat down
         plan_news = []
     # Notes whose work has ended retire here, and to-dos tied to that work close.

@@ -50,6 +50,7 @@ takes over once it is approved, and the old one's waiting parts stop starting.
 
 from __future__ import annotations
 
+import contextlib
 import html
 import io
 import json
@@ -75,6 +76,15 @@ PART_STATES = ("waiting", "ready", "starting", "dispatched", "done")
 STEP_STATES = ("waiting", "asked", "done", "refused")
 #: A claim older than this was left by a dispatcher that died mid-start.
 STALE_CLAIM = timedelta(minutes=15)
+#: The events whose ``said`` line the heartbeat relays, whichever process wrote them.
+NEWS_KINDS = (
+    "plan_part_done",
+    "plan_step_asked",
+    "plan_part_needs_brief",
+    "plan_part_refused",
+    "plan_part_unconfirmed",
+    "plan_part_started",
+)
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 _PLAN_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -1041,13 +1051,24 @@ def _set_part(conn: sqlite3.Connection, part_row_id: int, **fields: Any) -> None
 
 
 def _plan_approved(conn: sqlite3.Connection, task_id: int) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM plan_reviews WHERE task_id = ? AND verdict = 'approved' LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        is not None
-    )
+    """Is this task past its plan? Approved, deliberately gone past, or already reviewed.
+
+    ``mm resume --force-unreviewed`` records no plan review, and a worker that never
+    posted a plan note has none to approve; without the other two answers a part or
+    step waiting on that plan would wait forever.
+    """
+    if conn.execute(
+        "SELECT 1 FROM plan_reviews WHERE task_id = ? AND verdict = 'approved' LIMIT 1",
+        (task_id,),
+    ).fetchone():
+        return True
+    if conn.execute(
+        "SELECT 1 FROM events WHERE task_id = ? AND kind = 'plan_review_forced' LIMIT 1",
+        (task_id,),
+    ).fetchone():
+        return True
+    task = store.get_task(conn, task_id)
+    return task is not None and _reviewed(conn, task)
 
 
 def _reviewed(conn: sqlite3.Connection, task: sqlite3.Row) -> bool:
@@ -1166,8 +1187,11 @@ def _ask_step(conn: sqlite3.Connection, plan: Plan, plan_id: int, step: Step) ->
         repo=repos.pop() if len(repos) == 1 else None,
     )
     _set_step(conn, plan_id, step.id, state="asked", card_key=key, asked_at=_now())
-    store.append_event(conn, kind="plan_step_asked", payload={"plan": plan.key, "step": step.id})
-    return f"asked you on the deck: {step.title} (plan {plan.key})"
+    said = f"asked you on the deck: {step.title} (plan {plan.key})"
+    store.append_event(
+        conn, kind="plan_step_asked", payload={"plan": plan.key, "step": step.id, "said": said}
+    )
+    return said
 
 
 Dispatcher = Callable[..., tuple[bool, int | None, str]]
@@ -1176,7 +1200,11 @@ Dispatcher = Callable[..., tuple[bool, int | None, str]]
 def dispatch_part(
     plan: Plan, part: Part, *, stack_on_task: int | None, run_id: int | None
 ) -> tuple[bool, int | None, str]:
-    """Start ``part`` through ``mm dispatch`` itself: (ok, task id, what it printed)."""
+    """Start ``part`` through ``mm dispatch`` itself: (ok, task id, what it printed).
+
+    ``ok`` with no task id means the supervisor did not answer in time: the start
+    may still be under way, so it is neither a refusal nor a start yet.
+    """
     from middle_manager import cli
 
     argv = ["dispatch", "--repo", part.repo, "--title", part.title, "--brief", part.brief]
@@ -1191,21 +1219,85 @@ def dispatch_part(
         code, resp = cli.run_dispatch(args, out=out, err=err)
     except Exception as exc:  # noqa: BLE001 - a refused start is retried, never fatal
         return False, None, f"dispatch raised {type(exc).__name__}: {exc}"
+    text = (err.getvalue() or out.getvalue()).strip() or f"exit {code}"
+    if resp and resp.get("timed_out"):
+        return True, None, text
     if code != 0 or not resp:
-        return False, None, (err.getvalue() or out.getvalue()).strip() or f"exit {code}"
+        return False, None, text
     return True, int(resp["task_id"]), out.getvalue().strip()
 
 
 def _claim(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime) -> bool:
     stale = (now - STALE_CLAIM).isoformat()
     cur = conn.execute(
-        "UPDATE plan_parts SET state = 'starting', claimed_at = ?, updated_at = ? "
-        "WHERE id = ? AND (state IN ('waiting', 'ready') "
+        "UPDATE plan_parts SET state = 'starting', claimed_at = ?, last_error = NULL, "
+        "updated_at = ? WHERE id = ? AND (state IN ('waiting', 'ready') "
         "OR (state = 'starting' AND claimed_at < ?))",
         (now.isoformat(), now.isoformat(), row["id"], stale),
     )
     conn.commit()
     return cur.rowcount == 1
+
+
+def _news(
+    conn: sqlite3.Connection,
+    said: list[str],
+    text: str,
+    *,
+    kind: str,
+    payload: dict[str, Any],
+    run_id: int | None,
+    task_id: int | None = None,
+) -> None:
+    """Say ``text`` once: as a line returned now and on the event the heartbeat reads."""
+    store.append_event(
+        conn, kind=kind, payload={**payload, "said": text}, run_id=run_id, task_id=task_id
+    )
+    said.append(text)
+
+
+def news_since(conn: sqlite3.Connection, after_event_id: int) -> list[str]:
+    """Every plan line said after ``after_event_id``, whichever process said it.
+
+    The supervisor advances plans too; reading the events rather than one call's
+    return value is what lets the heartbeat relay news the supervisor got to first.
+    """
+    marks = ",".join("?" for _ in NEWS_KINDS)
+    rows = conn.execute(
+        f"SELECT payload FROM events WHERE id > ? AND kind IN ({marks}) ORDER BY id",
+        (after_event_id, *NEWS_KINDS),
+    ).fetchall()
+    lines = []
+    for row in rows:
+        with contextlib.suppress(ValueError, TypeError, AttributeError):
+            text = json.loads(row["payload"]).get("said")
+            if text:
+                lines.append(str(text))
+    return lines
+
+
+def _started_task(conn: sqlite3.Connection, part: Part, prow: sqlite3.Row) -> sqlite3.Row | None:
+    """The task an unanswered start made for ``part``, if the supervisor made one.
+
+    The supervisor writes the task row (title, repository) before it leases, and
+    records the brief file once leased; either is enough to know it as this part's.
+    """
+    from middle_manager import prior_attempts
+
+    repo = store.get_repo(conn, part.repo)
+    if repo is None or not prow["claimed_at"]:
+        return None
+    brief = prior_attempts._resolved(part.brief)
+    for task in conn.execute(
+        "SELECT * FROM tasks WHERE repo_id = ? AND created_at >= ? "
+        "AND id NOT IN (SELECT task_id FROM plan_parts WHERE task_id IS NOT NULL) "
+        "ORDER BY id",
+        (repo["id"], prow["claimed_at"]),
+    ).fetchall():
+        recorded = store.get_task_env(conn, int(task["id"]), prior_attempts.BRIEF_PATH_KEY)
+        if task["title"] == part.title or (brief and recorded == brief):
+            return task
+    return None
 
 
 def advance(
@@ -1219,7 +1311,12 @@ def advance(
 
     Returns one line per thing that happened (a part started, a start refused for a
     new reason, a step put on the deck, a part done). The heartbeat and
-    ``mm plan start-ready`` both run this.
+    ``mm plan start-ready`` both run this; each line is also on its event, so the
+    heartbeat relays what the supervisor's own call said (:func:`news_since`).
+
+    A start the supervisor did not answer is unknown, not refused: the part keeps
+    its claim, and later calls link it to the task the supervisor made. If none
+    appears within :data:`STALE_CLAIM`, the part goes back to ready, said once.
     """
     dispatcher = dispatcher or dispatch_part
     now = now or datetime.now(UTC)
@@ -1239,7 +1336,15 @@ def advance(
             task = _task(conn, prow)
             if prow is not None and prow["state"] == "dispatched" and task and task["merged_sha"]:
                 _set_part(conn, prow["id"], state="done", done_at=now.isoformat())
-                said.append(f"plan {plan.key}: part {part.id} merged")
+                _news(
+                    conn,
+                    said,
+                    f"plan {plan.key}: part {part.id} merged",
+                    kind="plan_part_done",
+                    payload={"plan": plan.key, "part": part.id},
+                    run_id=run_id,
+                    task_id=int(task["id"]),
+                )
         for step in plan.steps:
             srow = _steps(conn, plan_id).get(step.id)
             waiting = srow is not None and srow["state"] == "waiting"
@@ -1251,78 +1356,136 @@ def advance(
             prow = parts.get(part.id)
             if prow is None or prow["state"] in ("dispatched", "done"):
                 continue
+            below = _task(conn, parts.get(part.stack_on)) if part.stack_on else None
+            # A claim with a note on it is a start the supervisor never answered
+            # (a fresh claim clears the note).
+            if prow["state"] == "starting" and prow["last_error"]:
+                made = _started_task(conn, part, prow)
+                if made is not None:
+                    run_id = _record_start(
+                        conn, said, plan, plan_id, part, prow, int(made["id"]), below, run_id, now
+                    )
+                    continue
+                if prow["claimed_at"] >= (now - STALE_CLAIM).isoformat():
+                    continue
+                text = (
+                    f"part {part.id}'s start was never confirmed and no task appeared within "
+                    f"{int(STALE_CLAIM.total_seconds() // 60)} minutes; it is ready again"
+                )
+                _set_part(conn, prow["id"], state="ready", last_error=text, claimed_at=None)
+                _news(
+                    conn,
+                    said,
+                    f"plan {plan.key}: {text}",
+                    kind="plan_part_refused",
+                    payload={"plan": plan.key, "part": part.id, "error": text},
+                    run_id=run_id,
+                )
+                continue
             if waiting_on(conn, plan, part, parts, steps):
                 continue
             if not part.brief:
                 text = needs_brief_text(plan, part)
                 if prow["last_error"] != text:
                     _set_part(conn, prow["id"], state="ready", last_error=text)
-                    store.append_event(
+                    _news(
                         conn,
+                        said,
+                        f"plan {plan.key}: {text}",
                         kind="plan_part_needs_brief",
                         payload={"plan": plan.key, "part": part.id},
                         run_id=run_id,
                     )
-                    said.append(f"plan {plan.key}: {text}")
                 continue
             if not _claim(conn, prow, now):
                 continue
-            below = _task(conn, parts.get(part.stack_on)) if part.stack_on else None
             ok, task_id, text = dispatcher(
                 plan,
                 part,
                 stack_on_task=int(below["id"]) if below is not None else None,
                 run_id=run_id,
             )
+            if ok and task_id is None:
+                # Unknown, not refused: keep the claim so nothing starts it twice.
+                _set_part(conn, prow["id"], last_error=text or "no answer")
+                _news(
+                    conn,
+                    said,
+                    f"plan {plan.key}: part {part.id}'s start was not confirmed in time; "
+                    "I link it to its task once the supervisor has made one, and do not "
+                    "start it again meanwhile",
+                    kind="plan_part_unconfirmed",
+                    payload={"plan": plan.key, "part": part.id, "error": text},
+                    run_id=run_id,
+                )
+                continue
             if not ok or task_id is None:
                 first = prow["last_error"] != text
                 _set_part(conn, prow["id"], state="ready", last_error=text, claimed_at=None)
                 if first:
-                    store.append_event(
+                    _news(
                         conn,
+                        said,
+                        f"plan {plan.key}: part {part.id} is ready but its start was refused: "
+                        + text.splitlines()[0],
                         kind="plan_part_refused",
                         payload={"plan": plan.key, "part": part.id, "error": text},
                         run_id=run_id,
                     )
-                    said.append(
-                        f"plan {plan.key}: part {part.id} is ready but its start was refused: "
-                        + text.splitlines()[0]
-                    )
                 continue
-            _set_part(
-                conn,
-                prow["id"],
-                state="dispatched",
-                task_id=task_id,
-                last_error=None,
-                started_at=now.isoformat(),
-            )
-            task = store.get_task(conn, task_id)
-            if run_id is None and task is not None:
-                run_id = task["run_id"]
-                conn.execute("UPDATE plans SET run_id = ? WHERE id = ?", (run_id, plan_id))
-                conn.commit()
-            for need in part.part_needs():
-                dep = _task(conn, parts.get(need.part))
-                if dep is not None:
-                    store.add_dependency(conn, task_id, int(dep["id"]))
-            store.append_event(
-                conn,
-                kind="plan_part_started",
-                payload={
-                    "plan": plan.key,
-                    "part": part.id,
-                    "task_id": task_id,
-                    "stack_on": int(below["id"]) if below is not None else None,
-                },
-                run_id=task["run_id"] if task is not None else None,
-                task_id=task_id,
-            )
-            built = f", built on task {below['id']}" if below is not None else ""
-            said.append(
-                f"plan {plan.key}: started part {part.id} ({part.title}) as task {task_id}{built}"
+            run_id = _record_start(
+                conn, said, plan, plan_id, part, prow, task_id, below, run_id, now
             )
     return said
+
+
+def _record_start(
+    conn: sqlite3.Connection,
+    said: list[str],
+    plan: Plan,
+    plan_id: int,
+    part: Part,
+    prow: sqlite3.Row,
+    task_id: int,
+    below: sqlite3.Row | None,
+    run_id: int | None,
+    now: datetime,
+) -> int | None:
+    """Link ``part`` to its started task and say so; returns the plan's run id."""
+    _set_part(
+        conn,
+        prow["id"],
+        state="dispatched",
+        task_id=task_id,
+        last_error=None,
+        started_at=now.isoformat(),
+    )
+    task = store.get_task(conn, task_id)
+    if run_id is None and task is not None:
+        run_id = task["run_id"]
+        conn.execute("UPDATE plans SET run_id = ? WHERE id = ?", (run_id, plan_id))
+        conn.commit()
+    parts = _parts(conn, plan_id)
+    for need in part.part_needs():
+        dep = _task(conn, parts.get(need.part))
+        if dep is not None:
+            store.add_dependency(conn, task_id, int(dep["id"]))
+    built = f", built on task {below['id']}" if below is not None else ""
+    _news(
+        conn,
+        said,
+        f"plan {plan.key}: started part {part.id} ({part.title}) as task {task_id}{built}",
+        kind="plan_part_started",
+        payload={
+            "plan": plan.key,
+            "part": part.id,
+            "task_id": task_id,
+            "stack_on": int(below["id"]) if below is not None else None,
+        },
+        run_id=task["run_id"] if task is not None else None,
+        task_id=task_id,
+    )
+    return run_id
 
 
 def mark_step(conn: sqlite3.Connection, key: str, step_id: str, state: str) -> None:
@@ -1412,6 +1575,11 @@ def describe(conn: sqlite3.Connection, key: str) -> str:
                 if task["branch"]:
                     where += f", branch {task['branch']}"
             lines.append(f"{head}: started ({where}).")
+        elif state == "starting" and prow["last_error"]:
+            lines.append(
+                f"{head}: starting; the supervisor has not confirmed it yet, so it is linked "
+                "to its task once one appears and is not started again meanwhile."
+            )
         elif state == "starting":
             lines.append(f"{head}: starting now.")
         else:
