@@ -65,5 +65,8 @@ Then do the rest of the task that does not depend on it.
 ## 4. Report
 
 What you queried (source, window, filters), the numbers, what the sources could not
-show and why, and the one decision the finding puts to the user. Update the notes
+show and why, and the one decision the finding puts to the user. Step back before
+you send it, as the runtime contract's
+["Step back before you answer"](../../../docs/manager-runtime.md#step-back-before-you-answer)
+asks, and say what that changed. Update the notes
 section if anything about the path changed.

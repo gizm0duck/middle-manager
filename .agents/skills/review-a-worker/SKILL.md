@@ -64,6 +64,13 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
   the exact ref. Fetch it in the base clone (`git -C <base clone> fetch <remote>
   <sha>`) or register the repository, have the check run again, and only then post
   anything from it.
+- **The report is a preliminary answer; step back before you accept or relay it.**
+  Run the runtime contract's
+  ["Step back before you answer"](../../../docs/manager-runtime.md#step-back-before-you-answer)
+  over it: what the worker didn't read or couldn't see, what it inferred and
+  reported as fact, what has changed since it looked (the head moved, main merged
+  something), and whether a ranking it gives measures outcomes. Check what drives
+  your verdict; what you can't, say is unverified when you report it.
 
 ## 2. One consolidated rubric, then one verdict
 

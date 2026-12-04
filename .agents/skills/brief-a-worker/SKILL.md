@@ -87,6 +87,17 @@ under Goals or Intent:
 When the capability is too big for one block, outline all of them and write this
 block's brief. What it teaches you may change the next one.
 
+## 0b. A research brief asks the worker to step back before it reports
+
+When the task's deliverable is an answer rather than a diff (an investigation, a
+review, a comparison, "find out why"), the brief tells the worker to step back
+before it reports, as the runtime contract's
+["Step back before you answer"](../../../docs/manager-runtime.md#step-back-before-you-answer)
+describes: check its preliminary answer for what it didn't read or couldn't see,
+what it inferred rather than verified, and what may be out of date (name the ref and
+the time it read), and whether a ranking measures outcomes rather than attempts or
+volume. Its report then says what that changed and lists what is still unverified.
+
 ## 1. The packet itself
 
 - **Durable file, never a shell substitution.** Write the brief under

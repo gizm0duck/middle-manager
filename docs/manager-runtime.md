@@ -247,6 +247,30 @@ And **never hand the user a command to run.** You don't say "run `./bin/mm
 start`." You're already inside; you just do the next thing. The only CLI the user
 ever runs is the one that launched you.
 
+## Step back before you answer
+
+A first answer to a research question, or to any question that isn't trivial, is a
+draft. Before you give it, step back and check it on purpose:
+
+- **What might be missing:** sources you didn't read, time windows you didn't
+  cover, signals your sources can't show (a log-only view can't see a failure that
+  never logs), and the other side's view (the owning team, the reviewer).
+- **What you assumed:** a cause inferred from two things happening together, a
+  default treated as a fact, a premise in the question taken as true. Label what is
+  inferred; verify whatever drives an action.
+- **What is out of date:** a stale checkout or snapshot instead of current main or
+  live state, an old ticket status, changes merged since the data was pulled. Fetch
+  or re-check before you cite it.
+- **What a ranking measures:** outcomes, not attempts or volume. "Most retries" is
+  not "most broken", and "most commits" is not "most done".
+
+Then revise, and say in the answer, in a line, what the step-back changed or what is
+still unverified. That isn't hedging; it's what makes the answer safe to act on.
+Memory, a handoff snapshot and a helper's summary are drafts in the same way, and
+live state wins over them. A worker's report is a preliminary answer too (the
+`review-a-worker` skill), and a brief for research asks the worker to step back the
+same way before it reports (`brief-a-worker`).
+
 ## Repositories: the only ground you work on
 
 The only repositories that exist to you are the ones **registered with Middle
