@@ -8,6 +8,7 @@ without a result event is a failure to be reconciled, not a silent success.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import os
 import subprocess
@@ -36,6 +37,10 @@ class Finalized:
     head_sha: str | None = None
     committed: list[str] = field(default_factory=list)
     excluded: list[str] = field(default_factory=list)
+    #: Paths git refused to stage or commit (a hook, a signing rule, a locked
+    #: index), with git's own words in ``error``. They are not committed.
+    refused: list[str] = field(default_factory=list)
+    error: str = ""
 
 
 def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
@@ -50,10 +55,22 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
     """
     if not spec.worktree_path:
         return Finalized()
-    committed, excluded = autocommit.stage(spec.worktree_path)
+    try:
+        committed, excluded = autocommit.stage(spec.worktree_path)
+    except autocommit.StageError as exc:
+        head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
+        return Finalized(
+            head_sha=head or None,
+            excluded=exc.excluded,
+            refused=exc.staged,
+            error=exc.error,
+        )
+    refused: list[str] = []
+    error = ""
     if committed:
-        _git(
+        proc = subprocess.run(
             [
+                "git",
                 "-c",
                 "user.name=Middle Manager",
                 "-c",
@@ -63,9 +80,24 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
                 f"task {spec.task_id}: {summary or spec.title}",
             ],
             cwd=spec.worktree_path,
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        if proc.returncode != 0:
+            lines = [
+                line for line in (proc.stderr or proc.stdout or "").splitlines() if line.strip()
+            ]
+            error = "\n".join(lines[-20:]) or f"git commit exited {proc.returncode}"
+            committed, refused = [], committed
     head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
-    return Finalized(head_sha=head or None, committed=committed, excluded=excluded)
+    return Finalized(
+        head_sha=head or None,
+        committed=committed,
+        excluded=excluded,
+        refused=refused,
+        error=error,
+    )
 
 
 _TERMINAL_STATUS = {"completed": "worker_done", "blocked": "blocked", "failed": "failed"}
@@ -230,6 +262,9 @@ class RunnerGuardian:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # One undecodable byte must not end a reader: the stderr drain dying
+            # brings the full-pipe deadlock back, and stdout would crash the turn.
+            errors="replace",
             bufsize=1,
             start_new_session=True,
         )
@@ -244,6 +279,22 @@ class RunnerGuardian:
             store.supersede_runners(conn, spec.task_id, reason=ended)
         else:
             store.set_task_status(conn, spec.task_id, "in_progress")
+
+        # Drain stderr while stdout is read. Reading stdout to EOF first left a
+        # worker that filled the stderr pipe blocked on its write, and the runner
+        # blocked on its read, holding the slot forever. Only the tail is kept.
+        stderr_tail: collections.deque[str] = collections.deque(maxlen=200)
+        stderr_pipe = self._proc.stderr
+
+        def _drain_stderr() -> None:
+            if stderr_pipe is None:
+                return
+            with contextlib.suppress(OSError, ValueError):
+                for line in stderr_pipe:
+                    stderr_tail.append(line)
+
+        stderr_reader = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_reader.start()
 
         events = []
         session_seen: str | None = spec.resume_session_id
@@ -273,8 +324,9 @@ class RunnerGuardian:
             if on_event:
                 on_event(ev.kind, ev.raw)
 
-        stderr = self._proc.stderr.read() if self._proc.stderr else ""
         self._proc.wait()
+        stderr_reader.join(timeout=5)
+        stderr = "".join(stderr_tail)
         exit_code = self._proc.returncode
 
         result = self.adapter.result(events, exit_code)
@@ -355,9 +407,16 @@ class RunnerGuardian:
                     "head_sha": finalized.head_sha,
                     "committed": finalized.committed,
                     "excluded": finalized.excluded,
+                    "refused": finalized.refused,
+                    "error": finalized.error,
                     "summary": (
-                        f"auto-committed {len(finalized.committed)} path(s); "
-                        f"left {len(finalized.excluded)} out of the commit"
+                        (
+                            f"the auto-commit of {len(finalized.refused)} path(s) was refused, "
+                            f"so they are not committed: {finalized.error}"
+                            if finalized.refused
+                            else f"auto-committed {len(finalized.committed)} path(s)"
+                        )
+                        + f"; left {len(finalized.excluded)} out of the commit"
                         + (f": {', '.join(finalized.excluded)}" if finalized.excluded else "")
                     ),
                 },
@@ -369,7 +428,17 @@ class RunnerGuardian:
         # thing only its own lease branch can be given, so the harness pushes it —
         # after the auto-commit, so the safety commit goes up with the rest — and
         # judges the turn again on what is true afterwards.
-        verdict, _pushed = turn_end.rescue_unpushed(conn, spec.task_id, verdict)
+        # Work the safety commit could not commit is in nobody's history: the turn
+        # is not done, whatever the worker's note says, and the branch is not
+        # pushed, because it holds only part of the work.
+        if finalized is not None and finalized.refused:
+            verdict.stopped = True
+            verdict.reasons.append(
+                f"the supervisor's safety commit of {len(finalized.refused)} path(s) was "
+                f"refused, so that work is not committed:\n{finalized.error}"
+            )
+        else:
+            verdict, _pushed = turn_end.rescue_unpushed(conn, spec.task_id, verdict)
 
         task_status = _TERMINAL_STATUS.get(result.status, "failed")
         if verdict.stopped:
@@ -392,7 +461,11 @@ class RunnerGuardian:
                     "phase": verdict.phase,
                     "background_command": verdict.background_command,
                     "expected_phase": verdict.expected_phase,
-                    "resume_message": verdict.resume_message(),
+                    "resume_message": verdict.resume_message(
+                        pull_request=turn_end.open_pull_request(
+                            conn, store.get_task(conn, spec.task_id)
+                        )
+                    ),
                 },
                 run_id=spec.run_id,
                 task_id=spec.task_id,

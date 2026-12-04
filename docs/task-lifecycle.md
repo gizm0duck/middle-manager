@@ -104,15 +104,19 @@ in `worker_stopped` instead:
 
 | Signal | What it means |
 | --- | --- |
-| The newest progress note is not the stored terminal phase | The worker never said it got to the agreed handoff. |
+| The newest progress note of this turn is not the stored terminal phase | The worker never said it got to the agreed handoff. A turn starts at the task's latest resume, so a resumed turn that files no note does not inherit the `done` of the turn before it. |
 | A `done` task's branch holds commits no remote has | The work was never pushed, so nobody but that worktree has it. Review-ending tasks deliberately leave this delivery step to the manager. |
 | The session's last tool call was a backgrounded command | Whatever it was waiting on died with the session. |
 
 "Commits no remote has" is asked by patch, not by SHA, so a branch that a stack
 cascade rebased upstream reads as pushed rather than as a pile of unpushed work.
 The check runs *before* the supervisor's end-of-task auto-commit, so the
-supervisor's own safety commit is never what makes a worker look like it withheld
-work.
+supervisor's safety commit is never itself a reason to stop; it is pushed with the
+rest when the turn's newest note is `done` (below). If git refuses that safety
+commit or the staging before it (a pre-commit hook, a signing rule, a locked
+index), the work is in nobody's history, so nothing is pushed, the turn lands on
+`worker_stopped` with git's own words, and the `autocommit` event says it was
+refused rather than committed.
 
 `mm run` surfaces the reason next to the event, `mm task <id>` shows it, and
 `mm resume <id>` **with no `--message`** sends the worker back in with what was cut
@@ -134,8 +138,9 @@ push held by the permission layer, a turn that ended first — and the manager
 pushed each lease branch by hand. A lease branch is named after its task and
 nothing else writes to it, so that push is always safe and the harness makes it.
 
-When a completed turn's *newest* note is `done` and the branch still has commits,
-the supervisor pushes the lease worktree's head to that branch itself (no force,
+When a completed turn's *newest* note is `done` and the branch still has commits
+(counted after the auto-commit, so a safety commit made after the worker pushed is
+included), the supervisor pushes the lease worktree's head to that branch itself (no force,
 after the auto-commit so the safety commit goes up too), records it as a
 `pushed_by_manager` event naming the branch and the SHA, judges the turn again on
 what is true afterwards, and only then lands on `worker_done`. A turn that stopped
@@ -155,7 +160,10 @@ request and the commits wait for review: `mm review approve <id>`, then
 `mm deliver <id>` pushes them. Waiting for review is not a stop, so the task lands
 on `worker_done` unless something else cut the turn short. `mm task push <id>`
 holds back the same way. A task delivered without a pull request is pushed as
-before.
+before. The worker is held back too: its command rules say to push, so every
+`mm resume` of a task whose branch backs an open pull request tells it not to
+push this turn, only to commit and report, and a bare resume of a stopped task no
+longer says "push your branch".
 
 If the remote refuses the push, the task stays `worker_stopped` and the reason
 carries the last 20 lines of the push's stderr, so `mm task <id>` shows the hook's

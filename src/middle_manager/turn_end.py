@@ -68,14 +68,22 @@ class StopVerdict:
             return "the worker finished the gate"
         return f"worker stopped before {self.expected_phase}: " + "; ".join(self.reasons)
 
-    def resume_message(self) -> str:
-        """The default `mm resume` message: what was cut short, and what to do now."""
-        finish = (
-            "file your `mm progress <task_id> --phase review --note ...` report"
-            if self.expected_phase == "review"
-            else "file your `mm progress <task_id> --phase done --note ...` report, and push "
-            "your branch"
-        )
+    def resume_message(self, pull_request: str | None = None) -> str:
+        """The default `mm resume` message: what was cut short, and what to do now.
+
+        A branch that backs an open pull request is not pushed by the worker: the
+        commits would land on it unreviewed. Then the message says to commit and
+        stop, and :func:`hold_push_line` says why.
+        """
+        if self.expected_phase == "review":
+            finish = "file your `mm progress <task_id> --phase review --note ...` report"
+        elif pull_request:
+            finish = "commit, and file your `mm progress <task_id> --phase done --note ...` report"
+        else:
+            finish = (
+                "file your `mm progress <task_id> --phase done --note ...` report, and push "
+                "your branch"
+            )
         return (
             "Your turn ended before the work was finished: "
             + "; ".join(self.reasons)
@@ -90,14 +98,55 @@ def _unpushed_reason(count: int) -> str:
     return f"the branch has {count} commit(s) no remote holds — the work was never pushed"
 
 
-def _latest_phase(conn, task_id: int) -> str | None:
-    row = store.latest_progress(conn, task_id)
-    if row is None:
-        return None
+def hold_push_line(branch: str | None, pull_request: str) -> str:
+    """What a resumed worker is told when its branch backs an open pull request.
+
+    The command rules a worker got at dispatch say to push its branch, and a
+    worker does. Once the branch backs an open pull request that push lands
+    commits nobody reviewed on it and resets its approvals; the harness already
+    holds its own push back for the same reason (:func:`push_lease_branch`).
+    """
+    target = f"`{branch}`" if branch else "your branch"
+    return (
+        f"Do not push: {target} backs open {pull_request}, so a push would put unreviewed "
+        "commits on it. This replaces the push line in your command rules for this turn. "
+        "Commit your work and file your report; the manager reviews it and pushes it on "
+        "delivery."
+    )
+
+
+def _phase(row) -> str | None:
     try:
         return json.loads(row["payload"]).get("phase")
     except (TypeError, ValueError):
         return None
+
+
+def _turn_phases(conn, task_id: int) -> tuple[str | None, str | None]:
+    """The newest progress phase of the current turn, and the newest from before it.
+
+    A turn starts at the task's latest ``resumed`` event (a first turn, with none,
+    counts every note). Without that boundary a resumed turn that ended without a
+    note inherited the last turn's ``done`` and was pushed and marked done.
+
+    Only rows that carry a phase are notes: a provider stream event that happens
+    to be typed ``progress`` is recorded under the same kind and says nothing
+    about the gate.
+    """
+    row = conn.execute(
+        "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'worker_progress' "
+        "AND json_extract(payload, '$.phase') IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None, None
+    started = conn.execute(
+        "SELECT MAX(id) AS id FROM events WHERE task_id = ? AND kind = 'resumed'", (task_id,)
+    ).fetchone()
+    boundary = int(started["id"] or 0) if started is not None else 0
+    if int(row["id"]) > boundary:
+        return _phase(row), None
+    return None, _phase(row)
 
 
 def _tool_calls(payload: object) -> list[dict]:
@@ -163,14 +212,19 @@ def why_stopped(conn, task_id: int) -> StopVerdict:
     expected = task["ends_at"] if "ends_at" in task.keys() else "done"  # noqa: SIM118
     verdict = StopVerdict(expected_phase=expected)
 
-    verdict.phase = _latest_phase(conn, task_id)
+    verdict.phase, earlier = _turn_phases(conn, task_id)
     if verdict.phase != expected:
         verdict.stopped = True
-        verdict.reasons.append(
-            f"no {expected} note was ever filed"
-            if verdict.phase is None
-            else f"the latest progress note is {verdict.phase!r}, not a {expected} note"
-        )
+        if verdict.phase is not None:
+            reason = f"the latest progress note is {verdict.phase!r}, not a {expected} note"
+        elif earlier is not None:
+            reason = (
+                f"no {expected} note was filed this turn (the newest note, {earlier!r}, is "
+                "from before the resume)"
+            )
+        else:
+            reason = f"no {expected} note was ever filed"
+        verdict.reasons.append(reason)
 
     unpushed = stacks.unpushed_commits(conn, task) if expected == "done" else 0
     verdict.unpushed = unpushed
@@ -388,31 +442,44 @@ def rescue_unpushed(
 ) -> tuple[StopVerdict, PushResult | None]:
     """Push for a worker that said it finished, and judge the turn again.
 
-    Only a turn whose *newest* note is ``done`` is rescued: the worker claimed the
-    gate. A turn that stopped mid-gate has more missing than a push, so its
-    verdict is left exactly as it was and nothing is pushed.
+    Only a ``done`` task whose turn's *newest* note is ``done`` is rescued: the
+    worker claimed the gate. A turn that stopped mid-gate has more missing than a
+    push, so its verdict is left exactly as it was and nothing is pushed.
+
+    Call it after the supervisor's auto-commit. The commits are counted again
+    here, so a safety commit made after the worker pushed goes up too, instead of
+    leaving a ``worker_done`` task holding a commit no remote has.
 
     Returns the verdict to act on. After a successful push the turn is re-judged
     from scratch — the push may have been the only thing wrong, or a backgrounded
     last command may still hold it open. After a refused push the branch is still
-    unpushed, so the reason says so in the remote's own words.
+    unpushed, so the turn stops and the reason says so in the remote's own words.
 
     A push held back because the branch backs an open pull request is not a stop:
     the commits are meant to wait for review, so the unpushed reason is taken back
     and the turn stands or falls on whatever else is wrong with it.
     """
-    if not (verdict.stopped and verdict.phase == "done" and verdict.unpushed > 0):
+    from middle_manager import stacks
+
+    if not (verdict.expected_phase == "done" and verdict.phase == "done"):
+        return verdict, None
+    task = store.get_task(conn, task_id)
+    unpushed = stacks.unpushed_commits(conn, task) if task is not None else 0
+    if unpushed <= 0:
         return verdict, None
     pushed = push_lease_branch(conn, task_id)
     if pushed.pushed:
         return why_stopped(conn, task_id), pushed
-    taken_back = _unpushed_reason(verdict.unpushed)
-    verdict.reasons = [reason for reason in verdict.reasons if reason != taken_back]
+    if verdict.unpushed:
+        taken_back = _unpushed_reason(verdict.unpushed)
+        verdict.reasons = [reason for reason in verdict.reasons if reason != taken_back]
+    verdict.unpushed = unpushed
     if pushed.held_for_review:
         verdict.stopped = bool(verdict.reasons)
         return verdict, pushed
+    verdict.stopped = True
     verdict.reasons.append(
-        f"the branch has {verdict.unpushed} commit(s) no remote holds, and pushing it to "
+        f"the branch has {unpushed} commit(s) no remote holds, and pushing it to "
         f"{pushed.remote}/{pushed.branch} on the worker's behalf was refused too:\n{pushed.stderr}"
     )
     return verdict, pushed

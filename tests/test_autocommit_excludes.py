@@ -191,6 +191,56 @@ def test_paths_with_spaces_survive_intact(worktree):
     assert "src/a file.py" in _git(worktree, "ls-files").splitlines()
 
 
+def test_a_rename_staged_with_git_mv_does_not_stop_the_rest_being_committed(worktree):
+    """The rename's source is in neither the worktree nor the index; naming it to
+    `git add` used to make it refuse every path, and the commit went out partial."""
+    _write(worktree, "src/old.py", "a\n")
+    _write(worktree, "src/kept.py", "b\n")
+    _git(worktree, "add", "-A")
+    _git(worktree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base")
+    _git(worktree, "mv", "src/old.py", "src/new.py")
+    _write(worktree, "src/kept.py", "changed\n")
+    _write(worktree, "src/added.py", "c\n")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.refused == [] and finalized.error == ""
+    assert _git(worktree, "status", "--porcelain") == "", "nothing was left behind"
+    assert {"src/new.py", "src/kept.py", "src/added.py"} <= _committed_paths(worktree)
+    assert "src/old.py" not in _git(worktree, "ls-files").splitlines()
+
+
+def test_a_staging_git_refuses_is_reported_as_refused(worktree):
+    before = _git(worktree, "rev-parse", "HEAD")
+    (worktree / ".git" / "index.lock").write_text("")
+    _write(worktree, "src/app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == [] and finalized.refused == ["src/app.py"]
+    assert "index.lock" in finalized.error
+    assert finalized.head_sha == before
+    with pytest.raises(autocommit.StageError, match="index.lock"):
+        autocommit.stage(str(worktree))
+
+
+def test_a_commit_git_refuses_is_reported_as_refused_not_committed(worktree):
+    """A pre-commit hook that says no leaves the work staged, and the result says so."""
+    before = _git(worktree, "rev-parse", "HEAD")
+    hook = worktree / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text("#!/bin/sh\necho 'lint failed on src/app.py' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    _write(worktree, "src/app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == []
+    assert finalized.refused == ["src/app.py"]
+    assert "lint failed on src/app.py" in finalized.error
+    assert finalized.head_sha == before
+
+
 # --------------------------------------------------------------------------- #
 # End to end: the exclusion is recorded in the task's event
 # --------------------------------------------------------------------------- #
@@ -241,3 +291,49 @@ def test_the_task_event_names_what_the_autocommit_left_out(server, source_repo):
     worktree = store.get_task(init_db(), task_id)["worktree_path"]
     assert _committed_paths(worktree) == {f"mm-fake-{task_id}.txt"}
     assert Path(worktree, "evidence/after.png").exists()
+
+
+def test_a_refused_safety_commit_stops_the_turn_instead_of_finishing_it(
+    server, source_repo, monkeypatch
+):
+    """Staged-but-uncommitted work is in nobody's history, so the task is not done."""
+    from middle_manager import turn_end
+    from middle_manager.supervisor import runner
+
+    def refused(spec, summary):
+        return runner.Finalized(
+            head_sha=None, refused=["src/app.py"], error="lint failed on src/app.py"
+        )
+
+    monkeypatch.setattr(runner, "_finalize_worktree", refused)
+    rescued: list = []
+    real_rescue = turn_end.rescue_unpushed
+
+    def spy(conn, task_id, verdict):
+        rescued.append(task_id)
+        return real_rescue(conn, task_id, verdict)
+
+    monkeypatch.setattr(turn_end, "rescue_unpushed", spy)
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = client.dispatch_task(repo=added.name, title="ship", instructions="NOCOMMIT")[
+        "task_id"
+    ]
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and not _events(task_id, turn_end.WORKER_STOPPED):
+        time.sleep(0.05)
+
+    recorded = _events(task_id, "autocommit")[-1]
+    assert recorded["refused"] == ["src/app.py"]
+    assert "was refused" in recorded["summary"] and "auto-committed" not in recorded["summary"]
+    stopped = _events(task_id, turn_end.WORKER_STOPPED)
+    assert stopped, "a refused safety commit must not land as worker_done"
+    assert "lint failed on src/app.py" in stopped[-1]["summary"]
+    assert not _events(task_id, "worker_done")
+    assert rescued == [], "a branch holding part of the work is never pushed for the worker"
+
+    from middle_manager.command_center import history
+
+    labels = [entry.label for entry in history.timeline(init_db(), task_id)]
+    assert "Saving uncommitted work was refused" in labels
+    assert "Uncommitted work saved" not in labels

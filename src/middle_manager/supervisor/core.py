@@ -933,17 +933,24 @@ class Supervisor:
         # A task whose turn ended mid-gate is resumed with what was cut short, not
         # with silence: a bare resume used to hand the worker no reason at all, and
         # a worker that does not know what it left unfinished repeats the ending.
-        if message is None:
-            from middle_manager import turn_end
+        from middle_manager import turn_end
 
+        pull_request = turn_end.open_pull_request(conn, task)
+        if message is None:
             recorded = turn_end.latest_stop_verdict(conn, task_id)
             if recorded is not None and task["status"] == turn_end.WORKER_STOPPED:
-                message = recorded.resume_message()
+                message = recorded.resume_message(pull_request=pull_request)
         # Review feedback the worker has not heard yet rides this resume: a bare
         # resume after request-changes used to send nothing at all (issue #102).
         from middle_manager import plan_review
 
         message, feedback = plan_review.compose_message(conn, task_id, message)
+        # The command rules said to push the branch. Once it backs an open pull
+        # request, that push would land unreviewed commits on it, so every resume
+        # says not to — the harness holds its own push back the same way.
+        if pull_request:
+            hold = turn_end.hold_push_line(task["branch"], pull_request)
+            message = f"{message}\n\n{hold}" if message else hold
         # The worktree may be gone: a failed worker's pristine lease is handed
         # back, and a prune can take a slot. The task is still resumable, so it
         # gets its checkout back before anything tries to run in it (issue #58).
@@ -990,13 +997,13 @@ class Supervisor:
         process_env = (
             environment.task_process_env(conn, repo_row, task_id) if repo_row is not None else {}
         )
-        # No worker process ever ran for this task: a dispatch that never got as
-        # far as starting one. (A missing session row alone is not enough — an
-        # interrupted first turn has none yet.) This launch is the worker's first,
-        # so it gets what a dispatch would have handed it — the whole archived
-        # brief, the repo memory and the environment block — not a continuation.
-        never_ran = not session_id and not superseded and _no_runner_ever(conn, task_id)
-        fresh = _fresh_start(conn, task, repo_row, message, ends_at) if never_ran else None
+        # No worker session exists to continue: a dispatch that never got as far as
+        # starting one, or a launch that died before the provider named a session
+        # (a rejected model, a logged-out CLI, an interrupt in the first second).
+        # This launch starts a new session with no memory of the task, so it gets
+        # what a dispatch would have handed it — the whole archived brief, the repo
+        # memory and the environment block — not a continuation.
+        fresh = _fresh_start(conn, task, repo_row, message, ends_at) if not session_id else None
         if fresh is not None:
             packet, scope_preserved = fresh["instructions"], True
         spec = TaskSpec(
@@ -2044,11 +2051,6 @@ def _self_contained(conn, task, message: str | None) -> tuple[str | None, bool]:
     if not scope:
         return message, False
     return f"{message}\n\n{scope}", True
-
-
-def _no_runner_ever(conn, task_id: int) -> bool:
-    row = conn.execute("SELECT 1 FROM runners WHERE task_id = ? LIMIT 1", (task_id,)).fetchone()
-    return row is None
 
 
 def _fresh_start(conn, task, repo_row, message: str | None, ends_at: str) -> dict | None:

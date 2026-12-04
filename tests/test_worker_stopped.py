@@ -104,6 +104,44 @@ def test_a_worker_that_pushed_and_filed_a_done_note_is_done(server, source_repo)
     assert not _events(resp["task_id"], turn_end.WORKER_STOPPED)
 
 
+def test_a_note_from_before_the_resume_does_not_decide_the_resumed_turn(
+    mm_home, source_repo
+) -> None:
+    from middle_manager import progress
+
+    added = repos.add_repo(source_repo)
+    conn = init_db()
+    run_id = store.create_run(conn, "review it")
+    task_id = store.add_task(
+        conn,
+        run_id=run_id,
+        title="review handoff",
+        repo_id=store.get_repo(conn, added.name)["id"],
+        ends_at="review",
+    )
+    store.update_task_fields(
+        conn,
+        task_id,
+        worktree_path=source_repo,
+        branch="never-pushed",
+        base_sha=_git(source_repo, "rev-parse", "HEAD"),
+    )
+    progress.record(task_id, phase="review", note="ready for the manager", conn=conn)
+    assert turn_end.why_stopped(conn, task_id).stopped is False
+
+    # Changes were requested and the task resumed; the new turn files nothing.
+    store.append_event(
+        conn, kind="resumed", payload={"task_id": task_id}, run_id=run_id, task_id=task_id
+    )
+    verdict = turn_end.why_stopped(conn, task_id)
+    assert verdict.stopped
+    assert verdict.phase is None
+    assert "no review note was filed this turn" in verdict.reasons[0]
+
+    progress.record(task_id, phase="review", note="addressed the findings", conn=conn)
+    assert turn_end.why_stopped(conn, task_id).stopped is False
+
+
 def test_review_terminal_phase_needs_review_note_and_does_not_need_a_push(
     mm_home, source_repo
 ) -> None:
@@ -274,6 +312,42 @@ def test_pushing_a_stopped_task_by_hand_finishes_the_job(server, source_repo) ->
     assert _events(task_id, turn_end.PUSHED_BY_MANAGER)[-1]["branch"] == task["branch"]
 
 
+def test_the_safety_commit_made_after_the_worker_pushed_goes_up_too(server, source_repo) -> None:
+    """A worker that pushed, left an edit and filed done must not end holding a commit."""
+    srv, client = server
+    resp = _dispatch(client, source_repo, "NOCOMMIT")
+    task_id = resp["task_id"]
+    _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
+
+    task = client.task_status(task_id)["task"]
+    assert task["status"] == "worker_done"
+    head = _git(task["worktree_path"], "rev-parse", "HEAD")
+    assert _events(task_id, "autocommit")[-1]["head_sha"] == head
+    assert _branch_sha(source_repo, task["branch"]) == head, "the safety commit was pushed"
+    assert _events(task_id, turn_end.PUSHED_BY_MANAGER)[-1]["head_sha"] == head
+
+
+def test_a_resumed_turn_does_not_inherit_the_last_turns_done_note(server, source_repo) -> None:
+    """After a resume, the turn is judged on the notes it filed, not the turn before."""
+    srv, client = server
+    resp = _dispatch(client, source_repo, "")
+    task_id = resp["task_id"]
+    _wait_status(client, task_id, {"worker_done"})
+    task = client.task_status(task_id)["task"]
+    pushed_before = _branch_sha(source_repo, task["branch"])
+
+    # The worker commits a partial fix and ends the turn without a note or a push.
+    assert client.resume_task(task_id, "NODONE NOPUSH address the review")["ok"]
+    _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
+
+    assert client.task_status(task_id)["task"]["status"] == turn_end.WORKER_STOPPED
+    stopped = _events(task_id, turn_end.WORKER_STOPPED)[-1]
+    assert "no done note was filed this turn" in stopped["summary"]
+    assert "'done', is from before the resume" in stopped["summary"]
+    assert _branch_sha(source_repo, task["branch"]) == pushed_before, "nothing was pushed"
+    assert not _events(task_id, turn_end.PUSHED_BY_MANAGER)
+
+
 # --------------------------------------------------------------------------- #
 # A branch behind an open pull request waits for review instead
 # --------------------------------------------------------------------------- #
@@ -370,6 +444,42 @@ def test_a_delivery_without_a_pull_request_does_not_hold_the_push(server, source
     assert pushed is not None and pushed.pushed is True
     assert not _events(task_id, turn_end.PUSH_HELD_FOR_REVIEW)
     assert verdict.stopped is False
+
+
+def test_a_resume_with_an_open_pull_request_tells_the_worker_not_to_push(
+    server, source_repo
+) -> None:
+    """The command rules say push; behind an open pull request that push is unreviewed."""
+    srv, client = server
+    task_id = _stopped_with_unpushed_commits(client, source_repo)
+    conn = init_db()
+    _record_delivery(conn, task_id, _PR_URL)
+    branch = store.get_task(conn, task_id)["branch"]
+
+    assert client.resume_task(task_id)["ok"]
+    message = _events(task_id, "resumed")[-1]["message"]
+    assert "push your branch" not in message, "the default resume must not say push"
+    assert f"Do not push: `{branch}` backs open {_PR_URL}" in message
+
+    _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
+    assert client.resume_task(task_id, "address the review")["ok"]
+    message = _events(task_id, "resumed")[-1]["message"]
+    assert message.startswith("address the review")
+    assert f"backs open {_PR_URL}" in message, "an explicit message gets the hold too"
+
+
+def test_a_resume_without_a_pull_request_says_nothing_about_holding_the_push(
+    server, source_repo
+) -> None:
+    srv, client = server
+    resp = _dispatch(client, source_repo, "NODONE NOPUSH")
+    task_id = resp["task_id"]
+    _wait_status(client, task_id, {turn_end.WORKER_STOPPED})
+
+    assert client.resume_task(task_id)["ok"]
+    message = _events(task_id, "resumed")[-1]["message"]
+    assert "Do not push" not in message
+    assert "push your branch" in message
 
 
 # --------------------------------------------------------------------------- #

@@ -252,7 +252,11 @@ def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
         entries.append(
             Entry(
                 at=row["created_at"],
-                label=LABELS.get(kind, kind.replace("_", " ").capitalize()),
+                label=(
+                    "Saving uncommitted work was refused"
+                    if kind == "autocommit" and p.get("refused")
+                    else LABELS.get(kind, kind.replace("_", " ").capitalize())
+                ),
                 body=event_body(conn, kind, p),
                 tone=tone,
                 order=int(row["id"]),

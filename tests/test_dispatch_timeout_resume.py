@@ -108,6 +108,64 @@ def test_a_dispatch_that_died_while_leasing_resumes_with_its_brief_and_can_be_ap
     assert stored["base_sha"] == after["base_sha"]
 
 
+def test_a_first_launch_that_died_before_a_session_resumes_with_its_brief(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """A rejected model or a logged-out CLI leaves a runner row and no session.
+
+    The resume starts a new session either way, so it needs what a dispatch gives:
+    the whole brief, the repo memory and the environment block.
+    """
+    specs: list = []
+
+    class DiesFirst(FakeProvider):
+        def start(self, spec):
+            specs.append(spec)
+            if len(specs) == 1:
+                return ["sh", "-c", "echo 'unknown model' >&2; exit 1"]
+            return super().start(spec)
+
+        def resume(self, spec):
+            specs.append(spec)
+            return super().resume(spec)
+
+    monkeypatch.setattr(core, "_adapter_for", lambda _provider: DiesFirst())
+    added = repos.add_repo(source_repo)
+    task_id = Supervisor().dispatch_task(
+        repo=added.name, title="Add the widget", instructions=BRIEF, provider="fake"
+    )["task_id"]
+    try:
+        _wait_for(lambda: _status(task_id) == "failed")
+    except AssertionError:
+        # Once seen timing out under a full targeted run and not reproduced since;
+        # name what the task was doing so the next one can be read, not guessed.
+        conn = init_db()
+        last = conn.execute(
+            "SELECT kind, payload FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 3",
+            (task_id,),
+        ).fetchall()
+        runners = conn.execute(
+            "SELECT status, pid, exit_code FROM runners WHERE task_id = ?", (task_id,)
+        ).fetchall()
+        raise AssertionError(
+            f"task {task_id} is {_status(task_id)!r}, not 'failed'; newest events "
+            f"{[(r['kind'], r['payload'][:200]) for r in last]}; "
+            f"runners {[tuple(r) for r in runners]}"
+        ) from None
+    conn = init_db()
+    assert conn.execute("SELECT 1 FROM runners WHERE task_id = ?", (task_id,)).fetchone()
+    assert not conn.execute("SELECT 1 FROM sessions WHERE task_id = ?", (task_id,)).fetchone()
+
+    Supervisor().resume_task(task_id, "try again")
+    _wait_for(lambda: len(specs) == 2)
+    spec = specs[-1]
+    assert spec.resume_session_id is None
+    assert "Write the widget behind the flag." in spec.instructions
+    assert "try again" in spec.instructions
+    assert spec.memory_preamble and spec.environment
+    _wait_for(lambda: _status(task_id) == "worker_done")
+
+
 def _git(path, *args: str) -> str:
     identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
     argv = ["git", "-C", str(path), *identity, *args]

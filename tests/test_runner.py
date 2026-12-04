@@ -184,3 +184,37 @@ def test_a_merge_recorded_as_the_worker_starts_keeps_delivered(
     assert _superseded_events(task_id)
     kinds = [e["kind"] for e in store.actionable_events(init_db(), run_id)]
     assert "worker_done" not in kinds and "error" not in kinds
+
+
+def test_a_worker_that_fills_its_stderr_pipe_does_not_hang_the_runner(mm_home, source_repo) -> None:
+    """stderr is drained while stdout is read, so a chatty CLI cannot deadlock the runner.
+
+    Reading stdout to EOF first left a worker blocked writing to a full stderr pipe
+    and the runner blocked reading stdout: the task stayed in progress forever.
+    """
+    import threading
+
+    class Chatty(FakeProvider):
+        def start(self, spec):
+            script = (
+                "import sys; sys.stderr.buffer.write(b'\\xff\\xfe not utf-8\\n'); "
+                "sys.stderr.write('x' * 400_000 + '\\nthe last words\\n'); "
+                "sys.stderr.flush(); print('{}')"
+            )
+            return ["python3", "-c", script]
+
+    spec, run_id, task_id = _dispatch_spec(source_repo, instructions="FAIL")
+    outcome: dict = {}
+    thread = threading.Thread(
+        target=lambda: outcome.setdefault("result", RunnerGuardian(Chatty()).run(spec)),
+        daemon=True,
+    )
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive(), "the runner deadlocked on a full stderr pipe"
+    assert outcome["result"].status == "failed"
+    conn = init_db()
+    error = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'error'", (task_id,)
+    ).fetchone()
+    assert "the last words" in error["payload"], "the stderr tail still reaches the event"
