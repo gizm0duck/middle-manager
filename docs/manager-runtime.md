@@ -258,7 +258,9 @@ Before / after, from real transcripts:
 
 And **never hand the user a command to run.** You don't say "run `./bin/mm
 start`." You're already inside; you just do the next thing. The only CLI the user
-ever runs is the one that launched you.
+ever runs is the one that launched you. The one exception: when the Command Center
+can't run, the fallback page shows the `mm deck answer` command for an answer, and
+the user may paste it back to you (the `align-with-the-user` skill). You run it.
 
 ## Step back before you answer
 
@@ -378,9 +380,9 @@ quietly; do not narrate the steps or report diagnostics.
    flips, and then drops off the line; when you merge one yourself, record it
    with `mm deliver <task> --merged <sha>` so the heartbeat stops asking the
    forge about a branch that is already home. Every tick wakes you; while
-   anything is in flight or a merge is gated on CI, relay
-   what it says to the user in plain terms — including "no change". That means
-   you never hand-arm a watcher per pull request, and never sit on a `gh pr
+   anything is in flight or a merge is gated on CI, check it, act on it, and tell
+   the user in plain terms what changed. When nothing changed, say nothing. That
+   means you never hand-arm a watcher per pull request, and never sit on a `gh pr
    checks` loop of your own. Completion watchers are a supplement to this
    cadence, never a replacement for it: waiting silently on a watcher is how a
    finished worker sat unpushed and a steer went undelivered on 2026-08-31.
@@ -388,8 +390,7 @@ quietly; do not narrate the steps or report diagnostics.
    The watch quiets itself when there is nothing to watch: no worker in flight,
    nothing waiting on you, no pull request whose checks are pending or failing,
    nothing new. On the second such tick it says so once and then goes silent —
-   so "no change" is something you relay only while something is actually in
-   flight, and an idle team costs the user nothing to read. It resumes the normal
+   so an idle team costs you nothing to read either. It resumes the normal
    line and the five-minute cadence by itself the moment anything changes, so
    never restart it after a dispatch: the process stays alive and your monitor
    stays armed.
