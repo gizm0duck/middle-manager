@@ -187,6 +187,7 @@ def collect() -> dict:
         "usable_harnesses": usable_harnesses(report),
         "capability_drift": _capability_drift(report),
         "repos": _repo_forges(),
+        "supervisor_outdated": _supervisor_outdated(),
         "context_handoff": _context_handoff(),
     }
     if cfg_status.get("forge") == "bitbucket":
@@ -196,8 +197,20 @@ def collect() -> dict:
     return data
 
 
+def _supervisor_outdated() -> str | None:
+    """The restart sentence when the running supervisor serves older code (see version.py)."""
+    try:
+        from middle_manager.supervisor import version
+
+        return version.running_mismatch()
+    except Exception:  # noqa: BLE001 - doctor reports; it never fails on this check
+        return None
+
+
 def render_text(data: dict) -> str:
     lines: list[str] = []
+    if data.get("supervisor_outdated"):
+        lines.append(data["supervisor_outdated"])
     lines.append(f"mm home:   {data['mm_home']}")
     cfg = data["config"]
     if cfg["present"]:

@@ -30,6 +30,7 @@ import threading
 import time
 
 from middle_manager.paths import ensure_layout, mm_home, run_dir
+from middle_manager.supervisor import version
 from middle_manager.supervisor.core import Supervisor, SupervisorError
 from middle_manager.supervisor.protocol import encode, read_request
 from middle_manager.supervisor.threads import guarded_thread, record_thread_death
@@ -61,6 +62,8 @@ class SupervisorServer:
         """``app``: also run the Command Center (the real ``mm supervisor`` paths do;
         tests that start a supervisor leave it off so they never bind a fixed port)."""
         ensure_layout()
+        #: The code this supervisor loaded, read once at start; its ping reports it.
+        self.code_version = version.code_version()
         self.socket_path = socket_path or default_socket_path()
         self.supervisor = Supervisor()
         self._sock: socket.socket | None = None
@@ -135,11 +138,11 @@ class SupervisorServer:
         turned off in config leaves the supervisor running without it, and
         ``app_error`` says why.
         """
-        from middle_manager.config import app_policy
+        from middle_manager.config import app_off_reason, app_policy
 
         policy = app_policy()
         if not policy.enabled and port is None:
-            self.app_error = "turned off in config ([app] enabled = false)"
+            self.app_error = app_off_reason()
             return None
         try:
             from middle_manager.command_center import server as app_server
@@ -182,9 +185,10 @@ class SupervisorServer:
         self._sock.bind(self.socket_path)
         self._sock.listen(16)
         self._sock.settimeout(0.5)
-        # Persist the listening pid for `mm supervisor status` / reconcile.
-        with open(run_dir() / "supervisor.pid", "w", encoding="utf-8") as fh:
-            fh.write(str(os.getpid()))
+        # Persist the listening pid, with its start time, for `mm supervisor status`.
+        from middle_manager import daemon
+
+        daemon.write_pid_file("supervisor")
 
     def _release_owner_lock(self) -> None:
         fd, self._lock_fd = self._lock_fd, None
@@ -322,7 +326,14 @@ class SupervisorServer:
         sup = self.supervisor
         try:
             if cmd == "ping":
-                return {"ok": True, "pid": os.getpid()}
+                # The code and schema it serves, so a CLI updated since this
+                # supervisor started can say to restart it (supervisor/version.py).
+                return {
+                    "ok": True,
+                    "pid": os.getpid(),
+                    "code_version": self.code_version,
+                    "schema_version": version.schema_version(),
+                }
             if cmd == "dispatch_task":
                 return {
                     "ok": True,

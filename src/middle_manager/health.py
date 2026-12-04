@@ -374,14 +374,26 @@ def unproven_workers(conn: sqlite3.Connection | None = None) -> list[dict[str, A
     ]
 
 
-def describe_unproven_worker(entry: dict[str, Any]) -> str:
+def describe_unproven_worker(entry: dict[str, Any], *, supervisor_outdated: bool = False) -> str:
+    """One line per unproven worker; no kill advice while the supervisor runs older code.
+
+    A supervisor started before an update keeps no start time on the rows it
+    writes, so every worker it runs reads as unproven to the new code, although
+    it is tracking them correctly. Killing them then would cut short healthy
+    turns; restarting the supervisor records each one for `mm resume`.
+    """
     from middle_manager.supervisor import procs
 
-    return (
+    head = (
         f"task {entry['task_id']}: pid {entry['pid']} on its runner row is alive but cannot be "
         "proven to be its worker, so nothing signals it or runs beside it; "
-        f"{procs.how_to_check(entry['pid'])}"
     )
+    if supervisor_outdated:
+        return (
+            head + "the running supervisor is older code and may be tracking it: do not kill "
+            "it; restart the supervisor first, then check again"
+        )
+    return head + procs.how_to_check(entry["pid"])
 
 
 def describe_thread_death(entry: dict[str, Any]) -> str:

@@ -168,16 +168,21 @@ def test_the_listener_says_once_when_the_heartbeat_stops(conn, monkeypatch) -> N
     assert out.getvalue().count("HEARTBEAT STOPPED") == 1
 
 
+def _proven(*names: str):
+    """A stand-in for ``daemon.recorded`` that proves pid 4242 for ``names`` only."""
+    return lambda name: daemon.PidRecord(name, pid=4242 if name in names else None)
+
+
 def test_status_says_when_nothing_is_listening_while_work_is_in_flight(conn, monkeypatch) -> None:
     """D1: the weak point of a detached heartbeat is a dead listener nobody notices."""
-    monkeypatch.setattr(daemon, "running_pid", lambda name: 4242 if name == "watch" else None)
+    monkeypatch.setattr(daemon, "recorded", _proven("watch"))
     assert "nothing is listening to the heartbeat" in cli._heartbeat_line(busy=True)
     assert "nothing is listening" not in cli._heartbeat_line(busy=False)
 
-    monkeypatch.setattr(daemon, "running_pid", lambda name: 4242)
+    monkeypatch.setattr(daemon, "recorded", _proven("watch", watch.FOLLOWER))
     assert "listener armed" in cli._heartbeat_line(busy=True)
 
-    monkeypatch.setattr(daemon, "running_pid", lambda name: None)
+    monkeypatch.setattr(daemon, "recorded", _proven())
     assert "mm watch --follow" in cli._heartbeat_line(busy=True)
 
 
@@ -190,7 +195,7 @@ def test_status_counts_work_only_a_tick_moves(conn, monkeypatch) -> None:
     store.set_task_status(conn, task_id, "delivered")
     assert watch.duties(conn) == ["1 branch(es) waiting to merge"]
 
-    monkeypatch.setattr(daemon, "running_pid", lambda name: 4242 if name == "watch" else None)
+    monkeypatch.setattr(daemon, "recorded", _proven("watch"))
     line = cli._heartbeat_line(busy=False, duties=watch.duties(conn))
     assert "nothing is listening to the heartbeat (1 branch(es) waiting to merge)" in line
     assert "mm watch --follow" in line
@@ -277,8 +282,8 @@ def test_a_second_listener_is_refused_so_it_cannot_move_the_place_in_the_log(
     log = daemon.log_path("watch")
     log.parent.mkdir(parents=True, exist_ok=True)
     log.write_text("TEAM said once\n", encoding="utf-8")
-    other = os.getppid()  # a live process that is not this one
-    daemon.pid_path(watch.FOLLOWER).write_text(str(other), encoding="utf-8")
+    other = os.getppid()  # a live process that is not this one, recorded as a listener is
+    daemon.write_pid_file(watch.FOLLOWER, other)
     monkeypatch.setattr(cli, "_detach_watch", lambda args, quiet=False: 0)
 
     out = io.StringIO()

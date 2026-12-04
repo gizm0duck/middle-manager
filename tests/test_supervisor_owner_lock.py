@@ -106,7 +106,7 @@ def test_two_processes_racing_to_start_leave_exactly_one_owner(home, tmp_path) -
 
         # The winner is still up, on its own pid, and its files are its own.
         assert SupervisorClient().ping()["pid"] == owner_pid
-        assert (home / "run" / "supervisor.pid").read_text().strip() == str(owner_pid)
+        assert (home / "run" / "supervisor.pid").read_text().splitlines()[0] == str(owner_pid)
         assert Path(default_socket_path()).exists()
     finally:
         _stop(first)
@@ -180,7 +180,7 @@ def test_a_crashed_owner_is_replaced_and_its_surviving_child_is_still_counted(
         assert new_pid != owner_pid
         client = SupervisorClient()
         assert client.ping()["pid"] == new_pid
-        assert (home / "run" / "supervisor.pid").read_text().strip() == str(new_pid)
+        assert (home / "run" / "supervisor.pid").read_text().splitlines()[0] == str(new_pid)
 
         # Owning the lock says nothing about the children: the live one is
         # still a live runner to the replacement, and only its death changes that.

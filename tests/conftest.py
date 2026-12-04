@@ -232,6 +232,22 @@ def _isolated_capability_record(tmp_path, monkeypatch):
     capability.clear_cache()
 
 
+@pytest.fixture(autouse=True)
+def _no_command_center_in_test_homes(monkeypatch):
+    """Every test home has the Command Center off, so no test supervisor binds its port.
+
+    A test home has no config, so the app would take its defaults: on, on the
+    fixed port a person's own Command Center uses. A supervisor started through
+    the real CLI (`mm supervisor start`, which always asks for the app) would then
+    take that port whenever the person's own Command Center is down. ``MM_APP=off``
+    is inherited by every `mm` a test spawns. A test of the app opts in by deleting
+    it and uses port 0, never a fixed port.
+    """
+    from middle_manager import config
+
+    monkeypatch.setenv(config.APP_SWITCH_ENV, "off")
+
+
 @pytest.fixture
 def mm_home(tmp_path, monkeypatch):
     """Point .mm state at an isolated temp dir for the test."""

@@ -29,6 +29,9 @@ class StreamResult:
     stderr: str = ""
     duration_s: float = 0.0
     interrupt_at_line: int | None = None
+    #: The provider's pid. It led a new session, so it is also that session's id:
+    #: every process the run started shares it unless it left with its own setsid.
+    pid: int | None = None
 
     @property
     def stdout(self) -> str:
@@ -172,6 +175,7 @@ def run_streaming(
         interrupt_at_line=(
             state["interrupt_at_line"] if isinstance(state["interrupt_at_line"], int) else None
         ),
+        pid=proc.pid,
     )
 
 

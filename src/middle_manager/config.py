@@ -577,12 +577,46 @@ def default_worker_provider() -> str:
         return WorkerCeiling().provider
 
 
+#: Set to ``off`` to keep the Command Center from starting whatever the config says.
+#: The hermetic test suite sets it for every test home, so no supervisor a test
+#: starts (in process or through the real CLI) ever binds the fixed port a
+#: person's own Command Center uses.
+APP_SWITCH_ENV = "MM_APP"
+
+
 def app_policy() -> AppPolicy:
-    """The Command Center settings; the defaults when there is no usable config."""
+    """The Command Center settings.
+
+    No config yet (a fresh install before `mm setup`) means the defaults, as
+    always: the first start brings up the app. A config that exists but cannot be
+    read or is invalid means the app is off: an unreadable config never opens a
+    listener. ``MM_APP=off`` turns it off whatever the config says.
+    """
+    from dataclasses import replace
+
     try:
-        return load_config().app
+        policy = load_config().app if config_path().exists() else AppPolicy()
     except (ConfigError, OSError, TypeError, ValueError):
-        return AppPolicy()
+        policy = AppPolicy(enabled=False)
+    if _app_switched_off():
+        policy = replace(policy, enabled=False)
+    return policy
+
+
+def _app_switched_off() -> bool:
+    return os.environ.get(APP_SWITCH_ENV, "").strip().lower() == "off"
+
+
+def app_off_reason() -> str:
+    """Why :func:`app_policy` says the Command Center is off, in a few words."""
+    if _app_switched_off():
+        return f"turned off by {APP_SWITCH_ENV}=off"
+    try:
+        if config_path().exists():
+            load_config()
+    except (ConfigError, OSError, TypeError, ValueError) as exc:
+        return f"off while the config cannot be read ({exc}); `mm doctor` says what to fix"
+    return "turned off in config ([app] enabled = false)"
 
 
 def context_policy() -> ContextPolicy:
