@@ -171,15 +171,17 @@ def test_prune_skips_a_dirty_worktree_and_says_why(repo):
     assert Path(lease.worktree_path).exists()
 
 
-def test_held_back_receipts_do_not_keep_a_finished_slot(repo):
+@pytest.mark.parametrize("evidence_dir", [None, "qa/receipts"])
+def test_held_back_receipts_do_not_keep_a_finished_slot(repo, evidence_dir):
     """Finding A9: the auto-commit leaves mm's receipts untracked in the slot, and
     prune read them as uncommitted work, so the slot was never reclaimed."""
-    repos.set_settings(repo.name, evidence_dir="qa/receipts")
+    if evidence_dir:
+        repos.set_settings(repo.name, evidence_dir=evidence_dir)
+    receipts = Path(evidence_dir or ".mm-evidence")
     task_id, lease = _lease_a_task(repo, status="delivered")
-    Path(lease.worktree_path, ".mm-evidence").mkdir()
-    Path(lease.worktree_path, ".mm-evidence", "after.png").write_text("screenshot\n")
-    Path(lease.worktree_path, "qa", "receipts").mkdir(parents=True)
-    Path(lease.worktree_path, "qa", "receipts", "gate.txt").write_text("ok\n")
+    Path(lease.worktree_path, receipts).mkdir(parents=True)
+    Path(lease.worktree_path, receipts, "after.png").write_text("screenshot\n")
+    Path(lease.worktree_path, receipts, "gate.txt").write_text("ok\n")
 
     entry = {e.task_id: e for e in list_worktrees()}[task_id]
     assert entry.dirty is False and entry.reclaimable is True
@@ -189,6 +191,22 @@ def test_held_back_receipts_do_not_keep_a_finished_slot(repo):
 
     assert [r["task_id"] for r in res["removed"]] == [task_id]
     assert not Path(lease.worktree_path).exists()
+
+
+def test_a_file_a_user_rule_held_back_keeps_the_slot(repo, monkeypatch):
+    """Only mm's built-ins are ignored: a user who excludes `notes/` has the only
+    copy of those files in the worktree."""
+    monkeypatch.setenv("MM_AUTOCOMMIT_EXCLUDE", "notes/")
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    Path(lease.worktree_path, "notes").mkdir()
+    Path(lease.worktree_path, "notes", "plan.md").write_text("only copy\n")
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert res["skipped"][0]["task_id"] == task_id
+    assert res["skipped"][0]["dirty"] is True
+    assert Path(lease.worktree_path, "notes", "plan.md").exists()
 
 
 def test_a_user_file_named_like_evidence_still_keeps_the_slot(repo):

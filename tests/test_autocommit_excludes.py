@@ -98,7 +98,11 @@ def test_the_default_rules_hold_back_only_what_mm_writes(path, excluded, tmp_pat
 def test_the_default_receipt_directory_is_the_one_the_environment_block_pins():
     from middle_manager import environment
 
-    assert f"{environment.DEFAULT_EVIDENCE_DIR}/" in autocommit.DEFAULT_EXCLUDES
+    assert autocommit.DEFAULT_EVIDENCE_DIR == environment.DEFAULT_EVIDENCE_DIR
+    # mm's own default is written anchored, so it never matches a user's
+    # directory of the same name deeper down.
+    anchored = f"/{environment.DEFAULT_EVIDENCE_DIR}/"
+    assert list(autocommit.DEFAULT_EXCLUDES) == [anchored]
 
 
 def test_a_repository_evidence_dir_is_held_back_at_the_root_only(tmp_path):
@@ -115,19 +119,81 @@ def test_the_evidence_dir_is_held_back_even_when_the_list_is_replaced(monkeypatc
     assert autocommit.is_excluded("qa/out.txt", worktree=str(tmp_path), evidence_dir="qa") is True
 
 
-def test_the_default_rules_name_the_scratch_directory():
-    assert "/private/tmp/" in autocommit.DEFAULT_EXCLUDES
+def test_no_user_rule_can_un_hold_the_evidence_directory(monkeypatch, tmp_path):
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "!/.mm-evidence/")
+    assert autocommit.is_excluded(".mm-evidence/after.png", worktree=str(tmp_path)) is True
 
 
-def test_a_path_that_really_lives_in_an_excluded_location_is_held_back(tmp_path):
-    """Location rules follow symlinks, so a link into scratch space cannot smuggle it in."""
+def test_the_scratch_roots_are_the_temp_directories():
+    import os
+    import tempfile
+
+    roots = autocommit.scratch_roots()
+    assert os.path.realpath("/private/tmp") in roots
+    assert os.path.realpath(tempfile.gettempdir()) in roots
+
+
+def test_a_link_into_scratch_space_outside_the_worktree_is_held_back(tmp_path):
+    """A symlink cannot smuggle a scratch file onto the branch, and no rule un-holds it."""
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     (scratch / "receipt.json").write_text("{}")
-    (tmp_path / "link.json").symlink_to(scratch / "receipt.json")
-    rules = [f"{scratch}/"]
-    assert autocommit.is_excluded("link.json", worktree=str(tmp_path), rules=rules) is True
-    assert autocommit.is_excluded("other.json", worktree=str(tmp_path), rules=rules) is False
+    (worktree / "link.json").symlink_to(scratch / "receipt.json")
+
+    assert autocommit.is_excluded("link.json", worktree=str(worktree)) is True
+    assert autocommit.is_excluded("link.json", worktree=str(worktree), rules=["!link.json"])
+    assert autocommit.is_excluded("other.json", worktree=str(worktree)) is False
+
+
+def test_a_worktree_under_the_temp_directory_still_commits_its_own_files(tmp_path):
+    """tmp_path is under the temp directory; the worktree's own files are never scratch."""
+    import tempfile
+
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / "src").mkdir()
+    (worktree / "src" / "app.py").write_text("x\n")
+    (worktree / "alias.py").symlink_to(worktree / "src" / "app.py")
+    assert str(worktree.resolve()).startswith(str(Path(tempfile.gettempdir()).resolve()))
+
+    assert autocommit.is_excluded("src/app.py", worktree=str(worktree)) is False
+    assert autocommit.is_excluded("alias.py", worktree=str(worktree)) is False
+
+
+@pytest.mark.parametrize(
+    ("rule", "path", "excluded"),
+    [
+        # A bare directory name matches at any depth, as in .gitignore.
+        ("notes/", "notes/a.md", True),
+        ("notes/", "src/notes/a.md", True),
+        ("notes/", "notes.md", False),
+        ("notes/", "src/notes", False),  # a file named like the directory is not one
+        # A leading slash anchors the rule at the worktree root.
+        ("/notes/", "notes/a.md", True),
+        ("/notes/", "src/notes/a.md", False),
+        # A bare pattern matches a name at any depth.
+        ("*.log", "run.log", True),
+        ("*.log", "logs/deep/run.log", True),
+        # An inner slash anchors too, and `*` does not cross a slash.
+        ("docs/*.png", "docs/a.png", True),
+        ("docs/*.png", "docs/img/a.png", False),
+        ("docs/*.png", "src/docs/a.png", False),
+        # An absolute filesystem path is no longer a rule of its own: it is a path
+        # from the worktree root like any other anchored rule.
+        ("/private/tmp/", "private/tmp/x.txt", True),
+        ("/private/tmp/", "x.txt", False),
+    ],
+)
+def test_user_rules_have_gitignore_meaning(rule, path, excluded, tmp_path):
+    assert autocommit.is_excluded(path, worktree=str(tmp_path), rules=[rule]) is excluded
+
+
+def test_a_later_negation_keeps_a_path_an_earlier_rule_excluded(tmp_path):
+    rules = ["notes/", "!/notes/keep.md"]
+    assert autocommit.is_excluded("notes/drop.md", worktree=str(tmp_path), rules=rules) is True
+    assert autocommit.is_excluded("notes/keep.md", worktree=str(tmp_path), rules=rules) is False
 
 
 def test_the_rules_are_configurable(monkeypatch, tmp_path):
@@ -201,11 +267,24 @@ def test_held_back_receipts_are_not_work_left_behind(worktree):
     _finalize_worktree(_spec(worktree), "s")
 
     assert autocommit.work_left_behind(str(worktree)) == []
-    assert autocommit.work_left_behind(str(worktree), evidence_dir="elsewhere") == []
     # A file the auto-commit would have committed is work, and so is any tracked
     # change, whatever the rules say.
     _write(worktree, "src/later.py")
     assert autocommit.work_left_behind(str(worktree)) == ["src/later.py"]
+
+
+def test_a_file_a_user_rule_held_back_is_still_work_left_behind(worktree, monkeypatch):
+    """The user's rule kept it off the branch, so the worktree may hold its only copy."""
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "notes/")
+    _write(worktree, "src/app.py")
+    _write(worktree, "notes/plan.md")
+    _write(worktree, ".mm-evidence/after.png")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == ["src/app.py"]
+    assert sorted(finalized.excluded) == [".mm-evidence/after.png", "notes/plan.md"]
+    assert autocommit.work_left_behind(str(worktree)) == ["notes/plan.md"]
 
 
 def test_work_left_behind_is_none_when_git_cannot_read(tmp_path):
