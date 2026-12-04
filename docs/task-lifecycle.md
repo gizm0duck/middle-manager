@@ -208,6 +208,38 @@ This closes the window where a superseded session's late `exit=1` overwrote
 terminal event now also carries the `session_id` it came from, so a late arrival
 is attributable rather than anonymous.
 
+## Closing a task, and statuses the manager sets
+
+`mm task close` ends a task, so it first stops a worker that is still running:
+the supervisor marks the runner superseded, interrupts the worker, and kills its
+process group if it has not exited after 20 seconds. The interrupted turn is
+recorded as `runner_superseded`, never as `failed`. A worker that outlived a
+supervisor restart has no runner in the new supervisor, only its runner row:
+its process group (a worker runs in its own session, so that is its pid) is
+interrupted and killed the same way, and the row is closed out. A pid that no
+longer leads its own process group belongs to some other process by now and is
+never signalled. With a worker running and no supervisor to stop it, the close
+is refused and the task is unchanged.
+
+A close can land while a launch is still leasing or starting its worker. The
+launch reads the task just before it starts the worker and does not start it
+for a `closed`, `cancelled` or `delivered` task, or for a runner already
+stopped; it records `runner_superseded` with `started: false` and hands back
+the slot it took. A close that lands as the worker starts stops it at once.
+
+`closed` and `cancelled` stay put: nothing the runtime writes on its own (a
+launch, a turn ending, a crash, a reconcile) moves a task out of them, checked
+in the same statement as the write. A turn that ends on a `closed`, `cancelled`
+or `delivered` task is retired as a superseded session: it writes no status,
+commits nothing and pushes nothing. `mm resume` and `mm steer` refuse a
+`closed` or `cancelled` task; `mm task set-status` reopens one on purpose.
+
+Releasing a slot (`mm lease release`, or the release inside `mm task close`)
+removes the worktree, so uncommitted edits are first committed to the lease
+branch, which the release keeps. If the repository's hooks refuse that commit,
+or `git status` cannot say what is uncommitted, the lease is kept and nothing is
+removed. `mm lease release --remove-branch` discards both.
+
 ## Resume
 
 `mm resume <task> [--message ...]` flips the task to `in_progress` **before** the

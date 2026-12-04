@@ -76,6 +76,30 @@ def _pid_alive(pid: int | None) -> bool:
     return True
 
 
+def _worker_group_alive(pid: int | None) -> bool:
+    """True while ``pid`` is alive and still leads its own process group.
+
+    Every worker is started in its own session, so a live worker's pid is its
+    process group id. A pid that no longer leads a group was reused by some
+    other process after the worker died, and is never signalled.
+    """
+    if not _pid_alive(pid):
+        return False
+    try:
+        return os.getpgid(int(pid)) == int(pid)
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _signal_group(pid: int, *, runner_signal: str) -> None:
+    """Interrupt or kill a worker's process group by its leader's pid."""
+    import signal
+
+    sig = signal.SIGINT if runner_signal == "interrupt" else signal.SIGKILL
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(int(pid), sig)
+
+
 def _start_from_branch(
     worktree_path: str,
     branch: str,
@@ -843,6 +867,14 @@ class Supervisor:
         task = store.get_task(conn, task_id)
         if task is None:
             raise SupervisorError(f"task {task_id} not found")
+        # A closed or cancelled task is over: resuming it (or steering it, which
+        # resumes) would lease a worktree again for work the manager ended.
+        if task["status"] in ("closed", "cancelled"):
+            raise SupervisorError(
+                f"task {task_id} is {task['status']}; it is over and is not resumed. "
+                "Dispatch a new task, or reopen this one first with "
+                f'`mm task set-status {task_id} worker_stopped --note "..."`'
+            )
         if plan_gate:
             _require_plan_reviewed(conn, task_id, force_unreviewed, via="resume")
         from middle_manager import environment
@@ -934,7 +966,11 @@ class Supervisor:
         # the task after this resume. Then say the truth about the task *now* —
         # it is being worked again, not `failed` from the session we just replaced.
         superseded = store.supersede_runners(conn, task_id, reason="resume")
-        store.set_task_status(conn, task_id, "in_progress")
+        if not store.set_task_status(conn, task_id, "in_progress"):
+            # Closed while this resume was rebuilding or syncing the worktree.
+            with contextlib.suppress(lifecycle.LifecycleError):
+                lifecycle.release_task_lease(task_id, reason="task closed during a resume")
+            raise SupervisorError(f"task {task_id} was closed while it was being resumed")
         store.update_task_fields(conn, task_id, model=model, reasoning=reasoning, ends_at=ends_at)
         task = store.get_task(conn, task_id)
 
@@ -1586,8 +1622,11 @@ class Supervisor:
                     )
             # Only stamp the task when this runner is still the task's session; a
             # crash in a session that a resume already replaced says nothing about
-            # the worker now running.
-            if not store.live_runners_for_task(conn, spec.task_id):
+            # the worker now running, and a task already closed, cancelled or
+            # delivered keeps the status the manager gave it.
+            crashed = store.get_task(conn, spec.task_id)
+            over = crashed is not None and crashed["status"] in lifecycle.TERMINAL_STATUSES
+            if not over and not store.live_runners_for_task(conn, spec.task_id):
                 store.set_task_status(conn, spec.task_id, "failed")
             store.append_event(
                 conn,
@@ -1866,6 +1905,111 @@ class Supervisor:
         # Recovery may have freed slots, and a restart has no other trigger.
         retried = self.retry_deferred_continuations()
         return {"reconciled": findings, "continuations": retried}
+
+    # How long a stop waits for an interrupted worker to exit before killing it,
+    # and then for the runner thread to finish recording the retired session.
+    STOP_DRAIN_SECONDS = 20.0
+    STOP_KILL_SECONDS = 5.0
+
+    def stop_task(self, task_id: int, *, reason: str) -> dict:
+        """Stop the task's worker and retire its session, without touching its status.
+
+        Used by `mm task close`: a task the manager ends must not keep a worker
+        running in a worktree that is about to be removed. The runner is marked
+        superseded *before* the signal, so its exit is recorded as a retired
+        session (``runner_superseded``) rather than stamped on the task as
+        ``failed``. A worker that ignores the interrupt is killed. A launch still
+        starting sees the supersede and never starts its worker.
+
+        A worker this supervisor did not start (it outlived a supervisor restart)
+        has no runner here, only a runner row with its pid. Workers run in their
+        own session, so the pid is its process group: that group is interrupted
+        and then killed the same way, and the row is closed out here because no
+        runner thread will.
+        """
+        conn = init_db()
+        task = store.get_task(conn, task_id)
+        if task is None:
+            raise SupervisorError(f"task {task_id} not found")
+        with self._lock:
+            runner = self._runners.get(task_id)
+            thread = self._threads.get(task_id)
+        retired = store.supersede_runners(conn, task_id, reason=reason)
+        own = runner.runner_id if runner is not None else None
+        orphans = [r for r in retired if r["runner"] != own and _worker_group_alive(r["pid"])]
+        was_running = (runner is not None and runner.is_running()) or bool(orphans)
+        killed = False
+        if runner is not None:
+            runner.interrupt()
+        for orphan in orphans:
+            _signal_group(orphan["pid"], runner_signal="interrupt")
+        deadline = time.monotonic() + self.STOP_DRAIN_SECONDS
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=self.STOP_DRAIN_SECONDS)
+        while orphans and time.monotonic() < deadline:
+            if not any(_worker_group_alive(o["pid"]) for o in orphans):
+                break
+            time.sleep(0.1)
+        if runner is not None and runner.is_running():
+            runner.kill()
+            killed = True
+        for orphan in orphans:
+            if _worker_group_alive(orphan["pid"]):
+                _signal_group(orphan["pid"], runner_signal="kill")
+                killed = True
+        # The runner thread may still be recording the turn (or, after a natural
+        # exit, committing and pushing it); let it finish before the caller moves on.
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=self.STOP_KILL_SECONDS)
+        kill_deadline = time.monotonic() + self.STOP_KILL_SECONDS
+        while orphans and time.monotonic() < kill_deadline:
+            if not any(_worker_group_alive(o["pid"]) for o in orphans):
+                break
+            time.sleep(0.1)
+        still_running = (runner is not None and runner.is_running()) or any(
+            _worker_group_alive(o["pid"]) for o in orphans
+        )
+        for orphan in orphans:
+            if _worker_group_alive(orphan["pid"]):
+                continue
+            store.update_runner(
+                conn, orphan["runner"], status="superseded", exit_code=-1, result_recorded=1
+            )
+            store.append_event(
+                conn,
+                kind="runner_superseded",
+                payload={
+                    "task_id": task_id,
+                    "runner": orphan["runner"],
+                    "session_id": orphan["session_id"],
+                    "reason": reason,
+                    "orphaned": True,
+                },
+                run_id=task["run_id"],
+                task_id=task_id,
+            )
+        store.append_event(
+            conn,
+            kind="worker_stop",
+            payload={
+                "task_id": task_id,
+                "reason": reason,
+                "superseded_runners": retired,
+                "orphaned_workers": [o["pid"] for o in orphans],
+                "was_running": was_running,
+                "killed": killed,
+                "still_running": still_running,
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
+        return {
+            "task_id": task_id,
+            "was_running": was_running,
+            "killed": killed,
+            "stopped": not still_running,
+            "superseded_runners": retired,
+        }
 
     def release_task_lease(self, task_id: int, *, remove_branch: bool = False) -> None:
         with self._lock:

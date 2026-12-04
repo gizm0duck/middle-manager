@@ -114,6 +114,183 @@ def test_closing_a_task_keeps_its_branch(server, source_repo):
     assert task["branch"] in branches
 
 
+def _wait_for(predicate, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.03)
+    raise AssertionError("timed out waiting")
+
+
+def _running_task(client, repo_name, hold="30"):
+    task_id = client.dispatch_task(
+        repo=repo_name, title="long turn", instructions=f"HOLD:{hold}", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: bool(_events(task_id, "worker_progress")))
+    return task_id
+
+
+def test_closing_a_task_stops_its_running_worker_and_stays_closed(server, source_repo):
+    """A closed task's worker must not keep running, nor write its status over `closed`."""
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = _running_task(client, added.name)
+    [runner] = store.live_runners_for_task(init_db(), task_id)
+
+    res = lifecycle.close_task(task_id, "user cancelled")
+
+    assert res["worker"]["was_running"] is True
+    assert res["worker"]["stopped"] is True
+    assert res["lease"]["released"] is True
+    assert not store.live_runners_for_task(init_db(), task_id)
+    assert store.get_runner(init_db(), runner["id"])["status"] == "superseded"
+    time.sleep(0.3)
+    assert _status(task_id) == "closed"
+    # The interrupted turn is a retired session, not a failure or a finished turn.
+    assert _events(task_id, "runner_superseded")
+    assert not _events(task_id, "error")
+    assert not _events(task_id, "worker_done")
+    assert _events(task_id, "task_closed")[-1]["worker_stopped"] is True
+
+
+@pytest.fixture
+def orphan_worker():
+    """A live process in its own session, as a worker is, that no supervisor started."""
+    import sys
+    import threading
+
+    procs = []
+
+    def start(ignore_interrupt=False):
+        code = "import signal, time\n"
+        if ignore_interrupt:
+            code += "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        code += "time.sleep(60)\n"
+        proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+        # Reap it as soon as it dies, so a killed worker is not a live zombie.
+        threading.Thread(target=proc.wait, daemon=True).start()
+        procs.append(proc)
+        time.sleep(0.2)
+        return proc
+
+    yield start
+    for proc in procs:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def _task_with_runner(pid, status="running"):
+    conn = init_db()
+    run_id = store.create_run(conn, "objective")
+    task_id = store.add_task(conn, run_id=run_id, title="orphaned")
+    store.register_runner(conn, runner_id=f"r-{pid}", task_id=task_id, provider="fake")
+    store.update_runner(conn, f"r-{pid}", pid=pid, status=status)
+    return task_id
+
+
+def test_closing_refuses_when_a_worker_runs_and_no_supervisor_can_stop_it(mm_home, orphan_worker):
+    proc = orphan_worker()
+    task_id = _task_with_runner(proc.pid)
+
+    with pytest.raises(lifecycle.LifecycleError) as exc:
+        lifecycle.close_task(task_id, "user cancelled")
+
+    assert "still running" in str(exc.value)
+    assert _status(task_id) != "closed"
+    assert proc.poll() is None
+
+
+@pytest.mark.parametrize("ignore_interrupt", [False, True])
+def test_closing_stops_a_worker_that_outlived_a_supervisor_restart(
+    server, orphan_worker, monkeypatch, ignore_interrupt
+):
+    """After a restart the worker has a runner row and a live pid, but no runner here."""
+    srv, client = server
+    monkeypatch.setattr(srv.supervisor, "STOP_DRAIN_SECONDS", 0.5)
+    proc = orphan_worker(ignore_interrupt=ignore_interrupt)
+    task_id = _task_with_runner(proc.pid)
+
+    res = lifecycle.close_task(task_id, "user cancelled")
+
+    assert res["worker"]["was_running"] is True
+    assert res["worker"]["stopped"] is True
+    assert res["worker"]["killed"] is ignore_interrupt
+    _wait_for(lambda: proc.poll() is not None, timeout=5)
+    assert _status(task_id) == "closed"
+    row = store.get_runner(init_db(), f"r-{proc.pid}")
+    assert row["status"] == "superseded" and row["result_recorded"] == 1
+    assert _events(task_id, "runner_superseded")[-1]["orphaned"] is True
+
+
+def test_a_dead_workers_reused_pid_is_never_signalled(server, orphan_worker):
+    """A pid that no longer leads its own process group is not the worker any more."""
+    import os
+
+    srv, client = server
+    task_id = _task_with_runner(os.getpid())  # alive, but not a process-group leader
+
+    res = lifecycle.close_task(task_id, "worker long gone")
+
+    assert res["worker"]["was_running"] is False
+    assert _status(task_id) == "closed"
+
+
+def test_an_ended_task_is_not_brought_back_by_a_runtime_status_write(mm_home):
+    conn = init_db()
+    run_id = store.create_run(conn, "objective")
+    task_id = store.add_task(conn, run_id=run_id, title="ended")
+    store.set_task_status(conn, task_id, "closed")
+
+    for working in ("in_progress", "worker_done", "failed", "needs_recovery"):
+        assert store.set_task_status(conn, task_id, working) is False
+        assert _status(task_id) == "closed"
+    # Recording a merge is still a move to a final status, and set-status reopens.
+    assert store.set_task_status(conn, task_id, "delivered") is True
+    lifecycle.set_task_status(task_id, "worker_stopped", "reopened on purpose")
+    assert _status(task_id) == "worker_stopped"
+
+
+def test_a_closed_task_is_not_resumed_or_steered_back_to_life(server, source_repo):
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = _finished_task(client, added.name)
+    lifecycle.close_task(task_id, "superseded")
+
+    resumed = client.resume_task(task_id, "one more thing")
+    steered = client.steer_task(task_id, "one more thing")
+
+    for resp in (resumed, steered):
+        assert resp["ok"] is False
+        assert "is closed" in resp["error"]
+    assert _status(task_id) == "closed"
+    assert not _events(task_id, "resumed")
+    lease = (
+        init_db()
+        .execute(
+            "SELECT COUNT(*) AS n FROM leases WHERE task_id = ? AND status = 'active'", (task_id,)
+        )
+        .fetchone()
+    )
+    assert lease["n"] == 0
+
+
+def test_a_turn_ending_after_the_task_was_cancelled_keeps_cancelled(server, source_repo):
+    """A status set while the turn ran is the manager's; the runner never overwrites it."""
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = _running_task(client, added.name, hold="0.5")
+
+    lifecycle.set_task_status(task_id, "cancelled", "user cancelled mid-turn")
+    _wait_for(lambda: not store.live_runners_for_task(init_db(), task_id))
+    time.sleep(0.2)
+
+    assert _status(task_id) == "cancelled"
+    assert _events(task_id, "runner_superseded")
+    assert not _events(task_id, "worker_done")
+    assert not _events(task_id, "error")
+
+
 # --------------------------------------------------------------------------- #
 # mm task set-status
 # --------------------------------------------------------------------------- #
@@ -185,6 +362,69 @@ def test_lease_release_frees_the_slot_with_an_event(server, source_repo):
     assert released[-1]["removed_branch"] is False
     # The task itself is untouched: releasing a slot is not a verdict on the work.
     assert _status(task_id) == "worker_done"
+
+
+def _git(repo_path, *args):
+    return subprocess.run(
+        ["git", "-C", repo_path, *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_lease_release_commits_uncommitted_work_to_the_branch_first(server, source_repo):
+    """A forced worktree removal must not take edits nobody committed with it."""
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = _finished_task(client, added.name)
+    task = store.get_task(init_db(), task_id)
+    repo_path = store.get_repo(init_db(), added.name)["local_path"]
+    Path(task["worktree_path"], "half-done.txt").write_text("partial work\n")
+
+    res = lifecycle.release_task_lease(task_id, reason="worker died")
+
+    assert res["released"] is True
+    assert res["saved_uncommitted"] == ["half-done.txt"]
+    assert not Path(task["worktree_path"]).exists()
+    assert "half-done.txt" in _git(repo_path, "ls-tree", "--name-only", task["branch"])
+    assert _events(task_id, "lease_released")[-1]["saved_uncommitted"] == ["half-done.txt"]
+
+
+def test_lease_release_keeps_the_lease_when_the_work_cannot_be_committed(
+    server, source_repo, tmp_path
+):
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = _finished_task(client, added.name)
+    task = store.get_task(init_db(), task_id)
+    Path(task["worktree_path"], "half-done.txt").write_text("partial work\n")
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    _git(task["worktree_path"], "config", "core.hooksPath", str(hooks))
+
+    with pytest.raises(lifecycle.LifecycleError) as exc:
+        lifecycle.release_task_lease(task_id, reason="worker died")
+
+    assert "could not be committed" in str(exc.value)
+    assert Path(task["worktree_path"], "half-done.txt").exists()
+    assert not _events(task_id, "lease_released")
+
+
+def test_lease_release_refuses_when_it_cannot_tell_what_is_uncommitted(server, source_repo):
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = _finished_task(client, added.name)
+    worktree = Path(store.get_task(init_db(), task_id)["worktree_path"])
+    (worktree / ".git").rename(worktree / "git-link-moved")  # git status now fails
+
+    with pytest.raises(lifecycle.LifecycleError) as exc:
+        lifecycle.release_task_lease(task_id, reason="worker died")
+    assert "could not tell" in str(exc.value)
+    assert worktree.exists()
+
+    released = lifecycle.release_task_lease(task_id, reason="discard it", remove_branch=True)
+    assert released["released"] is True
 
 
 def test_lease_release_is_idempotent(server, source_repo):
@@ -304,3 +544,38 @@ def test_deliver_merged_does_not_need_an_approved_review(server, source_repo):
     task = store.get_task(init_db(), task_id)
     assert task["merged_sha"] == "0123456789abcdef0123456789abcdef01234567"
     assert task["merged_at"]
+
+
+def test_a_runner_crash_after_the_task_was_closed_keeps_closed(mm_home):
+    """The crash path records the error but never stamps `failed` over a closed task."""
+    from middle_manager.providers.base import TaskSpec
+    from middle_manager.supervisor.core import Supervisor
+
+    conn = init_db()
+    run_id = store.create_run(conn, "objective")
+    task_id = store.add_task(conn, run_id=run_id, title="closed mid-turn")
+    store.set_task_status(conn, task_id, "closed")
+
+    class Crashing:
+        runner_id = None
+        superseded = False
+
+        def run(self, spec):
+            raise RuntimeError("boom")
+
+        def interrupt(self):
+            pass
+
+    spec = TaskSpec(
+        task_id=task_id,
+        title="closed mid-turn",
+        instructions="",
+        worktree_path="",
+        base_sha="",
+        provider="fake",
+        run_id=run_id,
+    )
+    Supervisor()._run_task(Crashing(), spec)
+
+    assert _status(task_id) == "closed"
+    assert "runner crashed" in _events(task_id, "error")[-1]["summary"]

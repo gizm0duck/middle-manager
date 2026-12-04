@@ -373,6 +373,11 @@ class SupervisorServer:
                         rationale=request.get("rationale"),
                     ),
                 }
+            if cmd == "stop_task":
+                return {
+                    "ok": True,
+                    **sup.stop_task(int(request["task_id"]), reason=str(request["reason"])),
+                }
             if cmd == "reconcile":
                 return {"ok": True, **sup.reconcile()}
             if cmd == "shutdown":

@@ -166,15 +166,40 @@ def list_tasks(conn: sqlite3.Connection, run_id: int) -> list[sqlite3.Row]:
     )
 
 
-def set_task_status(conn: sqlite3.Connection, task_id: int, status: str) -> None:
-    conn.execute(
-        "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-        (status, _now(), task_id),
-    )
+#: Statuses the manager ended a task with, which only a reopen by hand leaves:
+#: nothing the runtime writes on its own moves a task out of them; only
+#: `mm task set-status` (``reopen=True``) does.
+REOPENED_ONLY_BY_HAND = ("closed", "cancelled")
+#: The statuses a task ends in; an ended task may still be recorded as one of these.
+_FINAL_STATUSES = ("delivered", *REOPENED_ONLY_BY_HAND)
+
+
+def set_task_status(
+    conn: sqlite3.Connection, task_id: int, status: str, *, reopen: bool = False
+) -> bool:
+    """Write a task's status; False when the task was ended and stays ended.
+
+    A worker launch, a turn ending, a crash or a reconcile racing `mm task close`
+    used to write a working status over `closed` and bring the task back. In one
+    statement, so no read-then-write window is left: a working status is never
+    written over an ended task unless ``reopen`` says the manager means it.
+    """
+    if reopen or status in _FINAL_STATUSES:
+        cur = conn.execute(
+            "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+            (status, _now(), task_id),
+        )
+    else:
+        marks = ",".join("?" for _ in REOPENED_ONLY_BY_HAND)
+        cur = conn.execute(
+            f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ({marks})",
+            (status, _now(), task_id, *REOPENED_ONLY_BY_HAND),
+        )
     row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is not None:
         sync_run_status(conn, int(row["run_id"]))
     conn.commit()
+    return cur.rowcount > 0
 
 
 def update_task_fields(conn: sqlite3.Connection, task_id: int, **fields: object) -> None:

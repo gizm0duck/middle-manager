@@ -135,6 +135,60 @@ class RunnerGuardian:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(os.getpgid(proc.pid), self.adapter.interrupt_signal())
 
+    def is_running(self) -> bool:
+        """True while this runner's worker process has not exited."""
+        proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    def kill(self) -> None:
+        """Stop the worker's whole process group now, for a worker that ignored the interrupt."""
+        import signal
+
+        proc = self._proc
+        if proc and proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+
+    @staticmethod
+    def _ended(conn, task_id: int, runner_id: str) -> str | None:
+        """Why this launch must not run: the task's terminal status, or a stop."""
+        from middle_manager.lifecycle import TERMINAL_STATUSES
+
+        task = store.get_task(conn, task_id)
+        if task is not None and task["status"] in TERMINAL_STATUSES:
+            return f"task {task['status']}"
+        if store.is_runner_superseded(conn, runner_id):
+            return "stopped before it started"
+        return None
+
+    def _not_started(self, conn, spec: TaskSpec, runner_id: str, why: str) -> WorkerResult:
+        """Retire a launch that never started its worker, and give back its slot."""
+        from middle_manager import lifecycle
+
+        self.superseded = True
+        store.update_runner(conn, runner_id, status="superseded", exit_code=-1, result_recorded=1)
+        released = None
+        task = store.get_task(conn, spec.task_id)
+        if task is not None and task["status"] in store.REOPENED_ONLY_BY_HAND:
+            with contextlib.suppress(lifecycle.LifecycleError):
+                released = lifecycle.release_task_lease(
+                    spec.task_id, reason=f"{why} before its worker started"
+                )
+        store.append_event(
+            conn,
+            kind="runner_superseded",
+            payload={
+                "task_id": spec.task_id,
+                "runner": runner_id,
+                "started": False,
+                "reason": why,
+                "lease_released": bool(released and released.get("released")),
+            },
+            run_id=spec.run_id,
+            task_id=spec.task_id,
+        )
+        return WorkerResult(status="failed", summary=f"not started: {why}")
+
     def run(
         self,
         spec: TaskSpec,
@@ -155,6 +209,12 @@ class RunnerGuardian:
             task_values=spec.process_env,
         )
 
+        # `mm task close` may land while the launch is still leasing or starting:
+        # a task that is already over is never started.
+        ended = self._ended(conn, spec.task_id, runner_id)
+        if ended is not None:
+            return self._not_started(conn, spec, runner_id, ended)
+
         self._proc = subprocess.Popen(
             argv,
             cwd=spec.worktree_path,
@@ -166,7 +226,16 @@ class RunnerGuardian:
             start_new_session=True,
         )
         store.update_runner(conn, runner_id, pid=self._proc.pid, status="running")
-        store.set_task_status(conn, spec.task_id, "in_progress")
+        # The close (or a recorded merge) may also land between that check and the
+        # process starting. Then the worker is stopped at once, its runner retired so
+        # the turn is recorded as superseded when it ends, and no status is written:
+        # the task keeps the one it was given.
+        ended = self._ended(conn, spec.task_id, runner_id)
+        if ended is not None:
+            self.kill()
+            store.supersede_runners(conn, spec.task_id, reason=ended)
+        else:
+            store.set_task_status(conn, spec.task_id, "in_progress")
 
         events = []
         session_seen: str | None = spec.resume_session_id
@@ -218,6 +287,16 @@ class RunnerGuardian:
         # that ended it — must not rewrite the task's status or raise an actionable
         # error, or a live resumed worker reads as `failed` (2026-09-01, codex).
         session_id = result.session_id or session_seen
+        # A task that was closed, cancelled or delivered while this turn ran is
+        # over: its ending is recorded against the retired session like a
+        # superseded one, never written over the status the manager chose, and
+        # nothing is committed or pushed into a worktree that may be gone.
+        from middle_manager.lifecycle import TERMINAL_STATUSES
+
+        task_row = store.get_task(conn, spec.task_id)
+        ended_status = task_row["status"] if task_row is not None else None
+        if ended_status in TERMINAL_STATUSES:
+            store.supersede_runners(conn, spec.task_id, reason=f"task {ended_status}")
         if store.is_runner_superseded(conn, runner_id):
             self.superseded = True
             store.update_runner(
