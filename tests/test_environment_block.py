@@ -140,12 +140,26 @@ def test_the_block_for_a_repo_without_a_compose_stack_names_evidence_and_the_gat
     assert "`/wt/12/.mm-evidence/`" in text
     assert "Never write receipts under `/private/tmp`" in text
     assert "`mm review show` lists that directory" in text
-    assert "Local gate: `make test-backend`" in text
+    assert "The repo's usual local check, if your plan uses it: `make test-backend`" in text
     assert "The full suite belongs to CI" in text
     assert "tool timeout" in text
     assert "Private database stack" not in text
     assert "COMPOSE_PROJECT_NAME" not in text
     assert "Push hook" not in text
+
+
+def test_the_local_gate_is_a_hint_and_without_one_the_plan_names_the_check() -> None:
+    """Issue #149: how to verify comes from the repo's rules; the block never prescribes it."""
+    hinted = environment.render(
+        _env(local_gate="make test-backend"), task_id=12, evidence_path="/wt/12/.mm-evidence"
+    )
+    assert "if your plan uses it" in hinted
+    assert "That is what you run before handing the task back" not in hinted
+    unset = environment.render(_env(), task_id=12, evidence_path="/wt/12/.mm-evidence")
+    assert "How you verify comes from the repo's own rules; your plan note names it" in unset
+    assert "the brief names" not in unset
+    assert "Exact local check" not in unset
+    assert "The full suite belongs to CI" in unset
 
 
 def test_the_block_for_a_repo_with_a_compose_stack_carries_the_override_recipe() -> None:
@@ -198,8 +212,8 @@ def test_the_block_renders_one_exact_gate_with_urls_sandbox_and_source_ceiling(m
         compose_project="task_12",
         db_port=55012,
     )
-    gate_line = next(line for line in text.splitlines() if "**Exact local gate:**" in line)
-    assert gate_line.startswith("- **Exact local gate:** `make test`. Already set in your")
+    gate_line = next(line for line in text.splitlines() if "**Exact local check:**" in line)
+    assert gate_line.startswith("- **Exact local check:** `make test`. Already set in your")
     for value in (
         f"`{env.db_port_variable}=55012`",
         "`DATABASE_URL=postgresql://localhost:55012/backend_12`",
@@ -286,7 +300,7 @@ def test_the_push_hook_line_routes_the_push_through_the_harness() -> None:
     )
     assert "pre-push hook runs the full suite, so do not push" in text
     assert "replaces the push line in the command rules above" in text
-    assert "Stop at the code-level gates" in text
+    assert "Stop at the code-level checks your plan names" in text
     assert '`mm progress 12 --phase done --note "..."`' in text
     assert "`git rev-parse HEAD`" in text
     assert "pushes `mm/task-12-abc` on your behalf" in text
@@ -503,7 +517,7 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
     assert prompt.index(environment.HEADING) < prompt.index("THE BRIEF BODY")
     assert f"COMPOSE_PROJECT_NAME=task_{task_id} APP_DB_PORT={54000 + task_id}" in prompt
     assert f"{spec.worktree_path}/.mm-evidence/" in prompt
-    assert "Local gate: `make test-backend`" in prompt
+    assert "The repo's usual local check, if your plan uses it: `make test-backend`" in prompt
     assert f"pushes `{spec.branch}` on your behalf" in prompt
     polluted = {
         "PATH": "/usr/bin",
@@ -590,7 +604,7 @@ def test_a_chained_gate_is_one_command_per_step(mm_home) -> None:
     env = environment.RepoEnvironment(repo="backend", local_gate="uv run pytest -q && make lint")
     text = environment.render(env, task_id=3, evidence_path="/wt/3/.mm-evidence")
 
-    gate_line = next(line for line in text.splitlines() if "**Exact local gate:**" in line)
+    gate_line = next(line for line in text.splitlines() if "**Exact local check:**" in line)
     assert "1. `uv run pytest -q` 2. `make lint`" in gate_line
     assert "&&" not in gate_line
     assert "` UV_CACHE_DIR=" not in gate_line and "`UV_CACHE_DIR=" in gate_line

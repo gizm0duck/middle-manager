@@ -226,7 +226,9 @@ class RepoEnvironment:
                 if self.push_hook_runs_full_suite
                 else "no"
             ),
-            f"local gate: {self.local_gate or 'not set (the brief names the suite)'}; "
+            "local gate: "
+            + (self.local_gate or "not set (the worker's plan names one from the repo's rules)")
+            + "; "
             f"full suite owner: {self.full_suite_owner}",
             f"evidence directory: {self.evidence_dir} (inside each worktree, excluded from git)",
             "database URL templates: "
@@ -520,12 +522,17 @@ def render(
         "under `/private/tmp`: that path is not reachable from your shell, and tests "
         "never write receipts at all (they use `tmp_path`)."
     )
-    gate = f"`{env.local_gate}`" if env.local_gate else "the scoped suite the brief names"
+    # How to verify is the worker's call, from the repo's own rules, stated in its
+    # plan note (issue #149). A recorded local gate is only a hint it may use.
     owner = "CI" if env.full_suite_owner.lower() == "ci" else env.full_suite_owner
+    hint = (
+        f"- **The repo's usual local check, if your plan uses it: `{env.local_gate}`.** "
+        if env.local_gate
+        else "- **How you verify comes from the repo's own rules; your plan note names it.** "
+    )
     lines.append(
-        f"- **Local gate: {gate}.** That is what you run before handing the task back. The full "
-        f"suite belongs to {owner}; do not run it here — a run that outlasts your tool "
-        "timeout is killed part-way and leaves the database poisoned for the next run."
+        hint + f"The full suite belongs to {owner}; do not run it here. A run that outlasts "
+        "your tool timeout is killed part-way and leaves the database poisoned for the next run."
     )
     resolved = process_env or _resolved_variables(
         env, task_id=task_id, compose_project=compose_project, db_port=db_port
@@ -592,10 +599,10 @@ def render(
     if env.push_hook_runs_full_suite:
         target = f"`{branch}`" if branch else "your lease branch"
         ending = (
-            "Stop at the code-level gates (the local gate, lint, format), commit, and "
+            "Stop at the code-level checks your plan names, commit, and "
             + finish_instruction(task_id, ends_at)
             if ends_at == "review"
-            else "Stop at the code-level gates (the local gate, lint, format), commit, and file "
+            else "Stop at the code-level checks your plan names, commit, and file "
             f'your done report with `mm progress {task_id} --phase done --note "..."` naming the '
             "head SHA from `git rev-parse HEAD`."
         )
@@ -629,11 +636,11 @@ def _exact_gate_line(gate: str, resolved: dict[str, str]) -> str:
     if len(steps) > 1:
         numbered = " ".join(f"{n}. `{step}`" for n, step in enumerate(steps, start=1))
         line = (
-            "- **Exact local gate:** run each step as its own command, in order, and stop "
+            "- **Exact local check:** run each step as its own command, in order, and stop "
             f"at the first that fails: {numbered}"
         )
     else:
-        line = f"- **Exact local gate:** `{steps[0] if steps else gate}`"
+        line = f"- **Exact local check:** `{steps[0] if steps else gate}`"
     if resolved:
         values = ", ".join(f"`{key}={shlex.quote(value)}`" for key, value in resolved.items())
         line += f". Already set in your environment, so never type them inline: {values}"
