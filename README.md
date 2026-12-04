@@ -75,8 +75,9 @@ works end to end right now:
   start talking. No launch step, no setup homework — I bootstrap myself (more on
   that below).
 - **Real Claude & Codex workers, on a leash.** Smallest-eligible-worker routing
-  with a hard, code-enforced cost ceiling you set. Mixed-provider runs are fine —
-  Claude running the floor, Codex on the tools, whatever you like.
+  with a hard, code-enforced cost ceiling you set. Workers run on the worker
+  provider you configured (by default the same harness as the manager); change it
+  with `mm config models`.
 - **I don't do one thing at a time — and I never make you wait on me.** Workers run
   in parallel in a background daemon, each in its own isolated worktree, across the
   same repo *and* across different repos. Nobody steps on anybody. I check their
@@ -291,8 +292,10 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
 You pick a manager profile (me), a deterministic worker default, and a hard worker
 ceiling — provider, top model, and top reasoning. Omitted task choices use the
 worker default; they never inherit the signed-in account's CLI defaults. Explicit
-lower-cost task profiles are allowed below the ceiling, but Middle Manager never
-automatically selects a more expensive profile.
+lower-cost task profiles are allowed below the ceiling. Without one, a task gets
+the worker default, except a contract-heavy brief (a migration, new routes, a state
+machine, or more than five scope items), which is routed to the ceiling. Nothing is
+ever routed above the ceiling: an explicit choice above it is refused.
 
 For the small Codex team profile — a future manager session on Astra/xhigh, workers
 defaulting to Sol/high, a Sol/xhigh hard ceiling, and two active workers (a new installation
@@ -326,9 +329,8 @@ and changes nothing. There is no distributed scheduler. The cap is an operationa
 guardrail, not a hard dollar budget or a distributed-concurrency guarantee.
 
 Codex workers receive their concrete model and `model_reasoning_effort` on both start
-and resume. The current Claude adapter does not forward the configured reasoning
-effort, so this recommended effort-controlled team uses Codex; Middle Manager does
-not invent or translate unverified Claude effort mappings.
+and resume. The Claude adapter forwards the task's reasoning as `--effort` on both start
+and resume.
 
 ## What I won't do without checking with you first
 

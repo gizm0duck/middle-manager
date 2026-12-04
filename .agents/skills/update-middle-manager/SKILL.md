@@ -52,8 +52,10 @@ prompt; step 7 follows it. Note the harness commit you are on:
 ## 3. Stop the team's daemons cleanly
 
 `mm watch --stop`, then `mm supervisor stop`. Confirm with `mm supervisor status`
-(it must say no supervisor). Any worker process that outlives the supervisor is
-found by `mm reconcile` in step 7 — do not kill workers by hand.
+(it must say no supervisor). `mm supervisor stop` interrupts every worker still
+running a turn, which is why step 1 lets live turns finish first; an interrupted
+turn lands `worker_stopped` and `mm resume` picks it up after the update. Do not
+kill workers by hand.
 
 ## 4. Pull the latest main
 

@@ -16,6 +16,8 @@ the manager schedules, nags, and reports off it, and the heartbeat treats
 | `failed` | The worker's *current* session ended without a result. |
 | `needs_recovery` | The runner process vanished without recording a result. |
 | `delivered` | Pushed (and normally a PR opened) after an approved review. |
+| `closed` | The manager closed it (`mm task close`): over, with no delivery. |
+| `cancelled` | Set by hand with `mm task set-status`, the repair hatch: over, abandoned. |
 
 ## Before a worker starts: the trust checks
 
