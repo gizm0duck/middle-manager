@@ -730,6 +730,68 @@ def test_a_ready_part_links_a_task_an_earlier_unanswered_start_left_failed(conn,
     assert _part_row(conn, "A")["task_id"] == tid
 
 
+def test_a_part_being_dispatched_is_left_to_its_claimer_who_reports_the_failure(
+    conn, tmp_path, monkeypatch
+):
+    inner_said: list[list[str]] = []
+
+    def never(*_a, **_k):
+        raise AssertionError("a live claim must not be dispatched by another caller")
+
+    def refused_after_making_the_task(plan, part, *, stack_on_task, run_id):
+        c = init_db()
+        tid = store.add_task(
+            c,
+            run_id=store.create_run(c, part.title),
+            title=part.title,
+            repo_id=store.get_repo(c, part.repo)["id"],
+        )
+        # Another caller ticks while this one is still inside `mm dispatch`.
+        inner_said.append(plan_parts.advance(init_db(), dispatcher=never))
+        store.update_task_fields(c, tid, status="failed")
+        return False, None, f"task {tid}: dispatch refused: the base moved"
+
+    _one_part_plan(conn, tmp_path, refused_after_making_the_task, monkeypatch)
+    said = plan_parts.advance(conn)
+    tid = conn.execute("SELECT id FROM tasks").fetchone()["id"]
+    assert inner_said == [[]]  # the other caller neither linked nor announced it
+    assert said == [
+        f"plan saved-searches: part A is ready but its start was refused: task {tid}: "
+        "dispatch refused: the base moved"
+    ]
+    said = plan_parts.advance(conn, dispatcher=never)
+    assert said == [
+        f"plan saved-searches: started part A (Part A title) as task {tid}, which is failed: "
+        f"`mm resume {tid}` continues it"
+    ]
+
+
+def test_a_merged_part_is_announced_once_when_two_callers_see_it(conn, tmp_path, fake, monkeypatch):
+    _add(conn, tmp_path, {"parts": [_part(tmp_path, "A")]})
+    plan_parts.approve(conn, "saved-searches")
+    plan_parts.advance(conn)
+    plan_id = conn.execute("SELECT id FROM plans").fetchone()["id"]
+    store.update_task_fields(conn, _part_row(conn, "A")["task_id"], merged_sha="abc1234")
+    stale = plan_parts._parts(conn, plan_id)  # read by a second caller before the first wrote
+    assert plan_parts.advance(conn) == ["plan saved-searches: part A merged"]
+    monkeypatch.setattr(plan_parts, "_parts", lambda _c, _pid: stale)
+    assert plan_parts.advance(conn) == []
+    assert len(_events(conn, "plan_part_done")) == 1
+
+
+def test_a_step_is_asked_once_when_two_callers_find_it_due(conn, tmp_path, fake, monkeypatch):
+    _add(conn, tmp_path, _sample(tmp_path))
+    plan_parts.approve(conn, "saved-searches")
+    plan_parts.advance(conn)
+    plan_id = conn.execute("SELECT id FROM plans").fetchone()["id"]
+    stale = plan_parts._steps(conn, plan_id)
+    _approve_plan_review(conn, _part_row(conn, "A")["task_id"])
+    assert any("asked you on the deck" in s for s in plan_parts.advance(conn))
+    monkeypatch.setattr(plan_parts, "_steps", lambda _c, _pid: stale)
+    assert not any("asked you on the deck" in s for s in plan_parts.advance(conn))
+    assert len(_events(conn, "plan_step_asked")) == 1
+
+
 def test_a_task_with_the_same_title_but_another_brief_is_not_taken_for_the_part(
     conn, tmp_path, fake
 ):
@@ -743,7 +805,7 @@ def test_a_task_with_the_same_title_but_another_brief_is_not_taken_for_the_part(
     assert _part_row(conn, "A")["task_id"] != hand
 
 
-@pytest.mark.parametrize("reply", ["empty", "reset", "timeout"])
+@pytest.mark.parametrize("reply", ["empty", "reset", "timeout", "truncated"])
 def test_a_real_dispatch_with_no_answer_is_linked_not_dispatched_again(
     mm_home, source_repo, tmp_path, monkeypatch, reply
 ):
@@ -766,6 +828,8 @@ def test_a_real_dispatch_with_no_answer_is_linked_not_dispatched_again(
                 raise ConnectionResetError("peer went away")
             if reply == "timeout":
                 raise TimeoutError
+            if reply == "truncated":
+                raise json.JSONDecodeError("Unterminated string", '{"ok": tr', 9)
             return {}
 
     import middle_manager.supervisor.client as client_mod
@@ -800,6 +864,7 @@ def _verdict(conn, task_id: int, kind: str, at: str) -> None:
     ("history", "settled"),
     [
         (["forced"], True),
+        (["forced", "approved"], True),
         (["forced", "changes_requested"], False),
         (["forced", "changes_requested", "approved"], True),
         (["approved", "changes_requested"], False),

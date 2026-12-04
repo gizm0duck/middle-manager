@@ -64,13 +64,16 @@ clears on the parent's first commit. A part that starts is linked to its task, w
 timeout, a connection broken after the request, an empty reply) is unknown, not
 refused: the part stays `starting` (a `plan_part_unconfirmed` event), and if no task
 appears within 15 minutes it goes back to `ready`, said once. Before any start, from
-`ready` or `starting`, the heartbeat looks for a live task in the part's repository,
+`ready`, from an unconfirmed `starting` or from a stale claim, the heartbeat looks for a live task in the part's repository,
 made since the plan was approved and linked to no part, that is this part's: its
 recorded brief file is the part's brief, or, when it has recorded none yet, its title
 is the part's title. Such a task is linked instead of starting another; one that is
-`failed` or `needs_recovery` is said so, with `mm resume <id>`. Every change to a part
-after its claim is conditional on the part still being where the caller left it, so
-the heartbeat and the supervisor never announce one start twice, and every plan event
+`failed` or `needs_recovery` is said so, with `mm resume <id>`. A live claim with no
+note belongs to its claimer, which is inside `mm dispatch` and reports how it ends.
+Every change to a part or step (claim, link, refusal, release, needs-brief, done, step
+asked) is conditional on it still being where the caller left it, and only the caller
+whose change landed announces it, so the heartbeat and the supervisor never say one
+thing twice. Every plan event
 carries the line the heartbeat relays, so news the supervisor's own tick produced is
 relayed too.
 
