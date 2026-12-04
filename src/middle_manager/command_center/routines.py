@@ -1080,10 +1080,17 @@ def get_run(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
     return row
 
 
-def runs_of(conn: sqlite3.Connection, name: str, limit: int | None = None) -> list[sqlite3.Row]:
+def run_count(conn: sqlite3.Connection, name: str) -> int:
+    sql = "SELECT COUNT(*) FROM routine_runs WHERE routine = ?"
+    return int(conn.execute(sql, (name,)).fetchone()[0])
+
+
+def runs_of(
+    conn: sqlite3.Connection, name: str, limit: int | None = None, offset: int = 0
+) -> list[sqlite3.Row]:
     sql = "SELECT * FROM routine_runs WHERE routine = ? ORDER BY started_at DESC, id DESC"
     if limit:
-        sql += f" LIMIT {int(limit)}"
+        sql += f" LIMIT {int(limit)} OFFSET {int(offset)}"
     return list(conn.execute(sql, (name,)).fetchall())
 
 

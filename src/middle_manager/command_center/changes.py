@@ -388,7 +388,9 @@ def _handled_events(conn: sqlite3.Connection, floor: str) -> list[Event]:
                 key=f"handled:{r['id']}",
                 kind="handled",
                 title=title,
-                link="/answered#answered-" + quote(key, safe=":/") if key else "/answered",
+                link=f"/answered?card={quote(key, safe=':/')}#answered-{quote(key, safe=':/')}"
+                if key
+                else "/answered",
                 at=at,
                 ref=f"handled:{r['id']}",
             )

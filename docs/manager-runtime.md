@@ -884,7 +884,8 @@ brief, a status overview or a research summary: `mm doc add --kind document`,
 shown as one page the user comments on by clicking any part; a status update
 follows the `status-update` skill, and one for a manager or stakeholder the
 `manager-brief` layout) and *History*
-(runs, tasks and every decision, from mm's own record). It shows when you last
+(runs, tasks and every decision, from mm's own record). A long list shows 50 at a
+time, with the rest behind *Next*. The app shows when you last
 ran a manager-side command (`mm status`, `mm wait`, `mm watch`, `mm deck`,
 `mm inbox sync`, `mm app pending`, and so on), and calls you stale after two missed
 check intervals, so keep checking in. The title bar says the state in words: *Supervisor is

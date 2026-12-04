@@ -24,7 +24,7 @@ import sqlite3
 from typing import Any
 from urllib.parse import quote
 
-from middle_manager.command_center import maps, shell, wake
+from middle_manager.command_center import maps, paging, shell, wake
 from middle_manager.command_center.web import (
     NavItem,
     Request,
@@ -811,7 +811,8 @@ def _said(card: sqlite3.Row, node: dict[str, Any]) -> str:
 
 
 def _maps_page(req: Request) -> Response:
-    rows = maps.list_maps(req.conn)
+    cut = paging.paged(req, maps.list_maps(req.conn))
+    rows = cut.items
     if rows:
         lis = []
         for row in rows:
@@ -845,7 +846,7 @@ def _maps_page(req: Request) -> Response:
                 f'<div class="cc-item__meta">revision {int(row["revision"])} · last changed '
                 f"{time_tag(row['updated_at'], req.now)}</div></a></li>"
             )
-        listing = f'<ul class="cc-list">{"".join(lis)}</ul>'
+        listing = f'<ul class="cc-list">{"".join(lis)}</ul>{paging.nav(req, cut)}'
     else:
         listing = """<section class="ads-empty"><h2>No maps yet</h2>
 <p>When the manager needs to show you how many pieces connect (a proposal with dependencies,
@@ -1050,11 +1051,13 @@ def _maps_rail(req: Request, key: str) -> shell.Side | None:
     if len(rows) < 2:
         return None
     items = []
-    for row in rows:
+    at = next((n for n, row in enumerate(rows) if row["key"] == key), None)
+    cut = paging.rail(req, rows, at=at)
+    for row in cut.items:
         waiting = maps.open_decisions(req.conn, row)
         fact = f"{_plural(waiting, 'decision')} for you" if waiting else ""
         items.append((f"/maps/{quote(row['key'])}", row["title"], fact, row["key"] == key))
-    return shell.Side("Maps", shell.rail("Maps", items))
+    return shell.Side("Maps", shell.rail("Maps", items) + paging.nav(req, cut, "Maps"))
 
 
 def _map_page(req: Request) -> Response:
