@@ -267,3 +267,100 @@ def test_a_plan_line_that_lands_mid_tick_is_said_exactly_once(conn, monkeypatch)
 
     said = [snap["plans"].count("plan k: started part a") for snap in (first, second, third)]
     assert said == [0, 1, 0]
+
+
+def test_a_second_listener_is_refused_so_it_cannot_move_the_place_in_the_log(
+    conn, monkeypatch, capsys
+) -> None:
+    """D1 (re-check of 174): two listeners shared one offset, so one nobody read moved it
+    past a say-once line and the manager's re-armed listener never replayed it."""
+    log = daemon.log_path("watch")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("TEAM said once\n", encoding="utf-8")
+    other = os.getppid()  # a live process that is not this one
+    daemon.pid_path(watch.FOLLOWER).write_text(str(other), encoding="utf-8")
+    monkeypatch.setattr(cli, "_detach_watch", lambda args, quiet=False: 0)
+
+    out = io.StringIO()
+    assert cli._follow_watch(_follow_args(), sleep=lambda s: None, out=out, polls=1) == 1
+    assert f"already following the heartbeat (pid {other})" in capsys.readouterr().err
+    assert not watch.follow_offset_path().exists()
+    assert out.getvalue() == ""
+
+
+def test_a_replay_too_long_to_print_names_the_log_and_the_range_it_skipped(
+    conn, monkeypatch
+) -> None:
+    """D1 (re-check of 174): past the cap the listener gave only a byte count and pointed
+    at `--once`, which no longer shows say-once news; a `merged:` line there was lost."""
+    log = daemon.log_path("watch")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("", encoding="utf-8")
+    watch.save_follow_offset(log, 0)
+    filler = "TEAM 12:00 UTC — merged: task 7 PR #70\n" + "x" * 99 + "\n"
+    log.write_text(filler * 700 + "TEAM 13:00 UTC — the latest line\n", encoding="utf-8")
+    size = log.stat().st_size
+    monkeypatch.setattr(cli, "_detach_watch", lambda args, quiet=False: 0)
+
+    out = io.StringIO()
+    assert cli._follow_watch(_follow_args(), sleep=lambda s: None, out=out, polls=1) == 0
+    skipped = size - watch.REPLAY_CAP_BYTES
+    text = out.getvalue()
+    assert f"SKIPPED: bytes 0-{skipped} of {log}" in text
+    assert "read them there" in text and "mm watch --once" not in text
+    assert "the latest line" in text
+
+
+def test_a_look_with_no_heartbeat_says_nothing_else_will_move(conn) -> None:
+    """D1 (re-check of 174): `--once` moves nothing, so with no heartbeat it must say so."""
+    out = io.StringIO()
+    assert watch.run(interval=1, once=True, out=out) == 0
+    assert "heartbeat not running" in out.getvalue() and "mm watch --follow" in out.getvalue()
+
+    fd = watch.acquire_owner_lock()
+    try:
+        beside = io.StringIO()
+        assert watch.run(interval=1, once=True, out=beside) == 0
+        assert "heartbeat not running" not in beside.getvalue()
+    finally:
+        os.close(fd)
+
+
+def test_status_counts_only_what_a_tick_can_still_move(conn) -> None:
+    """D1 (re-check of 174): a pull request closed unmerged and a finished plan counted as
+    open work forever, so the status line was always loud and would be ignored."""
+    from middle_manager import merge_card
+
+    run_id = store.create_run(conn, "ship it")
+    closed = store.add_task(conn, run_id=run_id, title="closed unmerged")
+    store.update_task_fields(conn, closed, branch="mm/closed")
+    store.set_task_status(conn, closed, "delivered")
+    merge_card.record_observation(conn, closed, {"pr": 9, "state": "CLOSED", "ci": "pass"})
+    stamp = NOW.isoformat()
+    plan_id = conn.execute(
+        "INSERT INTO plans (key, title, status, spec, created_at, updated_at) "
+        "VALUES ('k', 'finished plan', 'approved', '{}', ?, ?)",
+        (stamp, stamp),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO plan_parts (plan_id, part, position, state, updated_at) "
+        "VALUES (?, 'a', 0, 'done', ?)",
+        (plan_id, stamp),
+    )
+    conn.commit()
+    assert watch.duties(conn) == []
+
+    open_pr = store.add_task(conn, run_id=run_id, title="open")
+    store.update_task_fields(conn, open_pr, branch="mm/open")
+    store.set_task_status(conn, open_pr, "delivered")
+    merge_card.record_observation(conn, open_pr, {"pr": 10, "state": "OPEN", "ci": "pass"})
+    conn.execute(
+        "INSERT INTO plan_parts (plan_id, part, position, state, updated_at) "
+        "VALUES (?, 'b', 1, 'waiting', ?)",
+        (plan_id, stamp),
+    )
+    conn.commit()
+    assert watch.duties(conn) == [
+        "1 branch(es) waiting to merge",
+        "1 plan(s) with parts to start or finish",
+    ]

@@ -594,6 +594,14 @@ def render(snapshot: dict[str, Any]) -> str:
 FOLLOWER = "watch-follow"
 
 
+#: What a look says when no heartbeat is running to do the work it does not do.
+NOT_RUNNING_NOTE = (
+    "heartbeat not running: this look recorded no merge, started no plan part and "
+    "retired nothing, and nothing else will until it runs; `mm watch --follow` starts "
+    "it and wakes you on its ticks"
+)
+
+
 class WatchOwned(Exception):
     """Another long-running watch already serves this ``MM_HOME``."""
 
@@ -663,6 +671,9 @@ def follow_offset_path() -> Path:
 def follow_start(log: Path) -> tuple[int, int]:
     """Where a listener starts reading ``log``, and how many bytes it skips to get there.
 
+    The skipped range is ``[start - skipped, start)``; the listener names it, with the
+    log's path, so the manager can read what was cut there.
+
     A listener the harness dropped (at a compaction, at task cleanup) must not lose
     what the heartbeat said while it was gone: the heartbeat says each item once, so
     a line printed with nobody listening is otherwise never read. It resumes from the
@@ -703,24 +714,50 @@ def duties(conn: sqlite3.Connection) -> list[str]:
     """
     found: list[str] = []
     marks = ",".join("?" for _ in PR_TRACKED)
-    waiting_merge = conn.execute(
-        f"SELECT COUNT(*) FROM tasks WHERE status IN ({marks}) AND branch IS NOT NULL "
+    from middle_manager import merge_card
+
+    rows = conn.execute(
+        f"SELECT id FROM tasks WHERE status IN ({marks}) AND branch IS NOT NULL "
         "AND branch != '' AND (merged_sha IS NULL OR merged_sha = '')",
         PR_TRACKED,
-    ).fetchone()[0]
+    ).fetchall()
+    # A pull request last seen merged or closed has nothing left for a tick to record.
+    waiting_merge = sum(
+        1
+        for row in rows
+        if str(merge_card.observed(conn, int(row["id"])).get("state") or "").upper()
+        not in ("MERGED", "CLOSED")
+    )
     if waiting_merge:
         found.append(f"{waiting_merge} branch(es) waiting to merge")
     with contextlib.suppress(sqlite3.Error):
-        plans = conn.execute("SELECT COUNT(*) FROM plans WHERE status = 'approved'").fetchone()[0]
+        # Plans never leave `approved`: count one only while a part is still to finish.
+        plans = conn.execute(
+            "SELECT COUNT(DISTINCT p.id) FROM plans p JOIN plan_parts pp ON pp.plan_id = p.id "
+            "WHERE p.status = 'approved' AND pp.state != 'done'"
+        ).fetchone()[0]
         if plans:
-            found.append(f"{plans} approved plan(s)")
+            found.append(f"{plans} plan(s) with parts to start or finish")
     with contextlib.suppress(Exception):
         from middle_manager.command_center import routines
 
-        scheduled = len(routines.scheduled())
+        scheduled = sum(1 for r in routines.scheduled() if not routines.schedule_state(r)["paused"])
         if scheduled:
             found.append(f"{scheduled} scheduled routine(s)")
     return found
+
+
+def heartbeat_running() -> bool:
+    """Does a long-running watch hold this ``MM_HOME``'s lock right now?
+
+    Asked of the lock, which the kernel keeps honest, not of a pid file.
+    """
+    try:
+        fd = acquire_owner_lock()
+    except WatchOwned:
+        return True
+    os.close(fd)
+    return False
 
 
 def listening() -> bool:
@@ -816,7 +853,12 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         previous = pr_index(snapshot["prs"])
         settled = settled_index(settled, snapshot["prs"])
         if once:  # a single tick is always spoken, idle or not
-            emit(snapshot, render(snapshot))
+            line = render(snapshot)
+            if not heartbeat_running():
+                # A look moves nothing; with no heartbeat, nothing else does either.
+                snapshot["heartbeat"] = "not running"
+                line += " | " + NOT_RUNNING_NOTE
+            emit(snapshot, line)
             return 0
         idle_ticks = idle_ticks + 1 if snapshot["idle"] else 0
         if idle_ticks >= 2 and exit_when_idle:

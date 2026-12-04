@@ -1290,8 +1290,7 @@ def news_since(
     """
     marks = ",".join("?" for _ in NEWS_KINDS)
     rows = conn.execute(
-        f"SELECT payload FROM events WHERE id > ? AND id <= ? AND kind IN ({marks}) "
-        "ORDER BY id",
+        f"SELECT payload FROM events WHERE id > ? AND id <= ? AND kind IN ({marks}) ORDER BY id",
         (after_event_id, upto if upto is not None else 2**62, *NEWS_KINDS),
     ).fetchall()
     lines = []

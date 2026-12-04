@@ -1802,17 +1802,29 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     from middle_manager import daemon, watch
 
     out = out or sys.stdout
+    other = daemon.running_pid(watch.FOLLOWER)
+    if other is not None and other != os.getpid():
+        # Two listeners would share one place in the log: the one nobody reads would
+        # move it past a line the manager then never sees on its replay.
+        print(
+            f"a listener is already following the heartbeat (pid {other}); its ticks go "
+            f"wherever it was started. Stop it (`kill {other}`) and arm this one again",
+            file=sys.stderr,
+        )
+        return 1
     if _detach_watch(args, quiet=True) != 0:
         return 1
     log = daemon.log_path("watch")
     log.parent.mkdir(parents=True, exist_ok=True)
     me = os.getpid()
+    daemon.pid_path(watch.FOLLOWER).write_text(str(me), encoding="utf-8")
     position, skipped = watch.follow_start(log)
     print(f"following the heartbeat at {log} (pid {me}); a tick wakes you", file=out, flush=True)
     if skipped:
         print(
-            f"({skipped} bytes of older heartbeat lines skipped; `mm watch --once` shows "
-            "the state now)",
+            f"SKIPPED: bytes {position - skipped}-{position} of {log} were said while no "
+            f"listener was attached and are too many to replay here; read them there "
+            f"(e.g. `tail -c +{position - skipped + 1} {log} | head -c {skipped}`)",
             file=out,
             flush=True,
         )
@@ -1834,8 +1846,10 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
         while polls is None or polls > 0:
             if polls is not None:
                 polls -= 1
-            if daemon.running_pid(watch.FOLLOWER) is None:
+            owner = daemon.running_pid(watch.FOLLOWER)
+            if owner is None:
                 daemon.pid_path(watch.FOLLOWER).write_text(str(me), encoding="utf-8")
+                owner = me
             info = log.stat() if log.exists() else None
             size = info.st_size if info is not None else 0
             if info is not None and (info.st_ino != inode or size < position):
@@ -1851,7 +1865,8 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
                     position = fh.tell()
                 out.write(chunk)
                 out.flush()
-                watch.save_follow_offset(log, position)
+                if owner == me:  # only the listener of record keeps the place
+                    watch.save_follow_offset(log, position)
             if daemon.running_pid("watch") is None:
                 if not stopped_said:
                     print(
