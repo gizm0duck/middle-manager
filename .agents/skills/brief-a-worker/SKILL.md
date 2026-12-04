@@ -94,7 +94,7 @@ then `git reset --hard origin/<branch>`, and the SHA the worker must see. Never
 previous task's lease branch, dispatched with `mm dispatch --stack-on <previous
 task id>`. Start from `origin/main` only for a bottom layer or an independent
 change. Name the base branch the pull request opens against; a Claude brief names
-no other branch, because the push is pinned to the task's lease branch.
+no other branch, because mm pushes only the task's lease branch.
 
 ### Known facts
 
@@ -222,10 +222,10 @@ guess with a way to check it costs five.
 - **The environment.** The evidence directory, ports, the private database stack
   and what the harness pushes come from `mm repo set` and are rendered into every
   dispatched brief. A brief restating them drifts; if one is wrong, change the repo
-  setting. Never write "do not push" when the environment block says to push, or
-  the reverse.
+  setting. Workers never push (mm does, at turn end and at delivery), so a brief
+  never tells one to.
 - **The command rules.** A Claude dispatch already prepends them (one plain command
-  per call, how to push, never open a pull request, record a denied command under
+  per call, commit but never push, never open a pull request, record a denied command under
   "Flagged, not done"). Only name commands the worker can run: `mm brief lint`
   warns on a literal command the Claude allowlist would deny and names the
   substitute (`chmod`, `unzip` and `rm` have one). Rewrite it, or do that step

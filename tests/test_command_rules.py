@@ -17,7 +17,7 @@ from middle_manager.config import MMConfig, WorkerCeiling, save_config
 from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.claude import ClaudeAdapter
 from middle_manager.providers.codex import CodexAdapter
-from middle_manager.providers.command_rules import HEADING, command_rules
+from middle_manager.providers.command_rules import HEADING, PUSH_HEADING, command_rules
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 
@@ -49,9 +49,9 @@ def test_the_block_states_every_rule():
     assert HEADING in text
     for rule in ("|", "&&", ";", "FOO=1 cmd", ">", "cd", "Flagged, not done"):
         assert rule in text
-    assert "git push origin HEAD:mm/task-7-abc" in text
+    assert "**Do not push.** Commit your work on `mm/task-7-abc`" in text
     assert "Do not try to open a pull request" in text
-    assert "the manager opens the PR from it" in text
+    assert "the manager opens the PR from your branch" in text
 
 
 def test_the_block_tells_the_worker_to_run_the_suite_in_the_foreground():
@@ -63,13 +63,20 @@ def test_the_block_tells_the_worker_to_run_the_suite_in_the_foreground():
 
 
 def test_the_block_falls_back_to_a_readable_branch_placeholder():
-    assert "HEAD:<your task branch>" in command_rules("claude")
+    assert "Commit your work on `<your task branch>`" in command_rules("claude")
 
 
-def test_no_other_provider_gets_the_block():
-    assert command_rules("codex") == ""
-    assert command_rules("codex", "mm/task-7") == ""
-    assert command_rules("fake") == ""
+def test_no_other_provider_gets_the_shell_rules_but_every_one_is_told_not_to_push():
+    """A Codex worker has a real shell, so no shell rules; its own push would still
+    go around the secret-file gate, so it reads the push rule (verdict 20, item 5)."""
+    for provider in ("codex", "fake"):
+        text = command_rules(provider, "mm/task-7")
+        assert HEADING not in text
+        assert "One command per call" not in text
+        assert text.startswith("## " + PUSH_HEADING)
+        assert "**Do not push.** Commit your work on `mm/task-7`" in text
+        assert not _tells_to_push(text)
+    assert "**Do not push.**" in command_rules("claude", "mm/task-7")
 
 
 # --------------------------------------------------------------------------- #
@@ -80,7 +87,7 @@ def test_no_other_provider_gets_the_block():
 def test_a_claude_worker_prompt_leads_with_the_rules_then_the_brief():
     prompt = ClaudeAdapter().worker_prompt(_spec(branch="mm/task-7-abc"))
     assert prompt.startswith("## " + HEADING)
-    assert "git push origin HEAD:mm/task-7-abc" in prompt
+    assert "Commit your work on `mm/task-7-abc`" in prompt
     assert prompt.index(HEADING) < prompt.index("THE BRIEF BODY")
 
 
@@ -96,12 +103,14 @@ def test_the_dispatched_claude_argv_carries_the_block():
     assert HEADING in _prompt(argv)
 
 
-def test_the_dispatched_codex_argv_does_not():
+def test_the_dispatched_codex_argv_carries_only_the_push_rule():
     argv = CodexAdapter().start(_spec(provider="codex", branch="mm/task-7-abc"))
     prompt = _prompt(argv)
     assert HEADING not in prompt
     assert "Do not try to open a pull request" not in prompt
-    assert prompt == "THE BRIEF BODY"
+    assert prompt.startswith("## " + PUSH_HEADING)
+    assert "**Do not push.** Commit your work on `mm/task-7-abc`" in prompt
+    assert prompt.index(PUSH_HEADING) < prompt.index("THE BRIEF BODY")
 
 
 def test_a_resumed_claude_turn_does_not_repeat_the_block():
@@ -155,12 +164,14 @@ def test_dispatch_gives_a_claude_worker_the_rules_naming_its_real_branch(
     assert spec.branch and spec.branch.startswith("mm/task-")
     prompt = ClaudeAdapter().worker_prompt(spec)
     assert HEADING in prompt
-    assert f"git push origin HEAD:{spec.branch}" in prompt
+    assert f"Commit your work on `{spec.branch}`" in prompt
 
 
-def test_dispatch_leaves_a_codex_worker_prompt_alone(server, source_repo, monkeypatch):
+def test_dispatch_gives_a_codex_worker_only_the_push_rule(server, source_repo, monkeypatch):
     spec = _capture_dispatch(server, source_repo, monkeypatch, "codex")
-    assert HEADING not in CodexAdapter().worker_prompt(spec)
+    prompt = CodexAdapter().worker_prompt(spec)
+    assert HEADING not in prompt
+    assert f"**Do not push.** Commit your work on `{spec.branch}`" in prompt
 
 
 def test_the_suite_timeout_is_one_the_claude_tool_allows(monkeypatch) -> None:
@@ -172,3 +183,39 @@ def test_the_suite_timeout_is_one_the_claude_tool_allows(monkeypatch) -> None:
     assert ClaudeAdapter().child_env()["BASH_MAX_TIMEOUT_MS"] == str(GATE_TIMEOUT_MS)
     monkeypatch.setenv("BASH_MAX_TIMEOUT_MS", str(GATE_TIMEOUT_MS * 2))
     assert ClaudeAdapter().child_env()["BASH_MAX_TIMEOUT_MS"] == str(GATE_TIMEOUT_MS * 2)
+
+
+# --------------------------------------------------------------------------- #
+# Workers never push: every push of a task's branch is mm's, through its gates
+# --------------------------------------------------------------------------- #
+
+
+def _tells_to_push(text: str) -> bool:
+    lowered = text.lower()
+    return "git push" in lowered or "head:" in lowered or "push your branch" in lowered
+
+
+@pytest.mark.parametrize("push_hook", [False, True])
+@pytest.mark.parametrize("ends_at", ["done", "review"])
+def test_no_worker_facing_text_tells_a_worker_to_push(push_hook, ends_at):
+    """A worker's own push goes around the secret-file gate; mm pushes instead."""
+    from middle_manager import environment, turn_end
+
+    block = environment.render(
+        environment.RepoEnvironment(repo="widgets", push_hook_runs_full_suite=push_hook),
+        task_id=7,
+        evidence_path="/wt/7/.mm-evidence",
+        branch="mm/task-7-abc",
+        ends_at=ends_at,
+    )
+    rules = command_rules("claude", "mm/task-7-abc", environment=block)
+    prompt = ClaudeAdapter().worker_prompt(_spec(branch="mm/task-7-abc"))
+    verdict = turn_end.StopVerdict(stopped=True, reasons=["the turn ended"])
+    resumes = [
+        verdict.resume_message(),
+        verdict.resume_message(pull_request="PR #7"),
+        turn_end.hold_push_line("mm/task-7-abc", "PR #7"),
+    ]
+    for text in [rules, block, prompt, *resumes]:
+        assert not _tells_to_push(text), text
+    assert "**Do not push.**" in rules

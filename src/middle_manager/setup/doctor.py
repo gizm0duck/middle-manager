@@ -86,6 +86,7 @@ def _repo_forges() -> list[dict]:
                 "origin": r.get("origin"),
                 "stale_heads": _stale_heads(r),
                 "evidence_dir_problem": _evidence_dir_problem(r),
+                "secret_names_off": _secret_names_off(r),
             }
             for r in list_repos()
         ]
@@ -107,6 +108,18 @@ def _evidence_dir_problem(repo: dict) -> str | None:
         return None
     path = repo.get("local_path")
     return environment.evidence_dir_problem(value, checkout=path if path else None)
+
+
+def _secret_names_off(repo: dict) -> bool:
+    """Whether the config and the repository's own names switched the name check off.
+
+    That is the manager's call to make (``--secret-names '!*'``, or an empty list in
+    the config); doctor says so, because the gate then catches only private-key
+    content and size.
+    """
+    from middle_manager import file_gate
+
+    return file_gate.name_gate_off(file_gate.rules_for(repo))
 
 
 def _stale_heads(repo: dict) -> dict:
@@ -243,6 +256,13 @@ def render_text(data: dict) -> str:
                 lines.append(
                     f"  {r['name']:<24} {problem}; using .mm-evidence until "
                     f"`mm repo set {r['name']} --evidence-dir <dir>` stores a usable one"
+                )
+            if r.get("secret_names_off"):
+                lines.append(
+                    f"  {r['name']:<24} secret-file names are OFF: no .env, key or "
+                    "credentials file is held back or refused by its name (private-key "
+                    "content and the size cap still are); check `[files] secret_names` and "
+                    f"`mm repo set {r['name']} --secret-names`"
                 )
             for remote, head in (r.get("stale_heads") or {}).items():
                 lines.append(

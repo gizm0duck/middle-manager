@@ -301,6 +301,9 @@ def deliver(
     base: str | None = None,
     title: str | None = None,
     body_file: str | None = None,
+    allow_files: list[str] | None = None,
+    allow_reason: str | None = None,
+    allow_history: list[str] | None = None,
 ) -> DeliveryResult:
     conn = init_db()
     task = store.get_task(conn, task_id)
@@ -377,12 +380,68 @@ def deliver(
     except final_report.ReportError as exc:
         raise DeliveryError(f"refusing to deliver: {exc}") from exc
 
+    # Never push, or open a pull request for, a branch that adds a secret-shaped or
+    # oversized file — including a branch the worker already pushed itself, which
+    # is how a person hears about it before any merge. `--allow-file` lets a named
+    # file's content at the head through, `--allow-history` its other contents, each
+    # with a reason, and that is recorded. The push sends exactly the commit checked.
+    from middle_manager import file_gate
+
+    allowed = [path.strip() for path in (allow_files or []) if path.strip()]
+    allowed_old = [path.strip() for path in (allow_history or []) if path.strip()]
+    if (allowed or allowed_old) and not (allow_reason or "").strip():
+        raise DeliveryError(
+            '--allow-file and --allow-history need --reason "..." saying why the file belongs'
+        )
+    check = file_gate.check_task_push(
+        conn,
+        task,
+        worktree=worktree,
+        remote=remote,
+        head=head,
+        allow_paths=allowed,
+        allow_history=allowed_old,
+    )
+    if check.unmatched and not (check.refusal or "").startswith(
+        "refusing to push: the files this branch adds cannot be listed"
+    ):
+        raise DeliveryError(
+            "refusing to push: "
+            + "; ".join(check.unmatched)
+            + " (give each caught file's exact path, as the refusal names it)"
+        )
+    if check.refusal:
+        raise DeliveryError(check.refusal)
+    # Recorded by content: the same path with other content needs a new decision.
+    let_through = check.let_through
+    if let_through:
+        store.append_event(
+            conn,
+            kind=file_gate.OVERRIDE_EVENT,
+            payload={
+                "task_id": task_id,
+                "head_sha": head,
+                "files": [
+                    {"path": item.path, "blob": item.blob, "reason": why}
+                    for item, why in sorted(let_through.items(), key=lambda kv: kv[0].path)
+                ],
+                "reason": allow_reason.strip(),
+                "summary": (
+                    f"delivered task {task_id} with "
+                    f"{file_gate.describe(file_gate.by_path(let_through))} on the "
+                    f"branch, allowed by the manager: {allow_reason.strip()}"
+                ),
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
+
     pushed = False
     if push:
         repos.prepare_shallow_push(
             worktree, remote, [base or repos.recorded_default_branch(conn, task["repo_id"]), branch]
         )
-        proc = _run(["git", "push", remote, f"HEAD:{branch}"], cwd=worktree)
+        proc = _run(["git", "push", remote, f"{head}:refs/heads/{branch}"], cwd=worktree)
         if proc.returncode != 0:
             raise DeliveryError(f"git push failed: {proc.stderr.strip()}")
         pushed = True

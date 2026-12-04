@@ -214,6 +214,31 @@ class AppPolicy:
     check_minutes: int = 10
 
 
+def default_secret_names() -> list[str]:
+    from middle_manager.file_gate import DEFAULT_SECRET_NAMES
+
+    return list(DEFAULT_SECRET_NAMES)
+
+
+def default_max_file_bytes() -> int:
+    from middle_manager.file_gate import DEFAULT_MAX_FILE_BYTES
+
+    return DEFAULT_MAX_FILE_BYTES
+
+
+@dataclass
+class FilesPolicy:
+    """Which added files the auto-commit holds back and an mm push refuses.
+
+    ``secret_names`` are base-name patterns (last match wins, ``!`` exempts);
+    ``max_file_bytes`` is the per-file cap. See :mod:`middle_manager.file_gate`.
+    A repository adds or exempts names with ``mm repo set --secret-names``.
+    """
+
+    secret_names: list[str] = field(default_factory=default_secret_names)
+    max_file_bytes: int = field(default_factory=default_max_file_bytes)
+
+
 @dataclass
 class MMConfig:
     manager: ManagerProfile = field(default_factory=ManagerProfile)
@@ -227,6 +252,7 @@ class MMConfig:
     claude: ClaudeProfile = field(default_factory=ClaudeProfile)
     forge: ForgePolicy = field(default_factory=ForgePolicy)
     app: AppPolicy = field(default_factory=AppPolicy)
+    files: FilesPolicy = field(default_factory=FilesPolicy)
 
     def _fallback_worker_model(self) -> str:
         """The worker default when none is configured: the provider's usual default
@@ -337,6 +363,16 @@ class MMConfig:
             or self.app.check_minutes < 1
         ):
             raise ConfigError("app.check_minutes must be a positive number of minutes")
+        if not isinstance(self.files.secret_names, list) or not all(
+            isinstance(name, str) and name.strip() for name in self.files.secret_names
+        ):
+            raise ConfigError("files.secret_names must be a list of file-name patterns")
+        if (
+            isinstance(self.files.max_file_bytes, bool)
+            or not isinstance(self.files.max_file_bytes, int)
+            or self.files.max_file_bytes < 1
+        ):
+            raise ConfigError("files.max_file_bytes must be a positive number of bytes")
         if self.claude.permission_mode not in CLAUDE_PERMISSION_MODES:
             raise ConfigError(
                 f"claude.permission_mode must be one of {list(CLAUDE_PERMISSION_MODES)}; "
@@ -369,6 +405,8 @@ class MMConfig:
             data["forge"] = asdict(self.forge)
         if self.app != AppPolicy():
             data["app"] = asdict(self.app)
+        if self.files != FilesPolicy():
+            data["files"] = asdict(self.files)
         return data
 
 
@@ -384,6 +422,7 @@ _SECTIONS: dict[str, type] = {
     "claude": ClaudeProfile,
     "forge": ForgePolicy,
     "app": AppPolicy,
+    "files": FilesPolicy,
 }
 _TOP_LEVEL = {"cost_posture", *_SECTIONS}
 
@@ -435,6 +474,7 @@ def _from_dict(data: dict) -> MMConfig:
         claude=ClaudeProfile(**_known("claude", data)),
         forge=ForgePolicy(**_known("forge", data)),
         app=AppPolicy(**_known("app", data)),
+        files=FilesPolicy(**_known("files", data)),
     )
     return cfg
 

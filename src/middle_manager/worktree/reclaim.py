@@ -208,6 +208,21 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
                 + ", ".join(links[:5])
                 + (" …" if len(links) > 5 else "")
             )
+        secrets = _secret_files(entry, work)
+        if secrets:
+            # Not evidence: the auto-commit held them back as secret-shaped or too
+            # large, and the worktree holds the only copy. Name them and the way out.
+            from middle_manager import file_gate
+
+            entry.reason += (
+                f", including {len(secrets)} file(s) the auto-commit held back as "
+                f"secret-shaped or oversized: {file_gate.describe(secrets)}"
+                + (
+                    f"; `mm task close {entry.task_id}` gives the slot back, those files with it"
+                    if entry.task_id
+                    else ""
+                )
+            )
         return entry
     if entry.unpushed_commits != 0:
         count = "unknown" if entry.unpushed_commits < 0 else entry.unpushed_commits
@@ -417,6 +432,18 @@ def managed_base_clones(conn: sqlite3.Connection) -> dict[str, str]:
         if path == root or path.startswith(root + os.sep):
             out[path] = row["name"]
     return out
+
+
+def _secret_files(entry: WorktreeEntry, work: list[str]) -> dict[str, str]:
+    """The new files in the slot the secret-file gate catches, with why."""
+    from middle_manager import file_gate
+
+    try:
+        repo_row = store.get_repo(init_db(), entry.repo) if entry.repo else None
+        caught = autocommit.gated_files(entry.checkout, file_gate.rules_for(repo_row))
+    except Exception:  # noqa: BLE001 - naming them is a courtesy; the slot stays regardless
+        return {}
+    return {path: why for path, why in caught.items() if path in set(work)}
 
 
 def _evidence_dir_for(

@@ -37,6 +37,7 @@ import contextlib
 import os
 import subprocess
 import tempfile
+from collections.abc import Iterable
 
 EXCLUDE_ENV = "MM_AUTOCOMMIT_EXCLUDE"
 
@@ -266,8 +267,57 @@ def _tracked(worktree: str, paths: list[str]) -> set[str]:
     return {p for p in proc.stdout.split("\0") if p} if proc.returncode == 0 else set()
 
 
+def gated_files(worktree: str, file_rules) -> dict[str, str]:
+    """``{path: reason}`` for the new files the secret-file gate keeps off the branch.
+
+    Only files git does not track yet count (untracked, or staged as added): a file
+    the repository already tracks is never caught. See :mod:`middle_manager.file_gate`.
+    """
+    from middle_manager import file_gate
+
+    return file_gate.check_worktree(worktree, new_files(worktree), file_rules)
+
+
+def new_files(worktree: str) -> list[str]:
+    """The files git does not track yet: untracked, staged as added, or intent-to-add.
+
+    Rename detection is off, so ``git mv .env.example .env`` reads as a new
+    ``.env`` (and a deleted template), not as a rename of a tracked file.
+    """
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            worktree,
+            "status",
+            "--porcelain",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    found: list[str] = []
+    for record in proc.stdout.split("\0"):
+        if len(record) < 4:
+            continue
+        code, path = record[:2], record[3:]
+        # "??" untracked, "A?" staged as added, " A" intent-to-add (`git add -N`).
+        if code[0] in ("?", "A") or code[1] == "A":
+            found.append(path)
+    return found
+
+
 def stage(
-    worktree: str, *, rules: list[str] | None = None, evidence_dir: str | None = None
+    worktree: str,
+    *,
+    rules: list[str] | None = None,
+    evidence_dir: str | None = None,
+    also_hold: Iterable[str] = (),
 ) -> tuple[list[str], list[str]]:
     """Stage everything eligible; return ``(staged, excluded)``, both repo-relative.
 
@@ -283,6 +333,7 @@ def stage(
         held = held_back(worktree, entries, rules=rules, evidence_dir=evidence_dir)
     except RulesError as exc:
         raise StageError([path for _code, path in entries], [], str(exc)) from exc
+    held.update(set(also_hold) & {path for _code, path in entries})
     # A rename or copy is one change: hold both its paths or neither. Its record is
     # the destination followed by the source, both carrying the same code.
     index = 0
@@ -299,7 +350,12 @@ def stage(
     excluded: list[str] = []
     for _code, path in entries:
         (excluded if path in held else staged).append(path)
-    in_index = [path for code, path in entries if path in held and code[0] not in (" ", "?")]
+    # An intent-to-add entry (" A", from `git add -N`) is in the index too.
+    in_index = [
+        path
+        for code, path in entries
+        if path in held and (code[0] not in (" ", "?") or code[1] == "A")
+    ]
     if in_index:
         proc = subprocess.run(
             ["git", "-C", worktree, "restore", "--staged", "--", *in_index],

@@ -922,6 +922,79 @@ that see one slice with no context.
   file your own rule held back, counts as uncommitted work and keeps it, because
   the worktree may hold its only copy; a link into scratch space is named in the
   reason. Prune never reads `MM_AUTOCOMMIT_EXCLUDE`.
+- **Secret-shaped and oversized files never ride an mm commit or push.** Both
+  gates look only at files a task *adds*; a file the repository already tracks
+  (a test fixture key, say) is never caught. A file is caught by:
+  - **its name**, matched against the base name whatever its letter case (`.ENV`
+    is `.env`), last match wins, `!` exempts: `.env` and `.env.*` (except
+    `*.example`, `*.sample`, `*.template` and `*.dist`), `*.pem`, `*.key`,
+    `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `.npmrc`,
+    `.pypirc`, `credentials.json` and `*.keystore`;
+  - **its content**: a file under 64 KB holding `-----BEGIN` followed by
+    `PRIVATE KEY-----` anywhere, after a UTF-8 byte-order mark is stripped, so an
+    indented key, a key inside YAML and a key escaped inside JSON (the way a cloud
+    service-account file carries it) are all caught. UTF-16 text is not read. A
+    test or a document that quotes such a header is caught too: if it belongs on
+    the branch, that is what `--allow-file` is for;
+  - **its size**: over 5 MB.
+
+  The names and the cap are the `[files]` table of `.mm/config.toml`
+  (`secret_names`, `max_file_bytes`) with those defaults. A repository adds names,
+  or exempts one with `!name`, through `mm repo set <repo> --secret-names
+  "*.secret, !.npmrc"` (empty clears them); its names apply after the config's.
+  Switching every name off (`!*`, or an empty config list) is allowed, and
+  `mm doctor` then says the name check is off for that repository.
+  - **The auto-commit** holds such a file back, commits everything else, and
+    never refuses the turn because of it. Rename detection is off and an
+    intent-to-add file (`git add -N`) counts as added, so `git mv .env.example
+    .env` is a new `.env`. The `autocommit` event names each file and why
+    (`held_files`), and the end-of-turn line says so in one sentence. The file
+    stays in the worktree and is not evidence, so `mm worktree prune` keeps the
+    slot and names it; `mm task close N` is the way out.
+  - **Every push mm makes** — the rescue push after a turn, `mm task push`, and
+    `mm deliver`, including a delivery of a branch that is already pushed — reads
+    the commits, not two trees. The range is every commit reachable from the head
+    that the forge's default branch does not hold, as the forge reports it at that
+    moment (`git ls-remote`, the commit fetched if missing); a local branch or
+    remote-tracking ref is never trusted, because a worker shares the clone's refs,
+    and the base recorded at dispatch is not used either. A stacked layer's range
+    therefore includes the layers below it. The commits are listed with git's
+    plumbing (`rev-list` into `diff-tree`), which ignores the user's `log.*`
+    settings such as `log.showSignature`, and output mm cannot read refuses the
+    push. Each content any of those commits gives a file (with rename detection
+    off) is read by its blob id, so a secret added in one commit and deleted, or
+    overwritten, in a later one is still caught. The refusal counts the contents
+    of each file and says where each one is (`.env (...; 2 contents: 1 at the
+    head, 1 only in history)`), names the files and pushes nothing (`mm deliver`
+    opens no pull request either). The push then sends exactly the commit that
+    was checked (`<sha>:refs/heads/<branch>`), never `HEAD` read a second time.
+    `mm deliver N --allow-file <path> --reason "..."` lets through the file's
+    content **at the head** (or its one content, when the head no longer has the
+    file); each content that is only in the branch's history needs `--allow-history
+    <path>` as well, so a placeholder at the head never carries a real token from
+    an earlier commit. Each is recorded in a `file_gate_override` event with the
+    file's path, the content (git blob id) and the reason; a flag that covers no
+    caught content (a typo, a directory, a glob) is refused. That decision covers
+    the same path with the same content on every later push of the task — rescue,
+    `mm task push` and deliver alike — and of the stack layers above it; other
+    content at that path needs a new decision. The rescue push makes no decision
+    of its own: when nothing recorded covers a file, the turn lands
+    `worker_stopped` with the file names. A forge that cannot be asked refuses the
+    push. In a **shallow clone**, a commit at the clone's shallow boundary is never
+    read as adding its tree (it came from the forge); when the range reaches that
+    boundary before the forge's default branch, mm deepens its copy of that branch
+    (50, then 500 more commits) and refuses as "cannot be listed", naming `git
+    fetch --unshallow`, if the two still do not meet.
+
+  Workers do not push: every provider's worker prompt (Claude's command rules,
+  and the push rule a Codex worker gets in their place) says to commit and file
+  the report, and
+  mm pushes the branch at turn end and at delivery, through this gate. Two limits.
+  A worker that runs `git push` anyway is **not stopped at push time**; `mm
+  deliver` still refuses that branch, so a person hears about it before any
+  merge. And when the file is **already on the forge**, the refusal says so: treat
+  the secret as leaked and rotate it, because removing the file from the branch
+  does not unpublish it.
 
 ### Work in several parts: one plan, approved once, started by itself
 

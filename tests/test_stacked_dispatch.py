@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from middle_manager import delivery, repos
+from middle_manager import delivery, file_gate, repos
 from middle_manager.state import init_db, store
 from middle_manager.state.db import _column_names
 from middle_manager.supervisor.client import SupervisorClient
@@ -175,6 +175,11 @@ def test_deliver_defaults_the_pr_base_to_the_recorded_stack(mm_home, monkeypatch
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
+    # The worktree is a stand-in, not a git repository, so the secret-file gate has
+    # nothing to read; tests/test_file_gate.py covers it.
+    monkeypatch.setattr(
+        file_gate, "check_task_push", lambda *a, **kw: file_gate.PushCheck({}, {}, None)
+    )
 
     res = delivery.deliver(task_id)
     pr_argv = next(a for a in calls if a[:3] == ["gh", "pr", "create"])

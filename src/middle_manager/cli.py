@@ -1510,6 +1510,9 @@ def _cmd_deliver(args: argparse.Namespace) -> int:
             base=args.base,
             title=args.title,
             body_file=args.body_file,
+            allow_files=args.allow_file,
+            allow_reason=args.reason,
+            allow_history=args.allow_history,
         )
     except PullRequestNotOpened as exc:
         print(f"delivery incomplete: {exc}", file=sys.stderr)
@@ -2851,6 +2854,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="TEST_DATABASE_URL template; placeholders: {port}, {name}, {task_id}; empty clears it",
     )
     rset.add_argument(
+        "--secret-names",
+        dest="secret_names",
+        default=None,
+        metavar="PATTERNS",
+        help=(
+            "comma-separated file-name patterns this repository adds to the config's "
+            "secret-file list (`!name` exempts one, e.g. `!.npmrc`); the auto-commit holds "
+            "such a new file back and an mm push refuses it; empty clears them"
+        ),
+    )
+    rset.add_argument(
         "--source-line-ceiling",
         dest="source_line_ceiling",
         default=None,
@@ -3353,6 +3367,38 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "use this file as the pull request body verbatim, instead of the body "
             "composed from the brief, the worker's reports, and the approval note"
+        ),
+    )
+    deliver.add_argument(
+        "--allow-file",
+        dest="allow_file",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help=(
+            "let the content at the head of a file the secret-file gate caught (secret-shaped "
+            "name or content, or over the size cap) ride this delivery, or its one content "
+            "when the head no longer has it; repeat for several; needs --reason, and the "
+            "override is recorded, per content, as an event"
+        ),
+    )
+    deliver.add_argument(
+        "--allow-history",
+        dest="allow_history",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help=(
+            "let every content of a caught file that is only in the branch's history (not "
+            "the one at the head) ride this delivery; repeat for several; needs --reason"
+        ),
+    )
+    deliver.add_argument(
+        "--reason",
+        default=None,
+        help=(
+            "why the --allow-file and --allow-history files belong on the branch; recorded "
+            "with the override"
         ),
     )
     deliver.add_argument(

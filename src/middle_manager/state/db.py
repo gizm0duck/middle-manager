@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS repos (
     test_db_url_template TEXT,
     source_line_ceiling INTEGER,
     needs_elevated_localhost INTEGER,
+    -- The repository's own file-name patterns for the secret-file gates,
+    -- comma-separated, applied after the config's ("!name" exempts one).
+    secret_names TEXT,
     -- Set when the repository has no CI at all, so `mm stack merge` may land a
     -- layer that has no checks. Unset: no checks means CI has not reported yet.
     no_ci INTEGER,
@@ -758,6 +761,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         ("test_db_url_template", "TEXT"),
         ("source_line_ceiling", "INTEGER"),
         ("needs_elevated_localhost", "INTEGER"),
+        ("secret_names", "TEXT"),
     ):
         # The per-repo environment block (issue #60). Unset means the default, so
         # every already-registered repo gets the evidence-directory and local/CI

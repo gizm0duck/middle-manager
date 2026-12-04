@@ -813,6 +813,7 @@ class Supervisor:
             evidence_dir=environment.task_evidence_dir(
                 conn, task_id, repo_row, checkout=lease.worktree_path
             ),
+            secret_names=environment.for_repo(repo_row).secret_names,
             process_env=prepared.process_env or {},
         )
         adapter = _adapter_for(provider)
@@ -1126,7 +1127,7 @@ class Supervisor:
             recorded = turn_end.latest_stop_verdict(conn, task_id)
             # A worker that stopped after its plan note was told to wait for the
             # plan review; that review is all it should hear, not "you were cut
-            # short, finish and push".
+            # short, finish".
             if (
                 recorded is not None
                 and task["status"] == turn_end.WORKER_STOPPED
@@ -1138,9 +1139,9 @@ class Supervisor:
         from middle_manager import plan_review
 
         message, feedback = plan_review.compose_message(conn, task_id, message)
-        # The command rules said to push the branch. Once it backs an open pull
-        # request, that push would land unreviewed commits on it, so every resume
-        # says not to — the harness holds its own push back the same way.
+        # Workers never push, but once the branch backs an open pull request a push
+        # would land unreviewed commits on it, so every resume says so outright —
+        # the harness holds its own push back the same way.
         if pull_request:
             hold = turn_end.hold_push_line(task["branch"], pull_request)
             message = f"{message}\n\n{hold}" if message else hold
@@ -1215,6 +1216,7 @@ class Supervisor:
             evidence_dir=environment.task_evidence_dir(
                 conn, task_id, repo_row, checkout=task["worktree_path"] or None
             ),
+            secret_names=environment.for_repo(repo_row).secret_names if repo_row else (),
             process_env=process_env,
         )
         if fresh is not None:

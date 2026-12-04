@@ -41,6 +41,20 @@ class Finalized:
     #: index), with git's own words in ``error``. They are not committed.
     refused: list[str] = field(default_factory=list)
     error: str = ""
+    #: New files held back because they look like secrets or are over the size
+    #: cap, each with the reason. Also in ``excluded``; never a refusal.
+    held: dict[str, str] = field(default_factory=dict)
+
+    def held_sentence(self) -> str:
+        """The end-of-turn line's one sentence about them; empty when there are none."""
+        if not self.held:
+            return ""
+        from middle_manager import file_gate
+
+        return (
+            f" Held back from the commit as secret-shaped or oversized, still in the "
+            f"worktree: {file_gate.describe(self.held)}."
+        )
 
 
 def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
@@ -55,8 +69,17 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
     """
     if not spec.worktree_path:
         return Finalized()
+    from middle_manager import file_gate
+
     try:
-        committed, excluded = autocommit.stage(spec.worktree_path, evidence_dir=spec.evidence_dir)
+        # Secret-shaped and oversized new files are held back, never refused: the
+        # rest of the work is committed and the file is named.
+        held = autocommit.gated_files(
+            spec.worktree_path, file_gate.rules_for(extra_names=spec.secret_names)
+        )
+        committed, excluded = autocommit.stage(
+            spec.worktree_path, evidence_dir=spec.evidence_dir, also_hold=held
+        )
     except autocommit.StageError as exc:
         head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
         return Finalized(
@@ -106,6 +129,7 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
         excluded=excluded,
         refused=refused,
         error=error,
+        held={path: reason for path, reason in held.items() if path in excluded},
     )
 
 
@@ -418,6 +442,10 @@ class RunnerGuardian:
                     "excluded": finalized.excluded,
                     "refused": finalized.refused,
                     "error": finalized.error,
+                    "held_files": [
+                        {"path": path, "reason": reason}
+                        for path, reason in sorted(finalized.held.items())
+                    ],
                     "summary": (
                         (
                             f"the auto-commit of {len(finalized.refused)} path(s) was refused, "
@@ -427,6 +455,7 @@ class RunnerGuardian:
                         )
                         + f"; left {len(finalized.excluded)} out of the commit"
                         + (f": {', '.join(finalized.excluded)}" if finalized.excluded else "")
+                        + finalized.held_sentence()
                     ),
                 },
                 run_id=spec.run_id,
@@ -465,6 +494,7 @@ class RunnerGuardian:
         elif result.status != "blocked":
             unanswered = turn_end.turn_question(conn, spec.task_id)
         blocked_line = f' Blocked: "{unanswered}"' if unanswered else ""
+        held_line = finalized.held_sentence() if finalized is not None else ""
 
         task_status = _TERMINAL_STATUS.get(result.status, "failed")
         if verdict.stopped:
@@ -481,7 +511,7 @@ class RunnerGuardian:
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
                     "session_id": session_id,
-                    "summary": f"{verdict.summary}{blocked_line}",
+                    "summary": f"{verdict.summary}{blocked_line}{held_line}",
                     "reasons": verdict.reasons,
                     "unpushed": verdict.unpushed,
                     "phase": verdict.phase,
@@ -503,9 +533,15 @@ class RunnerGuardian:
                 payload={
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
-                    "summary": result.summary,
+                    "summary": (
+                        f"{result.summary or ''}{held_line}" if held_line else result.summary
+                    ),
                     "session_id": session_id,
                     "excluded_from_commit": finalized.excluded if finalized else [],
+                    "held_from_commit": [
+                        {"path": path, "reason": reason}
+                        for path, reason in sorted((finalized.held if finalized else {}).items())
+                    ],
                 },
                 run_id=spec.run_id,
                 task_id=spec.task_id,

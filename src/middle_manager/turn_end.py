@@ -81,8 +81,8 @@ class StopVerdict:
             finish = "commit, and file your `mm progress <task_id> --phase done --note ...` report"
         else:
             finish = (
-                "file your `mm progress <task_id> --phase done --note ...` report, and push "
-                "your branch"
+                "commit, and file your `mm progress <task_id> --phase done --note ...` report "
+                "(do not push: mm pushes your branch when the turn ends)"
             )
         return (
             "Your turn ended before the work was finished: "
@@ -101,17 +101,16 @@ def _unpushed_reason(count: int) -> str:
 def hold_push_line(branch: str | None, pull_request: str) -> str:
     """What a resumed worker is told when its branch backs an open pull request.
 
-    The command rules a worker got at dispatch say to push its branch, and a
-    worker does. Once the branch backs an open pull request that push lands
-    commits nobody reviewed on it and resets its approvals; the harness already
-    holds its own push back for the same reason (:func:`push_lease_branch`).
+    Workers are told never to push, but one that does anyway would land commits
+    nobody reviewed on the open pull request and reset its approvals; the harness
+    holds its own push back for the same reason (:func:`push_lease_branch`), so
+    the resume says it in so many words.
     """
     target = f"`{branch}`" if branch else "your branch"
     return (
         f"Do not push: {target} backs open {pull_request}, so a push would put unreviewed "
-        "commits on it. This replaces the push line in your command rules for this turn. "
-        "Commit your work and file your report; the manager reviews it and pushes it on "
-        "delivery."
+        "commits on it. Commit your work and file your report; the manager reviews it and "
+        "pushes it on delivery."
     )
 
 
@@ -464,12 +463,27 @@ def push_lease_branch(conn, task_id: int) -> PushResult:
             ),
             held_for_review=pull_request,
         )
-    from middle_manager import repos
+    from middle_manager import file_gate, repos
 
+    # A secret-shaped or oversized file this branch adds is never pushed on the
+    # worker's behalf. There is no override here: the turn stops and names it.
+    # The push sends exactly the commit checked, never HEAD resolved a second time.
+    refused = file_gate.check_task_push(
+        conn, task, worktree=worktree, remote=remote, head=sha or ""
+    ).refusal
+    if refused or not sha:
+        return PushResult(
+            task_id=task_id,
+            pushed=False,
+            branch=branch,
+            remote=remote,
+            sha=sha,
+            stderr=refused or "the worktree has no head commit to push",
+        )
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     repos.prepare_shallow_push(worktree, remote, [default_branch, branch])
     proc = subprocess.run(
-        ["git", "-C", worktree, "push", remote, f"HEAD:{branch}"],
+        ["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"],
         capture_output=True,
         text=True,
         check=False,
