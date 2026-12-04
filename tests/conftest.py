@@ -219,3 +219,19 @@ def _delivery_report_gate_off_unless_strict(request, monkeypatch):
     from middle_manager import final_report
 
     monkeypatch.setattr(final_report, "require_for_delivery", lambda task_id, head: None)
+
+
+@pytest.fixture(autouse=True)
+def _plenty_of_disk(monkeypatch):
+    """Every launch passes the disk gate unless the test says how full the disk is.
+
+    The gate reads the real volume, so on a host with less than the default
+    5 GB free every hermetic dispatch was refused and the suite failed for a
+    reason that had nothing to do with the code. Tests that exercise the gate
+    patch ``shutil.disk_usage`` themselves, which replaces this.
+    """
+    import shutil
+    from collections import namedtuple
+
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage(1000e9, 500e9, 500e9))
