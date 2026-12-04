@@ -225,6 +225,27 @@ def set_task_status_unless_over(conn: sqlite3.Connection, task_id: int, status: 
     return cur.rowcount > 0
 
 
+def set_status_unless_live(conn: sqlite3.Connection, task_id: int, status: str) -> bool:
+    """Write a "no worker" status unless a runner of the task is live, or the task is over.
+
+    One statement: a runner registered, or a close written, between a read and
+    this write is never written over. A retired runner (superseded) holds no
+    turn of the task, so it does not count.
+    """
+    marks = ",".join("?" for _ in _FINAL_STATUSES)
+    cur = conn.execute(
+        f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ({marks}) "
+        "AND NOT EXISTS (SELECT 1 FROM runners WHERE task_id = ? "
+        "AND status IN ('starting','running') AND superseded_at IS NULL)",
+        (status, _now(), task_id, *_FINAL_STATUSES, task_id),
+    )
+    row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is not None:
+        sync_run_status(conn, int(row["run_id"]))
+    conn.commit()
+    return cur.rowcount > 0
+
+
 def update_task_fields(conn: sqlite3.Connection, task_id: int, **fields: object) -> None:
     if not fields:
         return
@@ -458,7 +479,7 @@ def supersede_runners(
     reason: str,
     except_runner_id: str | None = None,
     ending: str | None = None,
-    keep_finishing: bool = False,
+    keep_finishing: tuple[str, ...] = (),
 ) -> list[dict]:
     """Retire a task's live runners so their late exit cannot rewrite task status.
 
@@ -470,8 +491,11 @@ def supersede_runners(
     ``ending`` is the status the task is going to when a stop retires its runner
     (a close: ``closed``); the turn's ending then says the task is over. A
     takeover (a resume, a steer's interrupt) leaves it None. ``keep_finishing``
-    leaves a row whose worker already exited and whose turn is being recorded:
-    there is nothing left in it to interrupt.
+    names the runners this supervisor is recording: such a row, once `finishing`
+    (its worker exited, its turn being recorded), is left, as there is nothing
+    left in it to interrupt. Checked in the same statement, so a row that turns
+    `finishing` meanwhile is kept too. A `finishing` row no runner here records
+    (its owner is gone, its worker may still run) is retired like any other.
     """
     retired: list[dict] = []
     for row in live_runners_for_task(conn, task_id):
@@ -479,10 +503,9 @@ def supersede_runners(
             continue
         sql = "UPDATE runners SET superseded_at = ?, supersede_reason = ?, supersede_ending = ? "
         sql += "WHERE id = ?"
-        if keep_finishing:
-            sql += " AND phase IS NOT ?"
         params: tuple = (_now(), reason, ending, row["id"])
-        if keep_finishing:
+        if row["id"] in keep_finishing:
+            sql += " AND phase IS NOT ?"
             params += (FINISHING,)
         if conn.execute(sql, params).rowcount == 0:
             continue

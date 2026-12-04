@@ -544,7 +544,7 @@ def describe(entry: dict[str, Any]) -> str:
     if entry["verdict"] == "finishing":
         return (
             f"{head}: finishing its turn — the worker exited and its runner is committing, "
-            f"pushing and recording it; `mm wait {entry['task_id']}`"
+            f"pushing and recording it; `mm wait {entry['run_id']}` (its run)"
         )
     if entry["verdict"] == "dead":
         return f"{head}: DEAD — no runner process; run `mm reconcile`, then `mm resume`"

@@ -743,14 +743,16 @@ def live_worker(conn, task) -> str | None:
 
 def refusal_for_live_worker(task, live: str, *, action: str) -> str:
     task_id = int(task["id"])
+    # `mm wait` takes the task's run, not the task.
+    run_id = task["run_id"]
     if live == FINISHING_TURN:
         return (
             f"task {task_id} is {FINISHING_TURN}; refusing to {action} until the turn is "
-            f"recorded. `mm wait {task_id}`, then try again"
+            f"recorded. `mm wait {run_id}` (its run), then try again"
         )
     return (
         f"task {task_id} still has a worker running ({live}); refusing to {action}. Check "
-        f"the task id; if it is right, let the turn end first (`mm wait {task_id}`) or "
+        f"the task id; if it is right, let the turn end first (`mm wait {run_id}`, its run) or "
         f'redirect it (`mm steer {task_id} "..."`). If no worker is really '
         f"running: `mm reconcile` clears a dead runner, and when there is no runner at "
         f'all, `mm task set-status {task_id} <status> --note "..."` repairs the status.'

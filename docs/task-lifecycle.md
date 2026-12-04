@@ -278,7 +278,8 @@ again.
   runner refreshes every minute while it commits, pushes and judges the turn.
   Every command that asks "is a worker running?" reads it: `mm health` and `mm
   status` say "finishing its turn" (never DEAD), a resume is refused as a
-  duplicate with "its turn is still being recorded; `mm wait N`", `mm deliver`
+  duplicate with "its turn is still being recorded; `mm wait <run id>`" (`mm
+  wait` takes the task's run, which every such message names), `mm deliver`
   refuses until the turn is recorded, and a steer, even one that would
   interrupt, is queued: the worker has exited, so there is nothing left to
   interrupt, and the steer travels with the resume that follows the recorded
@@ -323,15 +324,24 @@ A worker ending releases its slot before its automatic continuation — a queued
 checkpoint steer, a stored-decision answer, the resume after a steer's interrupt
 — and a competing dispatch can take that slot, or the ceiling may have been
 lowered since the worker launched. A continuation is **consumed only by the
-launch that carries it**: the `resumed` event records the `steer_events` or the
+launch that carries it**: the `resumed` event records the `steer_events` (and
+the `superseded_steer_events` a replacing steer dropped) or the
 `answered_question` it delivered, and `steer_applied` / `auto_answered` are
-written after that launch, never before. A refused resume therefore changes
-nothing about what is pending. It writes one `continuation_deferred` event
+written after that launch, never before. A steer is delivered only when a
+launch names its id; the position of a `resumed` event decides nothing, so of
+two steers sent together, the one the first launch did not carry stays pending
+and its deferral stays open. A refused resume therefore changes nothing about
+what is pending. A steer queued for the end of a turn that ended as it was
+written is looked at again once written: with no turn live or being recorded,
+it is delivered there and then. It writes one `continuation_deferred` event
 (actionable; repeated refusals for the same reason add nothing) and leaves the
 task in a truthful status: `worker_done` or `worker_stopped` with the steer
 still queued, `blocked` with the question still open, and — for an interrupted
 worker whose resume was refused — `worker_stopped` rather than an `in_progress`
-that no process backs.
+that no process backs. That `worker_stopped` is written only while no runner of
+the task is live: a steer-resume refused because another resume's worker holds
+the task (`duplicate`) writes no status and no error, and the steer rides that
+worker's turn end.
 
 Pending continuations are retried, each at most once per pass, whenever a
 worker slot frees, at the end of `mm reconcile`, and on the supervisor's health

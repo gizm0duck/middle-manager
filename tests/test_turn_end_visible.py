@@ -362,7 +362,8 @@ def test_deliver_refuses_a_live_worker_and_names_wait_and_steer(team):
         with pytest.raises(delivery.DeliveryError) as refused:
             delivery.deliver(task_id)
         assert "still has a worker running" in str(refused.value)
-        assert f"mm wait {task_id}" in str(refused.value)
+        run_id = store.get_task(init_db(), task_id)["run_id"]
+        assert f"mm wait {run_id}" in str(refused.value)
         assert f"mm steer {task_id}" in str(refused.value)
     finally:
         sup.stop_task(task_id, reason="test over")
@@ -374,7 +375,8 @@ def test_deliver_refuses_a_finishing_turn_and_says_so(team, held_turn_end):
         with pytest.raises(delivery.DeliveryError) as refused:
             delivery.deliver(task_id)
         assert "finishing its turn" in str(refused.value)
-        assert f"mm wait {task_id}" in str(refused.value)
+        run_id = store.get_task(init_db(), task_id)["run_id"]
+        assert f"mm wait {run_id}" in str(refused.value)
     finally:
         _let_go(team, held_turn_end, task_id)
 
@@ -709,3 +711,275 @@ def test_an_interrupt_that_finds_the_output_ended_queues_instead(team, held_turn
     finally:
         _let_go(team, held_turn_end, task_id)
     assert _events(task_id, "worker_done")
+
+
+# --------------------------------------------------------------------------- #
+# Steers sent together, and a steer-resume refused under a live worker
+# --------------------------------------------------------------------------- #
+
+
+def _settle(sup, task_id: int, timeout: float = 60.0) -> None:
+    """Wait until no thread, side thread or live row of the task is left, for 1.5 s."""
+
+    def quiet() -> bool:
+        side = any(t.is_alive() for t in list(sup._side_threads))
+        thread = sup._threads.get(task_id)
+        live = store.live_runners_for_task(init_db(), task_id)
+        return not side and not live and (thread is None or not thread.is_alive())
+
+    stable, deadline = 0, time.monotonic() + timeout
+    while time.monotonic() < deadline and stable < 30:
+        stable = stable + 1 if quiet() else 0
+        time.sleep(0.05)
+
+
+def test_a_steer_resume_refused_as_a_duplicate_writes_nothing_over_the_live_worker(team, gates):
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="live", instructions=gates.hold("turn"), provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _has_session(task_id))
+
+    # The branch the second of two steers sent together takes: its resume is
+    # refused because the first one's worker holds the task.
+    sup._resume_after_interrupt(task_id, "a second steer", [])
+
+    assert _status(task_id) == "in_progress"
+    assert _events(task_id, "error") == []
+    gates.release("turn")
+    _wait_for(lambda: _status(task_id) == "worker_done" and _events(task_id, "resumed"), 40)
+    _settle(sup, task_id)
+    # The live worker's turn is recorded as its own, and the steer rides the next resume.
+    assert _events(task_id, "worker_done")
+    assert [
+        e for e in _events(task_id, "runner_superseded") if e["reason_code"] == "task_over"
+    ] == []
+    [resumed] = _events(task_id, "resumed")
+    assert "a second steer" in resumed["message"]
+
+
+def test_a_no_worker_status_is_never_written_beside_a_live_runner(team):
+    task_id = _done_task(team)
+    conn = init_db()
+    store.set_task_status(conn, task_id, "in_progress")
+    store.register_runner(conn, runner_id="r-live", task_id=task_id, provider="fake")
+    store.update_runner(conn, "r-live", status="running")
+
+    assert store.set_status_unless_live(conn, task_id, "worker_stopped") is False
+    assert _status(task_id) == "in_progress"
+    store.supersede_runners(conn, task_id, reason="resume")  # retired: holds no turn
+    assert store.set_status_unless_live(conn, task_id, "worker_stopped") is True
+    store.set_task_status(conn, task_id, "closed")
+    assert store.set_status_unless_live(conn, task_id, "worker_stopped") is False
+
+
+def test_a_turn_kept_off_its_task_still_gives_queued_work_its_try(team, held_turn_end, monkeypatch):
+    sup, _ = team
+    tried = []
+    real = sup.retry_deferred_continuations
+    monkeypatch.setattr(sup, "retry_deferred_continuations", lambda: tried.append(1) or real())
+    task_id = _finishing_task(team, held_turn_end)
+    store.set_task_status(init_db(), task_id, "closed")
+    _let_go(team, held_turn_end, task_id)
+
+    assert _events(task_id, "runner_superseded")[0]["reason_code"] == "task_over"
+    assert tried
+
+
+def test_a_steer_is_delivered_only_by_a_launch_that_names_it(team):
+    sup, _ = team
+    task_id = _done_task(team)
+    conn = init_db()
+    run_id = store.get_task(conn, task_id)["run_id"]
+
+    def add(event_kind, /, **payload):
+        return store.append_event(
+            conn,
+            kind=event_kind,
+            payload={"task_id": task_id, **payload},
+            run_id=run_id,
+            task_id=task_id,
+        )
+
+    first = add("steer", mode="checkpoint_pending", message="FIRST")
+    second = add("steer", mode="checkpoint_pending", message="SECOND")
+    add("continuation_deferred", kind="steer", reason="duplicate", steer_events=[second])
+    # The winner's launch is written after both steers and carries only its own.
+    add("resumed", message="FIRST", steer_events=[first])
+
+    assert [i for i, _ in sup._pending_checkpoint_steers(conn, task_id)] == [second]
+    from middle_manager.supervisor import core
+
+    assert [t for t, _ in core._pending_deferred(conn)] == [task_id]
+    add("resumed", message="SECOND", steer_events=[second])
+    assert sup._pending_checkpoint_steers(conn, task_id) == []
+    assert core._pending_deferred(conn) == []
+
+
+@pytest.mark.parametrize("i", range(3))
+def test_two_interrupt_steers_sent_together_are_both_delivered(i, team, gates, monkeypatch):
+    from middle_manager.providers.fake import FakeProvider
+
+    monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="live", instructions="HOLD:30", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _has_session(task_id))
+    hold = gates.hold("resumed")
+
+    sup.steer_task(task_id, f"FIRST steer {hold}")
+    sup.steer_task(task_id, f"SECOND steer {hold}")
+    _wait_for(lambda: not any(t.is_alive() for t in list(sup._side_threads)), timeout=60)
+    _wait_for(lambda: len(store.live_runners_for_task(init_db(), task_id)) >= 1, timeout=20)
+    gates.release("resumed")
+    _settle(sup, task_id)
+
+    messages = " ".join(e.get("message", "") for e in _events(task_id, "resumed"))
+    assert "FIRST" in messages and "SECOND" in messages
+    assert _events(task_id, "error") == []
+    over = [e for e in _events(task_id, "runner_superseded") if e["reason_code"] == "task_over"]
+    assert over == []
+    assert _status(task_id) == "worker_done"
+
+
+# --------------------------------------------------------------------------- #
+# A steer queued as the turn ends is sent, not left behind
+# --------------------------------------------------------------------------- #
+
+
+def test_a_steer_queued_as_the_turn_ends_is_sent_at_once(team, gates):
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="live", instructions=gates.hold("turn"), provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _has_session(task_id))
+    about_to_queue, go = threading.Event(), threading.Event()
+    real = sup._queue_steer
+
+    def late(conn, task, message, **k):
+        about_to_queue.set()
+        go.wait(30)
+        return real(conn, task, message, **k)
+
+    sup._queue_steer = late
+    out = {}
+    steering = threading.Thread(target=lambda: out.update(sup.steer_task(task_id, "one more")))
+    steering.start()
+    # The steer read "a turn is live"; the turn then ends before the steer is written.
+    assert about_to_queue.wait(15)
+    gates.release("turn")
+    _wait_for(lambda: not sup._threads[task_id].is_alive())
+    go.set()
+    steering.join(15)
+
+    assert out["mode"] == "resume"
+    _wait_for(lambda: bool(_events(task_id, "resumed")), timeout=20)
+    [resumed] = _events(task_id, "resumed")
+    assert resumed["steer_events"] == [out["steer_event"]]
+    assert sup._pending_checkpoint_steers(init_db(), task_id) == []
+    _settle(sup, task_id)
+
+
+# --------------------------------------------------------------------------- #
+# Only a row this supervisor records is kept from a steer's interrupt
+# --------------------------------------------------------------------------- #
+
+
+def test_a_finishing_row_with_a_gone_owner_and_a_live_worker_is_interrupted(team, monkeypatch):
+    from middle_manager.providers.fake import FakeProvider
+    from middle_manager.supervisor import procs
+
+    monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
+    task_id = _done_task(team)
+    conn = init_db()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True
+    )
+    try:
+        store.register_runner(conn, runner_id="r-left", task_id=task_id, provider="fake")
+        store.update_runner(
+            conn,
+            "r-left",
+            pid=proc.pid,
+            status="running",
+            pid_started=procs.process_started(proc.pid),
+        )
+        # A supervisor killed after the worker's output ended, before it exited.
+        store.mark_finishing(conn, "r-left", owner_pid=_dead_pid(), owner_started="long ago")
+        store.set_task_status(conn, task_id, "in_progress")
+        restarted = Supervisor()
+
+        steer = restarted.steer_task(task_id, "change course")
+        assert steer["mode"] == "interrupt_resume"
+        assert [r["runner"] for r in steer["superseded_runners"]] == ["r-left"]
+        _wait_for(lambda: proc.poll() is not None, timeout=20)  # it was interrupted
+        _wait_for(lambda: _status(task_id) == "worker_done" and _events(task_id, "resumed"), 40)
+        assert "change course" in _events(task_id, "resumed")[-1]["message"]
+        _settle(restarted, task_id)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+# --------------------------------------------------------------------------- #
+# Every `mm wait` the turn-end messages name is the task's run, and wakes
+# --------------------------------------------------------------------------- #
+
+
+def test_every_wait_the_messages_name_is_the_run_and_running_it_wakes(
+    mm_home, source_repo, held_turn_end, monkeypatch, capsys
+):
+    import re
+
+    from middle_manager import cli, liveness
+    from middle_manager.supervisor.client import SupervisorClient
+    from middle_manager.supervisor.server import SupervisorServer
+
+    save_config(
+        MMConfig(worker=WorkerCeiling("codex", "gpt-5.6-sol", "xhigh", "gpt-5.6-sol", "high", 4))
+    )
+    added = repos.add_repo(source_repo)
+    store.create_run(init_db(), "an earlier run")  # so the task's run is not its id
+    srv = SupervisorServer()
+    srv.start_background()
+    try:
+        client = SupervisorClient(srv.socket_path)
+        _wait_for(lambda: bool(client.ping().get("ok")))
+        sup = srv.supervisor
+        monkeypatch.setattr(sup, "STOP_DRAIN_SECONDS", 0.2)
+        monkeypatch.setattr(sup, "STOP_KILL_SECONDS", 0.1)
+        task_id = sup.dispatch_task(repo=added.name, title="finishing", provider="fake")["task_id"]
+        assert held_turn_end[0].wait(15)
+        task = store.get_task(init_db(), task_id)
+        run_id = task["run_id"]
+        assert run_id != task_id
+
+        messages = []
+        with pytest.raises(delivery.DeliveryError) as refused:
+            delivery.deliver(task_id)
+        messages.append(str(refused.value))
+        messages.append(delivery.refusal_for_live_worker(task, "status x", action="deliver it"))
+        [entry] = health.check(init_db())
+        messages.append(health.describe(entry))
+        messages.append(liveness.verify(task_id, timeout=1).describe(task_id))
+        with pytest.raises(LaunchRefused) as resume_refused:
+            sup.resume_task(task_id, "more")
+        messages.append(str(resume_refused.value))
+        messages.append(sup.stop_task(task_id, reason="closing")["note"])
+
+        named = [re.findall(r"`mm wait (\d+)`", m) for m in messages]
+        assert all(len(n) == 1 for n in named), messages
+        assert {int(n[0]) for n in named} == {run_id}
+
+        held_turn_end[1].set()
+        _wait_for(lambda: _status(task_id) == "worker_done")
+        capsys.readouterr()
+        assert cli.main(["wait", named[0][0], "--timeout", "5"]) == 0
+        printed = capsys.readouterr().out
+        assert "no actionable state" not in printed
+        assert "worker_done" in printed
+    finally:
+        held_turn_end[1].set()
+        srv.stop()

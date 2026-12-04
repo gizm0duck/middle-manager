@@ -332,6 +332,10 @@ class Supervisor:
         self._side_threads: list[threading.Thread] = []
         #: Runner rows already reported as stuck finishing, so it is said once.
         self._stuck_said: set[str] = set()
+        #: Held while queued steers are read and launched, so two deliveries of
+        #: the same queue (a turn's end, a retry, a steer that found no turn) never
+        #: both read it before either launch names what it carried.
+        self._steer_delivery = threading.RLock()
 
     # ------------------------------------------------------------------ #
     # Dispatch
@@ -936,10 +940,12 @@ class Supervisor:
         """Why a resume of ``task_id`` would duplicate an execution, or None."""
         mine = [row for row in live if row["task_id"] == task_id]
         if any(self._recording_here(row, locked=True) for row in mine):
+            task = store.get_task(init_db(), task_id)
+            run_id = task["run_id"] if task is not None else "<run id>"
             return (
                 f"task {task_id}'s worker exited and its turn is still being recorded "
-                f"(committing, pushing); refusing a duplicate resume. `mm wait {task_id}`, "
-                "then resume"
+                f"(committing, pushing); refusing a duplicate resume. `mm wait {run_id}` "
+                "(its run), then resume"
             )
         if any(e.task_id == task_id for e in self._executions.values()):
             return (
@@ -1703,6 +1709,32 @@ class Supervisor:
             }
             for eid, payload in pending
         ]
+        sent_now = self._deliver_if_no_turn(conn, task_id)
+        if sent_now is not None and sent_now.get("steer_events"):
+            return {
+                "mode": "resume",
+                "task_id": task_id,
+                "steer_event": event_id,
+                "delivery": delivery,
+                "queue": queue,
+                "note": (
+                    "the turn ended as the steer was queued, so nothing was left to deliver "
+                    "it; the session was resumed with it now"
+                ),
+            }
+        if sent_now is not None:
+            return {
+                "mode": "checkpoint_pending",
+                "task_id": task_id,
+                "steer_event": event_id,
+                "delivery": delivery,
+                "queue": queue,
+                "note": (
+                    "the turn ended as the steer was queued, and resuming the session with "
+                    f"it was refused ({sent_now.get('reason')}); it stays queued and is "
+                    "retried when a slot frees, on reconcile, and every minute"
+                ),
+            }
         if delivery == "replace":
             what = (
                 f"queued as a replacement: it supersedes the {len(superseded)} message(s) "
@@ -1747,11 +1779,14 @@ class Supervisor:
         task_id = int(task["id"])
         with self._lock:
             runner = self._runners.get(task_id)
+            thread = self._threads.get(task_id)
         # A worker whose output ended since the steer looked is not interrupted:
         # its row is `finishing`, is left unretired, and the steer is queued for
         # the resume that follows the turn being recorded (never discarding it).
+        held = runner is not None and thread is not None and thread.is_alive()
+        recording = (runner.runner_id,) if held else ()
         superseded = store.supersede_runners(
-            conn, task_id, reason="steer-interrupt", keep_finishing=True
+            conn, task_id, reason="steer-interrupt", keep_finishing=recording
         )
         kept = runner is not None and not any(r["runner"] == runner.runner_id for r in superseded)
         if kept and self._turn_being_recorded(conn, task_id):
@@ -1886,22 +1921,34 @@ class Supervisor:
                 min_free_gb=min_free_gb,
             )
         except Exception as exc:  # noqa: BLE001 - a failed resume is visible in events
-            # No worker is running now, and saying `in_progress` would claim one
-            # is. The message stays queued; the next free slot retries it. A task
-            # closed meanwhile keeps `closed`, and nothing more is said of it.
-            if _is_over(conn, task_id) or not store.set_task_status(
-                conn, task_id, "worker_stopped"
-            ):
+            # A task closed meanwhile keeps `closed`, and nothing more is said of it.
+            if _is_over(conn, task_id):
                 return
+            # The message stays queued either way, and is retried when a slot
+            # frees, on reconcile and every minute.
+            code = getattr(exc, "code", None)
             self._defer_continuation(
                 conn,
                 task_id=task_id,
                 run_id=run_id,
                 kind="steer",
                 reason=str(exc),
-                reason_code=getattr(exc, "code", None),
+                reason_code=code,
                 steer_events=[int(queued or 0)],
             )
+            if code == "duplicate":
+                # Another resume of the task holds it: its worker is launching or
+                # running. That turn's end carries the queued steer; nothing was
+                # stopped, so no status is written and nothing is wrong.
+                return
+            # No worker is running now, and saying `in_progress` would claim one
+            # is, so the task says `worker_stopped`; but only through a guard that
+            # fails while a live runner of the task exists (its turn's end writes
+            # the status and carries the steer).
+            with self._lock:
+                launching = any(e.task_id == task_id for e in self._executions.values())
+            if launching or not store.set_status_unless_live(conn, task_id, "worker_stopped"):
+                return
             store.append_event(
                 conn,
                 kind="error",
@@ -2116,27 +2163,26 @@ class Supervisor:
     def _pending_checkpoint_steers(self, conn, task_id: int) -> list[tuple[int, dict]]:
         """Queued checkpoint steers not yet carried by a launch, oldest first.
 
-        The boundary is the newest event that proves delivery: a ``resumed``
-        event naming ``steer_events`` (written as part of the launch itself), or
-        a ``steer_applied`` from before that record existed.
+        A steer is delivered only when a launch names it: a ``resumed`` event
+        lists it in ``steer_events`` (or ``superseded_steer_events``, when a later
+        steer replaced it), written as part of the launch itself. The ids decide,
+        never the position of a ``resumed`` event: two steers sent together are
+        both written before the one launch that carries only its own, and the
+        other must stay pending. A ``steer_applied`` from before those records
+        existed, naming no ids, is still a boundary.
         """
+        _boundary, delivered = _steers_delivered(conn, task_id)
         rows = conn.execute(
-            "SELECT id, kind, payload FROM events WHERE task_id = ? "
-            "AND kind IN ('steer', 'steer_applied', 'resumed') ORDER BY id DESC",
-            (task_id,),
+            "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'steer' AND id > ? "
+            "ORDER BY id",
+            (task_id, _boundary),
         ).fetchall()
         pending: list[tuple[int, dict]] = []
         for row in rows:
             payload = json.loads(row["payload"]) if isinstance(row["payload"], str) else {}
-            if row["kind"] == "steer_applied":
-                break
-            if row["kind"] == "resumed":
-                if payload.get("steer_events"):
-                    break
+            if payload.get("mode") != "checkpoint_pending" or int(row["id"]) in delivered:
                 continue
-            if payload.get("mode") == "checkpoint_pending":
-                pending.append((int(row["id"]), payload))
-        pending.reverse()
+            pending.append((int(row["id"]), payload))
         return pending
 
     def _apply_pending_steer(self, spec: TaskSpec) -> None:
@@ -2153,6 +2199,32 @@ class Supervisor:
         self._deliver_pending_steers(conn, spec.task_id, spec.run_id)
 
     def _deliver_pending_steers(self, conn, task_id: int, run_id: int | None) -> dict | None:
+        with self._steer_delivery:
+            return self._deliver_pending_steers_locked(conn, task_id, run_id)
+
+    def _deliver_if_no_turn(self, conn, task_id: int) -> dict | None:
+        """Deliver the queued steers now when no turn will: none is live or being recorded.
+
+        A steer is queued for the end of the current turn after reading that a
+        turn is live. The turn can end, and look for queued steers, between that
+        read and the steer's write; then nobody would send it. So the queue is
+        looked at again once the steer is written.
+        """
+        with self._steer_delivery:
+            task = store.get_task(conn, task_id)
+            if task is None or task["status"] in lifecycle.TERMINAL_STATUSES:
+                return None
+            if self._stopping.is_set():
+                return None  # the next supervisor delivers it
+            with self._lock:
+                launching = any(e.task_id == task_id for e in self._executions.values())
+            if launching or self._has_live_turn(conn, task):
+                return None
+            if self._turn_being_recorded(conn, task_id):
+                return None
+            return self._deliver_pending_steers_locked(conn, task_id, task["run_id"])
+
+    def _deliver_pending_steers_locked(self, conn, task_id: int, run_id: int | None) -> dict | None:
         pending = self._pending_checkpoint_steers(conn, task_id)
         if not pending:
             return None
@@ -2316,7 +2388,11 @@ class Supervisor:
             self._record_crash(conn, runner, spec, exc)
         else:
             if runner.superseded:
-                # A retired session's ending is not this task's checkpoint.
+                # A retired session's ending is not this task's checkpoint, but its
+                # slot is free now: a continuation a full pool, or this turn, held
+                # back gets its one try (a steer left queued behind it, say).
+                with contextlib.suppress(Exception):
+                    self.retry_deferred_continuations()
                 return
             if result.status == "blocked" and result.question:
                 self._maybe_auto_answer(spec, result.question)
@@ -3030,7 +3106,7 @@ class Supervisor:
             note = (
                 f"task {task_id}'s worker exited {took} ago and its runner is still recording "
                 f"the turn (committing, pushing); nothing was changed and the worktree is "
-                f"kept. `mm wait {task_id}`, then close again"
+                f"kept. `mm wait {task['run_id']}` (its run), then close again"
             )
         store.append_event(
             conn,
@@ -3373,20 +3449,49 @@ def _latest_deferred(conn, task_id: int) -> dict | None:
         return None
 
 
+def _steers_delivered(conn, task_id: int) -> tuple[int, set[int]]:
+    """The task's steer ids a launch carried, and the id of the newest legacy boundary.
+
+    A ``resumed`` (or ``steer_applied``) names the steers it delivered; a
+    ``steer_applied`` that names none is from before that record existed and
+    marks everything older as delivered (its id is the boundary, else 0).
+    """
+    delivered: set[int] = set()
+    boundary = 0
+    for row in conn.execute(
+        "SELECT id, kind, payload FROM events WHERE task_id = ? "
+        "AND kind IN ('resumed', 'steer_applied')",
+        (task_id,),
+    ).fetchall():
+        try:
+            payload = json.loads(row["payload"])
+        except (ValueError, TypeError):
+            continue
+        ids = [
+            *(payload.get("steer_events") or ()),
+            *(payload.get("superseded_steer_events") or ()),
+        ]
+        if ids:
+            delivered.update(int(i) for i in ids if i)
+        elif row["kind"] == "steer_applied":
+            boundary = max(boundary, int(row["id"]))
+    return boundary, delivered
+
+
 def _pending_deferred(conn) -> list[tuple[int, dict]]:
-    """Tasks whose newest deferred continuation has not been followed by a launch."""
+    """Tasks whose newest deferred continuation has not been launched.
+
+    A deferred steer is launched only when a launch carried its steers (every
+    one of them is named by a ``resumed``); another steer's resume, written
+    after it, does not count. Any other deferral is launched by the first
+    ``resumed`` after it.
+    """
     rows = conn.execute(
         "SELECT task_id, MAX(id) AS last FROM events WHERE kind = 'continuation_deferred' "
         "GROUP BY task_id"
     ).fetchall()
     out: list[tuple[int, dict]] = []
     for row in rows:
-        launched = conn.execute(
-            "SELECT 1 FROM events WHERE task_id = ? AND kind = 'resumed' AND id > ? LIMIT 1",
-            (row["task_id"], row["last"]),
-        ).fetchone()
-        if launched is not None:
-            continue
         payload_row = conn.execute(
             "SELECT payload FROM events WHERE id = ?", (row["last"],)
         ).fetchone()
@@ -3394,7 +3499,20 @@ def _pending_deferred(conn) -> list[tuple[int, dict]]:
             payload = json.loads(payload_row["payload"])
         except (ValueError, TypeError):
             continue
-        out.append((int(row["task_id"]), payload))
+        task_id = int(row["task_id"])
+        steers = [int(i) for i in payload.get("steer_events") or () if i]
+        if payload.get("kind") == "steer" and steers:
+            boundary, delivered = _steers_delivered(conn, task_id)
+            if all(i in delivered or i <= boundary for i in steers):
+                continue
+        else:
+            launched = conn.execute(
+                "SELECT 1 FROM events WHERE task_id = ? AND kind = 'resumed' AND id > ? LIMIT 1",
+                (task_id, row["last"]),
+            ).fetchone()
+            if launched is not None:
+                continue
+        out.append((task_id, payload))
     return out
 
 
