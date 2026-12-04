@@ -317,6 +317,11 @@ def test_the_sidebar_holds_what_the_title_bar_held_and_leaves_room_for_a_desktop
         assert part in sidebar, part
     assert body.index('class="cc-skip" href="#cc-main"') < body.index('<div class="cc-sidebar"')
     assert '<main class="ads-page" id="cc-main"' in body
+    # Hidden until focused, in a browser and under the desktop shell's title bar alike:
+    # the skip link sits at top = title bar + 8px, so it must move up past all of that,
+    # not by a multiple of its own height (that left it hanging below the window buttons).
+    assert "transform: translateY(calc(-100% - var(--cc-bar-h) - 16px)); }" in body
+    assert ':root[data-shell="desktop"] .cc-skip { top: calc(var(--cc-bar-h) + 8px); }' in body
     # A narrow window keeps the icons; the names stay for assistive tech, and show beside
     # the icon for the pointer and the keyboard alike.
     assert f"@media (max-width: {shell.RAIL_AT}px)" in body

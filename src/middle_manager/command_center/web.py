@@ -281,7 +281,8 @@ body { margin: 0; --cc-bar-h: 0px; }
 .cc-content { min-width: 0; }
 .cc-skip { position: fixed; left: 8px; top: 8px; z-index: 30; padding: 8px 12px;
   background: var(--ads-surface-raised); color: var(--ads-color-text);
-  border: 1px solid var(--ads-border); transform: translateY(-200%); }
+  border: 1px solid var(--ads-border);
+  transform: translateY(calc(-100% - var(--cc-bar-h) - 16px)); }
 .cc-skip:focus { transform: none; }
 .cc-sidebar { position: sticky; top: 0; z-index: 10; height: 100vh; height: 100dvh;
   box-sizing: border-box; display: flex; flex-direction: column;
