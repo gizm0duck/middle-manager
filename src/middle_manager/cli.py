@@ -3048,8 +3048,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--source",
         required=True,
         choices=["correction", "problem"],
-        help="correction: the user corrected you (needs --quote); problem: you solved or "
-        "uncovered one (needs --evidence)",
+        help="correction: the user corrected you (needs --quote, or --evidence naming where it "
+        "was recorded when their words were not kept); problem: you solved or uncovered one "
+        "(needs --evidence)",
     )
     ladd.add_argument("--why", required=True, help="what happened that this follows from")
     ladd.add_argument("--quote", default=None, help="the user's own words, for a correction")
