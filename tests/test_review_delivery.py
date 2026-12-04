@@ -109,3 +109,36 @@ def test_delivery_pushes_after_approval(server, source_repo) -> None:
     ).stdout
     assert result.branch in branches
     assert client.task_status(task_id)["task"]["status"] == "delivered"
+
+
+def test_approve_with_head_refuses_a_commit_that_landed_after_the_review(
+    server, source_repo, capsys
+) -> None:
+    from middle_manager.cli import main
+
+    _srv, client = server
+    resp = _completed_task(client, source_repo)
+    task_id = resp["task_id"]
+    reviewed = build_bundle(task_id).head_sha
+
+    # A commit lands between `mm review show` and `mm review approve`.
+    worktree = client.task_status(task_id)["task"]["worktree_path"]
+    with open(f"{worktree}/late.txt", "w", encoding="utf-8") as fh:
+        fh.write("unseen\n")
+    subprocess.run(["git", "add", "-A"], cwd=worktree, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "late"],
+        cwd=worktree,
+        check=True,
+    )
+
+    assert main(["review", "approve", str(task_id), "--head", reviewed[:12]]) == 1
+    assert "head moved" in capsys.readouterr().err
+    assert is_approved_at_head(task_id)[0] is False
+
+    assert main(["review", "approve", str(task_id), "--head", "zz"]) == 1
+    assert "7-40 hex" in capsys.readouterr().err
+
+    current = build_bundle(task_id).head_sha
+    assert main(["review", "approve", str(task_id), "--head", current[:8]]) == 0
+    assert is_approved_at_head(task_id)[0] is True

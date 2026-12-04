@@ -249,6 +249,28 @@ def test_deliver_merged_needs_a_real_sha(server, source_repo):
     assert _status(task_id) == "worker_done"
 
 
+def test_deliver_merged_refuses_a_task_whose_worker_is_running(mm_home, capsys):
+    """A wrong task id must not mark live work delivered and tear down its database."""
+    conn = init_db()
+    run_id = store.create_run(conn, "objective")
+    task_id = store.add_task(conn, run_id=run_id, title="still working")
+    store.set_task_status(conn, task_id, "in_progress")
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    with pytest.raises(DeliveryError) as exc:
+        record_merged(task_id, sha)
+    assert "still has a worker running" in str(exc.value)
+    assert _status(task_id) == "in_progress"
+    assert store.get_task(init_db(), task_id)["merged_sha"] is None
+    assert _events(task_id, "delivered") == []
+
+    # A live runner row refuses too, whatever the status says.
+    store.set_task_status(conn, task_id, "worker_done")
+    store.register_runner(conn, runner_id="r-live", task_id=task_id, provider="fake", pid=1)
+    assert main(["deliver", str(task_id), "--merged", sha]) == 1
+    assert "still has a worker running" in capsys.readouterr().err
+    assert _status(task_id) == "worker_done"
+
+
 def test_deliver_merged_does_not_need_an_approved_review(server, source_repo):
     """The commit already shipped; the exact-HEAD gate has nothing left to guard."""
     srv, client = server

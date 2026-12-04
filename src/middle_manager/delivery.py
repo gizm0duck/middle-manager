@@ -26,6 +26,10 @@ class DeliveryError(Exception):
     pass
 
 
+class PullRequestNotOpened(DeliveryError):
+    """The branch was pushed but no pull request exists, so nothing was delivered."""
+
+
 _SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}\Z")
 #: A pull request's web URL, wherever it sits in a tool's output. Plain ``gh``
 #: prints exactly the URL; ``gh-axi`` prints a structured record followed by
@@ -436,6 +440,16 @@ def deliver(
                     pr_url = None
                     note = f"pushed; PR creation failed: {proc.stderr.strip()[:200]}"
 
+    # Delivery means a pull request a person can merge. When one was asked for and
+    # none exists, the task is not delivered: it keeps its status (and its place in
+    # "needs me"), and the same command is the retry.
+    if open_pr and not pr_exists:
+        raise PullRequestNotOpened(
+            f"{note}. Task {task_id} stays {task['status']}: nothing was delivered. Fix "
+            f"that and run `mm deliver {task_id}` again (the push is safe to repeat), or "
+            f"`mm deliver {task_id} --no-pr` to deliver without a pull request."
+        )
+
     # A stacked layer's pull request joins its GitHub stack; an explicit --base for
     # one that already existed retargets it (unstacking first when GitHub insists).
     # Neither can fail the delivery: the push and the pull request already happened.
@@ -492,7 +506,9 @@ def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> 
     pure bookkeeping: it names the merge commit and closes the task out.
 
     A squash or rebase merge produces a *new* commit that the task's worktree has
-    never seen, so the SHA is validated by shape only and taken at its word.
+    never seen, so the SHA is validated by shape only and taken at its word. A task
+    whose worker is still running is refused: recording it over would tear down the
+    database that worker is using.
     """
     if not _SHA_RE.match((merged_sha or "").strip()):
         raise DeliveryError(
@@ -525,6 +541,18 @@ def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> 
             pushed=False,
             pr_url=None,
             note=f"merge {recorded[:8]} was already recorded; nothing changed",
+        )
+    # A worker that is still running would keep editing a task this marks over, and
+    # the compose teardown below would pull its database out from under it. A wrong
+    # task id must not be able to do that.
+    live = store.live_runners_for_task(conn, task_id)
+    if live or task["status"] in ("requested", "in_progress"):
+        conn.rollback()
+        raise DeliveryError(
+            f"task {task_id} still has a worker running (status {task['status']}"
+            f"{', ' + str(len(live)) + ' live runner(s)' if live else ''}); refusing to record "
+            "it merged. Check the task id; if it is right, let the turn end first. If no "
+            "worker is really running, run `mm reconcile` and try again."
         )
     # Record the landing on the task, not only in the event stream: a delivered
     # task never leaves that status, so without a merge on the row the heartbeat
@@ -564,6 +592,7 @@ def record_merged(task_id: int, merged_sha: str, *, note: str | None = None) -> 
 __all__ = [
     "DeliveryError",
     "DeliveryResult",
+    "PullRequestNotOpened",
     "ReviewError",
     "deliver",
     "extract_pr_url",

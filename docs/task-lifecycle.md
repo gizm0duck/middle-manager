@@ -15,7 +15,7 @@ the manager schedules, nags, and reports off it, and the heartbeat treats
 | `blocked` | The worker asked a question and stopped. |
 | `failed` | The worker's *current* session ended without a result. |
 | `needs_recovery` | The runner process vanished without recording a result. |
-| `delivered` | Pushed (and normally a PR opened) after an approved review. |
+| `delivered` | Pushed after an approved review, with its pull request open (or `--no-pr` said to deliver without one). A delivery that could not open the pull request it was asked for leaves the task where it was. |
 | `closed` | The manager closed it (`mm task close`): over, with no delivery. |
 | `cancelled` | Set by hand with `mm task set-status`, the repair hatch: over, abandoned. |
 
