@@ -369,10 +369,12 @@ add`; see the runtime contract, "Work in several parts"), every part has its own
 brief and the plan file points at it. Each one must pass `mm brief lint` with no
 findings, or the plan is refused, and it is linted again, strictly, when the part
 starts. Nobody is watching at that moment. A part that is stacked starts from the
-branch of the part below while that part is still being written, so its brief says
-what it may assume from the part below (the names and files that part's own brief
-commits to), not what that part's finished diff will contain. A part that waits
-for a merge starts from `main` after the merge, and its brief says so.
+branch of the part below once that part has passed review (not after its merge), so
+its brief can say what the reviewed part below actually delivered; write it then,
+with `mm plan brief`, if the part was only outlined. Only a part asked to start
+alongside the one below (`started`) has to assume what that part's own brief
+commits to. A part that waits for a merge starts from `main` after the merge, and
+its brief says so.
 
 ## 8. Before you send it
 

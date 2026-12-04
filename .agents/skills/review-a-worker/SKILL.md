@@ -191,7 +191,8 @@ approvals people already gave, and delays the fix the pull request exists to shi
 
 `mm review approve <id>` at the exact head (with any `--risk` changes), then
 `mm deliver <id>`, which also needs the final report bound to that head — it opens the
-pull request against the task's recorded stack parent (dispatched with `--base`),
+pull request against the task's recorded stack parent (dispatched with `--stack-on`
+or `--base`),
 or against `main` for a bottom layer; pass `--base` only to override. Then tell the
 user in plain terms what landed, what was flagged and not done, and what needs them,
 naming the stack and the layer rather than each PR as separate work.
@@ -218,5 +219,7 @@ out of order are not a reason either: when the bottom layer took `main` in and g
 says a layer "is not a linear descendant" of the one below, `mm stack merge`
 updates the layers above with `gh pr update-branch` (never a force-push) and stops;
 run it again once their CI is green. If a task in the stack is resumed or re-delivered
-after a layer below merged, fetch and reset its worktree to the rebased remote
-branch first — never force-push a stale head over it.
+after a layer below merged, `mm resume` and `mm deliver` move a worktree that holds
+nothing new onto the rebased remote branch themselves, and refuse when both sides
+hold commits; then which commits survive is your call. Never force-push a stale
+head over it.
