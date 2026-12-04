@@ -163,7 +163,7 @@ def test_deliver_defaults_the_pr_base_to_the_recorded_stack(mm_home, monkeypatch
     run_id = store.create_run(conn, "stacked")
     task_id = store.add_task(conn, run_id=run_id, title="t")
     store.update_task_fields(
-        conn, task_id, worktree_path="/tmp/wt", branch="mm/task-9-abc", stacked_on="feature/base"
+        conn, task_id, worktree_path=str(mm_home), branch="mm/task-9-abc", stacked_on="feature/base"
     )
     calls: list[list[str]] = []
 

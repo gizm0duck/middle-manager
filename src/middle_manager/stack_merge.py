@@ -535,7 +535,7 @@ def _retarget_children(conn, task, *, new_base: str) -> list[dict]:
     for child in children:
         if not child["branch"]:
             continue
-        cwd = child["worktree_path"] or parent_cwd
+        cwd = stacks.existing_dir(child["worktree_path"], parent_cwd)
         pr = stacks.pull_request_for(child["branch"], cwd=cwd, slug=slug)
         if pr is None or pr.get("state") != "OPEN" or pr.get("baseRefName") == new_base:
             continue

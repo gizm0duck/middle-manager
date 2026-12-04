@@ -281,9 +281,15 @@ def list_stacks() -> list[dict]:
 def prunable_stacks(conn: sqlite3.Connection | None = None) -> list[dict]:
     """Running stacks named for a task that is over. Never raises.
 
+    A delivered task is over once its pull request is: the rule `mm worktree prune`
+    uses for its slot. Counting a delivery still in review as stale made `mm
+    dispatch` refuse with a remedy, prune, that had nothing to take.
+
     This is the disk-and-network equivalent of a prunable worktree slot: nothing
     will use it again, and it is holding a network out of a pool of 33.
     """
+    from middle_manager.worktree.reclaim import awaiting_merge
+
     try:
         conn = conn or init_db()
         out: list[dict] = []
@@ -294,6 +300,10 @@ def prunable_stacks(conn: sqlite3.Connection | None = None) -> list[dict]:
                 continue
             task = store.get_task(conn, task_id)
             if task is None or task["status"] not in TERMINAL_STATUSES:
+                continue
+            # A delivery still in review keeps its stack, as prune keeps its slot:
+            # rework after review comments runs against it.
+            if awaiting_merge(conn, task_id):
                 continue
             out.append(
                 {

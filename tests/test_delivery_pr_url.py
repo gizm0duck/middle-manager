@@ -112,6 +112,8 @@ def test_plain_gh_output_is_the_url_itself(monkeypatch, approved_task) -> None:
     assert result.pr_exists is True
     assert result.note == "pushed; PR opened"
     assert _delivered_event(approved_task)["pr_url"] == PR
+    # Prune trusts only a head this harness pushed (see worktree.reclaim.merged_heads).
+    assert _delivered_event(approved_task)["pushed"] is True
 
 
 def test_structured_output_with_trailing_help_yields_the_url_not_the_help(

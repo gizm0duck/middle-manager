@@ -7,6 +7,7 @@ change can never be silently shipped.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,6 +29,11 @@ class ReviewBundle:
 
 
 def _git(args: list[str], cwd: str) -> str:
+    if not os.path.isdir(cwd):
+        raise ReviewError(
+            f"the worktree {cwd} is gone (a finished task's slot can be pruned); "
+            "`mm resume` rebuilds it from the task's branch"
+        )
     proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise ReviewError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")

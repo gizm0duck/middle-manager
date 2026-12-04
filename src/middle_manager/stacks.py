@@ -29,6 +29,7 @@ stacks (``gh stack``) in :mod:`middle_manager.gh_stack`.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass, field
 
@@ -316,8 +317,38 @@ def _pr_tool() -> str | None:
     return companion_bin("gh")
 
 
+def existing_dir(*paths: str | None) -> str | None:
+    """The first of ``paths`` that is a directory on disk, or None.
+
+    A task's recorded worktree can be gone (``mm worktree prune`` takes a finished
+    task's slot), so a forge query that only needs *a* checkout of the repository
+    falls back to the base clone instead of crashing on a missing cwd.
+    """
+    for path in paths:
+        if path and os.path.isdir(path):
+            return path
+    return None
+
+
+#: A forge CLI that has not answered in this long is treated as a failed call, so
+#: a hung `gh` (no network, an auth prompt) cannot hang prune, a stack view or a merge.
+FORGE_TIMEOUT_SECONDS = 120
+
+
 def _run_forge(argv: list[str], *, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+    try:
+        return subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=FORGE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv, 124, "", f"{argv[0]} did not answer within {FORGE_TIMEOUT_SECONDS}s"
+        )
 
 
 def pull_request_for(
@@ -492,7 +523,13 @@ def stack_layers(identifier: int) -> list[Layer]:
             recorded_merged=bool(task["merged_at"]),
         )
         pr = (
-            pull_request_for(task["branch"], cwd=task["worktree_path"], slug=slug)
+            pull_request_for(
+                task["branch"],
+                cwd=existing_dir(
+                    task["worktree_path"], repo_row["local_path"] if repo_row else None
+                ),
+                slug=slug,
+            )
             if task["branch"]
             else None
         )
@@ -570,7 +607,7 @@ def _repo_context(conn, task) -> tuple[str | None, str, str | None]:
         if repo is not None:
             default_branch = repo["default_branch"] or "main"
             slug = repos.forge_slug(repo["forge_url"])
-            cwd = cwd or repo["local_path"]
+            cwd = existing_dir(cwd, repo["local_path"])
     return slug, default_branch, cwd
 
 

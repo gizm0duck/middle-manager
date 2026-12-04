@@ -168,7 +168,7 @@ def _chain_layers(
                 return layers, "", f"task {task_id} has no branch yet"
             return layers, f"task {task_id} has no branch yet", ""
         pr = stacks.pull_request_for(
-            row["branch"], cwd=row["worktree_path"] or ctx.cwd, slug=ctx.slug
+            row["branch"], cwd=stacks.existing_dir(row["worktree_path"], ctx.cwd), slug=ctx.slug
         )
         number = pr.get("number") if pr else None
         url = pr.get("url") if pr else None

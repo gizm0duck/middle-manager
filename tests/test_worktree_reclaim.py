@@ -44,8 +44,12 @@ def repo(mm_home, source_repo):
     return repos.add_repo(source_repo)
 
 
-def _lease_a_task(repo, *, status: str, title="work"):
-    """Create a task in ``status`` holding a real leased worktree."""
+def _lease_a_task(repo, *, status: str, title="work", merged: bool = True):
+    """Create a task in ``status`` holding a real leased worktree.
+
+    A ``delivered`` task is recorded as merged unless ``merged`` is False: prune
+    treats a delivered task as finished only once its pull request is.
+    """
     conn = init_db()
     run_id = store.create_run(conn, title)
     repo_row = store.get_repo(conn, repo.name)
@@ -62,6 +66,10 @@ def _lease_a_task(repo, *, status: str, title="work"):
         base_sha=lease.base_sha,
     )
     store.set_task_status(conn, task_id, status)
+    if status == "delivered" and merged:
+        store.update_task_fields(
+            conn, task_id, merged_sha="a" * 40, merged_at="2026-12-01T00:00:00+00:00"
+        )
     return task_id, lease
 
 
@@ -633,3 +641,280 @@ def test_a_slot_that_stays_on_disk_is_not_counted_as_reclaimed(repo, monkeypatch
     assert Path(lease.worktree_path).exists()
     assert "not reclaimed" in out and "busy" in out
     assert "0 B reclaimed" in out
+
+
+# --------------------------------------------------------------------------- #
+# Delivered work whose pull request is still open
+# --------------------------------------------------------------------------- #
+
+
+def test_prune_keeps_a_delivered_slot_until_its_pull_request_merges(repo):
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+
+    res = prune()
+
+    assert res["removed"] == []
+    reason = res["skipped"][0]["reason"]
+    assert "has not merged or closed" in reason and f"mm task close {task_id}" in reason
+    assert f"mm deliver {task_id} --merged" in reason and "heartbeat" in reason
+    assert Path(lease.worktree_path).exists()
+
+    store.update_task_fields(
+        init_db(), task_id, merged_sha="b" * 40, merged_at="2026-12-02T00:00:00+00:00"
+    )
+    assert [r["task_id"] for r in prune()["removed"]] == [task_id]
+
+
+def test_prune_takes_a_delivered_slot_whose_pull_request_was_closed(repo, monkeypatch):
+    from middle_manager import merge_card, stacks
+
+    monkeypatch.setattr(
+        stacks, "pull_request_for", lambda branch, **kw: {"number": 7, "state": "CLOSED"}
+    )
+
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+    merge_card.record_observation(init_db(), task_id, {"pr": 7, "state": "CLOSED"})
+
+    assert [r["task_id"] for r in prune()["removed"]] == [task_id]
+
+
+def test_an_orphaned_slot_of_an_open_delivery_is_kept(repo):
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+    conn = init_db()
+    conn.execute("UPDATE leases SET status = 'released' WHERE id = ?", (lease.id,))
+    conn.commit()
+
+    entry = _orphans()[Path(lease.worktree_path).name]
+
+    assert entry.task_id == task_id
+    assert entry.reclaimable is False
+    assert "has not merged or closed" in entry.reason
+
+
+def test_a_squash_merged_slot_is_reclaimed_once_the_merge_is_recorded(repo):
+    """The branch's commits are on no remote after a squash and a branch delete."""
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+    _commit_in(lease.worktree_path)
+    head = _git(lease.worktree_path, "rev-parse", "HEAD")
+    store.append_event(
+        init_db(), kind="delivered", payload={"head_sha": head, "pushed": True}, task_id=task_id
+    )
+
+    held = prune(dry_run=True)["skipped"][0]
+    assert "has not merged or closed" in held["reason"]
+
+    store.update_task_fields(
+        init_db(), task_id, merged_sha="c" * 40, merged_at="2026-12-02T00:00:00+00:00"
+    )
+    assert [r["task_id"] for r in prune()["removed"]] == [task_id]
+
+
+def test_a_commit_after_the_delivered_head_still_holds_a_merged_slot(repo):
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    _commit_in(lease.worktree_path, "delivered.txt")
+    head = _git(lease.worktree_path, "rev-parse", "HEAD")
+    store.append_event(
+        init_db(), kind="delivered", payload={"head_sha": head, "pushed": True}, task_id=task_id
+    )
+    _commit_in(lease.worktree_path, "after-delivery.txt")
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert res["skipped"][0]["unpushed_commits"] == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"pushed": False, "pr_exists": True},  # `mm deliver --no-push`
+        {"merged_outside_mm": True, "pr_url": None},  # a SHA typed into `--merged`
+    ],
+)
+def test_a_head_that_was_never_pushed_is_not_held_by_the_merge(repo, payload):
+    """Before 171 such a slot was kept; a typed SHA must not make prune drop it."""
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    _commit_in(lease.worktree_path)
+    head = _git(lease.worktree_path, "rev-parse", "HEAD")
+    store.append_event(
+        init_db(), kind="delivered", payload={"head_sha": head, **payload}, task_id=task_id
+    )
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert res["skipped"][0]["unpushed_commits"] == 1
+    assert Path(lease.worktree_path).exists()
+
+
+def test_a_delivery_without_a_pull_request_says_how_it_is_freed(repo):
+    task_id, _lease = _lease_a_task(repo, status="delivered", merged=False)
+    store.append_event(
+        init_db(),
+        kind="delivered",
+        payload={"head_sha": "f" * 40, "pushed": True, "pr_exists": False},
+        task_id=task_id,
+    )
+
+    reason = prune(dry_run=True)["skipped"][0]["reason"]
+
+    assert "without a pull request" in reason
+    assert f"mm deliver {task_id} --merged" in reason and f"mm task close {task_id}" in reason
+
+
+def test_prune_asks_the_forge_again_before_taking_a_slot_whose_pull_request_closed(
+    repo, monkeypatch
+):
+    """The heartbeat stops looking once it saw CLOSED; a reopened pull request is live."""
+    from middle_manager import merge_card, stacks
+
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+    conn = init_db()
+    merge_card.record_observation(conn, task_id, {"pr": 7, "state": "CLOSED"})
+    forge = {"number": 7, "state": "OPEN"}
+    monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: dict(forge))
+
+    dry = prune(dry_run=True)
+    assert dry["removed"] == [] and "open on the forge again" in dry["skipped"][0]["reason"]
+    assert merge_card.observed(conn, task_id)["state"] == "CLOSED", "a dry run records nothing"
+
+    res = prune()
+    assert res["removed"] == [] and Path(lease.worktree_path).exists()
+    assert merge_card.observed(conn, task_id)["state"] == "OPEN"
+
+    forge["state"] = "CLOSED"
+    merge_card.record_observation(conn, task_id, {"pr": 7, "state": "CLOSED"})
+    assert [r["task_id"] for r in prune()["removed"]] == [task_id]
+
+
+def test_a_returned_slot_of_a_squash_merged_task_goes_in_the_same_pass(repo):
+    """A slot no lease owns any more still has its delivered heads held by the merge."""
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    _commit_in(lease.worktree_path)
+    head = _git(lease.worktree_path, "rev-parse", "HEAD")
+    store.append_event(
+        init_db(), kind="delivered", payload={"head_sha": head, "pushed": True}, task_id=task_id
+    )
+    conn = init_db()
+    conn.execute("UPDATE leases SET status = 'released' WHERE id = ?", (lease.id,))
+    conn.commit()
+
+    entry = _orphans()[Path(lease.worktree_path).name]
+    assert entry.reclaimable is True, entry.reason
+
+    prune()
+    assert not Path(lease.worktree_path).exists()
+
+
+def test_no_answer_from_the_forge_keeps_a_slot_whose_pull_request_was_closed(repo, monkeypatch):
+    """Offline or signed out, a reopened pull request cannot be told from a closed one."""
+    from middle_manager import merge_card, stacks
+
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+    merge_card.record_observation(init_db(), task_id, {"pr": 7, "state": "CLOSED"})
+    monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
+
+    res = prune()
+
+    assert res["removed"] == [] and Path(lease.worktree_path).exists()
+    assert "did not answer" in res["skipped"][0]["reason"]
+
+
+def test_a_hung_forge_call_times_out_as_a_failed_call(monkeypatch):
+    from middle_manager import stacks
+
+    # raising=False: on code with no timeout the call simply runs to the end and
+    # the assertion below, not a missing attribute, is what fails.
+    monkeypatch.setattr(stacks, "FORGE_TIMEOUT_SECONDS", 0.2, raising=False)
+    proc = stacks._run_forge(["sleep", "2"])
+    assert proc.returncode != 0 and "did not answer" in proc.stderr
+
+
+def test_an_orphaned_slot_whose_pull_request_was_closed_is_asked_about_again(repo, monkeypatch):
+    from middle_manager import merge_card, stacks
+
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+    conn = init_db()
+    merge_card.record_observation(conn, task_id, {"pr": 7, "state": "CLOSED"})
+    conn.execute("UPDATE leases SET status = 'released' WHERE id = ?", (lease.id,))
+    conn.commit()
+    monkeypatch.setattr(
+        stacks, "pull_request_for", lambda branch, **kw: {"number": 7, "state": "OPEN"}
+    )
+
+    res = prune()
+
+    assert res["removed"] == [] and Path(lease.worktree_path).exists()
+    assert "open on the forge again" in res["skipped"][0]["reason"]
+
+
+def test_a_delivery_recorded_before_the_pushed_field_counts_when_it_opened_a_pull_request(
+    repo,
+):
+    """Old events carry no `pushed`; a pull request cannot exist without a push."""
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    _commit_in(lease.worktree_path)
+    head = _git(lease.worktree_path, "rev-parse", "HEAD")
+    store.append_event(
+        init_db(),
+        kind="delivered",
+        payload={"head_sha": head, "pr_url": "https://example.com/acme/app/pull/7"},
+        task_id=task_id,
+    )
+
+    assert [r["task_id"] for r in prune()["removed"]] == [task_id]
+
+
+def test_an_old_delivery_with_no_pull_request_proves_no_push(repo):
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    _commit_in(lease.worktree_path)
+    head = _git(lease.worktree_path, "rev-parse", "HEAD")
+    store.append_event(
+        init_db(), kind="delivered", payload={"head_sha": head, "pr_url": None}, task_id=task_id
+    )
+
+    assert prune()["removed"] == []
+
+
+def test_every_delivery_naming_an_orphaned_slot_is_asked_about(repo, monkeypatch):
+    """A reused slot: an older delivery whose pull request closed, a newer one in review."""
+    from middle_manager import merge_card, stacks
+
+    older, lease = _lease_a_task(repo, status="delivered", merged=False)
+    conn = init_db()
+    merge_card.record_observation(conn, older, {"pr": 7, "state": "CLOSED"})
+    run_id = store.create_run(conn, "retry")
+    repo_row = store.get_repo(conn, repo.name)
+    newer = store.add_task(conn, run_id=run_id, title="retry", repo_id=repo_row["id"])
+    store.update_task_fields(conn, newer, branch="mm/retry", worktree_path=lease.worktree_path)
+    store.set_task_status(conn, newer, "delivered")
+    conn.execute("UPDATE leases SET status = 'released' WHERE id = ?", (lease.id,))
+    conn.commit()
+
+    def pr_for(branch, **kw):
+        if branch == lease.branch:
+            return {"number": 7, "state": "CLOSED"}
+        return {"number": 8, "state": "OPEN"}
+
+    monkeypatch.setattr(stacks, "pull_request_for", pr_for)
+
+    # The newer delivery has never been seen closed: it holds the slot outright.
+    res = prune()
+    assert res["removed"] == [] and Path(lease.worktree_path).exists()
+
+    # Seen closed once, but open on the forge again: still held.
+    merge_card.record_observation(conn, newer, {"pr": 8, "state": "CLOSED"})
+    res = prune()
+    assert res["removed"] == [] and Path(lease.worktree_path).exists()
+    assert f"task {newer}'s pull request #8 is open" in res["skipped"][0]["reason"]
+
+
+def test_a_silent_forge_names_the_way_through(repo, monkeypatch):
+    from middle_manager import merge_card, stacks
+
+    task_id, lease = _lease_a_task(repo, status="delivered", merged=False)
+    merge_card.record_observation(init_db(), task_id, {"pr": 7, "state": "CLOSED"})
+    monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
+    reason = prune()["skipped"][0]["reason"]
+    assert f"mm task close {task_id}" in reason
+    assert "next prune asks again" in reason

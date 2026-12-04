@@ -638,3 +638,140 @@ def test_a_once_look_beside_the_heartbeat_does_not_take_its_merge_line(
     heartbeat = watch.tick(conn)
     assert "recorded merged" in watch.render(heartbeat)
     assert store.get_task(conn, task_id)["merged_sha"] == merge_sha
+
+
+def _clock(monkeypatch, start: float = 1000.0) -> list[float]:
+    """Drive the heartbeat's monotonic clock by hand."""
+    clock = [start]
+    monkeypatch.setattr(watch.time, "monotonic", lambda: clock[0])
+    return clock
+
+
+# The cadence, read defensively so these tests fail on their assertions, not on a
+# missing name, when run against code without the fix.
+RECHECK = getattr(watch, "CLOSED_RECHECK_SECONDS", 1800.0)
+
+
+def test_a_cached_closed_look_is_not_written_over_a_newer_observation(
+    home, tmp_path, monkeypatch
+) -> None:
+    """Prune asked the forge and saw the pull request open again; the heartbeat must not undo it."""
+    from middle_manager import merge_card
+
+    conn = home
+    task_id = delivered_task(conn, tmp_path, "harness/reopened")
+    fake_forge(monkeypatch, pr={**OPEN_PR, "state": "CLOSED"})
+    settled = watch.settled_index(None, watch.tick(conn)["prs"])
+    assert "harness/reopened" in settled
+    assert merge_card.observed(conn, task_id)["state"] == "CLOSED"
+
+    merge_card.record_observation(conn, task_id, {"pr": 779, "state": "OPEN"})
+    calls = fake_forge(monkeypatch, pr=OPEN_PR)
+    watch.tick(conn, settled_prs=settled)
+
+    assert calls == []  # served from the cache
+    assert merge_card.observed(conn, task_id)["state"] == "OPEN", "a cached look is not news"
+
+
+def test_a_closed_pull_request_is_asked_about_again_on_a_slow_cadence(
+    home, tmp_path, monkeypatch
+) -> None:
+    """A closed pull request can be reopened; the heartbeat must not cache CLOSED forever."""
+    from middle_manager import merge_card
+
+    conn = home
+    clock = _clock(monkeypatch)
+    task_id = delivered_task(conn, tmp_path, "harness/reopened")
+    fake_forge(monkeypatch, pr={**OPEN_PR, "state": "CLOSED"})
+    settled = watch.settled_index(None, watch.tick(conn)["prs"])
+
+    clock[0] += RECHECK / 2
+    settled = watch.settled_index(settled, [])
+    assert "harness/reopened" in settled, "inside the cadence it stays cached"
+
+    clock[0] += RECHECK
+    later = watch.settled_index(settled, [])
+    assert "harness/reopened" not in later
+    calls = fake_forge(monkeypatch, pr=OPEN_PR)
+    watch.tick(conn, settled_prs=later)
+    assert calls, "the closed branch is asked about again"
+    assert merge_card.observed(conn, task_id)["state"] == "OPEN"
+
+
+def test_a_merged_pull_request_stays_settled_for_good(home, tmp_path, monkeypatch) -> None:
+    conn = home
+    clock = _clock(monkeypatch, start=0.0)
+    delivered_task(conn, tmp_path, "harness/merged-for-good")
+    fake_forge(monkeypatch, pr={**OPEN_PR, "state": "MERGED"})
+    settled = watch.settled_index(None, watch.tick(conn)["prs"])
+    clock[0] += 10 * RECHECK
+    assert "harness/merged-for-good" in watch.settled_index(settled, [])
+
+
+class _StopLoop(Exception):
+    pass
+
+
+def test_the_running_heartbeat_asks_about_a_closed_pull_request_again(
+    home, tmp_path, monkeypatch
+) -> None:
+    """Drive the real loop for two hours: a pull request reopened after the first tick."""
+    from middle_manager import merge_card
+
+    conn = home
+    clock = _clock(monkeypatch)
+    task_id = delivered_task(conn, tmp_path, "harness/reopened")
+    store.append_event(
+        conn,
+        kind="delivered",
+        task_id=task_id,
+        payload={"head_sha": "a" * 40, "pr_url": "https://x/pull/779", "pr_exists": True},
+    )
+    forge = {"pr": {**OPEN_PR, "state": "CLOSED"}}
+    asked: list[float] = []
+
+    def run_gh(args, cwd=None):
+        if args[1] == "list":
+            asked.append(clock[0])
+        return (0, json.dumps([forge["pr"]] if args[1] == "list" else []))
+
+    monkeypatch.setattr(watch, "_run_gh", run_gh)
+    ticks = [0]
+
+    def sleep(_seconds):
+        ticks[0] += 1
+        clock[0] += 300.0  # a five-minute heartbeat
+        if ticks[0] == 1:
+            forge["pr"] = OPEN_PR  # reopened on the forge right after the first tick
+        if ticks[0] >= 24:  # two hours
+            raise _StopLoop
+
+    with pytest.raises(_StopLoop):
+        watch._run(300, False, False, False, io.StringIO(), sleep, None, None)
+
+    assert len(asked) > 1, "the closed branch was never asked about again"
+    assert asked[1] - asked[0] <= RECHECK + 300.0
+    # Everything that follows the observation sees the pull request open again.
+    assert merge_card.observed(conn, task_id)["state"] == "OPEN"
+    assert task_id in merge_card.waiting_tasks(conn), "a reopened pull request gets its card back"
+
+
+def test_closed_branches_come_due_a_few_at_a_time_oldest_first(home, tmp_path, monkeypatch) -> None:
+    """Forty pull requests closed in one tick must not all be asked about in one tick."""
+    conn = home
+    clock = _clock(monkeypatch)
+    for n in range(12):
+        delivered_task(conn, tmp_path, f"harness/closed-{n}")
+    calls = fake_forge(monkeypatch, pr={**OPEN_PR, "state": "CLOSED"})
+    settled = watch.settled_index(None, watch.tick(conn)["prs"])
+    assert len(settled) == 12
+    clock[0] += 1.0
+    settled["harness/closed-11"]["settled_at"] -= 10  # the oldest look of the batch
+
+    clock[0] += RECHECK
+    calls.clear()
+    settled = watch.settled_index(settled, watch.tick(conn, settled_prs=settled)["prs"])
+    assert 0 < len(settled) < 12, "some, not all and not none, came due this tick"
+    assert "harness/closed-11" not in settled, "the oldest comes due first"
+    watch.tick(conn, settled_prs=settled)
+    assert len([c for c in calls if c[1] == "list"]) == 12 - len(settled)

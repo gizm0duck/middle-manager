@@ -312,6 +312,11 @@ def deliver(
     branch = task["branch"]
     if not worktree or not branch:
         raise DeliveryError("task has no worktree/branch to deliver")
+    if not Path(worktree).is_dir():
+        raise DeliveryError(
+            f"task {task_id}'s worktree {worktree} is gone (a finished task's slot can be "
+            f"pruned); `mm resume {task_id}` rebuilds it from the task's branch"
+        )
     explicit_base = base is not None
     if base is None and "stacked_on" in task.keys():  # noqa: SIM118 - sqlite3.Row: `in` scans values
         # A task dispatched with --base opens its PR against that branch unless
@@ -474,6 +479,7 @@ def deliver(
             "task_id": task_id,
             "branch": branch,
             "head_sha": head,
+            "pushed": pushed,
             "pr_url": pr_url,
             "pr_exists": pr_exists,
             "remote": remote,

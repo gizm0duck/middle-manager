@@ -208,8 +208,16 @@ def _first_existing(*paths: str | None) -> str | None:
     return None
 
 
+#: A closed pull request can be reopened, or a new one opened on the same branch,
+#: so a closed branch is asked about again this often instead of never.
+CLOSED_RECHECK_SECONDS = 1800.0
+
+#: How many closed branches may come due for a fresh look in one tick.
+CLOSED_RECHECKS_PER_TICK = 5
+
+
 def is_settled(entry: dict[str, Any]) -> bool:
-    """Has this pull request stopped being able to change? Merged and closed are terminal."""
+    """Has this pull request stopped moving for now? Merged is final; closed is rechecked."""
     return bool(entry.get("known")) and entry.get("state") in ("MERGED", "CLOSED")
 
 
@@ -224,8 +232,10 @@ def pr_states(
     - a task whose merge is on the record (``mm deliver --merged``) is never
       asked about again — a ``delivered`` task stays delivered forever, so
       without this every task ever shipped would cost a query every tick;
-    - a pull request already observed merged or closed in this process is served
-      from ``settled`` — terminal states cannot change, so asking again is waste;
+    - a pull request already observed merged in this process is served from
+      ``settled``, and so is a closed one until :data:`CLOSED_RECHECK_SECONDS` have
+      passed (a closed pull request can be reopened). A served entry is marked
+      ``cached`` so it is not recorded again as a fresh look;
     - within a tick, results are cached per branch, so two tasks stacked on one
       branch cost one lookup pair.
     """
@@ -245,6 +255,8 @@ def pr_states(
             cwd = _first_existing(row["worktree_path"], row["local_path"])
             cache[branch] = _lookup_pr(branch, cwd)
         entry = dict(cache[branch])
+        if branch in (settled or {}):
+            entry["cached"] = True
         entry["task_id"] = int(row["task_id"])
         entry["branch"] = branch
         entry["status"] = str(row["status"])
@@ -253,13 +265,40 @@ def pr_states(
 
 
 def settled_index(
-    previous: dict[str, dict[str, Any]] | None, states: list[dict[str, Any]]
+    previous: dict[str, dict[str, Any]] | None,
+    states: list[dict[str, Any]],
+    *,
+    now: float | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """The by-branch record of pull requests that have reached a terminal state."""
+    """The by-branch record of pull requests that stopped moving, for the next tick.
+
+    A merged pull request stays for the life of the process. A closed one is kept
+    for :data:`CLOSED_RECHECK_SECONDS` and then dropped, so the next tick asks the
+    forge again: a reopened pull request gets its merge card back, and the
+    heartbeat stops writing a stale CLOSED over a fresher look (prune asks the
+    forge before it takes a slot, and records what it saw).
+
+    At most :data:`CLOSED_RECHECKS_PER_TICK` expire in one call, oldest first, so
+    a batch that closed together is asked about a few at a time. An entry this
+    tick served from the cache is not a new look and never re-settles: re-adding
+    it with a fresh time was how a dropped branch came straight back unasked.
+    """
+    now = time.monotonic() if now is None else now
     index = dict(previous or {})
+    expired = sorted(
+        (
+            (float(entry.get("settled_at", now)), branch)
+            for branch, entry in index.items()
+            if entry.get("state") == "CLOSED"
+            and now - float(entry.get("settled_at", now)) >= CLOSED_RECHECK_SECONDS
+        ),
+    )
+    for _settled_at, branch in expired[:CLOSED_RECHECKS_PER_TICK]:
+        del index[branch]
     for entry in states:
-        if is_settled(entry):
-            index[str(entry["branch"])] = entry
+        branch = str(entry["branch"])
+        if is_settled(entry) and not entry.get("cached") and branch not in index:
+            index[branch] = {**entry, "settled_at": now}
     return index
 
 
@@ -366,7 +405,9 @@ def tick(
     from middle_manager import merge_card
 
     for entry in prs:
-        if entry.get("known") and entry.get("pr") is not None:
+        # A served-from-cache entry is not a new look; recording it would write an
+        # old CLOSED over a newer observation another process made.
+        if entry.get("known") and entry.get("pr") is not None and not entry.get("cached"):
             merge_card.record_observation(conn, int(entry["task_id"]), entry)
     recorded_merges: list[dict[str, Any]] = []
     for entry in prs if announce else []:

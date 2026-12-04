@@ -56,6 +56,7 @@ def task(home, tmp_path):
     task_id = store.add_task(
         conn, run_id=run_id, title="Rebuild the review surface", repo_id=repo_id
     )
+    (tmp_path / "wt").mkdir(exist_ok=True)
     store.update_task_fields(
         conn,
         task_id,
