@@ -144,9 +144,9 @@ def _human(size: int) -> str:
     return f"{size} bytes"
 
 
-#: A PEM private-key header anywhere in the file: indented, inside a YAML block,
+#: A PEM or PGP private-key header anywhere in the file: indented, inside a YAML block,
 #: or escaped inside JSON, as a cloud service-account file carries its key.
-_KEY_HEADER = re.compile(rb"-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_KEY_HEADER = re.compile(rb"-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY( BLOCK)?-----")
 _BOM = b"\xef\xbb\xbf"
 
 

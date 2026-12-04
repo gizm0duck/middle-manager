@@ -119,10 +119,18 @@ def test_a_private_key_block_is_caught_by_content_whatever_the_name() -> None:
     assert file_gate.why_caught("notes.txt", size=len(quoted), read=read(quoted), rules=RULES), (
         "the header anywhere counts, quoted in prose too: that is what --allow-file is for"
     )
-    public = "-----BEGIN PUBLIC KEY-----\nAAAA\n"
-    assert (
-        file_gate.why_caught("notes.txt", size=len(public), read=read(public), rules=RULES) is None
-    )
+    pgp = "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\n\nlQOYBF\n"
+    assert "private key" in file_gate.why_caught(
+        "notes.txt", size=len(pgp), read=read(pgp), rules=RULES
+    ), "a PGP private key block is a private key too"
+    for public in (
+        "-----BEGIN PUBLIC KEY-----\nAAAA\n",
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nmQINBF\n",
+    ):
+        assert (
+            file_gate.why_caught("notes.txt", size=len(public), read=read(public), rules=RULES)
+            is None
+        ), public
     assert (
         file_gate.why_caught(
             "big.txt", size=file_gate.CONTENT_SCAN_BYTES, read=read(body), rules=RULES
