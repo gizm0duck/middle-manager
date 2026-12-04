@@ -117,7 +117,8 @@ mm note add "TEXT" \
   has been loaded once. `manual` ends when you retire it.
 - Whatever the condition, a note expires after 14 days unless something ends it
   sooner. If it still matters, renew it on purpose: `mm note renew ID [--until
-  ...]`. Never renew one just to keep it around.
+  ...]`. A note whose condition is already met (its date passed, its task ended)
+  needs a new `--until`. Never renew one just to keep it around.
 - The heartbeat retires notes that are due into the archive. Retire one yourself
   the moment it has served: `mm note retire ID [--reason TEXT]`.
 - `mm note list [--all] [--json]` shows the active notes.
@@ -162,7 +163,8 @@ If they say you picked wrong, replace it with the right kind and retire the othe
   board`, `mm handoff` and the session-start hook all read the ledger, so it is
   what survives compaction. With work open and no to-do recorded, `mm` refuses
   to let you stop until you write one. Link a to-do to its task or run: when
-  that work is over, the to-do retires with it.
+  that work is over, the to-do retires with it, unless it is blocked on someone
+  (a decision left with the user stays open until they answer).
 - **Worker progress goes through `mm progress`.** Every dispatched worker reports
   `mm progress <task_id> --phase plan --note "<approach>"` before implementing,
   then `implement|test|review|blocked|done` as it goes. To check on a worker, read

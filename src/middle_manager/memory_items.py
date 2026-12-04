@@ -323,6 +323,14 @@ def renew_note(
         raise MemoryItemError(f"note #{note_id} is {row['status']}; add a new note instead")
     start = now or _now()
     condition = parse_condition(conn, until, today=start.date()) if until else row["retire_when"]
+    # A note renewed into a condition that is already met would retire on the next
+    # tick, so the renewal would report success and do nothing: refuse it instead.
+    probe = {**dict(row), "retire_when": condition, "loaded_count": 0, "expires_at": None}
+    already = due_reason(conn, probe, start)
+    if already is not None:
+        raise MemoryItemError(
+            f"note #{note_id} would retire again at once ({already}); renew it with a new --until"
+        )
     conn.execute(
         "UPDATE memory_items SET status = 'active', retire_when = ?, expires_at = ?, "
         "retired_at = NULL, retired_reason = NULL, announced_at = NULL, loaded_count = 0, "
@@ -442,13 +450,20 @@ def due_reason(conn: sqlite3.Connection, row: sqlite3.Row, now: datetime) -> str
 
 
 def _retire_todos(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Close open to-dos whose linked task or run is over, saying why. Never deletes."""
+    """Close open to-dos whose linked task or run is over, saying why. Never deletes.
+
+    A to-do waiting on someone (``blocked_on``) stays open: it is closed by that answer.
+    """
     out: list[dict[str, Any]] = []
     rows = conn.execute(
         "SELECT * FROM todos WHERE status = 'open' "
         "AND (task_id IS NOT NULL OR run_id IS NOT NULL) ORDER BY id"
     ).fetchall()
     for row in rows:
+        if row["blocked_on"]:
+            # Waiting on someone (the user, a review, access): that answer closes it, not
+            # the merge. Triage exempts the same to-dos, and a user's one stays on the deck.
+            continue
         reason = None
         if row["task_id"] is not None:
             reason = task_over(conn, int(row["task_id"]))

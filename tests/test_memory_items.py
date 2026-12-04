@@ -191,6 +191,25 @@ def test_every_note_expires_after_the_maximum_age_and_can_be_renewed(conn) -> No
     )
 
 
+def test_renewing_a_note_whose_condition_is_already_met_is_refused(conn) -> None:
+    """Review finding: renew reported success and the next tick retired the note again."""
+    note = memory_items.add_note(conn, "freeze ends", until="date:2026-12-05", now=NOW)
+    later = datetime(2026, 12, 7, tzinfo=UTC)
+    memory_items.retire_due(conn, now=later)
+    with pytest.raises(memory_items.MemoryItemError, match="would retire again at once"):
+        memory_items.renew_note(conn, note, now=later)
+    assert _status(conn, note) == "retired"
+
+    closed = _task(conn, "closed")
+    on_task = memory_items.add_note(conn, "watch it", until="manual", now=later)
+    with pytest.raises(memory_items.MemoryItemError, match=f"task {closed} was closed"):
+        memory_items.renew_note(conn, on_task, until=f"task:{closed}", now=later)
+
+    renewed = memory_items.renew_note(conn, note, until="date:2026-12-20", now=later)
+    assert renewed["status"] == "active"
+    assert memory_items.retire_due(conn, now=later + timedelta(minutes=1)) == []
+
+
 def test_a_task_note_also_expires_if_the_task_runs_past_the_maximum_age(conn) -> None:
     task_id = _task(conn)
     note = memory_items.add_note(conn, "slow task", until=f"task:{task_id}", now=NOW)
@@ -261,6 +280,30 @@ def test_todos_linked_to_ended_work_close_with_a_reason_and_are_never_deleted(co
     assert store.get_todo(conn, waiting)["status"] == "open"
     assert conn.execute("SELECT COUNT(*) FROM todos").fetchone()[0] == 4
     assert "announce the widget" not in memory.board_path().read_text().split("## Done")[0]
+
+
+def test_a_todo_waiting_on_someone_stays_open_when_its_task_merges(conn) -> None:
+    """Review finding: a decision left for the user was closed as done by the merge."""
+    task_id = _task(conn, "delivered")
+    store.update_task_fields(conn, task_id, merged_sha="abc1234", merged_at=NOW.isoformat())
+    asks_user = board.add("pick the rollout date", task_id=task_id, blocked_on="user", conn=conn)
+    on_review = board.add("confirm with review", task_id=task_id, blocked_on="review", conn=conn)
+    plain = board.add("announce it", task_id=task_id, conn=conn)
+
+    retired = memory_items.retire_due(conn)
+
+    assert [r["id"] for r in retired if r["kind"] == "todo"] == [plain]
+    assert store.get_todo(conn, asks_user)["status"] == "open"
+    assert store.get_todo(conn, on_review)["status"] == "open"
+    # The user's one is still on the deck, and still loads at session start.
+    from middle_manager import deck
+
+    assert f"todo:{asks_user}" in {c.key for c in deck._todo_cards(conn)}
+    assert asks_user not in board.ended_work_todo_ids(conn)
+    context = hooks.session_start_context(conn) or ""
+    lines = context.splitlines()
+    user_at = lines.index("- Waiting on the user (todo ledger):")
+    assert "pick the rollout date" in lines[user_at + 1]
 
 
 def test_a_todo_on_a_run_closes_when_the_run_ends(conn) -> None:
