@@ -354,13 +354,20 @@ def test_a_newline_in_the_file_name_does_not_skip_the_content_check(tmp_path):
     [
         b"\xef\xbb\xbf" + KEY_BODY.encode(),  # UTF-8 BOM, as Windows editors write
         b"  " + KEY_BODY.encode(),  # indented (YAML block scalar, heredoc)
-        KEY_BODY.encode("utf-16"),  # PowerShell `>` redirection
         b'{"private_key": "' + KEY_BODY.encode().replace(b"\n", b"\\n") + b'"}',  # service account
     ],
 )
-def test_key_shapes_outside_the_ruled_content_rule(body):
-    """The ruled content rule is a line *starting* with the marker. These shapes are
-    outside it, on purpose and on the record; widening it is a ruling of its own."""
+def test_key_shapes_the_content_rule_catches(body):
+    """The header anywhere in the file, after a byte-order mark: one rule covers the
+    indented, BOM and JSON-escaped shapes."""
+    assert "private key" in file_gate.why_caught(
+        "notes.txt", size=len(body), read=lambda: body, rules=RULES
+    )
+
+
+def test_utf16_is_outside_the_content_rule():
+    """UTF-16 text is not decoded; the docs say so."""
+    body = KEY_BODY.encode("utf-16")
     assert file_gate.why_caught("notes.txt", size=len(body), read=lambda: body, rules=RULES) is None
 
 

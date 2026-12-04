@@ -22,8 +22,9 @@ never caught):
 
 - its name (:data:`DEFAULT_SECRET_NAMES`, matched against the file's base name in
   any letter case, last match wins, ``!`` exempts);
-- its content: a file under :data:`CONTENT_SCAN_BYTES` with a line that starts
-  with ``-----BEGIN`` and contains ``PRIVATE KEY``;
+- its content: a file under :data:`CONTENT_SCAN_BYTES` holding ``-----BEGIN``
+  followed by ``PRIVATE KEY-----`` anywhere (after a UTF-8 byte-order mark; UTF-16
+  is not read);
 - its size: over :data:`DEFAULT_MAX_FILE_BYTES`.
 
 The names and the cap live in the ``[files]`` table of the config; a repository
@@ -41,6 +42,7 @@ import contextlib
 import fnmatch
 import os
 import posixpath
+import re
 import subprocess
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -142,11 +144,18 @@ def _human(size: int) -> str:
     return f"{size} bytes"
 
 
+#: A PEM private-key header anywhere in the file: indented, inside a YAML block,
+#: or escaped inside JSON, as a cloud service-account file carries its key.
+_KEY_HEADER = re.compile(rb"-----BEGIN[A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_BOM = b"\xef\xbb\xbf"
+
+
 def holds_private_key(data: bytes) -> bool:
-    for line in data.splitlines():
-        if line.startswith(b"-----BEGIN") and b"PRIVATE KEY" in line:
-            return True
-    return False
+    """Whether ``data`` holds a private-key header, after any UTF-8 byte-order mark.
+
+    UTF-16 text is not decoded: it is outside the rule.
+    """
+    return _KEY_HEADER.search(data.removeprefix(_BOM)) is not None
 
 
 def why_caught(

@@ -116,9 +116,13 @@ def test_a_private_key_block_is_caught_by_content_whatever_the_name() -> None:
         "notes.txt", size=len(body), read=read(body), rules=RULES
     )
     quoted = f"see the docs: {KEY_LINE}\n"
-    assert file_gate.why_caught("notes.txt", size=len(quoted), read=read(quoted), rules=RULES) is (
-        None
-    ), "only a line that starts with the marker counts"
+    assert file_gate.why_caught("notes.txt", size=len(quoted), read=read(quoted), rules=RULES), (
+        "the header anywhere counts, quoted in prose too: that is what --allow-file is for"
+    )
+    public = "-----BEGIN PUBLIC KEY-----\nAAAA\n"
+    assert (
+        file_gate.why_caught("notes.txt", size=len(public), read=read(public), rules=RULES) is None
+    )
     assert (
         file_gate.why_caught(
             "big.txt", size=file_gate.CONTENT_SCAN_BYTES, read=read(body), rules=RULES

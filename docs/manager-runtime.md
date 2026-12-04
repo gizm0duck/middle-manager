@@ -923,9 +923,12 @@ that see one slice with no context.
     `*.example`, `*.sample`, `*.template` and `*.dist`), `*.pem`, `*.key`,
     `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `.netrc`, `.npmrc`,
     `.pypirc`, `credentials.json` and `*.keystore`;
-  - **its content**: a file under 64 KB with a line that starts with
-    `-----BEGIN` and contains `PRIVATE KEY` (a key indented, behind a byte-order
-    mark, in UTF-16 or escaped inside JSON is outside this rule);
+  - **its content**: a file under 64 KB holding `-----BEGIN` followed by
+    `PRIVATE KEY-----` anywhere, after a UTF-8 byte-order mark is stripped, so an
+    indented key, a key inside YAML and a key escaped inside JSON (the way a cloud
+    service-account file carries it) are all caught. UTF-16 text is not read. A
+    test or a document that quotes such a header is caught too: if it belongs on
+    the branch, that is what `--allow-file` is for;
   - **its size**: over 5 MB.
 
   The names and the cap are the `[files]` table of `.mm/config.toml`
