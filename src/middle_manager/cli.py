@@ -1301,7 +1301,9 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 repo_row = conn.execute(
                     "SELECT * FROM repos WHERE id = ?", (task["repo_id"],)
                 ).fetchone()
-                evidence_path = environment.evidence_path_for(repo_row, task["worktree_path"])
+                evidence_path = environment.evidence_path_for(
+                    conn, args.task_id, repo_row, task["worktree_path"]
+                )
                 if evidence_path and os.path.isdir(evidence_path) and evidence_path not in paths:
                     paths.insert(0, evidence_path)
             listing = captures.render(

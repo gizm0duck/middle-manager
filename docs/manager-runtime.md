@@ -888,21 +888,31 @@ that see one slice with no context.
 - `mm repo set --evidence-dir` refuses a directory that is not mm's own: it must
   be relative, inside the worktree and not the worktree itself, free of `..`,
   written in normal form, and not a directory the repository tracks files in.
-  Dispatch records the value on the task, so later changes to the setting do not
-  move an existing task's receipts.
-- `MM_AUTOCOMMIT_EXCLUDE` adds your own rules (comma-separated; none by default).
-  It is read from the **supervisor's** environment, because the supervisor makes
-  the commit. Git applies the rules, so they have exactly `.gitignore` meaning:
-  `name/` is a directory at any depth, a bare `name` matches a file or directory
-  at any depth, a rule starting with `/` or with an inner `/` is anchored at the
-  worktree root, `**/` spans directories, `*` does not cross `/`, and a leading
-  `!` keeps a path an earlier rule excluded. An absolute filesystem path is no
-  longer a rule of its own: `/private/tmp/` now means `<worktree>/private/tmp/`.
-  Your rules hold back tracked changes too, and no `!` rule undoes mm's two holds.
+  A stored value is checked again whenever it is read, so one stored before this
+  check (or a directory the repository has since started tracking) is not used:
+  mm falls back to `.mm-evidence`, and `mm doctor` names the stored value under
+  the repository. Dispatch records the directory on the task, and the auto-commit,
+  prune, `mm receipt` and `mm review show` all read the task's value, so a later
+  change to the setting does not move an existing task's receipts.
+- `MM_AUTOCOMMIT_EXCLUDE` adds your own rules (none by default). It is read from
+  the **supervisor's** environment, because the supervisor makes the commit. A
+  comma always separates two rules, so a pattern cannot contain one. Git applies
+  the rules, so they have exactly `.gitignore` meaning: `name/` is a directory at
+  any depth, a bare `name` matches a file or directory at any depth, a rule
+  starting with `/` or with an inner `/` is anchored at the worktree root, `**/`
+  spans directories, `*` does not cross `/`, a leading `!` keeps a path an
+  earlier rule excluded, and a rule starting with `#` is a comment (write `\#`
+  to match a leading `#`). An absolute filesystem path is no longer a rule of its
+  own: `/private/tmp/` now means `<worktree>/private/tmp/`. Your rules hold back
+  tracked changes too, and no `!` rule undoes mm's two holds. A held change the
+  worker had already staged is unstaged before the commit, so what the event
+  reports as held back really is left out. If git cannot apply the rules, the
+  safety commit is refused with git's words rather than made without them.
 - `mm worktree prune` ignores only untracked files in the task's evidence
   directory, and those go with the slot. Anything else in the slot, including a
   file your own rule held back, counts as uncommitted work and keeps it, because
-  the worktree may hold its only copy. Prune never reads `MM_AUTOCOMMIT_EXCLUDE`.
+  the worktree may hold its only copy; a link into scratch space is named in the
+  reason. Prune never reads `MM_AUTOCOMMIT_EXCLUDE`.
 
 ### Work in several parts: one plan, approved once, started by itself
 

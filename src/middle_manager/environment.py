@@ -179,13 +179,48 @@ def parse_evidence_dir(value: str | None, *, repo_path: str | None = None) -> st
     return normal
 
 
-def task_evidence_dir(conn: sqlite3.Connection, task_id: int | None, repo_row=None) -> str:
-    """The evidence directory a task was dispatched with; the repository's otherwise."""
-    if task_id is not None:
-        recorded = store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY)
-        if recorded:
-            return recorded
-    return for_repo(repo_row).evidence_dir if repo_row is not None else DEFAULT_EVIDENCE_DIR
+def evidence_dir_problem(value: str | None, *, checkout: str | None = None) -> str | None:
+    """Why a stored evidence directory is not usable, or None when it is (or unset)."""
+    try:
+        parse_evidence_dir(value, repo_path=checkout)
+    except RepoEnvironmentError as exc:
+        return str(exc)
+    return None
+
+
+def usable_evidence_dir(value: str | None, *, checkout: str | None = None) -> str:
+    """A stored evidence directory, checked again on read.
+
+    ``mm repo set`` refuses a bad one, but a row written before that check (or a
+    directory the repository has since started tracking) is still a stored value.
+    Trusting it held back real work and let prune delete it, so an unusable value
+    reads as unset: the default ``.mm-evidence``, which is mm's own. ``mm doctor``
+    names the stored value so it can be fixed.
+    """
+    if evidence_dir_problem(value, checkout=checkout):
+        return DEFAULT_EVIDENCE_DIR
+    return parse_evidence_dir(value) or DEFAULT_EVIDENCE_DIR
+
+
+def task_evidence_dir(
+    conn: sqlite3.Connection,
+    task_id: int | None,
+    repo_row=None,
+    *,
+    checkout: str | None = None,
+) -> str:
+    """The evidence directory a task was dispatched with; the repository's otherwise.
+
+    Every reader goes through here — the auto-commit, prune, ``mm receipt`` and
+    ``mm review show`` — so a later change to the repository's setting never moves
+    an existing task's receipts. The value is checked on read against ``checkout``
+    (the task's worktree; the base clone when omitted).
+    """
+    recorded = store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY) if task_id is not None else None
+    value = recorded or (_cell(repo_row, "evidence_dir") if repo_row is not None else None)
+    if checkout is None and repo_row is not None:
+        checkout = _cell(repo_row, "local_path") or None
+    return usable_evidence_dir(value, checkout=checkout)
 
 
 def parse_source_line_ceiling(value: str | int | None) -> int | None:
@@ -499,8 +534,8 @@ def prepare(
             store.set_task_env(conn, task_id, DB_PORT_KEY, str(port), source="dispatch")
     # The first dispatch fixes the task's evidence directory; a later fresh start
     # keeps it, so the receipts, the auto-commit and prune all agree on one place.
-    own = task_evidence_dir(conn, task_id, repo_row)
-    if store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY) is None:
+    own = task_evidence_dir(conn, task_id, repo_row, checkout=_existing(worktree))
+    if store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY) != own:
         store.set_task_env(conn, task_id, EVIDENCE_DIR_KEY, own, source="dispatch")
     ensure_excluded(worktree, own)
     evidence_path = str(Path(worktree) / own)
@@ -702,8 +737,20 @@ def _exact_gate_line(gate: str, resolved: dict[str, str]) -> str:
     return line + "."
 
 
-def evidence_path_for(repo_row, worktree: str | None) -> str | None:
-    """Where this task's receipts are, for the reviewer. None without a worktree."""
+def _existing(worktree) -> str | None:
+    return str(worktree) if worktree and Path(worktree).is_dir() else None
+
+
+def evidence_path_for(
+    conn: sqlite3.Connection, task_id: int, repo_row, worktree: str | None
+) -> str | None:
+    """Where this task's receipts are. None without a worktree.
+
+    The task's recorded directory, never the repository's current setting: a
+    receipt filed after the setting changed must land where the auto-commit
+    holds it back.
+    """
     if not worktree:
         return None
-    return str(Path(worktree) / for_repo(repo_row).evidence_dir)
+    own = task_evidence_dir(conn, task_id, repo_row, checkout=_existing(worktree))
+    return str(Path(worktree) / own)

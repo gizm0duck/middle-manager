@@ -472,6 +472,58 @@ def test_a_fresh_start_keeps_the_evidence_dir_the_task_was_dispatched_with(lease
     assert environment.task_evidence_dir(conn, task_id, changed) == ".mm-evidence"
 
 
+def test_prepare_never_records_a_stored_evidence_dir_that_holds_tracked_files(leased) -> None:
+    """A row written before `mm repo set` checked it still reads as the default."""
+    conn, repo_row, task_id, worktree = leased
+    Path(worktree, "src").mkdir(exist_ok=True)
+    Path(worktree, "src", "app.py").write_text("x\n")
+    _git(worktree, "add", "src/app.py")
+    store.update_repo_fields(conn, repo_row["name"], evidence_dir="src")
+    stored = store.get_repo(conn, repo_row["name"])
+
+    prepared = environment.prepare(
+        conn, stored, task_id=task_id, worktree=str(worktree), branch=None
+    )
+
+    assert prepared.evidence_path == str(worktree / ".mm-evidence")
+    assert store.get_task_env(conn, task_id, environment.EVIDENCE_DIR_KEY) == ".mm-evidence"
+
+
+def test_doctor_names_a_stored_evidence_dir_it_will_not_use(mm_home, source_repo) -> None:
+    from middle_manager.setup import doctor
+
+    added = repos.add_repo(source_repo)
+    store.update_repo_fields(init_db(), added.name, evidence_dir="../out")
+
+    data = doctor.collect()
+    text = doctor.render_text(data)
+
+    entry = next(r for r in data["repos"] if r["name"] == added.name)
+    assert "../out" in entry["evidence_dir_problem"]
+    assert "using .mm-evidence until" in text and f"mm repo set {added.name}" in text
+
+
+def test_receipts_and_review_read_the_task_s_evidence_dir_not_the_current_setting(
+    leased,
+) -> None:
+    """After `mm repo set --evidence-dir qa/receipts`, an existing task's receipts
+    went to `qa/receipts/` and the turn end committed them."""
+    from middle_manager import receipt
+
+    conn, repo_row, task_id, worktree = leased
+    store.update_task_fields(conn, task_id, worktree_path=str(worktree))
+    environment.prepare(conn, repo_row, task_id=task_id, worktree=str(worktree), branch=None)
+    repos.set_settings(repo_row["name"], evidence_dir="qa/receipts")
+    changed = store.get_repo(conn, repo_row["name"])
+
+    assert environment.evidence_path_for(conn, task_id, changed, str(worktree)) == str(
+        worktree / ".mm-evidence"
+    )
+    result = receipt.run(task_id, ["true"])
+    assert Path(result.output_path).parent == worktree / ".mm-evidence"
+    assert not (worktree / "qa").exists()
+
+
 @pytest.mark.parametrize(("value", "stored"), [("qa/receipts", "qa/receipts"), ("qa/", "qa")])
 def test_repo_set_takes_an_evidence_dir_inside_the_worktree(
     mm_home, source_repo, value, stored

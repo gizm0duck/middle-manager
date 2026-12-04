@@ -33,6 +33,7 @@ worktree may hold the only copy.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import tempfile
@@ -43,6 +44,14 @@ EXCLUDE_ENV = "MM_AUTOCOMMIT_EXCLUDE"
 DEFAULT_EVIDENCE_DIR = ".mm-evidence"
 
 UNTRACKED = "??"
+
+# Long enough for a large repository's ls-files; short enough that a hung git
+# cannot stall the turn end.
+RULES_TIMEOUT_SECONDS = 120
+
+
+class RulesError(RuntimeError):
+    """The user's rules could not be applied, so nobody knows what they hold back."""
 
 
 def exclude_rules() -> list[str]:
@@ -59,9 +68,12 @@ def _held_by_rules(worktree: str, paths: list[str], rules: list[str]) -> set[str
     """
     if not rules or not paths:
         return set()
-    with tempfile.NamedTemporaryFile("w", suffix=".exclude", delete=False) as fh:
-        fh.write("\n".join(rules) + "\n")
-        exclude_file = fh.name
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".exclude", delete=False) as fh:
+            fh.write("\n".join(rules) + "\n")
+            exclude_file = fh.name
+    except OSError as exc:
+        raise RulesError(f"could not write the exclusion rules for git: {exc}") from exc
     try:
         proc = subprocess.run(
             [
@@ -81,11 +93,21 @@ def _held_by_rules(worktree: str, paths: list[str], rules: list[str]) -> set[str
             capture_output=True,
             text=True,
             check=False,
+            timeout=RULES_TIMEOUT_SECONDS,
         )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RulesError(f"git could not apply {EXCLUDE_ENV}: {exc}") from exc
     finally:
-        os.unlink(exclude_file)
+        with contextlib.suppress(OSError):
+            os.unlink(exclude_file)
     if proc.returncode != 0:
-        return set()
+        # Treating a failure as "nothing matched" committed every file the user's
+        # rules exist to keep off the branch, and said nothing.
+        said = (proc.stderr or proc.stdout or "").strip().splitlines()[-5:]
+        raise RulesError(
+            f"git could not apply {EXCLUDE_ENV} (exit {proc.returncode})"
+            + (": " + " ".join(said) if said else "")
+        )
     return {p for p in proc.stdout.split("\0") if p} & set(paths)
 
 
@@ -249,15 +271,49 @@ def stage(
 ) -> tuple[list[str], list[str]]:
     """Stage everything eligible; return ``(staged, excluded)``, both repo-relative.
 
-    Raises :class:`StageError` when ``git add`` refuses: a commit made anyway would
-    hold only part of the work and read as all of it.
+    Raises :class:`StageError` when the user's rules cannot be applied or git
+    refuses to stage: a commit made anyway would hold only part of the work, or
+    files the rules exist to keep out, and read as all of it.
+
+    A held path the worker had already staged is unstaged here, so the commit
+    really leaves it out, as the report says.
     """
     entries = _status(worktree) or []
-    held = held_back(worktree, entries, rules=rules, evidence_dir=evidence_dir)
+    try:
+        held = held_back(worktree, entries, rules=rules, evidence_dir=evidence_dir)
+    except RulesError as exc:
+        raise StageError([path for _code, path in entries], [], str(exc)) from exc
+    # A rename or copy is one change: hold both its paths or neither. Its record is
+    # the destination followed by the source, both carrying the same code.
+    index = 0
+    while index < len(entries):
+        code, path = entries[index]
+        if code[0] in ("R", "C") and index + 1 < len(entries):
+            source = entries[index + 1][1]
+            if path in held or source in held:
+                held.update((path, source))
+            index += 2
+            continue
+        index += 1
     staged: list[str] = []
     excluded: list[str] = []
     for _code, path in entries:
         (excluded if path in held else staged).append(path)
+    in_index = [path for code, path in entries if path in held and code[0] not in (" ", "?")]
+    if in_index:
+        proc = subprocess.run(
+            ["git", "-C", worktree, "restore", "--staged", "--", *in_index],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            lines = [ln for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+            raise StageError(
+                staged,
+                excluded,
+                "\n".join(lines[-20:]) or f"git restore --staged exited {proc.returncode}",
+            )
     if staged:
         # `add --` also stages deletions, so a removed tracked file is still
         # committed. A path that is neither on disk nor in the index — the source

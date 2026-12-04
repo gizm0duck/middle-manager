@@ -232,6 +232,58 @@ def test_prune_ignores_the_evidence_dir_the_task_was_dispatched_with(repo):
     assert entry.dirty is True and entry.held_back == 1
 
 
+def test_an_evidence_dir_stored_before_it_was_checked_is_not_trusted(mm_home, source_repo):
+    """With `src` already in the repository row, prune removed a worktree holding
+    an untracked `src/new_module.py`: the stored value was never checked again."""
+    from middle_manager import environment
+
+    Path(source_repo, "src").mkdir()
+    Path(source_repo, "src", "app.py").write_text("tracked\n")
+    _git(source_repo, "add", "src/app.py")
+    _git(source_repo, "commit", "-qm", "src")
+    repo = repos.add_repo(source_repo)
+    store.update_repo_fields(init_db(), repo.name, evidence_dir="src")
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    assert Path(lease.worktree_path, "src", "app.py").exists()
+    Path(lease.worktree_path, "src", "new_module.py").write_text("only copy\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+    assert entry.evidence_dir == environment.DEFAULT_EVIDENCE_DIR
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert Path(lease.worktree_path, "src", "new_module.py").exists()
+
+
+@pytest.mark.parametrize("value", ["/", ".", "./", "..", "../x", "/abs", "a//b"])
+def test_an_unusable_recorded_evidence_dir_reads_as_the_default(repo, value):
+    from middle_manager import environment
+
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    store.set_task_env(init_db(), task_id, environment.EVIDENCE_DIR_KEY, value, source="dispatch")
+    Path(lease.worktree_path, "top.txt").write_text("only copy\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+
+    assert entry.evidence_dir == environment.DEFAULT_EVIDENCE_DIR
+    assert entry.dirty is True
+
+
+def test_a_link_into_scratch_that_keeps_a_slot_is_named(repo, tmp_path):
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    Path(lease.worktree_path, "scratchlink").symlink_to(outside)
+
+    res = prune()
+
+    assert res["removed"] == []
+    reason = res["skipped"][0]["reason"]
+    assert "uncommitted changes" in reason and "scratchlink" in reason
+    assert "link(s) into scratch space" in reason
+
+
 def test_a_user_file_named_like_evidence_still_keeps_the_slot(repo):
     task_id, lease = _lease_a_task(repo, status="delivered")
     Path(lease.worktree_path, "src", "receipts").mkdir(parents=True)

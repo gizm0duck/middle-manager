@@ -78,7 +78,7 @@ def run(
     if repo_row is None:
         raise ReceiptError(f"task {task_id} has no registered repository")
 
-    evidence_dir = Path(environment.evidence_path_for(repo_row, worktree) or "")
+    evidence_dir = Path(environment.evidence_path_for(conn, task_id, repo_row, worktree) or "")
     evidence_dir.mkdir(parents=True, exist_ok=True)
     output_path = _available_path(evidence_dir, _slug(command))
     values = environment.task_process_env(conn, repo_row, task_id)

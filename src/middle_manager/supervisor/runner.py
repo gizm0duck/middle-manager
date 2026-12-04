@@ -65,6 +65,15 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
             refused=exc.staged,
             error=exc.error,
         )
+    except OSError as exc:
+        # Anything else that stops the staging is a refused safety commit too:
+        # the turn stops with the reason instead of escaping the runner.
+        head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
+        return Finalized(
+            head_sha=head or None,
+            refused=autocommit.changed_paths(spec.worktree_path),
+            error=f"the auto-commit could not run: {exc}",
+        )
     refused: list[str] = []
     error = ""
     if committed:

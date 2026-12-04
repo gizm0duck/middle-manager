@@ -423,6 +423,122 @@ def test_a_staging_git_refuses_is_reported_as_refused(worktree):
         autocommit.stage(str(worktree))
 
 
+def _failing_rules_call(monkeypatch, *, result=None, raises=None):
+    """Make only the `git ls-files --exclude-from` call fail; every other git call runs."""
+    real = autocommit.subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if "ls-files" in cmd and any(str(a).startswith("--exclude-from=") for a in cmd):
+            assert kwargs.get("timeout"), "the rules call must not be able to hang the turn end"
+            if raises is not None:
+                raise raises
+            return subprocess.CompletedProcess(cmd, 128, "", result or "fatal: index broken")
+        return real(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(autocommit.subprocess, "run", run)
+
+
+def _nothing_staged_or_committed(worktree, before):
+    assert _git(worktree, "rev-parse", "HEAD") == before
+    assert _git(worktree, "diff", "--cached", "--name-only") == ""
+
+
+def test_a_failed_rules_call_refuses_the_commit_instead_of_committing_everything(
+    worktree, monkeypatch
+):
+    """Treating a failed `git ls-files` as "nothing matched" committed every file
+    the user's rules exist to keep off the branch, and said nothing."""
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "notes/,*.log")
+    _failing_rules_call(monkeypatch)
+    before = _git(worktree, "rev-parse", "HEAD")
+    _write(worktree, "src/app.py")
+    _write(worktree, "notes/secret.md")
+    _write(worktree, "run.log")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == []
+    assert sorted(finalized.refused) == ["notes/secret.md", "run.log", "src/app.py"]
+    assert "MM_AUTOCOMMIT_EXCLUDE" in finalized.error and "index broken" in finalized.error
+    _nothing_staged_or_committed(worktree, before)
+
+
+def test_a_rules_call_that_hangs_is_cut_off_and_refused(worktree, monkeypatch):
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "*.log")
+    _failing_rules_call(monkeypatch, raises=subprocess.TimeoutExpired(["git"], 120))
+    before = _git(worktree, "rev-parse", "HEAD")
+    _write(worktree, "src/app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == [] and finalized.refused == ["src/app.py"]
+    assert "timed out" in finalized.error
+    _nothing_staged_or_committed(worktree, before)
+
+
+def test_a_rules_file_that_cannot_be_written_refuses_the_commit(worktree, monkeypatch):
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "*.log")
+
+    def no_space(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(autocommit.tempfile, "NamedTemporaryFile", no_space)
+    before = _git(worktree, "rev-parse", "HEAD")
+    _write(worktree, "src/app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == [] and finalized.refused == ["src/app.py"]
+    assert "No space left on device" in finalized.error
+    _nothing_staged_or_committed(worktree, before)
+
+
+def test_any_os_error_while_staging_is_a_refused_safety_commit(worktree, monkeypatch):
+    def broken(*_a, **_k):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(autocommit, "stage", broken)
+    _write(worktree, "src/app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == [] and finalized.refused == ["src/app.py"]
+    assert "Input/output error" in finalized.error
+
+
+def test_a_held_change_the_worker_already_staged_is_left_out_of_the_commit(worktree, monkeypatch):
+    """The runner's plain `git commit` took whatever was in the index, so a held
+    file the worker had `git add`ed was committed and reported as held back."""
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "*.log")
+    _write(worktree, "src/app.py")
+    _write(worktree, "src/app.log")
+    _git(worktree, "add", "src/app.log")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == ["src/app.py"]
+    assert finalized.excluded == ["src/app.log"]
+    assert _committed_paths(worktree) == {"src/app.py"}
+    assert (worktree / "src/app.log").exists()
+    assert "?? src/app.log" in _git(worktree, "status", "--porcelain")
+
+
+def test_a_staged_rename_into_a_held_path_is_held_whole(worktree, monkeypatch):
+    """A rename is one change: committing only its deletion would drop the file."""
+    _write(worktree, "src/old.py", "a\n")
+    _git(worktree, "add", "-A")
+    _git(worktree, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "base")
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "notes/")
+    (worktree / "notes").mkdir()
+    _git(worktree, "mv", "src/old.py", "notes/old.py")
+    _write(worktree, "src/app.py")
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert finalized.committed == ["src/app.py"]
+    assert "src/old.py" in _git(worktree, "ls-files").splitlines()
+
+
 def test_a_commit_git_refuses_is_reported_as_refused_not_committed(worktree):
     """A pre-commit hook that says no leaves the work staged, and the result says so."""
     before = _git(worktree, "rev-parse", "HEAD")

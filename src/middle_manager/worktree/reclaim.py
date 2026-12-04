@@ -192,6 +192,22 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
         return entry
     if entry.dirty:
         entry.reason = "uncommitted changes in the worktree"
+        links = [
+            path
+            for path in work
+            if os.path.islink(os.path.join(entry.checkout, path))
+            and autocommit.held_back_by_mm(
+                path, worktree=entry.checkout, evidence_dir=entry.evidence_dir or None
+            )
+        ]
+        if links:
+            # The auto-commit held these back, but prune deletes only receipts:
+            # name them, or the reason reads like work nobody can find.
+            entry.reason += (
+                f", including {len(links)} link(s) into scratch space outside it: "
+                + ", ".join(links[:5])
+                + (" …" if len(links) > 5 else "")
+            )
         return entry
     if entry.unpushed_commits != 0:
         count = "unknown" if entry.unpushed_commits < 0 else entry.unpushed_commits
@@ -403,12 +419,16 @@ def managed_base_clones(conn: sqlite3.Connection) -> dict[str, str]:
     return out
 
 
-def _evidence_dir_for(conn: sqlite3.Connection, task_id: int | None, repo_value) -> str:
-    """The evidence directory the task was dispatched with, else the repository's."""
-    from middle_manager.environment import EVIDENCE_DIR_KEY
+def _evidence_dir_for(
+    conn: sqlite3.Connection, task_id: int | None, repo_value, checkout: str
+) -> str:
+    """The evidence directory the task was dispatched with, else the repository's,
+    checked again against the slot's checkout: prune deletes what is under it."""
+    from middle_manager import environment
 
-    recorded = store.get_task_env(conn, task_id, EVIDENCE_DIR_KEY) if task_id else None
-    return recorded or str(repo_value or "").strip("/")
+    recorded = store.get_task_env(conn, task_id, environment.EVIDENCE_DIR_KEY) if task_id else None
+    existing = checkout if checkout and os.path.isdir(checkout) else None
+    return environment.usable_evidence_dir(recorded or repo_value, checkout=existing)
 
 
 def orphan_slots(
@@ -526,7 +546,10 @@ def orphan_slots(
                     held_heads.get(_resolved(slot)) or held_heads.get(_resolved(checkout)) or ()
                 ),
                 evidence_dir=_evidence_dir_for(
-                    conn, named_by[0] if named_by else None, evidence_dirs.get(owner or "", "")
+                    conn,
+                    named_by[0] if named_by else None,
+                    evidence_dirs.get(owner or "", ""),
+                    str(checkout),
                 ),
             )
             entries.append(_inspect(entry))
@@ -597,7 +620,9 @@ def list_worktrees(repo: str | None = None, *, include_orphans: bool = True) -> 
                     repo_path=row["repo_path"] or "",
                     awaiting_merge=awaiting_merge(conn, row["task_id"]),
                     merged_heads=merged_heads(conn, row["task_id"]),
-                    evidence_dir=_evidence_dir_for(conn, row["task_id"], row["evidence_dir"]),
+                    evidence_dir=_evidence_dir_for(
+                        conn, row["task_id"], row["evidence_dir"], row["worktree_path"] or ""
+                    ),
                 )
             )
         )
