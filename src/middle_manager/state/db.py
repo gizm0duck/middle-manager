@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -266,9 +266,46 @@ CREATE TABLE IF NOT EXISTS todos (
     position INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    done_at TEXT
+    done_at TEXT,
+    -- Why a todo was closed by mm rather than by hand: the task or run it was
+    -- linked to ended (issue #153). Unset for a todo the manager closed itself.
+    closed_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_todos_status ON todos(status, position, id);
+
+-- What the manager keeps in mind between sessions (issue #153, memory_items.py).
+-- A ``note`` serves one piece of work and retires itself: ``retire_when`` is its
+-- condition (date:, task:, run:, plan:, pr:, once or manual) and ``expires_at``
+-- the latest it stays active. A ``learning`` changes how the manager works for
+-- this installation, one repository or one workflow (``scope``), and holds until
+-- it is replaced, retired or promoted into the runtime. Nothing is deleted: an
+-- item that stops loading keeps its row, and `mm memory archive` searches them.
+-- ``body`` holds the full text of a long note (a handoff snapshot); it is never
+-- loaded. ``announced_at`` is when the heartbeat said a note expired.
+CREATE TABLE IF NOT EXISTS memory_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('note', 'learning')),
+    text TEXT NOT NULL,
+    body TEXT,
+    scope TEXT NOT NULL DEFAULT 'installation',
+    retire_when TEXT,
+    expires_at TEXT,
+    source TEXT,
+    why TEXT,
+    quote TEXT,
+    evidence TEXT,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'retired', 'superseded', 'promoted')),
+    supersedes_id INTEGER REFERENCES memory_items(id) ON DELETE SET NULL,
+    promoted_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    retired_at TEXT,
+    retired_reason TEXT,
+    loaded_count INTEGER NOT NULL DEFAULT 0,
+    announced_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memory_items_status ON memory_items(kind, status, scope);
 
 -- The newest comment (or event) timestamp the manager has processed on an
 -- external record — a ticket URL or id — so a sweep asks only for what is newer
@@ -727,6 +764,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # lines for free and declares a compose stack or a push hook when it has one.
         if col not in repo_cols:
             conn.execute(f"ALTER TABLE repos ADD COLUMN {col} {kind}")
+    if "closed_reason" not in _column_names(conn, "todos"):
+        # Why mm closed a todo itself: the work it was tied to ended (issue #153).
+        conn.execute("ALTER TABLE todos ADD COLUMN closed_reason TEXT")
     review_cols = _column_names(conn, "reviews")
     if "note" not in review_cols:
         # The reviewer's own words, bound to the SHA they read; delivery quotes them.

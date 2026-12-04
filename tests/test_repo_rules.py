@@ -343,7 +343,7 @@ def test_a_version_30_database_gains_the_index_and_freshness_columns(mm_home) ->
     conn.commit()
 
     migrated = init_db()
-    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 31
+    assert db.schema_version(migrated) == db.SCHEMA_VERSION
     assert {"repo_id", "path", "kind", "blob", "note", "read_blob", "read_at"} <= (
         db._column_names(migrated, "repo_rule_files")
     )

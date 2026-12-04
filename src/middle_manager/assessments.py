@@ -187,7 +187,7 @@ def collect_evidence(conn: sqlite3.Connection, *, now: datetime | None = None) -
                 for action in list_actions(conn, int(previous["id"]))
             ],
         }
-    from middle_manager import reflections
+    from middle_manager import memory_items, reflections
 
     reflection_entries = reflections.since(start_iso, conn=conn, limit=50)
     failed_work = max(int(tasks["failed"] or 0), event_counts.get("error", 0))
@@ -238,6 +238,8 @@ def collect_evidence(conn: sqlite3.Connection, *, now: datetime | None = None) -
             ],
         },
         "previous_plan": previous_plan,
+        # Promotion candidates: learnings that might help every installation.
+        "learnings": memory_items.review_evidence(conn),
     }
 
 
@@ -359,7 +361,9 @@ def assessment_prompt(cycle: dict[str, Any], *, evidence_limit: int | None = Non
         f"Do it now without asking whether to begin. {inspect} "
         "Weigh the workers' reflections in it (their self-assessments and their "
         "assessments of you — brief clarity, scope, steering, review) as first-class input, "
-        "quoting them where they change a conclusion. Identify what improved, what "
+        "quoting them where they change a conclusion. Answer the question in its learnings "
+        "section: which active learnings would help every installation (file those through "
+        "the improve-middle-manager skill). Identify what improved, what "
         "underperformed, and the most likely root causes. Propose only 1-3 measurable "
         "experiments. You may autonomously adjust "
         "reversible operating practice (routing, sequencing, memory, caching); any change "

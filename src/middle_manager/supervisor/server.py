@@ -66,6 +66,7 @@ class SupervisorServer:
         self._last_assessment_tick = 0.0
         self._last_health_tick = 0.0
         self._last_plan_tick = 0.0
+        self._last_memory_tick = 0.0
         self._plan_thread: threading.Thread | None = None
         self._quiet_flagged: set[int] = set()
         self._plan_flagged: set[int] = set()
@@ -192,6 +193,7 @@ class SupervisorServer:
             self._tick_assessments()
             self._tick_health()
             self._tick_plans()
+            self._tick_memory()
             try:
                 conn, _ = self._sock.accept()
             except TimeoutError:
@@ -236,6 +238,24 @@ class SupervisorServer:
             # A continuation a refusal left pending has no other trigger after a
             # restart than this tick; between restarts it is a cheap retry.
             self.supervisor.retry_deferred_continuations()
+        except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
+            return
+
+    def _tick_memory(self) -> None:
+        """Retire notes whose work has ended, and close to-dos tied to it (issue #153).
+
+        The heartbeat does the same, but it is not always running; the supervisor is
+        whenever workers are. Naming expired notes stays the heartbeat's job.
+        """
+        now = time.monotonic()
+        if now - self._last_memory_tick < 60:
+            return
+        self._last_memory_tick = now
+        try:
+            from middle_manager import memory_items
+            from middle_manager.state import init_db
+
+            memory_items.retire_due(init_db())
         except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
             return
 

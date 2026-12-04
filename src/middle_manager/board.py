@@ -102,7 +102,7 @@ def drop(todo_id: int, *, conn: sqlite3.Connection | None = None) -> None:
 def reopen(todo_id: int, *, conn: sqlite3.Connection | None = None) -> None:
     conn = conn or init_db()
     _require(conn, todo_id)
-    store.update_todo(conn, todo_id, status="open", done_at=None)
+    store.update_todo(conn, todo_id, status="open", done_at=None, closed_reason=None)
     write_board(conn)
 
 
@@ -140,6 +140,8 @@ def todo_dict(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "done_at": row["done_at"],
+        # Set when mm closed it because the task or run it was tied to ended.
+        "closed_reason": row["closed_reason"],
     }
 
 

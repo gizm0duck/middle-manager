@@ -295,14 +295,35 @@ def worker_context(name: str, *, task_id: int | None = None, ends_at: str = "don
         "your head commit, so file it after your last commit; delivery refuses without it.\n"
         f"- Last, {finish}\n"
         "Shared repo memory (durable, and visible to your manager) — use it:\n"
-        f"- Learnings: {notes}\n"
+        f"- Reference sheet: {notes}\n"
         "  Read it before you start; append any durable facts you discover "
-        "(build/test commands, conventions, gotchas).\n"
+        "(build/test commands, where things live, how a tool behaves here).\n"
         f"- Follow-ups: {tasks}\n"
         "  Durable backlog, tech debt, and known issues for this repo — add what you find; "
         "progress itself goes through `mm progress`, not this file.\n"
+        f"{_repo_learnings(name)}"
         "Never write secrets or credentials into memory."
     )
+
+
+def _repo_learnings(name: str) -> str:
+    """This repository's active learnings as a short list ending in a newline, or ``""``.
+
+    Read only when the state database already exists, so building a preamble never
+    creates one; a failure to read it never blocks a dispatch.
+    """
+    from middle_manager.paths import db_path
+
+    if not db_path().exists():
+        return ""
+    try:
+        from middle_manager import memory_items
+        from middle_manager.state import init_db
+
+        block = memory_items.worker_learnings(init_db(), name)
+    except Exception:  # noqa: BLE001 - a preamble must never fail on its memory
+        return ""
+    return f"{block}\n" if block else ""
 
 
 def _write_if_absent(path: Path, content: str) -> None:

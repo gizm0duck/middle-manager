@@ -1420,7 +1420,136 @@ def _cmd_memory(args: argparse.Namespace) -> int:
             print(f"# ---- {path} ----")
             print(path.read_text())
         return 0
+    if args.memory_cmd == "archive":
+        from middle_manager import memory_items
+        from middle_manager.state import init_db
+
+        items = memory_items.archive(init_db(), search=args.search, limit=args.limit)
+        if args.json:
+            print(json.dumps(items, indent=2))
+            return 0
+        if not items:
+            print("the archive is empty" if not args.search else "nothing in the archive matches")
+            return 0
+        for item in items:
+            when = (item["retired_at"] or item["updated_at"] or "")[:10]
+            why = f" ({item['retired_reason']})" if item["retired_reason"] else ""
+            extra = f" [snapshot of {len(item['body'])} chars, see --json]" if item["body"] else ""
+            print(
+                f"#{item['id']} {item['kind']} {item['status']} {when}{why}: {item['text']}{extra}"
+            )
+        return 0
     print("no memory subcommand given", file=sys.stderr)
+    return 2
+
+
+def _note_line(item: dict) -> str:
+    expires = (item["expires_at"] or "")[:10]
+    scope = f"{item['scope']}, " if item["scope"] != "installation" else ""
+    state = "" if item["status"] == "active" else f" [{item['status']}: {item['retired_reason']}]"
+    return (
+        f"#{item['id']} {item['text']} ({scope}until {item['retire_when']}, "
+        f"expires {expires}){state}"
+    )
+
+
+def _learning_line(item: dict) -> str:
+    when = (item["created_at"] or "")[:10]
+    head = f"#{item['id']} [{item['scope']}] {item['text']}"
+    origin = f"{item['source']} {when}"
+    if item.get("quote"):
+        origin += f', "{item["quote"]}"'
+    if item.get("evidence"):
+        origin += ", evidence: " + "; ".join(item["evidence"])
+    state = "" if item["status"] == "active" else f" [{item['status']}: {item['retired_reason']}]"
+    replaces = f" (replaces #{item['supersedes_id']})" if item.get("supersedes_id") else ""
+    return f"{head}{replaces}\n    why: {item['why']} ({origin}){state}"
+
+
+def _cmd_learn(args: argparse.Namespace) -> int:
+    """Learnings: lasting rules, scoped to the installation, a repository or a workflow."""
+    from middle_manager import memory_items
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    try:
+        if args.learn_cmd == "add":
+            learning_id = memory_items.add_learning(
+                conn,
+                args.text,
+                scope=args.scope,
+                source=args.source,
+                why=args.why,
+                quote=args.quote,
+                evidence=args.evidence,
+                replaces=args.replaces,
+            )
+            replaced = f"; #{args.replaces} superseded" if args.replaces else ""
+            print(f"learning #{learning_id} added ({args.scope}){replaced}")
+            return 0
+        if args.learn_cmd == "list":
+            scope = memory_items.normalize_scope(conn, args.scope) if args.scope else None
+            items = memory_items.list_items(conn, "learning", include_all=args.all, scope=scope)
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("no active learnings" if not args.all else "no learnings")
+            for item in items:
+                print(_learning_line(item))
+            if scope and scope.startswith("workflow:"):
+                print("(workflow learnings do not load automatically yet)")
+            return 0
+        if args.learn_cmd == "retire":
+            memory_items.retire_learning(conn, args.id, reason=args.reason)
+            print(f"learning #{args.id} retired (`mm memory archive` still has it)")
+            return 0
+        if args.learn_cmd == "promote":
+            memory_items.promote_learning(conn, args.id, ref=args.ref)
+            print(f"learning #{args.id} promoted to {args.ref}; it no longer loads here")
+            return 0
+    except memory_items.MemoryItemError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("no learn subcommand given", file=sys.stderr)
+    return 2
+
+
+def _cmd_note(args: argparse.Namespace) -> int:
+    """Notes for the work under way; each retires itself when its condition is met."""
+    from middle_manager import memory_items
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    try:
+        if args.note_cmd == "add":
+            note_id = memory_items.add_note(conn, args.text, until=args.until, scope=args.scope)
+            item = memory_items.item_dict(memory_items.get(conn, note_id))
+            print(f"note #{note_id} added: {_note_line(item)}")
+            return 0
+        if args.note_cmd == "list":
+            items = memory_items.list_items(conn, "note", include_all=args.all)
+            if args.json:
+                print(json.dumps(items, indent=2))
+                return 0
+            if not items:
+                print("no active notes" if not args.all else "no notes")
+                return 0
+            for item in items:
+                print(_note_line(item))
+            return 0
+        if args.note_cmd == "retire":
+            memory_items.retire_note(conn, args.id, reason=args.reason)
+            print(f"note #{args.id} retired (`mm memory archive` still has it)")
+            return 0
+        if args.note_cmd == "renew":
+            item = memory_items.renew_note(conn, args.id, until=args.until)
+            print(f"note #{args.id} renewed: {_note_line(item)}")
+            return 0
+    except memory_items.MemoryItemError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print("no note subcommand given", file=sys.stderr)
     return 2
 
 
@@ -1656,7 +1785,8 @@ def _cmd_todo(args: argparse.Namespace) -> int:
                 return 0
             for t in rows:
                 mark = {"open": "[ ]", "done": "[x]", "dropped": "[-]"}.get(t["status"], "[?]")
-                print(f"{mark} {board.todo_line(t)[2:]}")
+                why = f" (closed by mm: {t['closed_reason']})" if t.get("closed_reason") else ""
+                print(f"{mark} {board.todo_line(t)[2:]}{why}")
             return 0
     except board.TodoError as exc:
         print(str(exc), file=sys.stderr)
@@ -2855,7 +2985,96 @@ def build_parser() -> argparse.ArgumentParser:
         "show", help="print instance preferences+relationships, or a repo's memory"
     )
     mshow.add_argument("--repo", default=None, help="show this repo's notes + tasks instead")
+    march = msub.add_parser(
+        "archive",
+        help="retired, superseded and promoted notes and learnings, newest first; "
+        "never loaded into any session",
+    )
+    march.add_argument("--search", default=None, help="only items whose text contains this")
+    march.add_argument("--limit", type=int, default=50)
+    march.add_argument("--json", action="store_true")
     memory.set_defaults(func=_cmd_memory)
+
+    note = sub.add_parser(
+        "note",
+        help="notes for the work under way; each retires itself when its work ends",
+    )
+    nsub = note.add_subparsers(dest="note_cmd", required=True)
+    nadd = nsub.add_parser(
+        "add",
+        help="record a note with its retire condition (every note also expires after "
+        "14 days unless renewed)",
+    )
+    nadd.add_argument("text")
+    nadd.add_argument(
+        "--until",
+        required=True,
+        help="date:YYYY-MM-DD | task:ID | run:ID | plan:KEY | pr:URL | once | manual",
+    )
+    nadd.add_argument(
+        "--scope", default="installation", help="installation | repo:NAME | workflow:NAME"
+    )
+    nlist = nsub.add_parser("list", help="active notes (all of them with --all)")
+    nlist.add_argument("--all", action="store_true")
+    nlist.add_argument("--json", action="store_true")
+    nretire = nsub.add_parser("retire", help="retire a note by hand; it goes to the archive")
+    nretire.add_argument("id", type=int)
+    nretire.add_argument("--reason", default=None)
+    nrenew = nsub.add_parser(
+        "renew", help="keep a note: reset its expiry, and bring it back if it expired"
+    )
+    nrenew.add_argument("id", type=int)
+    nrenew.add_argument("--until", default=None, help="a new retire condition")
+    note.set_defaults(func=_cmd_note)
+
+    learn = sub.add_parser(
+        "learn",
+        help="learnings: how to work from now on, from the user's corrections and from "
+        "problems you solved; they hold until replaced, retired or promoted",
+    )
+    lsub = learn.add_subparsers(dest="learn_cmd", required=True)
+    ladd = lsub.add_parser(
+        "add",
+        help="record a learning. Installation learnings load at session start; repo:NAME "
+        "learnings load into every worker on that repository; workflow:NAME learnings do "
+        "not load automatically yet (`mm learn list --scope workflow:NAME` shows them)",
+    )
+    ladd.add_argument("text")
+    ladd.add_argument("--scope", required=True, help="installation | repo:NAME | workflow:NAME")
+    ladd.add_argument(
+        "--source",
+        required=True,
+        choices=["correction", "problem"],
+        help="correction: the user corrected you (needs --quote); problem: you solved or "
+        "uncovered one (needs --evidence)",
+    )
+    ladd.add_argument("--why", required=True, help="what happened that this follows from")
+    ladd.add_argument("--quote", default=None, help="the user's own words, for a correction")
+    ladd.add_argument(
+        "--evidence",
+        action="append",
+        default=[],
+        help="a task, pull request, commit or command that shows it (repeatable)",
+    )
+    ladd.add_argument(
+        "--replaces", type=int, default=None, help="the learning this one changes; it stops loading"
+    )
+    llist = lsub.add_parser(
+        "list", help="active learnings, optionally for one scope (all of them with --all)"
+    )
+    llist.add_argument("--scope", default=None, help="installation | repo:NAME | workflow:NAME")
+    llist.add_argument("--all", action="store_true")
+    llist.add_argument("--json", action="store_true")
+    lretire = lsub.add_parser("retire", help="retire a learning; it goes to the archive")
+    lretire.add_argument("id", type=int)
+    lretire.add_argument("--reason", required=True)
+    lpromote = lsub.add_parser(
+        "promote",
+        help="the runtime now carries this learning for everyone; it stops loading here",
+    )
+    lpromote.add_argument("id", type=int)
+    lpromote.add_argument("--ref", required=True, help="the issue or pull request URL")
+    learn.set_defaults(func=_cmd_learn)
 
     todo = sub.add_parser("todo", help="the manager's intent ledger: next steps and waits")
     tsub = todo.add_subparsers(dest="todo_cmd", required=True)

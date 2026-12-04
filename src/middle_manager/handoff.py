@@ -325,18 +325,20 @@ def _display_path(path: Path) -> str:
         return str(path)
 
 
+def _summary(data: dict[str, Any], warnings: list[str]) -> str:
+    open_runs = len(data["open_runs"])
+    ledger = len(data["next"]) + len(data["waiting"])
+    if not (open_runs or ledger or warnings):
+        return "nothing in flight; nothing waiting on me"
+    return f"{open_runs} open run(s), {ledger} ledger item(s), {len(warnings)} known risk(s)"
+
+
 def render_pickup_prompt(
     data: dict[str, Any], warnings: list[str], snapshot: Path | None = None
 ) -> str:
     """The prompt the user pastes to resume. Short; the snapshot lives in the file it names."""
     path = _display_path(snapshot or snapshot_path())
-    open_runs = len(data["open_runs"])
-    ledger = len(data["next"]) + len(data["waiting"])
-    summary = (
-        f"{open_runs} open run(s), {ledger} ledger item(s), {len(warnings)} known risk(s)"
-        if (open_runs or ledger or warnings)
-        else "nothing in flight; nothing waiting on me"
-    )
+    summary = _summary(data, warnings)
     lines: list[str] = [
         "Pick up where we left off. You're Middle Manager at runtime (follow "
         "docs/manager-runtime.md; run preflight silently). Do all of this BEFORE you say "
@@ -349,8 +351,8 @@ def render_pickup_prompt(
         f"{summary}) — it holds the ledger, every open run and task, and the known risks "
         "at handoff to verify on resume.",
         "3. Load your ledger and memory: `./bin/mm todo list` and `./bin/mm board`; then "
-        "`.mm/memory/preferences.md`, `relationships.md`, `improvements.md`, and "
-        "`repos/<name>/notes.md` for any repo in the snapshot.",
+        "`./bin/mm learn list` and `./bin/mm note list`, and `repos/<name>/notes.md` for "
+        "any repo in the snapshot.",
         "4. Reconcile the snapshot against live state (`./bin/mm run <id>` per open run, "
         "`./bin/mm task <id>` for each worker's latest progress) — workers keep working "
         "between sessions, so live state wins. Don't re-ask anything already on file.",
@@ -583,11 +585,33 @@ def render_session_context(
     return fit_to_budget(session_parts(data), budget)
 
 
-def write_snapshot(data: dict[str, Any], warnings: list[str]) -> Path:
-    """Project the snapshot to ``.mm/memory/handoff.md`` and return its path."""
+def write_snapshot(
+    data: dict[str, Any], warnings: list[str], conn: sqlite3.Connection | None = None
+) -> Path:
+    """Write the latest snapshot to ``.mm/memory/handoff.md`` and return its path.
+
+    The file holds this snapshot only: it replaces the one before, never appends to
+    it (on 2026-12-03 one installation's file had grown to 262 KB of single-use
+    handoffs). The snapshot is also stored as a ``once`` note, so the next session
+    start loads it one time and then it retires; earlier snapshots, including what
+    the file held before, go to the archive (``mm memory archive``).
+    """
+    from middle_manager import memory_items
+
     memory.ensure_memory_layout()
     path = snapshot_path()
-    path.write_text(render_snapshot(data, warnings))
+    text = render_snapshot(data, warnings)
+    previous = path.read_text() if path.exists() else None
+    memory_items.record_handoff(
+        conn or init_db(),
+        text,
+        summary=(
+            f"Handoff written {data['generated_at']} ({_summary(data, warnings)}): read the "
+            f"snapshot at {_display_path(path)}, then reconcile it with live state."
+        ),
+        previous_file=previous,
+    )
+    path.write_text(text)
     return path
 
 
@@ -597,9 +621,10 @@ def build_handoff(conn: sqlite3.Connection | None = None) -> dict[str, Any]:
     Returns ``{prompt, warnings, snapshot, data}``. The snapshot file is the only thing
     written; the ledger, state, and memory were recorded before this was called.
     """
+    conn = conn or init_db()
     data = collect(conn)
     warnings = warnings_for(data)
-    path = write_snapshot(data, warnings)
+    path = write_snapshot(data, warnings, conn)
     return {
         "prompt": render_pickup_prompt(data, warnings, path),
         "warnings": warnings,
