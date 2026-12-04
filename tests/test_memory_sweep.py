@@ -21,7 +21,6 @@ def _at(days_ago: float) -> str:
 
 def _item(item_id: int, text: str, *, kind: str = "note", days_ago: float = 1, **kw) -> Item:
     when = _at(days_ago)
-    kw.setdefault("loaded_count", 1)
     return Item(id=item_id, kind=kind, text=text, created_at=when, updated_at=when, **kw)
 
 
@@ -119,23 +118,6 @@ def test_unrelated_items_sharing_a_few_words_do_not_cover_each_other() -> None:
     a = _item(1, "Ask before merging the release branch", days_ago=5)
     b = _item(2, "The release notes go in the docs folder", days_ago=1)
     assert memory_sweep.stale_notes([a, b], _facts()) == []
-
-
-def test_a_note_nobody_loaded_since_it_was_made_long_ago_is_stale() -> None:
-    old = _item(1, "Remember the sandbox quirk", days_ago=memory_sweep.STALE_DAYS + 5)
-    old.loaded_count = 0
-    [finding] = memory_sweep.stale_notes([old], _facts())
-    assert finding.code == memory_sweep.UNTOUCHED
-    assert "never loaded since" in finding.evidence[0]
-
-    used = _item(2, "Remember the sandbox quirk", days_ago=memory_sweep.STALE_DAYS + 5)
-    young = _item(3, "Remember the sandbox quirk", days_ago=3, loaded_count=0)
-    assert memory_sweep.stale_notes([used, young], _facts()) == []
-    learning = _item(4, "x", kind="learning", days_ago=90, loaded_count=0)
-    assert memory_sweep.stale_notes([learning], _facts()) == []
-
-
-# --------------------------------------------------------------------------- conflicts
 
 
 def _learning(item_id: int, text: str, *, days_ago: float = 1, **kw) -> Item:

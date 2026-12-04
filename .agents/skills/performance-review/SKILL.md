@@ -39,7 +39,7 @@ of numbers.
    where they change a conclusion. Separate observation from interpretation.
 3. **Sweep memory.** `./bin/mm memory sweep`. It finds notes that are probably out
    of date (the work they mention ended, a file or command they name is gone, a
-   newer item covers them, untouched for long) and learnings that may conflict
+   newer item covers them) and learnings that may conflict
    (with each other, with the runtime, or with a repository's own rules). It
    retires nothing: stale notes go on the deck as one batch card with "retire"
    preselected, and each conflict is its own card with both sides, their dates and

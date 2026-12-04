@@ -351,8 +351,9 @@ def render_pickup_prompt(
         f"{summary}) — it holds the ledger, every open run and task, and the known risks "
         "at handoff to verify on resume.",
         "3. Load your ledger and memory: `./bin/mm todo list` and `./bin/mm board`; then "
-        "`./bin/mm learn list` and `./bin/mm note list`, and `repos/<name>/notes.md` for "
-        "any repo in the snapshot.",
+        "`./bin/mm note list`, and for each repo in the snapshot `./bin/mm learn list "
+        "--scope repo:<name>` and `repos/<name>/notes.md` (installation learnings already "
+        "load at session start).",
         "4. Reconcile the snapshot against live state (`./bin/mm run <id>` per open run, "
         "`./bin/mm task <id>` for each worker's latest progress) — workers keep working "
         "between sessions, so live state wins. Don't re-ask anything already on file.",

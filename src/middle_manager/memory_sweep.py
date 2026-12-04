@@ -48,8 +48,6 @@ from middle_manager.state import store
 
 #: How often the heartbeat sweeps memory, at most.
 SWEEP_DAYS = 7
-#: A note created or renewed this long ago, and never loaded since, is probably stale.
-STALE_DAYS = 30
 #: Two items cover the same ground when this share of their words is shared ...
 OVERLAP_THRESHOLD = 0.6
 #: ... and at least this many content words are shared.
@@ -73,7 +71,7 @@ STALE_PREFIX = "memory-sweep:stale:"
 CONFLICT_PREFIX = "memory-conflict:"
 
 #: Why a note was flagged, by code.
-WORK_OVER, MISSING, COVERED, UNTOUCHED = "work-over", "missing", "covered", "untouched"
+WORK_OVER, MISSING, COVERED = "work-over", "missing", "covered"
 
 
 # --------------------------------------------------------------------------- #
@@ -97,8 +95,6 @@ class Item:
     status: str = "active"
     created_at: str = ""
     updated_at: str = ""
-    loaded_count: int = 0
-    last_loaded_at: str | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> Item:
@@ -124,8 +120,6 @@ class Item:
             status=str(data.get("status") or "active"),
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
-            loaded_count=int(data.get("loaded_count") or 0),
-            last_loaded_at=data.get("last_loaded_at"),
         )
 
     @property
@@ -485,24 +479,6 @@ def _covered(item: Item, items: list[Item]) -> Finding | None:
     return None
 
 
-def _untouched(item: Item, facts: Facts) -> Finding | None:
-    touched = _parse_time(item.updated_at) or _parse_time(item.created_at)
-    if touched is None or facts.now - touched < timedelta(days=STALE_DAYS):
-        return None
-    loaded = _parse_time(item.last_loaded_at)
-    if loaded is not None and loaded >= touched:
-        return None
-    if loaded is None and item.loaded_count > 0:
-        return None
-    days = (facts.now - touched).days
-    return Finding(
-        item,
-        UNTOUCHED,
-        "nobody has used it in a long time",
-        [f"made or renewed {days} days ago ({touched.date().isoformat()}) and never loaded since"],
-    )
-
-
 def stale_notes(items: list[Item], facts: Facts) -> list[Finding]:
     """Every reason an active note looks out of date, one finding per (note, reason)."""
     out: list[Finding] = []
@@ -513,7 +489,6 @@ def stale_notes(items: list[Item], facts: Facts) -> list[Finding]:
             lambda i: _work_over(i, facts),
             lambda i: _missing(i, facts),
             lambda i: _covered(i, items),
-            lambda i: _untouched(i, facts),
         ):
             finding = check(item)
             if finding is not None:

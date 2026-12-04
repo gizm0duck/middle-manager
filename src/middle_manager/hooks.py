@@ -119,6 +119,20 @@ def session_start_context(conn) -> str | None:
 
         parts.extend(memory_items.session_parts(conn))
     with contextlib.suppress(Exception):  # a hook must never break the harness
+        from middle_manager import memory_triage
+
+        reminder = memory_triage.untriaged_reminder(conn)
+        if reminder:
+            parts.append(
+                handoff.ContextPart(
+                    [reminder],
+                    handoff.PRIORITY_WARNINGS,
+                    "memory triage reminder",
+                    "mm memory triage",
+                    block="memory",
+                )
+            )
+    with contextlib.suppress(Exception):  # a hook must never break the harness
         return handoff.fit_to_budget(parts, handoff.SESSION_CONTEXT_BUDGET)
     return None
 

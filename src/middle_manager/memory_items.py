@@ -614,12 +614,15 @@ def add_learning(
     quote: str | None = None,
     evidence: list[str] | tuple[str, ...] = (),
     replaces: int | None = None,
+    created_at: datetime | None = None,
 ) -> int:
     """Record a learning. A correction quotes the user, or names where it was recorded when
     their words were not kept; a problem cites its evidence.
 
     ``replaces`` names an active learning this one changes: it is marked superseded
-    (it stops loading) and the new one records the link.
+    (it stops loading) and the new one records the link. ``created_at`` dates a
+    learning brought over from older memory to when it was first recorded, so the
+    sweep's "newer one wins" and the date shown at session start stay true.
     """
     text, why = (text or "").strip(), (why or "").strip()
     quote = (quote or "").strip() or None
@@ -659,6 +662,7 @@ def add_learning(
         quote=quote,
         evidence=json.dumps(cited) if cited else None,
         supersedes_id=replaces,
+        **({"created_at": _iso(created_at)} if created_at is not None else {}),
     )
     if old is not None:
         _close(conn, int(old["id"]), status="superseded", reason=f"replaced by learning #{new_id}")

@@ -37,6 +37,7 @@ named so a wrong suggestion is easy to trace.
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from collections.abc import Iterable
@@ -92,6 +93,8 @@ class Suggestion:
     evidence: list[str] = field(default_factory=list)
     retire_when: str = ""
     routine: bool = False
+    #: For a learning, the latest date the entry gives (when the user said it).
+    since: str = ""
 
     @property
     def where(self) -> str:
@@ -114,6 +117,7 @@ class Suggestion:
             "evidence": self.evidence,
             "retire_when": self.retire_when,
             "routine": self.routine,
+            "since": self.since,
         }
 
 
@@ -414,6 +418,7 @@ def classify(
             source="correction",
             quote=quote,
             evidence=[recorded],
+            since=when,
         )
     cited = _citations(text, refs)
     if _PROBLEM.search(text) and (cited or when):
@@ -423,6 +428,7 @@ def classify(
             "a lasting rule from a problem it cites",
             source="problem",
             evidence=[*cited, recorded],
+            since=when,
         )
     return make(
         "ask",
@@ -474,6 +480,33 @@ def memory_files() -> list[tuple[str, Path]]:
     """The rule files triage reads, as (label, path), the ones that exist."""
     root = memory.memory_dir()
     return [(name, root / name) for name in FILES if (root / name).is_file()]
+
+
+def untriaged_reminder(conn: sqlite3.Connection) -> str | None:
+    """One line for every session start while older memory files hold entries nothing loads.
+
+    Session start loads only learnings and notes, so an installation updated from the
+    Markdown layout would silently stop seeing its old rules. Applying the triage moves
+    out everything it can sort, so what is still found is what needs the user's call.
+    """
+    files = [(label, path.read_text(encoding="utf-8")) for label, path in memory_files()]
+    found = triage_suggestions(files) if files else []
+    if not found:
+        return None
+    names = ", ".join(sorted({s.label for s in found}))
+    sortable = sum(1 for s in found if s.cls != "ask")
+    if sortable:
+        return (
+            f"{len(found)} entries in {names} no longer load at session start: "
+            "`mm memory triage` sorts them into learnings and notes."
+        )
+    # Triage leaves "ask" entries where they are, so naming it again would change
+    # nothing. Say what does clear them.
+    return (
+        f"{len(found)} entries in {names} need the user's call (nothing loads them): raise "
+        "them with the user, then record each with `mm learn add` or `mm note add`, or "
+        "move it out of the file."
+    )
 
 
 def blocks(conn: sqlite3.Connection) -> list[tuple[str, str]]:
@@ -551,7 +584,9 @@ def document(found: list[Suggestion], *, today: date) -> str:
         "learnings and notes in mm and moves their original text, and the retired entries', "
         "into an archive file next to its file (for example `preferences.archive.md`), with "
         "a one-line pointer left behind. Entries that need your call stay where they are. "
-        "Nothing is deleted. To-dos marked to retire are dropped; the rest stay on the list. "
+        "Nothing is deleted. To-dos marked to retire are dropped, a to-do that becomes a "
+        "learning or a note is closed with a pointer to it, and the rest stay on the list. "
+        "A to-do waiting on someone is never closed (a learning in it is still recorded). "
         "Comment on anything I got wrong before you apply it.",
         "",
         "Kept as they are, not triaged: " + "; ".join(KEPT_AS_IS) + ".",
@@ -654,6 +689,7 @@ class ApplyResult:
     notes: list[int] = field(default_factory=list)
     retired: int = 0
     todos_dropped: list[int] = field(default_factory=list)
+    todos_moved: list[int] = field(default_factory=list)
     archives: list[str] = field(default_factory=list)
     kept: list[str] = field(default_factory=list)
 
@@ -663,6 +699,7 @@ class ApplyResult:
             "notes": self.notes,
             "retired": self.retired,
             "todos_dropped": self.todos_dropped,
+            "todos_moved": self.todos_moved,
             "archives": self.archives,
             "kept": self.kept,
         }
@@ -673,6 +710,8 @@ class ApplyResult:
             f"{self.retired} entr(y/ies) retired to the archive",
             f"{len(self.todos_dropped)} to-do(s) dropped",
         ]
+        if self.todos_moved:
+            parts.append(f"{len(self.todos_moved)} to-do(s) moved into learnings or notes")
         if self.kept:
             parts.append(f"{len(self.kept)} left in place ({'; '.join(self.kept)})")
         return ", ".join(parts)
@@ -692,6 +731,11 @@ def _record(conn: sqlite3.Connection, s: Suggestion, today: date) -> tuple[str, 
             why=why,
             quote=s.quote or None,
             evidence=s.evidence,
+            created_at=(
+                datetime.combine(date.fromisoformat(s.since), datetime.min.time(), UTC)
+                if s.since
+                else None
+            ),
         )
         return "learning", item_id
     try:
@@ -773,6 +817,29 @@ def _apply_file(
     path.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
 
 
+def _learning_recorded_from(conn: sqlite3.Connection, s: Suggestion) -> bool:
+    """Was a learning ever made from this entry? Its evidence says so.
+
+    A to-do that waits on someone stays open after its learning is recorded, so a
+    second apply would record the same learning again without this check. Any status
+    counts: a learning the manager later superseded or retired was a deliberate change,
+    and recording it again would bring a retired rule back.
+    """
+    cite = f"recorded in {s.label} line "
+    rows = conn.execute(
+        "SELECT evidence FROM memory_items WHERE kind = 'learning' AND evidence LIKE ?",
+        (f"%{cite}%",),
+    ).fetchall()
+    for row in rows:
+        try:
+            cited = json.loads(row["evidence"] or "[]")
+        except ValueError:
+            continue
+        if any(str(e).startswith(cite) for e in cited):
+            return True
+    return False
+
+
 def apply(conn: sqlite3.Connection, *, today: date | None = None) -> ApplyResult:
     """Apply the suggestions to the files as they are now. Never deletes a file or a row."""
     today = today or datetime.now(UTC).date()
@@ -784,13 +851,39 @@ def apply(conn: sqlite3.Connection, *, today: date | None = None) -> ApplyResult
         )
         if found:
             _apply_file(conn, label, path, found, result, today)
-    todos = [(f"todo:{r['id']}", r["text"]) for r in store.list_todos(conn, status="open")]
+    open_todos = store.list_todos(conn, status="open")
+    waiting = {int(r["id"]) for r in open_todos if r["blocked_on"]}
+    todos = [(f"todo:{r['id']}", r["text"]) for r in open_todos]
     found = triage_suggestions(todos, facts=facts, repos=repos, today=today)
     for s in _age_todos(conn, found, today):
+        todo_id = int(s.label[5:])
+        if todo_id in waiting:
+            # A to-do waiting on someone is closed by that answer, never by triage. A
+            # lasting rule in its text is still recorded; the to-do stays open.
+            if s.cls == "learning" and not _learning_recorded_from(conn, s):
+                try:
+                    _, item_id = _record(conn, s, today)
+                except Exception as exc:  # noqa: BLE001 - one entry that won't record stays put
+                    result.kept.append(f"{s.where}: {exc}")
+                    continue
+                result.learnings.append(int(item_id))
+            continue
         if s.cls == "retire":
-            todo_id = int(s.label[5:])
             store.update_todo(conn, todo_id, status="dropped", closed_reason=f"triage: {s.reason}")
             result.todos_dropped.append(todo_id)
+        elif s.cls in ("learning", "note"):
+            # The suggestion said it becomes a learning or a note: record it, then close
+            # the to-do with a pointer to what it became, as a file entry is archived.
+            try:
+                what, item_id = _record(conn, s, today)
+            except Exception as exc:  # noqa: BLE001 - one entry that won't record stays put
+                result.kept.append(f"{s.where}: {exc}")
+                continue
+            (result.learnings if what == "learning" else result.notes).append(int(item_id))
+            store.update_todo(
+                conn, todo_id, status="dropped", closed_reason=f"triage: became {what} #{item_id}"
+            )
+            result.todos_moved.append(todo_id)
     return result
 
 
