@@ -298,8 +298,8 @@ def test_the_push_hook_line_routes_the_push_through_the_harness() -> None:
         evidence_path="/wt/12/.mm-evidence",
         branch="mm/task-12-abc",
     )
-    assert "pre-push hook runs the full suite, so do not push" in text
-    assert "replaces the push line in the command rules above" in text
+    assert "pre-push hook runs the full suite when the branch is pushed" in text
+    assert "do not run it yourself and do not push" in text
     assert "Stop at the code-level checks your plan names" in text
     assert '`mm progress 12 --phase done --note "..."`' in text
     assert "`git rev-parse HEAD`" in text
@@ -556,7 +556,7 @@ def _spec(provider="claude", **kwargs):
 def test_command_rules_append_the_block_for_claude_and_hand_it_alone_to_codex() -> None:
     claude = command_rules("claude", "mm/task-7-abc", environment=BLOCK)
     assert claude.index(RULES_HEADING) < claude.index(environment.HEADING)
-    assert "git push origin HEAD:mm/task-7-abc" in claude
+    assert "Commit your work on `mm/task-7-abc`" in claude
     codex = command_rules("codex", "mm/task-7-abc", environment=BLOCK)
     assert codex.startswith(f"## {environment.HEADING}")
     assert RULES_HEADING not in codex

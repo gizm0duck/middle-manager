@@ -52,8 +52,9 @@ critical.
 ## Delivery
 
 Review the exact commit that will be pushed. `mm deliver` refuses unless an
-approved review is bound to the current head SHA. Workers get no forge CLI and may
-push only their own lease branch; under `MM_WORKER` the only `mm` commands they can
+approved review is bound to the current head SHA. Workers get no forge CLI and are
+told not to push: mm pushes their lease branch at turn end and at delivery, through
+the secret-file gate; under `MM_WORKER` the only `mm` commands they can
 run are `mm progress`, `mm reflect` and `mm report`, for their own task.
 
 ## Operating discipline

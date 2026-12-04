@@ -149,8 +149,10 @@ refused rather than committed.
 `mm resume <id>` **with no `--message`** sends the worker back in with what was cut
 short (except after a plan note: a worker that stopped to wait for its plan review
 hears only that review) — the unfinished gate, the unpushed commits, and the instruction to run the
-suite in the foreground, file the done note, and push. Claude workers are told the
-same thing up front in the injected command rules.
+suite in the foreground, commit, and file the done note. Workers do not push: mm
+pushes the branch when the turn ends (below) and at delivery, through the
+secret-file gate. Claude workers are told the same thing up front in the injected
+command rules.
 
 For repeatable proof, `mm receipt <task> -- <command>` runs in that task's clean,
 resolved process environment, writes combined output to the task evidence directory
@@ -188,10 +190,9 @@ request and the commits wait for review: `mm review approve <id>`, then
 `mm deliver <id>` pushes them. Waiting for review is not a stop, so the task lands
 on `worker_done` unless something else cut the turn short. `mm task push <id>`
 holds back the same way. A task delivered without a pull request is pushed as
-before. The worker is held back too: its command rules say to push, so every
-`mm resume` of a task whose branch backs an open pull request tells it not to
-push this turn, only to commit and report, and a bare resume of a stopped task no
-longer says "push your branch".
+before. The worker is told outright too: its command rules already say not to
+push, and every `mm resume` of a task whose branch backs an open pull request
+repeats it, saying why, so it only commits and reports.
 
 If the remote refuses the push, the task stays `worker_stopped` and the reason
 carries the last 20 lines of the push's stderr, so `mm task <id>` shows the hook's

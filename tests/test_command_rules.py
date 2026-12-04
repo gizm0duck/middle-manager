@@ -49,9 +49,9 @@ def test_the_block_states_every_rule():
     assert HEADING in text
     for rule in ("|", "&&", ";", "FOO=1 cmd", ">", "cd", "Flagged, not done"):
         assert rule in text
-    assert "git push origin HEAD:mm/task-7-abc" in text
+    assert "**Do not push.** Commit your work on `mm/task-7-abc`" in text
     assert "Do not try to open a pull request" in text
-    assert "the manager opens the PR from it" in text
+    assert "the manager opens the PR from your branch" in text
 
 
 def test_the_block_tells_the_worker_to_run_the_suite_in_the_foreground():
@@ -63,7 +63,7 @@ def test_the_block_tells_the_worker_to_run_the_suite_in_the_foreground():
 
 
 def test_the_block_falls_back_to_a_readable_branch_placeholder():
-    assert "HEAD:<your task branch>" in command_rules("claude")
+    assert "Commit your work on `<your task branch>`" in command_rules("claude")
 
 
 def test_no_other_provider_gets_the_block():
@@ -80,7 +80,7 @@ def test_no_other_provider_gets_the_block():
 def test_a_claude_worker_prompt_leads_with_the_rules_then_the_brief():
     prompt = ClaudeAdapter().worker_prompt(_spec(branch="mm/task-7-abc"))
     assert prompt.startswith("## " + HEADING)
-    assert "git push origin HEAD:mm/task-7-abc" in prompt
+    assert "Commit your work on `mm/task-7-abc`" in prompt
     assert prompt.index(HEADING) < prompt.index("THE BRIEF BODY")
 
 
@@ -155,7 +155,7 @@ def test_dispatch_gives_a_claude_worker_the_rules_naming_its_real_branch(
     assert spec.branch and spec.branch.startswith("mm/task-")
     prompt = ClaudeAdapter().worker_prompt(spec)
     assert HEADING in prompt
-    assert f"git push origin HEAD:{spec.branch}" in prompt
+    assert f"Commit your work on `{spec.branch}`" in prompt
 
 
 def test_dispatch_leaves_a_codex_worker_prompt_alone(server, source_repo, monkeypatch):
@@ -172,3 +172,39 @@ def test_the_suite_timeout_is_one_the_claude_tool_allows(monkeypatch) -> None:
     assert ClaudeAdapter().child_env()["BASH_MAX_TIMEOUT_MS"] == str(GATE_TIMEOUT_MS)
     monkeypatch.setenv("BASH_MAX_TIMEOUT_MS", str(GATE_TIMEOUT_MS * 2))
     assert ClaudeAdapter().child_env()["BASH_MAX_TIMEOUT_MS"] == str(GATE_TIMEOUT_MS * 2)
+
+
+# --------------------------------------------------------------------------- #
+# Workers never push: every push of a task's branch is mm's, through its gates
+# --------------------------------------------------------------------------- #
+
+
+def _tells_to_push(text: str) -> bool:
+    lowered = text.lower()
+    return "git push" in lowered or "head:" in lowered or "push your branch" in lowered
+
+
+@pytest.mark.parametrize("push_hook", [False, True])
+@pytest.mark.parametrize("ends_at", ["done", "review"])
+def test_no_worker_facing_text_tells_a_worker_to_push(push_hook, ends_at):
+    """A worker's own push goes around the secret-file gate; mm pushes instead."""
+    from middle_manager import environment, turn_end
+
+    block = environment.render(
+        environment.RepoEnvironment(repo="widgets", push_hook_runs_full_suite=push_hook),
+        task_id=7,
+        evidence_path="/wt/7/.mm-evidence",
+        branch="mm/task-7-abc",
+        ends_at=ends_at,
+    )
+    rules = command_rules("claude", "mm/task-7-abc", environment=block)
+    prompt = ClaudeAdapter().worker_prompt(_spec(branch="mm/task-7-abc"))
+    verdict = turn_end.StopVerdict(stopped=True, reasons=["the turn ended"])
+    resumes = [
+        verdict.resume_message(),
+        verdict.resume_message(pull_request="PR #7"),
+        turn_end.hold_push_line("mm/task-7-abc", "PR #7"),
+    ]
+    for text in [rules, block, prompt, *resumes]:
+        assert not _tells_to_push(text), text
+    assert "**Do not push.**" in rules

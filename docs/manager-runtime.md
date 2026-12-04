@@ -937,16 +937,24 @@ that see one slice with no context.
     file stays in the worktree and is not evidence, so `mm worktree prune` keeps
     the slot and names it; `mm task close N` is the way out.
   - **Every push mm makes** — the rescue push after a turn, `mm task push`, and
-    `mm deliver`, including a delivery of a branch that is already pushed — lists
-    the files added from the task's base to its head and, if one is caught,
-    refuses, names the files and pushes nothing (`mm deliver` opens no pull
-    request either). `mm deliver N --allow-file <path> --reason "..."` lets a
-    named file through and records a `file_gate_override` event with the files and
-    the reason. The rescue push has no override: the turn lands `worker_stopped`
-    with the file names.
+    `mm deliver`, including a delivery of a branch that is already pushed — reads
+    every commit in the range, not just the head's tree: each file a commit adds,
+    and every later version of it, counts, so a secret added in one commit and
+    deleted in the next is still caught. The range starts at the task's base (a
+    stacked layer's starts at the bottom layer's, because its push carries the
+    layers below), and commits already on the default branch are left out. If a
+    file is caught, mm refuses, names the files and pushes nothing (`mm deliver`
+    opens no pull request either). `mm deliver N --allow-file <path> --reason
+    "..."` lets the file through and records a `file_gate_override` event with
+    each file's path, its content (git blob id) and the reason. That decision
+    covers the same path with the same content on every later push of the task,
+    and of the stack layers above it; other content at that path needs a new
+    decision. The rescue push makes no decision of its own: when nothing recorded
+    covers a file, the turn lands `worker_stopped` with the file names.
 
-  Two limits. A worker that runs `git push` itself is **not stopped at push
-  time**; `mm deliver` still refuses that branch, so a person hears about it
+  Workers do not push: their command rules say to commit and file the report, and
+  mm pushes the branch at turn end and at delivery, through this gate. Two limits.
+  A worker that runs `git push` anyway is **not stopped at push time**; `mm deliver` still refuses that branch, so a person hears about it
   before any merge. And when the file is **already on the forge**, the refusal
   says so: treat the secret as leaked and rotate it, because removing the file
   from the branch does not unpublish it.

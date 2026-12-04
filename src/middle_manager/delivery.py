@@ -388,12 +388,13 @@ def deliver(
     allowed = [path.strip() for path in (allow_files or []) if path.strip()]
     if allowed and not (allow_reason or "").strip():
         raise DeliveryError('--allow-file needs --reason "..." saying why the file belongs')
-    caught, refused = file_gate.check_task_push(
-        conn, task, worktree=worktree, remote=remote, allowed=allowed
+    undecided, refused = file_gate.check_task_push(
+        conn, task, worktree=worktree, remote=remote, allow_paths=allowed
     )
     if refused:
         raise DeliveryError(refused)
-    let_through = {path: why for path, why in caught.items() if path in allowed}
+    # Recorded by content: the same path with other content needs a new decision.
+    let_through = {item: why for item, why in undecided.items() if item.path in allowed}
     if let_through:
         store.append_event(
             conn,
@@ -401,10 +402,14 @@ def deliver(
             payload={
                 "task_id": task_id,
                 "head_sha": head,
-                "files": [{"path": p, "reason": why} for p, why in sorted(let_through.items())],
+                "files": [
+                    {"path": item.path, "blob": item.blob, "reason": why}
+                    for item, why in sorted(let_through.items(), key=lambda kv: kv[0].path)
+                ],
                 "reason": allow_reason.strip(),
                 "summary": (
-                    f"delivered task {task_id} with {file_gate.describe(let_through)} on the "
+                    f"delivered task {task_id} with "
+                    f"{file_gate.describe(file_gate.by_path(let_through))} on the "
                     f"branch, allowed by the manager: {allow_reason.strip()}"
                 ),
             },

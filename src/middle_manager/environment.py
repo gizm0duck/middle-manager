@@ -717,8 +717,8 @@ def render(
             else f"The harness then pushes {target} on your behalf and records it."
         )
         lines.append(
-            "- **Push hook: this repository's pre-push hook runs the full suite, so do not "
-            f"push.** This replaces the push line in the command rules above. {ending} {delivery}"
+            "- **Push hook: this repository's pre-push hook runs the full suite when the "
+            f"branch is pushed, so do not run it yourself and do not push.** {ending} {delivery}"
         )
     elif ends_at == "review":
         lines.append(

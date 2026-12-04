@@ -262,10 +262,49 @@ def test_the_range_check_skips_files_the_default_branch_already_tracks(tmp_path)
     _git(repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "merge", "-q", "main")
     head = _git(repo, "rev-parse", "HEAD")
 
-    assert file_gate.check_range(str(repo), base, head, RULES) == {
+    caught = file_gate.check_range(str(repo), base, head, RULES)
+    assert file_gate.by_path(caught) == {
         "tests/fixtures/ca.pem": "its name (ca.pem) is one that usually holds a secret"
     }
     assert file_gate.check_range(str(repo), base, head, RULES, tracked_refs=["main"]) == {}
+
+
+def test_a_secret_added_and_deleted_later_in_the_range_is_still_caught(tmp_path) -> None:
+    """The push sends the history, not just the head's tree."""
+    from conftest import make_git_repo
+
+    repo = Path(make_git_repo(tmp_path / "r"))
+    base = _git(repo, "rev-parse", "HEAD")
+    _write(repo, ".env", "TOKEN=1\n")
+    _commit(repo, "oops")
+    _git(repo, "rm", "-q", ".env")
+    _write(repo, "src/app.py")
+    _commit(repo, "remove it again")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert _git(repo, "diff", "--name-only", base, head) == "src/app.py", "gone from the tree"
+
+    caught = file_gate.check_range(str(repo), base, head, RULES)
+    assert file_gate.by_path(caught) == {
+        ".env": "its name (.env) is one that usually holds a secret"
+    }
+
+
+def test_every_content_an_added_path_takes_is_checked(tmp_path) -> None:
+    """An override covers one content; a later change to the file is a new one."""
+    from conftest import make_git_repo
+
+    repo = Path(make_git_repo(tmp_path / "r"))
+    base = _git(repo, "rev-parse", "HEAD")
+    _write(repo, ".env", "TOKEN=1\n")
+    _commit(repo, "first")
+    first = _git(repo, "rev-parse", "HEAD:.env")
+    _write(repo, ".env", "TOKEN=2\n")
+    _commit(repo, "second")
+    second = _git(repo, "rev-parse", "HEAD:.env")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    caught = file_gate.check_range(str(repo), base, head, RULES)
+    assert {item.blob for item in caught} == {first, second}
 
 
 def test_the_range_check_reads_size_and_content_from_the_commits(tmp_path) -> None:
@@ -279,13 +318,12 @@ def test_the_range_check_reads_size_and_content_from_the_commits(tmp_path) -> No
     _commit(repo, "adds")
     head = _git(repo, "rev-parse", "HEAD")
 
-    caught = file_gate.check_range(str(repo), base, head, file_gate.FileRules(max_bytes=1000))
+    caught = file_gate.by_path(
+        file_gate.check_range(str(repo), base, head, file_gate.FileRules(max_bytes=1000))
+    )
     assert set(caught) == {"docs/hand off.txt", "data/dump.bin"}
     assert "private key" in caught["docs/hand off.txt"]
     assert caught["data/dump.bin"] == "it is 2.0 KB, over the 1000 bytes cap"
-    assert file_gate.check_range(
-        str(repo), base, head, file_gate.FileRules(max_bytes=1000), allowed=["data/dump.bin"]
-    ) == {"docs/hand off.txt": caught["docs/hand off.txt"]}
 
 
 @pytest.fixture
@@ -406,13 +444,33 @@ def test_deliver_refuses_and_the_override_is_recorded(server, source_repo, monke
     assert (
         main(["deliver", str(task_id), "--no-pr", "--allow-file", ".env", "--reason", reason]) == 0
     )
+    worktree = task["worktree_path"]
+    blob = _git(worktree, "rev-parse", "HEAD:.env")
     override = _events(task_id, file_gate.OVERRIDE_EVENT)
     assert len(override) == 1
     assert override[0]["files"] == [
-        {"path": ".env", "reason": "its name (.env) is one that usually holds a secret"}
+        {
+            "path": ".env",
+            "blob": blob,
+            "reason": "its name (.env) is one that usually holds a secret",
+        }
     ]
     assert override[0]["reason"] == reason
     assert _remote_has(source_repo, task["branch"], ".env")
+
+    # The decision covers that content on every later push, with no new override.
+    _write(worktree, "src/later.py")
+    _commit(worktree, "more work")
+    assert main(["deliver", str(task_id), "--no-pr"]) == 0
+    assert len(_events(task_id, file_gate.OVERRIDE_EVENT)) == 1
+
+    # Different content at the same path needs a new decision.
+    _write(worktree, ".env", "API_TOKEN=a-different-one\n")
+    _commit(worktree, "new token")
+    with pytest.raises(delivery.DeliveryError) as again:
+        delivery.deliver(task_id, open_pr=False)
+    assert ".env (its name" in str(again.value)
+    assert "Already on the forge" not in str(again.value), "that content never left"
 
 
 def test_deliver_refuses_a_branch_the_worker_already_pushed_and_says_to_rotate(
@@ -432,6 +490,53 @@ def test_deliver_refuses_a_branch_the_worker_already_pushed_and_says_to_rotate(
     assert f"Already on the forge (origin/{task['branch']}): .env" in said
     assert "rotate it" in said
     assert not _events(task_id, "delivered")
+
+
+def test_an_override_on_a_lower_layer_covers_the_same_content_above_it(
+    server, source_repo, monkeypatch
+):
+    """A parent's caught file counts for the layers above; its decision rides with it."""
+    srv, client = server
+    lower = _run_task(
+        client, source_repo, "SECRETFILE NOPUSH", {"worker_done", turn_end.WORKER_STOPPED}
+    )
+    conn = init_db()
+    lower_wt = store.get_task(conn, lower)["worktree_path"]
+    blob = _git(lower_wt, "rev-parse", "HEAD:.env")
+
+    # Before any decision, the layer above carries the parent's .env and is refused.
+    upper_row = dict(store.get_task(conn, lower))
+    upper_row.update(id=lower + 1000, stacked_on_task=lower)
+    _undecided, refused = file_gate.check_task_push(
+        conn, upper_row, worktree=lower_wt, remote="origin"
+    )
+    assert refused and ".env (its name" in refused
+
+    monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
+    delivery.deliver(lower, open_pr=False, allow_files=[".env"], allow_reason="test token")
+
+    upper = client.dispatch_task(
+        repo=Path(source_repo).name,
+        title="the layer above",
+        instructions="NOPUSH",
+        stack_on=lower,
+    )["task_id"]
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if client.task_status(upper)["task"]["status"] in {"worker_done", turn_end.WORKER_STOPPED}:
+            break
+        time.sleep(0.05)
+    task = store.get_task(init_db(), upper)
+    assert task["status"] == "worker_done", _events(upper, turn_end.WORKER_STOPPED)
+    assert _git(task["worktree_path"], "rev-parse", "HEAD:.env") == blob
+    assert _remote_branch(source_repo, task["branch"]), "the rescue pushed the layer"
+
+    _write(task["worktree_path"], ".env", "API_TOKEN=changed-in-the-layer-above\n")
+    _commit(task["worktree_path"], "change the token")
+    _undecided, refused = file_gate.check_task_push(
+        init_db(), task, worktree=task["worktree_path"], remote="origin"
+    )
+    assert refused and ".env (its name" in refused, "new content needs a new decision"
 
 
 def test_prune_keeps_the_slot_and_names_the_held_files(mm_home, source_repo) -> None:

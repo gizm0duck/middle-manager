@@ -478,8 +478,8 @@ def test_a_resume_without_a_pull_request_says_nothing_about_holding_the_push(
 
     assert client.resume_task(task_id)["ok"]
     message = _events(task_id, "resumed")[-1]["message"]
-    assert "Do not push" not in message
-    assert "push your branch" in message
+    assert "Do not push:" not in message, "no open pull request to hold the push for"
+    assert "mm pushes your branch when the turn ends" in message
 
 
 # --------------------------------------------------------------------------- #
@@ -519,7 +519,7 @@ def test_a_bare_resume_tells_the_worker_what_was_cut_short(server, source_repo) 
     assert message, "a bare resume must not hand the worker silence"
     assert "commit(s) no remote holds" in message
     assert "foreground" in message and "background" in message
-    assert "push your branch" in message
+    assert "do not push: mm pushes your branch when the turn ends" in message
 
     # An explicit message still wins.
     _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})

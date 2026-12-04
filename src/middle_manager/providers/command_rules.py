@@ -43,9 +43,10 @@ These are not style preferences — anything else is denied before it runs.
   {timeout_ms} ms ({timeout_minutes} minutes) — never as a background task. A backgrounded
   command is killed when your turn ends, so a suite you left running in the
   background never finished and its result is worthless.
-- Push with exactly `git push origin HEAD:{branch}`.
+- **Do not push.** Commit your work on `{branch}` and file your report; mm checks
+  the branch and pushes it for you when your turn ends and again at delivery.
 - **Do not try to open a pull request.** You have no `gh` and no forge
-  credentials. Push your branch and stop; the manager opens the PR from it.
+  credentials. Commit and stop; the manager opens the PR from your branch.
 - Your `--phase plan` note ends with **Claims:** — each load-bearing fact the plan
   rests on, with its source (`path:line`, or the command you ran and its result).
   The manager checks every one before approving. A question asking the manager to
@@ -66,8 +67,10 @@ def command_rules(provider: str, branch: str | None = None, environment: str | N
     """The command-rules block for ``provider``, or "" when it needs none.
 
     Single source of truth: the dispatch path, the docs, and the tests all read
-    this. ``branch`` fills in the push line; without one the worker is told to use
-    its own branch name, which it can read from git.
+    this. ``branch`` names the lease branch the worker commits on; without one it
+    is told to use its own branch, which it can read from git. Workers never push:
+    every push of a task's branch is mm's, so it passes the secret-file gate
+    (:mod:`middle_manager.file_gate`).
 
     ``environment`` is the per-repository environment block dispatch rendered
     (:mod:`middle_manager.environment`): the evidence directory, the local gate,
