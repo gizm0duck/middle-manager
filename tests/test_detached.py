@@ -222,3 +222,57 @@ def test_a_detached_start_is_refused_while_another_watch_holds_the_lock(home) ->
         assert daemon.running_pid("watch") is None
     finally:
         os.close(fd)
+
+
+def test_a_watch_in_a_terminal_is_the_same_heartbeat_to_every_command(home) -> None:
+    """D1: a terminal watch held the lock with no pid file and no log, so status said not
+    running, `--detach` and `--stop` answered wrong and `--follow` streamed nothing."""
+    env = dict(os.environ, MM_HOME=str(home), PYTHONPATH=_SRC)
+    terminal = subprocess.Popen(
+        [sys.executable, "-m", "middle_manager", "watch", "--interval", "0.2"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        _wait_for(lambda: daemon.running_pid("watch") == terminal.pid)
+        log = home / "run" / "watch.log"
+        _wait_for(lambda: log.exists() and "TEAM " in log.read_text())
+
+        assert "heartbeat: running (pid" in _mm(home, "status").stdout
+        again = _mm(home, "watch", "--detach")
+        assert again.returncode == 0 and f"already running (pid {terminal.pid})" in again.stdout
+
+        stopped = _mm(home, "watch", "--stop")
+        assert f"watch stopped (pid {terminal.pid})" in stopped.stdout
+        terminal.wait(timeout=10)
+    finally:
+        if terminal.poll() is None:
+            terminal.kill()
+
+
+def test_follow_starts_the_heartbeat_and_leaves_with_its_harness(home) -> None:
+    """D1: the listener starts the detached watch when none runs, and a harness ending it
+    with SIGTERM takes its pid record with it, so status stops counting it."""
+    import signal
+
+    from middle_manager import watch
+
+    env = dict(os.environ, MM_HOME=str(home), PYTHONPATH=_SRC)
+    follower = subprocess.Popen(
+        [sys.executable, "-m", "middle_manager", "watch", "--follow", "--interval", "0.2"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        _wait_for(lambda: daemon.running_pid("watch") is not None)
+        _wait_for(watch.listening)
+        follower.send_signal(signal.SIGTERM)
+        follower.wait(timeout=10)
+        assert not watch.listening()
+        assert daemon.running_pid("watch") is not None  # the heartbeat outlives its listener
+    finally:
+        if follower.poll() is None:
+            follower.kill()

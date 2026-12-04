@@ -178,4 +178,92 @@ def test_status_says_when_nothing_is_listening_while_work_is_in_flight(conn, mon
     assert "listener armed" in cli._heartbeat_line(busy=True)
 
     monkeypatch.setattr(daemon, "running_pid", lambda name: None)
-    assert "mm watch --detach" in cli._heartbeat_line(busy=True)
+    assert "mm watch --follow" in cli._heartbeat_line(busy=True)
+
+
+def test_status_counts_work_only_a_tick_moves(conn, monkeypatch) -> None:
+    """D1: with no worker in flight, a branch waiting to merge still needs the tick that
+    records its merge; a silent heartbeat is a stall then too."""
+    run_id = store.create_run(conn, "ship it")
+    task_id = store.add_task(conn, run_id=run_id, title="delivered")
+    store.update_task_fields(conn, task_id, branch="mm/landing")
+    store.set_task_status(conn, task_id, "delivered")
+    assert watch.duties(conn) == ["1 branch(es) waiting to merge"]
+
+    monkeypatch.setattr(daemon, "running_pid", lambda name: 4242 if name == "watch" else None)
+    line = cli._heartbeat_line(busy=False, duties=watch.duties(conn))
+    assert "nothing is listening to the heartbeat (1 branch(es) waiting to merge)" in line
+    assert "mm watch --follow" in line
+
+
+def test_a_returning_listener_prints_what_the_heartbeat_said_while_it_was_away(
+    conn, monkeypatch
+) -> None:
+    """D1: `--follow` started at the end of the log, so a say-once line printed while the
+    harness had dropped the listener (a compaction, a task cleanup) was never read."""
+    log = daemon.log_path("watch")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("TEAM before any listener\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "_detach_watch", lambda args, quiet=False: 0)
+
+    first = io.StringIO()
+    assert cli._follow_watch(_follow_args(), sleep=lambda s: None, out=first, polls=1) == 0
+    assert "before any listener" not in first.getvalue()  # a first listener starts at now
+
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write("TEAM 12:10 UTC — retired with their work: 1 note(s)\n")
+
+    again = io.StringIO()
+    assert cli._follow_watch(_follow_args(), sleep=lambda s: None, out=again, polls=1) == 0
+    assert "retired with their work: 1 note(s)" in again.getvalue()
+    assert "before any listener" not in again.getvalue()
+
+    # A replaced log is read from its start.
+    log.unlink()
+    log.write_text("TEAM fresh log\n", encoding="utf-8")
+    third = io.StringIO()
+    assert cli._follow_watch(_follow_args(), sleep=lambda s: None, out=third, polls=1) == 0
+    assert "fresh log" in third.getvalue()
+
+
+def test_a_cursor_ahead_of_the_database_is_brought_back(conn) -> None:
+    """D1: a cursor saved against a database that was since replaced must not hide every
+    event until the new one catches up."""
+    watch.cursor_path().parent.mkdir(parents=True, exist_ok=True)
+    watch.cursor_path().write_text("999999", encoding="utf-8")
+    with pytest.raises(KeyboardInterrupt):
+        watch.run(interval=1, out=io.StringIO(), sleep=_stop_after(1))
+    assert int(watch.cursor_path().read_text()) == watch.max_event_id(conn)
+
+    _closed_task_with_note_and_todo(conn)
+    memory_items.retire_due(conn)
+    out = io.StringIO()
+    with pytest.raises(KeyboardInterrupt):
+        watch.run(interval=1, out=out, sleep=_stop_after(1))
+    assert "retired with their work" in out.getvalue()
+
+
+def test_a_plan_line_that_lands_mid_tick_is_said_exactly_once(conn, monkeypatch) -> None:
+    """D1 (from the review of #166): plan news was read before the event scan took its
+    last id, so a line landing in between was said on this tick and again on the next."""
+    from middle_manager import plan_parts
+
+    real = plan_parts.news_since
+    landed: list[int] = []
+
+    def lands_mid_tick(c, after_event_id, **kwargs):
+        if not landed:  # the supervisor says something after the scan, before the read
+            landed.append(
+                store.append_event(
+                    c, kind="plan_part_started", payload={"said": "plan k: started part a"}
+                )
+            )
+        return real(c, after_event_id, **kwargs)
+
+    monkeypatch.setattr(plan_parts, "news_since", lands_mid_tick)
+    first = watch.tick(conn, since_event_id=watch.max_event_id(conn))
+    second = watch.tick(conn, since_event_id=first["last_event_id"])
+    third = watch.tick(conn, since_event_id=second["last_event_id"])
+
+    said = [snap["plans"].count("plan k: started part a") for snap in (first, second, third)]
+    assert said == [0, 1, 0]

@@ -1733,7 +1733,7 @@ def _detach_watch(args: argparse.Namespace, *, quiet: bool = False) -> int:
     def already(pid: int | None) -> int:
         if not quiet:
             print(
-                "a detached watch is already running"
+                "a watch is already running"
                 + (f" (pid {pid})" if pid else "")
                 + f"; log {daemon.log_path('watch')}"
             )
@@ -1764,7 +1764,7 @@ def _detach_watch(args: argparse.Namespace, *, quiet: bool = False) -> int:
                     interval=args.interval,
                     as_json=args.json,
                     exit_when_idle=args.exit_when_idle,
-                    lock_held=True,
+                    detached=True,
                 )
         finally:
             os.close(lock_fd)
@@ -1796,7 +1796,8 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     harness is listening. This is that: it starts the detached watch when none is
     running, prints each new line of its log as it lands, and records its pid so
     `mm status` can say when nothing is listening. Losing it orphans nothing: the
-    heartbeat keeps running and re-arming the listener is free.
+    heartbeat keeps running, and a re-armed listener first prints what the heartbeat
+    said while it was gone (``watch.follow_start``).
     """
     from middle_manager import daemon, watch
 
@@ -1806,25 +1807,51 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     log = daemon.log_path("watch")
     log.parent.mkdir(parents=True, exist_ok=True)
     me = os.getpid()
-    position = log.stat().st_size if log.exists() else 0
+    position, skipped = watch.follow_start(log)
     print(f"following the heartbeat at {log} (pid {me}); a tick wakes you", file=out, flush=True)
+    if skipped:
+        print(
+            f"({skipped} bytes of older heartbeat lines skipped; `mm watch --once` shows "
+            "the state now)",
+            file=out,
+            flush=True,
+        )
+    inode = log.stat().st_ino if log.exists() else None
+    if inode is not None and not skipped:
+        watch.save_follow_offset(log, position)  # from here on, nothing is missed
     stopped_said = False
+    # A harness ends its background monitor with SIGTERM: treat it like Ctrl-C, so
+    # the pid it recorded goes with it and `mm status` stops counting it as listening.
+    import signal as _signal
+
+    def _terminate(*_args) -> None:
+        raise KeyboardInterrupt
+
+    previous_term = None
+    with contextlib.suppress(ValueError):  # not the main thread: leave signals alone
+        previous_term = _signal.signal(_signal.SIGTERM, _terminate)
     try:
         while polls is None or polls > 0:
             if polls is not None:
                 polls -= 1
             if daemon.running_pid(watch.FOLLOWER) is None:
                 daemon.pid_path(watch.FOLLOWER).write_text(str(me), encoding="utf-8")
-            size = log.stat().st_size if log.exists() else 0
-            if size < position:  # the log was replaced: read the new one from its start
-                position = 0
+            info = log.stat() if log.exists() else None
+            size = info.st_size if info is not None else 0
+            if info is not None and (info.st_ino != inode or size < position):
+                # The log was replaced: read the new one from its start.
+                inode, position = info.st_ino, 0
             if size > position:
                 with open(log, encoding="utf-8", errors="replace") as fh:
                     fh.seek(position)
                     chunk = fh.read()
+                    if skipped and position and "\n" in chunk:
+                        chunk = chunk.split("\n", 1)[1]  # start on a whole line
+                    skipped = 0
                     position = fh.tell()
                 out.write(chunk)
                 out.flush()
+                watch.save_follow_offset(log, position)
             if daemon.running_pid("watch") is None:
                 if not stopped_said:
                     print(
@@ -1840,6 +1867,8 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     except KeyboardInterrupt:
         pass
     finally:
+        if previous_term is not None:
+            _signal.signal(_signal.SIGTERM, previous_term)
         if daemon.running_pid(watch.FOLLOWER) == me:
             with contextlib.suppress(OSError):
                 daemon.pid_path(watch.FOLLOWER).unlink()
@@ -2248,24 +2277,29 @@ def _cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
-def _heartbeat_line(*, busy: bool) -> str:
-    """Is the heartbeat running, and is anything listening to it? Loud only when it matters."""
+def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
+    """Is the heartbeat running, and is anything listening to it? Loud only when it matters.
+
+    ``busy`` is workers in flight or waiting; ``duties`` is the work only a tick moves
+    (``watch.duties``). Either makes a silent heartbeat a stall, and the one fix is
+    `mm watch --follow`: it starts the heartbeat if needed and wakes you on its ticks.
+    """
     from middle_manager import daemon, watch
 
     beat = daemon.running_pid("watch")
+    owed = busy or bool(duties)
+    why = f" ({'; '.join(duties)})" if duties and not busy else ""
+    fix = "arm `mm watch --follow` in your harness so its ticks wake you"
     if beat is None:
-        state = "not running"
-        if busy:
-            state += " — start it with `mm watch --detach`, then arm `mm watch --follow`"
-        return f"heartbeat: {state}"
+        return "heartbeat: not running" + (f"{why} — {fix}" if owed else "")
     if watch.listening():
-        return f"heartbeat: detached (pid {beat}), listener armed"
-    if busy:
+        return f"heartbeat: running (pid {beat}), listener armed"
+    if owed:
         return (
-            f"heartbeat: detached (pid {beat}), but nothing is listening to the heartbeat — "
-            "arm `mm watch --follow` in your harness so its ticks wake you"
+            f"heartbeat: running (pid {beat}), but nothing is listening to the heartbeat"
+            f"{why} — {fix}"
         )
-    return f"heartbeat: detached (pid {beat}), no listener"
+    return f"heartbeat: running (pid {beat}), no listener"
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -2294,7 +2328,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
         running = sum(counts.get(k, 0) for k in board.IN_FLIGHT)
         waiting = sum(counts.get(k, 0) for k in board.NEEDS_ME)
         print(f"tasks:   {running} in flight, {waiting} waiting on me")
-        print(_heartbeat_line(busy=bool(running or waiting)))
+        from middle_manager import watch as _watch
+
+        print(_heartbeat_line(busy=bool(running or waiting), duties=_watch.duties(conn)))
         nxt = board.next_steps(conn)
         blocked = board.waiting(conn)
         print(f"todos:   {len(nxt)} next, {len(blocked)} waiting")

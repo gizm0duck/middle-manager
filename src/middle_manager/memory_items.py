@@ -556,12 +556,18 @@ def _record_retirements(conn: sqlite3.Connection, closed: list[dict[str, Any]]) 
     )
 
 
-def retirement_news_since(conn: sqlite3.Connection, after_event_id: int) -> list[str]:
-    """Every retirement line recorded after ``after_event_id``, whichever process retired."""
+def retirement_news_since(
+    conn: sqlite3.Connection, after_event_id: int, *, upto: int | None = None
+) -> list[str]:
+    """Every retirement line recorded after ``after_event_id`` (through ``upto``).
+
+    Whichever process retired it. ``upto`` bounds the read to the events the caller
+    already counted, so a retirement landing between the two reads is never skipped.
+    """
     lines: list[str] = []
     for row in conn.execute(
-        "SELECT payload FROM events WHERE id > ? AND kind = ? ORDER BY id",
-        (after_event_id, RETIRED_EVENT),
+        "SELECT payload FROM events WHERE id > ? AND id <= ? AND kind = ? ORDER BY id",
+        (after_event_id, upto if upto is not None else 2**62, RETIRED_EVENT),
     ).fetchall():
         try:
             said = json.loads(row["payload"]).get("said")

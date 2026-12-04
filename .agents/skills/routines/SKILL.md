@@ -196,8 +196,9 @@ as missed and the schedule starts a fresh one; a run the user started from the
 app is never closed that way, only by your judgment or `mm app ack`. To drop a waiting run
 yourself, `mm app ack <id> --note "<why>"` on its request closes it as failed.
 
-**The heartbeat pattern.** There is no daemon. One harness timer drives every
-schedule: on each heartbeat tick, run
+**The heartbeat pattern.** The heartbeat drives every schedule (`mm watch
+--detach`, with `mm watch --follow` armed in your harness so its ticks wake you).
+When a tick names routines as due (`routines due: …`), run
 
 ```bash
 mm routine due --start
@@ -207,7 +208,7 @@ It starts each due routine exactly like `mm routine run`, marks the run as
 scheduled, and prints what you must do next for any run that stopped at a
 judgment step (the same read, decide, write, `continue` or `finish` as a manual
 run). `mm routine due` without `--start` only lists what is due; `--json` is for
-machines. Never arm one timer per routine. Each call is recorded, so when nothing
+machines. Never arm a timer of your own, let alone one per routine. Each call is recorded, so when nothing
 has called it lately the app tells the user that schedules aren't running.
 Schedules only run while a manager session is open.
 

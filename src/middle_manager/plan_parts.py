@@ -1278,16 +1278,21 @@ def _news(
     said.append(text)
 
 
-def news_since(conn: sqlite3.Connection, after_event_id: int) -> list[str]:
-    """Every plan line said after ``after_event_id``, whichever process said it.
+def news_since(
+    conn: sqlite3.Connection, after_event_id: int, *, upto: int | None = None
+) -> list[str]:
+    """Every plan line said after ``after_event_id`` (through ``upto``), whichever process said it.
 
     The supervisor advances plans too; reading the events rather than one call's
     return value is what lets the heartbeat relay news the supervisor got to first.
+    ``upto`` bounds the read to the events the heartbeat already counted, so a line
+    landing between its two reads is said on the next tick, exactly once.
     """
     marks = ",".join("?" for _ in NEWS_KINDS)
     rows = conn.execute(
-        f"SELECT payload FROM events WHERE id > ? AND kind IN ({marks}) ORDER BY id",
-        (after_event_id, *NEWS_KINDS),
+        f"SELECT payload FROM events WHERE id > ? AND id <= ? AND kind IN ({marks}) "
+        "ORDER BY id",
+        (after_event_id, upto if upto is not None else 2**62, *NEWS_KINDS),
     ).fetchall()
     lines = []
     for row in rows:
