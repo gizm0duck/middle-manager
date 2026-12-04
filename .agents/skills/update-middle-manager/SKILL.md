@@ -53,8 +53,10 @@ prompt; step 7 follows it. Note the harness commit you are on:
 
 `mm watch --stop`, then `mm supervisor stop`. Confirm with `mm supervisor status`
 (it must say no supervisor). `mm supervisor stop` interrupts every worker still
-running a turn, which is why step 1 lets live turns finish first; an interrupted
-turn lands `worker_stopped` and `mm resume` picks it up after the update. Do not
+running a turn, which is why step 1 lets live turns finish first. An interrupted
+turn is not recorded: the task stays `in_progress` with a dead process until
+`mm reconcile` (step 7) marks it `needs_recovery`, and `mm resume` picks it up;
+its uncommitted edits stay in the worktree. Do not
 kill workers by hand.
 
 ## 4. Pull the latest main
