@@ -447,6 +447,14 @@ def prepare(
     ensure_excluded(worktree, env.evidence_dir)
     evidence_path = str(Path(worktree) / env.evidence_dir)
     process_env = _resolved_variables(env, task_id=task_id, compose_project=project, db_port=port)
+    rules_line = None
+    try:
+        from middle_manager import repo_rules
+
+        rules_line = repo_rules.brief_line(conn, repo_row)
+    except (sqlite3.Error, KeyError, TypeError, ValueError):
+        # The rules line is a reference, never a reason a dispatch fails.
+        rules_line = None
     block = render(
         env,
         task_id=task_id,
@@ -457,6 +465,7 @@ def prepare(
         prior_attempt=prior_attempt,
         ends_at=ends_at,
         process_env=process_env,
+        rules_line=rules_line,
     )
     return PreparedEnvironment(
         block=block,
@@ -483,8 +492,13 @@ def render(
     prior_attempt=None,
     ends_at: str = "done",
     process_env: dict[str, str] | None = None,
+    rules_line: str | None = None,
 ) -> str:
-    """The block itself. Markdown, one bullet per fact, no prose to drift."""
+    """The block itself. Markdown, one bullet per fact, no prose to drift.
+
+    ``rules_line`` names the repository's own rule files as ``path@blob`` (issue
+    #148), so the worker and the reviewers can tell if a rule moved under them.
+    """
     lines = [f"## {HEADING}", ""]
     if prior_attempt is not None:
         # A re-dispatch: the worker hears how the last try ended before it starts,
@@ -518,6 +532,8 @@ def render(
     )
     if env.local_gate:
         lines.append(_exact_gate_line(env.local_gate, resolved))
+    if rules_line:
+        lines.append(rules_line)
     if compose_project:
         port_text = (
             f" and host port **{db_port}** (`{env.db_port_variable}`)"
