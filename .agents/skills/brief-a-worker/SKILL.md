@@ -87,6 +87,17 @@ under Goals or Intent:
 When the capability is too big for one block, outline all of them and write this
 block's brief. What it teaches you may change the next one.
 
+## 0b. A research brief asks the worker to step back before it reports
+
+When the task's deliverable is an answer rather than a diff (an investigation, a
+review, a comparison, "find out why"), the brief tells the worker to step back
+before it reports, as the runtime contract's
+["Step back before you answer"](../../../docs/manager-runtime.md#step-back-before-you-answer)
+describes: check its preliminary answer for what it didn't read or couldn't see,
+what it inferred rather than verified, and what may be out of date (name the ref and
+the time it read), and whether a ranking measures outcomes rather than attempts or
+volume. Its report then says what that changed and lists what is still unverified.
+
 ## 1. The packet itself
 
 - **Durable file, never a shell substitution.** Write the brief under
@@ -358,10 +369,12 @@ add`; see the runtime contract, "Work in several parts"), every part has its own
 brief and the plan file points at it. Each one must pass `mm brief lint` with no
 findings, or the plan is refused, and it is linted again, strictly, when the part
 starts. Nobody is watching at that moment. A part that is stacked starts from the
-branch of the part below while that part is still being written, so its brief says
-what it may assume from the part below (the names and files that part's own brief
-commits to), not what that part's finished diff will contain. A part that waits
-for a merge starts from `main` after the merge, and its brief says so.
+branch of the part below once that part has passed review (not after its merge), so
+its brief can say what the reviewed part below actually delivered; write it then,
+with `mm plan brief`, if the part was only outlined. Only a part asked to start
+alongside the one below (`started`) has to assume what that part's own brief
+commits to. A part that waits for a merge starts from `main` after the merge, and
+its brief says so.
 
 ## 8. Before you send it
 

@@ -64,6 +64,13 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
   the exact ref. Fetch it in the base clone (`git -C <base clone> fetch <remote>
   <sha>`) or register the repository, have the check run again, and only then post
   anything from it.
+- **The report is a preliminary answer; step back before you accept or relay it.**
+  Run the runtime contract's
+  ["Step back before you answer"](../../../docs/manager-runtime.md#step-back-before-you-answer)
+  over it: what the worker didn't read or couldn't see, what it inferred and
+  reported as fact, what has changed since it looked (the head moved, main merged
+  something), and whether a ranking it gives measures outcomes. Check what drives
+  your verdict; what you can't, say is unverified when you report it.
 
 ## 2. One consolidated rubric, then one verdict
 
@@ -184,7 +191,8 @@ approvals people already gave, and delays the fix the pull request exists to shi
 
 `mm review approve <id>` at the exact head (with any `--risk` changes), then
 `mm deliver <id>`, which also needs the final report bound to that head — it opens the
-pull request against the task's recorded stack parent (dispatched with `--base`),
+pull request against the task's recorded stack parent (dispatched with `--stack-on`
+or `--base`),
 or against `main` for a bottom layer; pass `--base` only to override. Then tell the
 user in plain terms what landed, what was flagged and not done, and what needs them,
 naming the stack and the layer rather than each PR as separate work.
@@ -211,5 +219,7 @@ out of order are not a reason either: when the bottom layer took `main` in and g
 says a layer "is not a linear descendant" of the one below, `mm stack merge`
 updates the layers above with `gh pr update-branch` (never a force-push) and stops;
 run it again once their CI is green. If a task in the stack is resumed or re-delivered
-after a layer below merged, fetch and reset its worktree to the rebased remote
-branch first — never force-push a stale head over it.
+after a layer below merged, `mm resume` and `mm deliver` move a worktree that holds
+nothing new onto the rebased remote branch themselves, and refuse when both sides
+hold commits; then which commits survive is your call. Never force-push a stale
+head over it.

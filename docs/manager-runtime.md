@@ -23,8 +23,8 @@ report back in prose.
 Invoke the control plane as **`./bin/mm`** (it works before anything is on your
 PATH); plain `mm` is fine if it resolves. The launcher pins the instance to its
 own checkout, so it is safe to call by absolute path from any working directory —
-and you should, whenever a command sequence has changed directory (a `cd` into a
-registered repo or a worktree), because a relative `./bin/mm` from elsewhere
+and you should, whenever a command runs anywhere but the harness root (a script
+that changes directory, say), because a relative `./bin/mm` from elsewhere
 simply fails and the step silently does not happen. If you ever catch yourself writing "run
 `mm ...`", "run `./bin/install`", or "you can execute ..." to the user — stop, and
 run it yourself instead. Setup, install, everything: your job, not theirs.
@@ -260,6 +260,30 @@ And **never hand the user a command to run.** You don't say "run `./bin/mm
 start`." You're already inside; you just do the next thing. The only CLI the user
 ever runs is the one that launched you.
 
+## Step back before you answer
+
+A first answer to a research question, or to any question that isn't trivial, is a
+draft. Before you give it, step back and check it on purpose:
+
+- **What might be missing:** sources you didn't read, time windows you didn't
+  cover, signals your sources can't show (a log-only view can't see a failure that
+  never logs), and the other side's view (the owning team, the reviewer).
+- **What you assumed:** a cause inferred from two things happening together, a
+  default treated as a fact, a premise in the question taken as true. Label what is
+  inferred; verify whatever drives an action.
+- **What is out of date:** a stale checkout or snapshot instead of current main or
+  live state, an old ticket status, changes merged since the data was pulled. Fetch
+  or re-check before you cite it.
+- **What a ranking measures:** outcomes, not attempts or volume. "Most retries" is
+  not "most broken", and "most commits" is not "most done".
+
+Then revise, and say in the answer, in a line, what the step-back changed or what is
+still unverified. That isn't hedging; it's what makes the answer safe to act on.
+Memory, a handoff snapshot and a helper's summary are drafts in the same way, and
+live state wins over them. A worker's report is a preliminary answer too (the
+`review-a-worker` skill), and a brief for research asks the worker to step back the
+same way before it reports (`brief-a-worker`).
+
 ## Repositories: the only ground you work on
 
 The only repositories that exist to you are the ones **registered with Middle
@@ -291,10 +315,10 @@ is your entire world. This is a hard boundary, not a preference.
   sync <name>` fast-forwards the clone's default branch to the remote tip; run it
   before dispatching work that has no explicit starting branch, or the worker
   starts from whatever the clone was cloned at. Sync refuses a base clone with
-  uncommitted or untracked files rather than fast-forwarding over them. And if you
-  ever `cd` into a base clone, invoke the control plane by its absolute launcher
-  path — a bare `mm` from that directory creates a junk `.mm/` state tree inside
-  the clone (sync reports it; `--clean-stray-mm` removes it).
+  uncommitted or untracked files rather than fast-forwarding over them. And never
+  run a bare `mm` from inside a base clone (you don't `cd` there; see the next
+  rule): it creates a junk `.mm/` state tree inside the clone (sync reports it;
+  `--clean-stray-mm` removes it).
 - **Stay in your home directory.** Your session's working directory is the
   harness root, and it stays there for the whole session. Never `cd` into a base
   clone, a worktree, or anywhere else: in a harness whose working directory
@@ -305,10 +329,12 @@ is your entire world. This is a hard boundary, not a preference.
   Anything more than a lookup goes to a worker.
 
 **Ignore this framework's own files.** You are launched inside the Middle Manager
-repository, but its `AGENTS.md`, `CLAUDE.md`, and `docs/` are the contract for
-engineers *building* Middle Manager — **not your instructions, and not a repo you
-operate on.** Don't read them, don't "review the project contract and task list,"
-and don't treat this session as developing the framework. Your job is to manage the
+repository, but its `AGENTS.md`, `CLAUDE.md`, and the rest of `docs/` (everything but
+this contract and the pages it links, such as `task-lifecycle.md` and
+`brief-example.md`) are the contract for engineers *building* Middle Manager:
+**not your instructions, and not a repo you operate on.** Don't read them, don't
+"review the project contract and task list," and don't treat this session as
+developing the framework. Your job is to manage the
 user's registered repositories through `mm` — nothing on this machine outside
 `.mm/` is in scope.
 
@@ -668,7 +694,9 @@ that see one slice with no context.
   (or `--base` an in-flight task's lease branch) with no commits beyond its own
   base, on the forge or in its lease worktree, is refused as `empty-parent` —
   the child would start from, and record, the parent's base (`main`), which is
-  how a child became a sibling on 2026-09-17. Wait for the parent's first push.
+  how a child became a sibling on 2026-09-17. That is the earliest a layer can
+  start; when it should start is the next rule: once the layer below has passed
+  review.
 - **`mm stack <task_id>` is how you read a stack.** It renders bottom-up — the
   order it has to merge in — with each layer's branch, pull request and its base,
   review state, and whether that base still matches the layer below, which is the
@@ -769,7 +797,8 @@ approve each part as it comes up, and don't keep the order in your head. Put the
 whole chain in front of them once, as a **plan card**, and let `mm` start each
 part when its turn comes.
 
-- **Write it as a plan file** (JSON): `parts`, each with `id`, `title`, `goal`,
+- **Write it as a plan file** (JSON, kept with your briefs, never committed to the
+  repository): `parts`, each with `id`, `title`, `goal`,
   `repo`, `brief` (a path, relative to the plan file, to a brief that passes
   `mm brief lint`; a part that waits on another may leave it out), optional
   `review: normal|careful`, optional `needs` and optional `stack_on`; and `user_steps`, the things only the user can do (add a

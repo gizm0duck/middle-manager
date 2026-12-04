@@ -188,7 +188,8 @@ the plan; anything they would have to look up gets rewritten.
 
 - **Plumbing is the script's job, not yours.** Don't hand-roll `lavish-axi poll`,
   `&`, `nohup`, or pidfiles inline — call `lavish-review`.
-- **A frozen prompt is never acceptable.** The only thing you legitimately block on
-  is the runtime's own `mm wait`, which returns on the next actionable event.
+- **A frozen prompt is never acceptable.** The only thing you ever block on is
+  producing your reply. `mm wait` is a scripting primitive; in a live turn use it
+  only as a non-blocking drain (`--timeout 0`), as the runtime contract says.
 - Keep the machinery backstage in what you tell the user: "I've put the plan up for
   you to mark up" — not the command you ran.

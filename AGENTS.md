@@ -69,7 +69,9 @@ credentials.
   [gitleaks](https://github.com/gitleaks/gitleaks) (`brew install gitleaks`). The
   `pre-commit` hook refuses every commit without it, and it scans each commit for
   secrets.
-- Run `make lint`, `make fmt`, and `make test` before marking work complete.
+- Run `make lint`, `make fmt`, and `make contribution-check BASE=origin/main` (the
+  tests your change touches; `TESTS=all` when it reaches past them, as the
+  `improve-middle-manager` skill says) before marking work complete.
 - Keep edits small and gated by the current milestone in
   [`implementation_plans/initial-plan.md`](implementation_plans/initial-plan.md).
 - **No trackers in the repo.** Do not commit task logs, progress journals, review

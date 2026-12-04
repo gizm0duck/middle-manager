@@ -135,14 +135,19 @@ stripes, tinted panels, chips, all-caps or matching cards; color only for troubl
    link to the question you asked the owning team, and when they answer, correct
    it in place under the same key: the guess becomes their answer, with a link to
    it.
-4. **Store it** as a document: `mm doc add --key K --title "…" --file update.html
+4. **Step back before you store it,** as the runtime contract's
+   ["Step back before you answer"](../../../docs/manager-runtime.md#step-back-before-you-answer)
+   asks: what you didn't read or couldn't see, what you inferred, what may have
+   changed since you pulled it, and whether a ranking measures outcomes. Fix what
+   that finds; what you can't settle goes under *Not verified*.
+5. **Store it** as a document: `mm doc add --key K --title "…" --file update.html
    --kind document`, and give the user the URL `mm doc add` prints.
-5. **Render it and look** before handing it over: open it in the Command Center,
+6. **Render it and look** before handing it over: open it in the Command Center,
    expand a `<details>`, check that every link works and that it fits one read.
-6. **When the user corrects a fact,** fix the document under the same key (a new
+7. **When the user corrects a fact,** fix the document under the same key (a new
    revision; the app marks what changed) and tell them in one line what changed.
    Leave the rest of the text exactly as it was: a comment stays on a part whose
    text did not change, and one on a rewritten part is listed as on an earlier
    version.
-7. **Share outside the app** only when asked: `mm doc export K`, then follow the
+8. **Share outside the app** only when asked: `mm doc export K`, then follow the
    `export-proposals` skill to check the file before it goes anywhere.

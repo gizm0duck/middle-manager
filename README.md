@@ -141,7 +141,7 @@ works end to end right now:
   downloaded, checksum-verified, and pinned during setup.
 
 Want the milestone-by-milestone paper trail and the stuff I'm still building? It's
-in [`docs/tasks.md`](docs/tasks.md) and
+in the commit history and merged pull requests, and in
 [`implementation_plans/initial-plan.md`](implementation_plans/initial-plan.md). I
 keep my own notes; occupational hazard.
 
@@ -204,7 +204,7 @@ mm worktree list                       # every leased slot: task, state, size
 mm worktree prune --dry-run            # what finished work is still holding disk
 mm dispatch --repo your-repo --title "add health endpoint" --provider claude
 mm dispatch ... --accept-preflight gate --reason "target lands in the parent PR"   # wave one trust check through, on the record
-mm wait <run_id>                       # block until something needs a human
+mm wait <run_id> --timeout 0           # drain events without blocking (a blocking wait is for scripts)
 mm answer <task_id> --answer "use /v2/health" --scope run   # recorded + reused
 mm decision list                       # inspect / invalidate / forget my memory
 mm report <task_id> --file report.md   # worker's final report: five headings, seven risk ratings
@@ -270,8 +270,9 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
 - `memory/` — durable, human-readable notes in two tiers: per-instance/manager
   (`preferences.md`, `relationships.md`, `tasks.md` — the manager's work board — and
   `improvements.md` — aligned performance experiments)
-  and the per-repo shared worker workspace (`repos/<name>/notes.md`, `tasks.md` — a
-  progress log workers write and the manager peeks at) so learnings survive sessions.
+  and the per-repo shared worker workspace (`repos/<name>/notes.md`, and `tasks.md`
+  for the repo's durable follow-ups; live progress is `mm progress`, in state) so
+  learnings survive sessions.
 - `tools/`, `worktree-pools/`, `run/` — companions, task worktrees, and supervisor
   sockets.
 - `probes/` — raw provider-probe evidence.
@@ -308,13 +309,12 @@ manager-owned supervisor; it counts active provider executions, not completed
 worktrees awaiting review. The manager should serialize dispatch and resume calls,
 never issue a duplicate resume for a live task, and keep one writer per shared module.
 If a launch failure leaves stale runner state, check worker health and reconcile it
-before retrying. If an automatic continuation is refused because capacity filled in
-the meantime, manually resume it after a slot opens.
+before retrying. An automatic continuation that loses a capacity race stays queued
+and is retried when a slot frees or on `mm reconcile`; you may also resume it by hand.
 
-This iteration does not provide a cross-process lock, a distributed scheduler, or
-durable automatic-continuation retries. Do not run multiple supervisors for one
-`.mm` home. The cap is an operational guardrail, not a hard dollar budget or a
-distributed-concurrency guarantee.
+One supervisor per `.mm` home is enforced by an exclusive lock; a second one refuses
+and changes nothing. There is no distributed scheduler. The cap is an operational
+guardrail, not a hard dollar budget or a distributed-concurrency guarantee.
 
 Codex workers receive their concrete model and `model_reasoning_effort` on both start
 and resume. The current Claude adapter does not forward the configured reasoning

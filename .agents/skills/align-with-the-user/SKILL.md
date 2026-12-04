@@ -31,10 +31,12 @@ between options, or plan they must approve is one thing.
 | A rich proposal that is mostly reading (a write-up, mocks, a side-by-side comparison) | A proposal in the Command Center (`mm doc add`) for the reading, and its decisions as cards on the deck |
 | Many interconnected things: a proposal or decision with dependencies, three or more pieces whose relationships are the point | A map in the Command Center (`mm map add`, the `connected-maps` skill); its decisions go on its nodes and become cards |
 | One or two questions with clear options | The chat, each question standing on its own |
-| A status report, an outcome, a finished answer | The chat |
+| A short progress report, an outcome, a finished answer | The chat (a written status update or meeting brief is a document: the `status-update` skill) |
 
 Don't split a larger set across several chat turns to stay under the line. When
-the count is borderline, use the deck.
+the count is borderline, use the deck. First-run onboarding, before a config exists
+and the app can run, is the exception: it stays in the chat, as the runtime
+contract's "First contact" describes.
 
 The deck is the Command Center's *Your desk*, on its home page: the local web app the
 supervisor runs, rendered live from mm state, holding every call that waits on the

@@ -53,8 +53,10 @@ init` scaffolds the instance tier and seeds a directory per registered repo.
   `mm task <id>` (latest report) or `mm memory show --repo <name>` (the log) rather than
   asking — the narrative is already there.
 - **Review the plan early; steer if it's wrong.** Read the plan report while course is
-  still cheap to change: if the approach is off, `mm steer <task_id> --message ...` (or
-  `mm resume <task_id> --message ...`) — don't wait to reject the finished diff. The
+  still cheap to change, fact-check it and record the review with `mm review plan`
+  (the `review-a-worker` skill); `mm resume` and `mm steer` refuse until you do. If the
+  approach is off, request changes there (or `mm steer <task_id> --message ...`).
+  Don't wait to reject the finished diff. The
   supervisor flags `plan_missing` (no plan past the grace period) and `worker_quiet`
   (silent past the threshold) as actionable events; `mm health` shows the team on demand.
 
@@ -63,8 +65,9 @@ init` scaffolds the instance tier and seeds a directory per registered repo.
 - **At session start**, read the per-instance tier (`preferences.md`,
   `relationships.md`, `tasks.md`, and `improvements.md`). When the user names a repo,
   also read its `repos/<name>/` (`notes.md`, and `tasks.md` if relevant) before doing
-  anything on it. Treat these as ground truth — don't re-derive what's already
-  written.
+  anything on it. Don't re-derive or re-ask what's already written, but a note can
+  be out of date: re-check one against live state before it drives an action (the
+  runtime contract's "Step back before you answer"), and fix it when it's wrong.
 - **Before asking the user**, check memory (and durable decisions, `mm decision
   list`). If the answer is on file, use it; don't make them repeat themselves.
 
