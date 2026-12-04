@@ -67,7 +67,8 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
 
 ## 1. Read everything the worker filed, first
 
-- `mm progress <id>` is the report; `mm task <id>` shows only the latest note.
+- `mm progress <id> --history` is the full log; `mm progress <id>` and
+  `mm task <id>` show only the latest note.
   Read the whole log before calling anything "missing" — a worker was nearly sent
   back for evidence it had already filed.
 - `mm review show <id>` prints the latest report above the diffstat. The diff you

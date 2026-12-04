@@ -1,8 +1,9 @@
 """Worker routing and hard ceiling enforcement.
 
 The runtime — not the manager prompt — enforces the configured worker ceiling.
-Routing selects the smallest eligible worker profile and escalates only on
-explicit request, never above the ceiling.
+Routing gives a task the worker default, the ceiling for a contract-heavy brief
+(``routing.contract_signals``), or what ``--model``/``--reasoning`` asked for, and
+never anything above the ceiling: an explicit request above it is refused.
 """
 
 from __future__ import annotations

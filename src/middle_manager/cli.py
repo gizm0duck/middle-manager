@@ -1206,7 +1206,7 @@ def _cmd_review(args: argparse.Namespace) -> int:
             if latest is not None:
                 print(
                     f"worker report ({latest['phase']}, {len(reports)} report(s); "
-                    f"full log: mm progress {args.task_id}):"
+                    f"full log: mm progress {args.task_id} --history):"
                 )
                 print(latest["note"] or "(no note)")
                 print()
@@ -2647,8 +2647,10 @@ def build_parser() -> argparse.ArgumentParser:
             "then owes a `## Prior attempt` section and the worker's block names how it ended"
         ),
     )
-    dispatch.add_argument("--model", default=None, help="worker model (clamped to ceiling)")
-    dispatch.add_argument("--reasoning", default=None, help="worker reasoning (clamped to ceiling)")
+    dispatch.add_argument("--model", default=None, help="worker model (refused above the ceiling)")
+    dispatch.add_argument(
+        "--reasoning", default=None, help="worker reasoning (refused above the ceiling)"
+    )
     dispatch.add_argument(
         "--run-id", dest="run_id", type=int, default=None, help="attach to an existing run"
     )
