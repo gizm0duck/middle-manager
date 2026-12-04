@@ -55,27 +55,74 @@ def _require_merge_authority() -> None:
         raise StackError(MERGE_OFF)
 
 
+def _merge_chain(conn, identifier: int) -> list | None:
+    """Every layer a merge of ``identifier`` stands on: a task's stack, or a run's stacks.
+
+    A run is the stacks of its live tasks, each walked in full, so a closed layer
+    below one of them is seen here exactly as it is when the task is named.
+    """
+    if store.get_task(conn, identifier) is not None:
+        return stacks._chain_for_task(conn, identifier)
+    if store.get_run(conn, identifier) is None:
+        return None  # stack_layers names the missing task or run
+    chain: list = []
+    seen: set[int] = set()
+    for task in stacks.run_layers(conn, identifier):
+        for row in stacks._chain_for_task(conn, int(task["id"])):
+            if int(row["id"]) not in seen:
+                seen.add(int(row["id"]))
+                chain.append(row)
+    return chain
+
+
+def _merged_on_forge(conn, task) -> str | None:
+    """The merge commit of a task's pull request if the forge says it merged, else None."""
+    if not task["branch"]:
+        return None
+    slug, _default, cwd = stacks._repo_context(conn, task)
+    try:
+        return _merge_sha(stacks.pull_request_for(task["branch"], cwd=cwd, slug=slug))
+    except Exception:  # noqa: BLE001 - no answer is "not known to have merged"
+        return None
+
+
 def _refuse_live_workers(identifier: int) -> None:
-    """Refuse, before anything touches the forge, a stack with a layer still being worked.
+    """Refuse, before anything merges, a stack with a layer still being worked or abandoned.
 
     Once a layer merges on the forge its merge is recorded whatever its worker is
-    doing, so the only safe moment to stop is before the first merge. Read from
-    state only: the same layers ``stacks.stack_layers`` would walk, unmerged ones.
+    doing, so the only safe moment to stop is before the first merge. The layers
+    are the ones ``stacks.stack_layers`` would walk, unmerged ones, read from state.
+    A closed or cancelled layer is the one exception that asks the forge: if its
+    pull request did merge there, that merge is recorded and the stack goes on.
     """
-    from middle_manager.delivery import live_worker, refusal_for_live_worker
+    from middle_manager.delivery import live_worker, record_merged, refusal_for_live_worker
 
     conn = init_db()
-    if store.get_task(conn, identifier) is not None:
-        chain = stacks._chain_for_task(conn, identifier)
-    elif store.get_run(conn, identifier) is not None:
-        chain = conn.execute(
-            "SELECT * FROM tasks WHERE run_id = ? ORDER BY id", (identifier,)
-        ).fetchall()
-    else:
-        return  # stack_layers names the missing task or run
+    chain = _merge_chain(conn, identifier)
+    if chain is None:
+        return
     for task in chain:
-        if task["merged_at"]:
+        if task["merged_at"] or task["merged_sha"]:
             continue
+        if task["status"] in stacks._ABANDONED:
+            task_id = int(task["id"])
+            merged = _merged_on_forge(conn, task)
+            if merged:
+                record_merged(
+                    task_id,
+                    merged,
+                    note=f"mm stack merge found task {task_id}'s pull request merged on the forge",
+                    keep_closed=True,
+                )
+                continue
+            # Merging through it would also flip a closed task to `delivered`.
+            raise StackError(
+                f"layer task {task_id} is {task['status']}, so nothing can merge through it. "
+                "Close its pull request on the forge if it is still open, and dispatch the "
+                "work stacked on it again on a live layer (`mm dispatch --stack-on <task>`) "
+                f"or on the default branch. If it did merge, `mm deliver {task_id} --merged "
+                "<sha>` records that and the stack can go on. Nothing was merged."
+            )
         live = live_worker(conn, task)
         if live:
             raise StackError(
@@ -527,10 +574,13 @@ def _retarget_children(conn, task, *, new_base: str) -> list[dict]:
         raise StackError("cannot retarget child pull requests because plain `gh` is unavailable")
     slug, _default, parent_cwd = stacks._repo_context(conn, task)
     changed = []
+    # A closed or cancelled child is not part of the stack any more; its worktree
+    # may be gone, and its pull request is not ours to move.
+    marks = ",".join("?" for _ in stacks._ABANDONED)
     children = conn.execute(
         "SELECT * FROM tasks WHERE stacked_on_task = ? "
-        "AND (merged_sha IS NULL OR merged_sha = '') ORDER BY id",
-        (task["id"],),
+        f"AND (merged_sha IS NULL OR merged_sha = '') AND status NOT IN ({marks}) ORDER BY id",
+        (task["id"], *stacks._ABANDONED),
     ).fetchall()
     for child in children:
         if not child["branch"]:
@@ -571,6 +621,16 @@ def _merge_one(pr_number: int, *, cwd: str | None, slug: str | None) -> str | No
     return None
 
 
+def _targets_a_merged_parent(conn, layer, default_branch: str) -> bool:
+    """Does this layer's pull request still target the branch of a parent that merged?"""
+    if layer.parent_task_id is None or not layer.pr_base or layer.pr_base == default_branch:
+        return False
+    parent = store.get_task(conn, int(layer.parent_task_id))
+    if parent is None or not (parent["merged_sha"] or parent["merged_at"]):
+        return False
+    return layer.pr_base == parent["branch"]
+
+
 def _merge_layer_by_layer(
     identifier: int,
     result: StackMergeResult,
@@ -600,6 +660,30 @@ def _merge_layer_by_layer(
             result.stopped = f"task {layer.task_id} disappeared before merge"
             return result
         slug, default_branch, cwd = stacks._repo_context(conn, task)
+        if _targets_a_merged_parent(conn, layer, default_branch):
+            # Merged on the forge by hand, so `mm` never retargeted what sat on it.
+            # Merging now would land this layer in a branch that is already done.
+            parent = store.get_task(conn, int(layer.parent_task_id or 0))
+            try:
+                moved = _retarget_children(conn, parent, new_base=default_branch)
+            except StackError as exc:
+                result.stopped = str(exc)
+                return result
+            result.retargeted.extend(moved)
+            if not any(item.get("task_id") == layer.task_id for item in moved):
+                result.stopped = (
+                    f"PR #{layer.pr_number} still targets {layer.pr_base}, the branch of task "
+                    f"{layer.parent_task_id}, which has already merged, and the forge did not "
+                    f"let `mm` move it. Retarget it to {default_branch} on the forge, then run "
+                    "`mm stack merge` again."
+                )
+                return result
+            result.stopped = (
+                f"PR #{layer.pr_number} still targeted {layer.pr_base}, the branch of task "
+                f"{layer.parent_task_id}, which has already merged. It now targets "
+                f"{default_branch}; run `mm stack merge` again once its checks have run there."
+            )
+            return result
         no_ci, repo_name = _repo_facts(conn, task)
         try:
             checks = layer_checks(layer.pr_number, cwd=cwd, slug=slug)
