@@ -72,8 +72,11 @@ credentials.
 - Run `make lint`, `make fmt`, and `make contribution-check BASE=origin/main` (the
   tests your change touches; `TESTS=all` when it reaches past them, as the
   `improve-middle-manager` skill says) before marking work complete.
-- Keep edits small and gated by the current milestone in
-  [`implementation_plans/initial-plan.md`](implementation_plans/initial-plan.md).
+- Keep edits small: one building block per pull request, as the
+  [`improve-middle-manager`](.agents/skills/improve-middle-manager/SKILL.md) skill
+  defines it.
+- Copy no source from Firstmate, vendor no companion tool's tree, and keep tmux out
+  of the worker protocol.
 - **No trackers in the repo.** Do not commit task logs, progress journals, review
   surfaces, feedback sidecars, or any other running record (the former
   `docs/tasks.md` was one; `.lavish/` is another). Two branches appending to one
