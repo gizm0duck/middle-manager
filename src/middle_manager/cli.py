@@ -1384,6 +1384,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            outside = _base_outside_below(conn, task)
+            if outside:
+                print(f"review error: {outside}", file=sys.stderr)
+                return 1
             try:
                 # Check every override (and that there is a report to override) before
                 # the approval is written, so a typo cannot leave half a review behind.
@@ -3703,6 +3707,38 @@ def _has_pull_request(conn, task) -> bool:
     except ValueError:
         return False
     return bool(payload.get("pr_url") or payload.get("pr_exists"))
+
+
+def _base_outside_below(conn, task) -> str | None:
+    """Why this approval's range would leave a commit below it unreviewed, or None.
+
+    Said at approve time so it is heard early; `mm stack merge` refuses it anyway.
+    Only a definite answer refuses here: with no reviewed head below yet, or a
+    forge that can't be read, the merge decides.
+    """
+    from middle_manager import gh_stack, stack_merge
+    from middle_manager.review import ReviewError, _recorded_base
+    from middle_manager.state import store
+
+    try:
+        base = _recorded_base(conn, task)
+    except ReviewError:
+        return None  # the approval itself says so
+    lower_id = task["stacked_on_task"]
+    lower = store.get_task(conn, int(lower_id)) if lower_id else None
+    below = None
+    if lower is not None and not (lower["merged_sha"] or lower["merged_at"]):
+        below, _event, _why = stack_merge._approved_head(conn, int(lower_id))
+        if below is None:
+            return None
+    try:
+        ctx = gh_stack.repo_context(conn, task)
+    except Exception:  # noqa: BLE001 - no context, no early word; the merge checks
+        return None
+    inside, why = stack_merge.base_below(
+        conn, task, below, cwd=ctx.cwd, default_branch=ctx.base, base=base
+    )
+    return why if inside is False else None
 
 
 def _worktree_gone(task) -> str | None:

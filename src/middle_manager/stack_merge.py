@@ -487,6 +487,102 @@ def _unreviewed_head(conn, layer, *, cwd, slug) -> tuple[str | None, str | None]
     )
 
 
+def _contains(cwd: str | None, ancestor: str | None, head: str | None) -> bool | None:
+    """Is ``ancestor`` in ``head``'s history? ``None`` when git can't tell."""
+    if not cwd or not ancestor or not head:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", cwd, "merge-base", "--is-ancestor", ancestor, head],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {0: True, 1: False}.get(proc.returncode)
+
+
+def _default_tip(cwd: str | None, remote: str, branch: str) -> str | None:
+    """The default branch's head as the forge reports it, fetched here; ``None`` if unread.
+
+    Asked of the forge, not read from a local ref: refs are shared with every
+    worker's worktree, so a local branch proves nothing.
+    """
+    if not cwd:
+        return None
+    proc = subprocess.run(
+        ["git", "-C", cwd, "ls-remote", remote, f"refs/heads/{branch}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    tip = _full((proc.stdout or "").split("\t", 1)[0]) if proc.returncode == 0 else None
+    if tip:
+        subprocess.run(
+            ["git", "-C", cwd, "fetch", "--quiet", remote, branch],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return tip
+
+
+def _reviewed_base(conn, task) -> str | None:
+    """The commit the newest review measured this task's work from."""
+    row = conn.execute(
+        "SELECT base_sha FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+        (int(task["id"]),),
+    ).fetchone()
+    return _full(row["base_sha"] if row is not None else None) or _full(task["base_sha"])
+
+
+def base_below(
+    conn,
+    task,
+    below: str | None,
+    *,
+    cwd: str | None,
+    default_branch: str,
+    base: str | None = None,
+) -> tuple[bool | None, str]:
+    """Does this layer's reviewed range start inside the accepted layer below it?
+
+    A review shows ``base..head``. When ``base`` is not in the layer below (the
+    accepted head of the layer under it, or the default branch for the bottom
+    layer), whatever sits between them merges inside this layer and no review
+    listed it: a lower layer that dropped a commit by a reset after this one was
+    built on it leaves exactly that. ``below=None`` means the default branch, read
+    from the forge. Returns whether it does (``None``: can't tell) and what to say.
+    """
+    task_id = int(task["id"])
+    base = _full(base) or _reviewed_base(conn, task)
+    lower_id = task["stacked_on_task"]
+    # The worktree holds the task's commits; the base clone shares them with it.
+    cwd = stacks.existing_dir(task["worktree_path"], cwd)
+    if below is None:
+        below = _default_tip(cwd, _forge_remote(task), default_branch)
+        under = f"the default branch {default_branch}"
+        again = f"on {default_branch} (`mm dispatch`)"
+    else:
+        under = f"the reviewed head {below[:12]} of the layer below (task {lower_id})"
+        again = f"stacked on task {lower_id} (`mm dispatch --stack-on {lower_id}`)"
+    inside = _contains(cwd, base, below)
+    if inside:
+        return True, ""
+    where = f"task {task_id}'s work was reviewed from {_sha_words(base)}"
+    rebuild = (
+        f"This layer must be rebuilt and reviewed again: close it (`mm task close {task_id} "
+        f'--reason "rebuilt"`), dispatch its work again {again}, and review the new layer'
+    )
+    if inside is None:
+        return None, (
+            f"{where}, and mm could not tell whether that commit is in {under}, so it "
+            f"can't show that everything under this layer was reviewed. {rebuild}"
+        )
+    return False, (
+        f"{where}, which is not in {under}: the layer below was rewritten after this "
+        f"layer was built on it, so a commit under this layer is in no review. {rebuild}"
+    )
+
+
 def _repo_facts(conn, task) -> tuple[bool, str]:
     """Whether the task's repo declared it has no CI, and the repo's name."""
     from middle_manager import repos
@@ -858,6 +954,15 @@ def _merge_atomically(
     if moved:
         result.stopped = "nothing was merged: " + "; ".join(moved)
         return result
+    # Each layer's reviewed range must start inside the accepted layer below it, the
+    # bottom one inside the default branch; otherwise a commit merges unreviewed.
+    for index, layer in enumerate(pending):
+        task = store.get_task(conn, layer.task_id)
+        below = checked[pending[index - 1].task_id] if index else None
+        inside, why = base_below(conn, task, below, cwd=ctx.cwd, default_branch=ctx.base)
+        if not inside:
+            result.stopped = f"nothing was merged: {why}"
+            return result
 
     # A bottom layer that took the default branch in (a repository that requires
     # up-to-date branches) leaves every layer above it off the chain, and GitHub
@@ -1159,6 +1264,10 @@ def _merge_layer_by_layer(
             )
             return result
         head, moved = _unreviewed_head(conn, layer, cwd=cwd, slug=slug)
+        if not moved and head:
+            # The lowest unmerged layer sits on the default branch.
+            inside, why = base_below(conn, task, None, cwd=cwd, default_branch=default_branch)
+            moved = None if inside else why
         if moved or not head:
             more = " more" if result.merged else ""
             result.stopped = f"{moved}. Nothing{more} was merged"

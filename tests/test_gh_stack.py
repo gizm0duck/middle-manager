@@ -172,6 +172,16 @@ def _install(monkeypatch, fake: FakeGh, *, with_stack: bool = True) -> None:
         ),
         raising=False,  # so these tests can also be run against an older stack_merge
     )
+    # Likewise its heads and the "1" * 40 bases are in no repository, so the check that
+    # a layer's reviewed range starts inside the layer below can't tell; real commits
+    # (test_stack_merge_attacks) still get git's own answer.
+    real_contains = getattr(stack_merge, "_contains", None)
+    if real_contains is not None:
+        monkeypatch.setattr(
+            stack_merge,
+            "_contains",
+            lambda cwd, ancestor, head: real_contains(cwd, ancestor, head) is not False,
+        )
     if with_stack:
         monkeypatch.setattr(gh_stack, "_gh", lambda: "gh")
         monkeypatch.setattr(gh_stack, "_run", fake.stack)

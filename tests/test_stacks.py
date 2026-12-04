@@ -291,6 +291,8 @@ def test_layer_by_layer_stack_merge_retargets_then_stops_on_the_next_red_check(
         # Delivered layers: no worker is running, and each head was approved, pinned.
         store.set_task_status(conn, layer, "delivered")
         approve_pinned(conn, layer, f"{number:040x}")
+    # The heads and bases are in no repository; where each range starts is not asked.
+    monkeypatch.setattr(stack_merge, "_contains", lambda *_args: True, raising=False)
     prs = {
         "stack/bottom": {
             "number": 11,
@@ -820,6 +822,8 @@ def _merged_parent_stack(source_repo, monkeypatch, *, closed_first: bool = False
     )
     store.set_task_status(conn, top, "delivered")
     approve_pinned(conn, top, "e" * 40)  # the head on the forge is the one reviewed
+    # Its heads are in no repository, so where the reviewed range starts is not asked.
+    monkeypatch.setattr(stack_merge, "_contains", lambda *_args: True, raising=False)
     by_number = {pr["number"]: branch for branch, pr in prs.items()}
     calls: list[list[str]] = []
 
