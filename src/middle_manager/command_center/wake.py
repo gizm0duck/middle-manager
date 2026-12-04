@@ -52,8 +52,8 @@ REACTIONS = {
     DOC_COMMENT: "the user commented on a proposal or a document: read it, act, and reply "
     "with doc resolve",
     MAP_COMMENT: "the user commented on a piece of a map: read it, act, reply with map resolve",
-    ROUTINE_RUN: "the user ran a routine whose scripts are done: do its judgment step, then "
-    "routine continue or finish",
+    ROUTINE_RUN: "a routine run (from the app, the schedule or the command line) waits at its "
+    "judgment step: do it, then routine continue or finish (`mm app ack` instead drops the run)",
     DRAFT_REQUESTED: "the user wants a reply drafted: write it and hand it back with inbox draft",
     SEND_REQUESTED: "the user approved a reply: send exactly this text, then confirm it is sent",
 }

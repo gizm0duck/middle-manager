@@ -436,8 +436,9 @@ quietly; do not narrate the steps or report diagnostics.
 
    Scheduled routines ride the same heartbeat: when any routine has a
    `schedule`, run `mm routine due --start` on each tick (or from one harness
-   timer, never one per routine) and do the judgment it prints. See the
-   `routines` skill.
+   timer, never one per routine) and do the judgment it prints. The tick names
+   the routines that are due (`routines due: …`) and does not go quiet while
+   one is. See the `routines` skill.
 
    A completion watcher you write yourself (a loop waiting for a task to leave
    `in_progress`) must tell "finished" from "couldn't read". Run it where `mm`
@@ -1000,7 +1001,7 @@ new is waiting. `mm app pending` lists each with the command that finishes it:
 | `app_card_answered` | The user answered a card; it is already recorded as a decision | Do the next step its line names, then `mm app ack <id> --note "<what you did>"` |
 | `app_doc_comment` | A comment on a section of a proposal, or on a part of a document (the wake text quotes it) | Read it (`mm doc comments K --unread`), act, then `mm doc resolve K <comment id> --note "…"` |
 | `app_map_comment` | A comment on a piece of a map | Read it (`mm map comments K --unread`), act (often a revision with `mm map add`), then `mm map resolve K <comment id> --note "…"` |
-| `app_routine_run` | The user pressed Run on a routine with a judgment step; its scripts are done | Read the routine's `SKILL.md` and the input file the line names, decide, write the output file, then the `mm routine continue` or `mm routine finish` command it names (with `--tokens`, `--cost`, `--model`); that handles it |
+| `app_routine_run` | A routine run reached a judgment step after its scripts: the user pressed Run, the schedule started it, or you ran it yourself | Read the routine's `SKILL.md` and the input file the line names, decide, write the output file, then the `mm routine continue` or `mm routine finish` command it names (with `--tokens`, `--cost`, `--model`); that handles it. To drop the run instead, `mm app ack <id> --note "<why>"` closes it as failed. A scheduled run nobody judged is closed as missed once it has waited past its next run (at least an hour), so the schedule moves on; a run the user started is never closed that way. `mm routine continue` waits while another run of the routine is running its scripts |
 | `inbox_draft_requested` | The user wants a reply to a Slack mention drafted | Read the mention and its thread (`mm inbox show ID`), write a draft, `mm inbox draft ID --file draft.txt` |
 | `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>` |
 
@@ -1035,7 +1036,8 @@ over-long text are refused) and reaches the scripts only as `MM_INPUT_<NAME>` an
 `inputs.json`, never in an argument list. Steps run with `shell=False`, a small fixed
 environment, and their timeouts, one run per routine at a time, in a background
 thread the page polls. A routine with a judgment step stops after its scripts and
-raises `app_routine_run`: the browser never starts a model.
+raises `app_routine_run` (as every run waiting at a judgment step does, however it
+started): the browser never starts a model.
 
 Pause and Resume on a scheduled routine go through the same checks, name only the
 routine, and only write its `state/mm-schedule.json`: they never run anything or

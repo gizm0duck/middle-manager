@@ -444,6 +444,7 @@ def tick(
         "usage_advisories": health.usage_advisories(conn),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
         "browser": _browser_pending(conn),
+        "routines_due": _routines_due(conn, now),
     }
     snapshot["idle"] = is_idle(snapshot)
     return snapshot
@@ -457,6 +458,16 @@ def _browser_pending(conn: sqlite3.Connection) -> int:
         return len(wake.pending(conn))
     except sqlite3.Error:
         return 0
+
+
+def _routines_due(conn: sqlite3.Connection, now: datetime) -> list[str]:
+    """The scheduled routines due now: the manager starts them with `mm routine due --start`."""
+    try:
+        from middle_manager.command_center import routines
+
+        return [status["name"] for status in routines.due_now(conn, now)]
+    except Exception:  # noqa: BLE001 - a broken routine must never take the heartbeat down
+        return []
 
 
 def is_idle(snapshot: dict[str, Any]) -> bool:
@@ -477,6 +488,8 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
         return False
     if snapshot.get("plans") or snapshot.get("notes_expired") or snapshot.get("memory"):
+        return False
+    if snapshot.get("routines_due"):  # a schedule runs only when a tick says so
         return False
     return not any(entry.get("ci") in ("pending", "fail") for entry in snapshot["prs"])
 
@@ -532,6 +545,9 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | " + "; ".join(snapshot["memory"])
     if snapshot.get("browser"):
         line += f" | browser: {snapshot['browser']} waiting (`mm app pending`)"
+    if snapshot.get("routines_due"):
+        due = ", ".join(snapshot["routines_due"])
+        line += f" | routines due: {due} (`mm routine due --start`)"
     if snapshot.get("usage_advisories"):
         line += " | " + "; ".join(
             health.describe_usage_advisory(item) for item in snapshot["usage_advisories"]
