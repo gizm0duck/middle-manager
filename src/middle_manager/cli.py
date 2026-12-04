@@ -496,11 +496,13 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
     try:
         if args.supervisor_cmd == "status":
             resp = client.ping()
-            detached = daemon.running_pid("supervisor")
-            how = " (detached)" if detached == resp.get("pid") else ""
+            found = daemon.recorded("supervisor")
+            how = " (detached)" if found.pid is not None and found.pid == resp.get("pid") else ""
             print(f"supervisor up (pid {resp.get('pid')}){how} at {default_socket_path()}")
             if how:
                 print(f"log: {daemon.log_path('supervisor')}")
+            if found.note():
+                print(found.note())
             return 0
         if args.supervisor_cmd == "stop":
             resp = client.shutdown()
@@ -508,6 +510,10 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
             return 0
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
+        # Nothing answers: a pid file left by a crash or a reboot is stale.
+        note = daemon.recorded("supervisor").note()
+        if note:
+            print(note, file=sys.stderr)
         return 1
     return 2
 
@@ -1866,8 +1872,10 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     from middle_manager import daemon, watch
 
     if args.stop:
-        pid = daemon.stop("watch")
-        print(f"watch stopped (pid {pid})" if pid else "no detached watch was running")
+        found = daemon.stop("watch")
+        print(f"watch stopped (pid {found.pid})" if found.pid else "no detached watch was running")
+        if found.note():
+            print(found.note())
         return 0
     if args.follow:
         return _follow_watch(args)
@@ -1978,7 +1986,7 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     log = daemon.log_path("watch")
     log.parent.mkdir(parents=True, exist_ok=True)
     me = os.getpid()
-    daemon.pid_path(watch.FOLLOWER).write_text(str(me), encoding="utf-8")
+    daemon.write_pid_file(watch.FOLLOWER)
     position, skipped = watch.follow_start(log)
     print(f"following the heartbeat at {log} (pid {me}); a tick wakes you", file=out, flush=True)
     if skipped:
@@ -2009,7 +2017,7 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
                 polls -= 1
             owner = daemon.running_pid(watch.FOLLOWER)
             if owner is None:
-                daemon.pid_path(watch.FOLLOWER).write_text(str(me), encoding="utf-8")
+                daemon.write_pid_file(watch.FOLLOWER)
                 owner = me
             info = log.stat() if log.exists() else None
             size = info.st_size if info is not None else 0
@@ -2028,7 +2036,7 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
                 out.flush()
                 if owner == me:  # only the listener of record keeps the place
                     watch.save_follow_offset(log, position)
-            if daemon.running_pid("watch") is None:
+            if not watch.heartbeat_running():
                 if not stopped_said:
                     print(
                         "HEARTBEAT STOPPED: no detached watch is running; "
@@ -2466,20 +2474,25 @@ def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
     """
     from middle_manager import daemon, watch
 
-    beat = daemon.running_pid("watch")
+    # Only a pid proven to be the watch (or the listener) is reported; a stale
+    # pid file is removed and said, never reported as running (see daemon.recorded).
+    found = daemon.recorded("watch")
+    listener = daemon.recorded(watch.FOLLOWER)
+    notes = "".join(f"; {n}" for n in (found.note(), listener.note()) if n)
+    beat = found.pid
     owed = busy or bool(duties)
     why = f" ({'; '.join(duties)})" if duties and not busy else ""
     fix = "arm `mm watch --follow` in your harness so its ticks wake you"
     if beat is None:
-        return "heartbeat: not running" + (f"{why} — {fix}" if owed else "")
-    if watch.listening():
-        return f"heartbeat: running (pid {beat}), listener armed"
+        return "heartbeat: not running" + (f"{why} — {fix}" if owed else "") + notes
+    if listener.pid is not None:
+        return f"heartbeat: running (pid {beat}), listener armed{notes}"
     if owed:
         return (
             f"heartbeat: running (pid {beat}), but nothing is listening to the heartbeat"
-            f"{why} — {fix}"
+            f"{why} — {fix}{notes}"
         )
-    return f"heartbeat: running (pid {beat}), no listener"
+    return f"heartbeat: running (pid {beat}), no listener{notes}"
 
 
 def _cmd_status(args: argparse.Namespace) -> int:

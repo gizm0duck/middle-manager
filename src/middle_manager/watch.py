@@ -811,18 +811,16 @@ def duties(conn: sqlite3.Connection) -> list[str]:
 def heartbeat_running() -> bool:
     """Does a long-running watch hold this ``MM_HOME``'s lock right now?
 
-    Asked of the lock, which the kernel keeps honest, not of a pid file.
+    Asked of the lock, which the kernel keeps honest, not of a pid file; the
+    question writes nothing into the lock, so the pid its holder wrote there stays.
     """
-    try:
-        fd = acquire_owner_lock()
-    except WatchOwned:
-        return True
-    os.close(fd)
-    return False
+    from middle_manager import daemon
+
+    return daemon.lock_held(owner_lock_path())
 
 
 def listening() -> bool:
-    """Is a listener (`mm watch --follow`) alive to wake the manager on a tick?"""
+    """Is a listener (`mm watch --follow`) proven alive to wake the manager on a tick?"""
     from middle_manager import daemon
 
     return daemon.running_pid(FOLLOWER) is not None
@@ -868,7 +866,7 @@ def run(
     me = os.getpid()
     tee: TextIO | None = None
     try:
-        daemon.pid_path("watch").write_text(str(me), encoding="utf-8")
+        daemon.write_pid_file("watch")
         if not detached:
             tee = open(daemon.log_path("watch"), "a", encoding="utf-8")  # noqa: SIM115
         return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee)

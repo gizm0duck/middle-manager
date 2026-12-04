@@ -13,17 +13,24 @@ where ``mm supervisor status`` and ``mm watch --stop`` can find it.
 The parent does not return until the child says it is ready (or has refused),
 so ``mm supervisor start`` printing a pid means a supervisor that has already
 taken the owner lock and bound its socket.
+
+A pid file is never trusted on its own (:func:`recorded`): a crash or a reboot
+leaves it behind, and by then its pid may belong to anything. On 2026-12-04 a
+stale ``run/watch.pid`` naming an unrelated process made `mm status` report that
+process as the heartbeat and `mm watch --stop` kill it.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import select
 import signal
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from middle_manager.paths import run_dir
@@ -77,7 +84,7 @@ def detach(
                 if message.startswith("ok"):
                     # Only a process that is actually serving claims the pid
                     # file; one that was refused must not touch the owner's.
-                    pid_path(name).write_text(str(os.getpid()), encoding="utf-8")
+                    write_pid_file(name)
                     owns_pid_file = True
                 with contextlib.suppress(OSError):
                     os.write(write_end, f"{message}\n".encode())
@@ -145,42 +152,219 @@ def _read_line(fd: int, timeout: float) -> str | None:
     return line or None
 
 
-def _read_pid(name: str) -> int | None:
+#: The OS lock each process holds for its whole life, by pid-file name. The
+#: kernel drops a lock when its holder exits, however it exits, so a free lock
+#: proves the pid file beside it is stale. The listener (``watch-follow``) holds
+#: no lock; its proof is the start time stored in its pid file.
+LOCKS = {"supervisor": "supervisor.lock", "watch": "watch.lock"}
+
+#: What each pid file's process is called in what mm prints.
+LABELS = {"supervisor": "supervisor", "watch": "watch", "watch-follow": "listener"}
+
+
+def _read_record(name: str) -> tuple[int | None, str | None]:
+    """The pid a pid file names, and the start time stored beside it (None if none was)."""
     try:
-        return int(pid_path(name).read_text(encoding="utf-8").strip() or 0) or None
+        lines = pid_path(name).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None, None
+    if not lines:
+        return None, None
+    try:
+        pid = int(lines[0].strip() or 0) or None
+    except ValueError:
+        return None, None
+    started = lines[1].strip() if len(lines) > 1 else ""
+    return pid, started or None
+
+
+def _read_pid(name: str) -> int | None:
+    return _read_record(name)[0]
+
+
+def write_pid_file(name: str, pid: int | None = None) -> None:
+    """Record ``pid`` (this process by default) and its start time, the proof read later.
+
+    The first line is the pid, the second its start time as ``ps`` prints it. A
+    pid alone proves nothing once its process is gone: a crash or a reboot leaves
+    the file behind, and the pid is reused by whatever starts next.
+    """
+    from middle_manager.supervisor import procs
+
+    pid = pid or os.getpid()
+    started = procs.process_started(pid) or ""
+    path = pid_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(f"{pid}\n{started}\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+@dataclass(frozen=True)
+class PidRecord:
+    """A pid file, checked: a proven pid, a stale one that was removed, or neither.
+
+    ``pid`` is set only when the live process is proven to be the one the file
+    recorded. ``stale`` is a pid the file named that is provably not it; the file
+    was removed and nothing was signalled. ``unproven`` is a live pid that could
+    not be compared (its lock is held but ``ps`` could not read its start time, or
+    the file is from before start times were kept and the lock names another pid):
+    it is neither signalled, nor reported as running, nor removed.
+    """
+
+    name: str
+    pid: int | None = None
+    stale: int | None = None
+    unproven: int | None = None
+    started: str | None = None
+
+    @property
+    def label(self) -> str:
+        return LABELS.get(self.name, self.name)
+
+    def note(self) -> str | None:
+        """One sentence about a pid that was not acted on, or None when there was none."""
+        where = f"run/{self.name}.pid"
+        if self.stale is not None:
+            return (
+                f"removed a stale {where}: pid {self.stale} is not the {self.label}, "
+                "so nothing was signalled"
+            )
+        if self.unproven is not None:
+            return (
+                f"pid {self.unproven} in {where} could not be proven to be the "
+                f"{self.label}, so nothing was signalled; check it with `ps -p {self.unproven}`"
+            )
+        return None
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def lock_path(name: str) -> Path | None:
+    """The lock the process recorded under ``name`` holds, or None if it holds none."""
+    lock = LOCKS.get(name)
+    return None if lock is None else run_dir() / lock
+
+
+def _lock_owner(lock: Path) -> int | None:
+    """The pid the lock's holder wrote inside it once it held the lock."""
+    try:
+        return int(lock.read_text(encoding="utf-8").strip() or 0) or None
     except (OSError, ValueError):
         return None
 
 
-def running_pid(name: str) -> int | None:
-    """The detached process's pid if its pid file names a live process, else None."""
-    pid = _read_pid(name)
-    if pid is None:
-        return None
+def lock_held(lock: Path) -> bool:
+    """Does a live process hold ``lock``? Asked of the kernel, never of a pid file.
+
+    The lock is taken only for the moment of the question and nothing is written
+    to it; a process starting in that moment refuses as it would beside an owner.
+    """
+    return not _if_lock_free(lock, lambda: None)
+
+
+def _if_lock_free(lock: Path, then: Callable[[], None]) -> bool:
+    """Run ``then`` while holding ``lock`` if nobody else holds it; say whether it was free."""
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return None
-    except PermissionError:
-        return pid
-    return pid
+        fd = os.open(str(lock), os.O_RDONLY)
+    except FileNotFoundError:
+        then()
+        return True
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        then()
+        return True
+    finally:
+        os.close(fd)  # closing drops the flock
 
 
-def stop(name: str, *, grace: float = 5.0) -> int | None:
-    """Ask the detached process to stop; return the pid it had, or None if none ran."""
-    pid = running_pid(name)
-    if pid is None:
+def _remove_if_names(name: str, pid: int) -> None:
+    """Remove the pid file, unless it has meanwhile been rewritten for another pid."""
+    if _read_pid(name) == pid:
         with contextlib.suppress(OSError):
             pid_path(name).unlink()
-        return None
+
+
+def recorded(name: str) -> PidRecord:
+    """Check ``<MM_HOME>/run/<name>.pid``: which pid, if any, is proven to be ours.
+
+    For a process that holds a lock (the supervisor, the watch) the first proof is
+    that lock: if it is free, nothing of ours runs and the file is stale. Then, for
+    those and for the listener, which holds no lock, the start time stored beside
+    the pid must match the live process's. A file from before start times were
+    kept is proven, for a lock holder, by naming the pid the holder wrote inside
+    the lock. A stale file is removed (while holding its lock, where there is one,
+    so a starting owner's fresh file is never the one removed). Nothing is ever
+    signalled here.
+    """
+    from middle_manager.supervisor import procs
+
+    pid, started = _read_record(name)
+    if pid is None:
+        return PidRecord(name)
+    if pid == os.getpid():
+        return PidRecord(name, pid=pid, started=started)
+    lock = lock_path(name)
+    if lock is not None and _if_lock_free(lock, lambda: _remove_if_names(name, pid)):
+        return PidRecord(name, stale=pid)
+    if not _alive(pid):
+        _remove_if_names(name, pid)
+        return PidRecord(name, stale=pid)
+    if started is None:
+        if lock is not None and _lock_owner(lock) == pid:
+            return PidRecord(name, pid=pid)
+        if lock is None:
+            # Neither a lock nor a start time: nothing could ever prove it.
+            _remove_if_names(name, pid)
+            return PidRecord(name, stale=pid)
+        return PidRecord(name, unproven=pid)
+    current = procs.process_started(pid)
+    if current is None:
+        return PidRecord(name, unproven=pid)
+    if current != started:
+        _remove_if_names(name, pid)
+        return PidRecord(name, stale=pid)
+    return PidRecord(name, pid=pid, started=started)
+
+
+def running_pid(name: str) -> int | None:
+    """The process's pid when it is proven to be the one its pid file recorded, else None."""
+    return recorded(name).pid
+
+
+def stop(name: str, *, grace: float = 5.0) -> PidRecord:
+    """Ask the recorded process to stop, only if its pid is proven ours; say what was found.
+
+    A pid :func:`recorded` cannot prove is never signalled: a crash or a reboot
+    leaves a pid file behind, and its pid may by now be anyone's.
+    """
+    from middle_manager.supervisor import procs
+
+    found = recorded(name)
+    pid = found.pid
+    if pid is None:
+        return found
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.kill(pid, signal.SIGTERM)
     deadline = time.monotonic() + grace
-    while time.monotonic() < deadline and running_pid(name) is not None:
+    while time.monotonic() < deadline and _alive(pid):
         time.sleep(0.05)
-    if running_pid(name) is not None:
+    # Escalate only against the same process: its start time must still match.
+    if _alive(pid) and (found.started is None or procs.process_started(pid) == found.started):
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGKILL)
-    with contextlib.suppress(OSError):
-        pid_path(name).unlink()
-    return pid
+    _remove_if_names(name, pid)
+    return found

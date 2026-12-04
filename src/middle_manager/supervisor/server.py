@@ -182,9 +182,10 @@ class SupervisorServer:
         self._sock.bind(self.socket_path)
         self._sock.listen(16)
         self._sock.settimeout(0.5)
-        # Persist the listening pid for `mm supervisor status` / reconcile.
-        with open(run_dir() / "supervisor.pid", "w", encoding="utf-8") as fh:
-            fh.write(str(os.getpid()))
+        # Persist the listening pid, with its start time, for `mm supervisor status`.
+        from middle_manager import daemon
+
+        daemon.write_pid_file("supervisor")
 
     def _release_owner_lock(self) -> None:
         fd, self._lock_fd = self._lock_fd, None

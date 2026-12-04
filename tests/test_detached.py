@@ -96,7 +96,7 @@ def test_serve_detach_is_the_same_as_start(home) -> None:
     assert started.returncode == 0, started.stderr
     pid = daemon.running_pid("supervisor")
     assert pid is not None and SupervisorClient().ping()["pid"] == pid
-    assert daemon.stop("supervisor") == pid
+    assert daemon.stop("supervisor").pid == pid
 
 
 def test_watch_detaches_writes_ticks_to_its_log_and_stops(home) -> None:
