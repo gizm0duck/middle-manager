@@ -607,3 +607,59 @@ def test_a_run_less_thread_death_reaches_mm_health(mm_home, capsys):
     out = capsys.readouterr().out
     assert "supervisor thread plan-tick-health died" in out
     assert "test_supervisor_finishing.py" in out  # the site it died at
+
+
+def test_mm_supervisor_stop_through_the_server_prints_who_was_stopped(team, monkeypatch, capsys):
+    """The real path: CLI -> socket -> server -> shutdown -> back to the CLI.
+
+    The server used to drop what shutdown returned, so the CLI said only
+    "shutdown requested". Three workers: two obey the interrupt, and one's
+    turn is still being recorded when the drain gives up.
+    """
+    from middle_manager import cli
+    from middle_manager.supervisor.client import SupervisorClient
+    from middle_manager.supervisor.server import SupervisorServer
+
+    _, added = team
+    srv = SupervisorServer()
+    sup = srv.supervisor
+    monkeypatch.setattr(sup, "STOP_DRAIN_SECONDS", 15.0)
+    monkeypatch.setattr(sup, "STOP_KILL_SECONDS", 0.5)
+    srv.start_background()
+    client = SupervisorClient(srv.socket_path)
+    _wait_for(lambda: client.ping().get("ok"))
+
+    ids = [
+        sup.dispatch_task(
+            repo=added.name, title=f"worker {n}", instructions="HOLD:30", provider="fake"
+        )["task_id"]
+        for n in range(3)
+    ]
+    for task_id in ids:
+        _wait_for(lambda task_id=task_id: bool(_events(task_id, "worker_progress")))
+    # The last one's turn is still being recorded when the drain ends.
+    stuck = ids[-1]
+    release = threading.Event()
+    real_apply = sup._apply_pending_steer
+
+    def hold_the_last(spec):
+        if spec.task_id == stuck:
+            release.wait(30)
+        return real_apply(spec)
+
+    monkeypatch.setattr(sup, "_apply_pending_steer", hold_the_last)
+    monkeypatch.setattr(sup, "STOP_DRAIN_SECONDS", 3.0)
+
+    try:
+        assert cli.main(["supervisor", "stop"]) == 0
+        out = capsys.readouterr().out
+    finally:
+        release.set()
+        srv.stop()
+
+    tasks = ", ".join(f"task {i}" for i in ids)
+    assert f"interrupted: {tasks}" in out
+    assert "killed after ignoring the interrupt: none" in out
+    assert f"still recording its turn when the supervisor exited: task {stuck}" in out
+    for task_id in ids[:-1]:
+        assert _status(task_id) == "worker_stopped"
