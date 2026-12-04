@@ -39,6 +39,9 @@ PREFERENCES = (
 - Finish what is in flight, then stop: no new work until tasks 1 and 2 land.
 - Hold the billing release until 2027-01-15 while the freeze lasts.
 - Workers own how to verify; the manager describes the outcome.
+- Pull requests merge with merge commits, never squash (Dana, 2026-09-16).
+- Never stack on an empty parent: the child started from main and broke in
+  https://github.com/acmecorp/web/pull/42 (2026-09-17).
 """
 )
 
@@ -60,20 +63,31 @@ def test_triage_classifies_a_realistic_preferences_file() -> None:
     )
     got = [(s.line, s.cls, s.rule) for s in found]
     assert got == [
-        (9, "learning", "correction"),  # quotes the user
-        (10, "learning", "correction"),  # dated attribution
-        (13, "learning", "rule"),  # a standing approval is a rule, not a one-off
+        (9, "learning", "correction"),  # the user's own words
+        (10, "ask", "unclassified"),  # a date, but nobody said it: the user's call
+        (13, "ask", "unclassified"),  # a standing approval nobody is quoted on
         (14, "retire", "approval"),  # a one-off approval
-        (15, "learning", "problem"),  # cites the incident behind it
+        (15, "ask", "unclassified"),  # a problem, but no evidence is cited
         (17, "retire", "timer"),
         (18, "retire", "timer"),
         (21, "retire", "handoff"),
         (25, "retire", "work-over"),
         (26, "note", "dated"),
-        (27, "learning", "fact"),  # a lasting fact, quoted as written
+        (27, "ask", "unclassified"),  # a rule with no source: never a learning by default
+        (28, "learning", "correction"),  # attributed to the user, with a date
+        (29, "learning", "problem"),  # a problem with the pull request it broke
     ]
     by_line = {s.line: s for s in found}
+    # A quote is only ever words the user said; without them, the learning names
+    # where it was recorded.
     assert by_line[9].quote == "no em dashes in anything you write for me"
+    assert by_line[28].quote == ""
+    assert by_line[28].evidence == ["recorded in preferences.md line 28 (2026-09-16)"]
+    assert by_line[29].evidence == [
+        "pr https://github.com/acmecorp/web/pull/42",
+        "recorded in preferences.md line 29 (2026-09-17)",
+    ]
+    assert all(not s.quote for s in found if s.cls != "learning")
     assert by_line[15].end == 16 and "layer-by-layer merges broke CI twice" in by_line[15].text
     assert by_line[17].routine and "routine" in by_line[17].reason
     assert by_line[25].reason == "it names work that is over: task 1 merged; task 2 merged"
@@ -148,12 +162,18 @@ def test_applying_moves_text_to_an_archive_and_never_deletes(mm_home) -> None:
     prefs = memory.preferences_path().read_text(encoding="utf-8")
     archive = memory.preferences_path().with_name("preferences.archive.md")
     kept = archive.read_text(encoding="utf-8")
-    # Every triaged entry left the file, word for word into the archive.
+    # Every triaged entry left the file, word for word into the archive, except
+    # the ones that need the user's call: those stay exactly where they were.
+    asks = ("Speak in plain", "Opening pull requests", "Always merge stacked", "Workers own")
     for line in PREFERENCES.splitlines():
-        if line.startswith("- ") and "How updates should read" not in line:
+        if not line.startswith("- ") or "How updates should read" in line:
+            continue
+        if line.startswith(tuple(f"- {a}" for a in asks)):
+            assert line in prefs and line not in kept
+        else:
             assert line not in prefs
             assert line in kept
-    assert "  twice because the base moved under them." in kept
+    assert "  twice because the base moved under them." in prefs
     assert "Their original text is in preferences.archive.md." in prefs
     assert prefs.startswith("# Preferences (per-instance, all repos)\n\n> On ")
     # The template stays, and the files are all still there.
@@ -166,7 +186,7 @@ def test_applying_moves_text_to_an_archive_and_never_deletes(mm_home) -> None:
     }
     learnings = memory_items.list_items(conn, "learning")
     notes = memory_items.list_items(conn, "note")
-    assert len(learnings) == 5 and len(notes) == 2
+    assert len(learnings) == 3 and len(notes) == 2
     quoted = next(i for i in learnings if "em dashes" in i["text"])
     assert (quoted["source"], quoted["quote"]) == (
         "correction",
@@ -195,18 +215,22 @@ def test_apply_suggested_from_the_cli_withdraws_the_card(mm_home, capsys) -> Non
     assert deck.open_cards(conn) == []
 
 
-def test_an_entry_that_cannot_be_recorded_stays_in_place(mm_home) -> None:
+def test_repo_notes_and_review_history_are_never_triaged(mm_home) -> None:
+    # A repository's notes.md is its reference sheet of facts and improvements.md is
+    # the review history: triage reads neither and applying never touches them.
     memory.ensure_memory_layout()
-    notes = memory.repo_notes_path("ghost-repo")
+    notes = memory.repo_notes_path("acme-web")
     notes.parent.mkdir(parents=True, exist_ok=True)
-    notes.write_text("# ghost\n\n- Never deploy on Fridays.\n- Run a 5-minute poll loop.\n")
+    sheet = "# acme-web\n\n- Never deploy on Fridays.\n- Run a 5-minute poll loop.\n"
+    notes.write_text(sheet)
+    history = memory.memory_dir() / "improvements.md"
+    history.write_text("# Improvements\n\n- Run a 10-minute audit (2026-09-01).\n")
     conn = init_db()
-    result = memory_triage.apply(conn, today=TODAY)
-    text = notes.read_text()
-    # ghost-repo isn't registered, so its rule becomes an installation learning.
-    assert len(result.learnings) == 1 and result.retired == 1
-    assert "Never deploy on Fridays" not in text and "notes.archive.md" in text
-    assert notes.with_name("notes.archive.md").exists()
+    result = memory_triage.triage(conn, today=TODAY)
+    assert result.suggestions == []
+    memory_triage.apply(conn, today=TODAY)
+    assert notes.read_text() == sheet and not notes.with_name("notes.archive.md").exists()
+    assert "10-minute audit" in history.read_text()
 
 
 def test_nothing_to_triage(mm_home) -> None:
@@ -215,3 +239,44 @@ def test_nothing_to_triage(mm_home) -> None:
     result = memory_triage.triage(conn, today=TODAY)
     assert result.suggestions == [] and result.card == "" and "nothing to triage" in result.note
     assert deck.open_cards(conn) == []
+
+
+def test_an_old_untouched_todo_is_retired_unless_it_waits_on_the_user(mm_home) -> None:
+    memory.ensure_memory_layout()
+    conn = init_db()
+    old = store.add_todo(conn, "Batch 3 is complete; watch the follow-ups")
+    waiting = store.add_todo(conn, "Batch 4 needs your go before it starts", blocked_on="user")
+    fresh = store.add_todo(conn, "Batch 5 is under way")
+    conn.execute(
+        "UPDATE todos SET created_at = '2026-09-01T00:00:00+00:00', "
+        "updated_at = '2026-09-01T00:00:00+00:00' WHERE id IN (?, ?)",
+        (old, waiting),
+    )
+    conn.commit()
+    by_label = {s.label: s for s in memory_triage.suggestions(conn, today=TODAY)}
+    assert by_label[f"todo:{old}"].cls == "retire"
+    assert by_label[f"todo:{old}"].reason.startswith("an old to-do: untouched since 2026-09-01")
+    assert by_label[f"todo:{waiting}"].cls != "retire"
+    assert by_label[f"todo:{fresh}"].cls != "retire"
+    result = memory_triage.apply(conn, today=TODAY)
+    assert result.todos_dropped == [old]
+    assert store.get_todo(conn, waiting)["status"] == "open"
+
+
+def test_a_quote_after_a_name_in_parentheses_is_the_users_words() -> None:
+    entry = memory_triage.Entry(
+        "preferences.md", 3, 3, '2026-09-05 (Dana): "close out anything QA could not test".'
+    )
+    s = memory_triage.classify(entry, today=TODAY)
+    assert (s.cls, s.quote) == ("learning", "close out anything QA could not test")
+
+
+def test_a_quote_after_bold_attribution_is_the_users_words() -> None:
+    entry = memory_triage.Entry(
+        "preferences.md",
+        3,
+        3,
+        '**Keep going (Dana, 2026-09-07):** "why did you stop, keep working"',
+    )
+    s = memory_triage.classify(entry, today=TODAY)
+    assert (s.cls, s.quote) == ("learning", "why did you stop, keep working")
