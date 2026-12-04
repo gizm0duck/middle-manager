@@ -96,6 +96,17 @@ def test_tick_reports_owed_tasks_new_events_and_the_ledger(home) -> None:
     assert "new since last tick: none" in watch.render(again)
 
 
+def test_a_failed_task_is_owed_an_action_as_on_the_board(home) -> None:
+    conn = home
+    run_id = store.create_run(conn, "ship the thing")
+    failed = store.add_task(conn, run_id=run_id, title="worker ended without a result")
+    store.set_task_status(conn, failed, "failed")
+
+    snap = watch.tick(conn, since_event_id=watch.max_event_id(conn))
+    assert [(r["id"], r["status"]) for r in snap["needs_me"]] == [(failed, "failed")]
+    assert watch.is_idle(snap) is False
+
+
 def test_run_once_prints_exactly_one_line_and_returns(home) -> None:
     out = io.StringIO()
     slept: list[float] = []

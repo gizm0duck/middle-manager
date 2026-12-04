@@ -2011,6 +2011,9 @@ def _cmd_reconcile(args: argparse.Namespace) -> int:
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    if not resp.get("ok"):
+        print(f"reconcile failed: {resp.get('error')}", file=sys.stderr)
+        return 1
     findings = resp.get("reconciled", [])
     if not findings:
         print("nothing to reconcile")
