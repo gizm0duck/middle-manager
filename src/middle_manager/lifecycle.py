@@ -230,7 +230,9 @@ def release_task_lease(
     }
 
 
-def _stop_live_worker(conn: sqlite3.Connection, task_id: int, reason: str) -> dict | None:
+def _stop_live_worker(
+    conn: sqlite3.Connection, task_id: int, reason: str, *, not_the_worker: int | None = None
+) -> dict | None:
     """Ask the supervisor to stop the task's running worker; refuse if nobody can.
 
     Closing removes the worktree. A worker left running would keep editing a
@@ -244,7 +246,7 @@ def _stop_live_worker(conn: sqlite3.Connection, task_id: int, reason: str) -> di
     from middle_manager.supervisor.core import _worker_group_alive
 
     try:
-        resp = SupervisorClient().stop_task(task_id, reason)
+        resp = SupervisorClient().stop_task(task_id, reason, not_the_worker=not_the_worker)
     except SupervisorUnavailable:
         alive = [row["pid"] for row in live if _worker_group_alive(row["pid"])]
         if alive:
@@ -257,11 +259,13 @@ def _stop_live_worker(conn: sqlite3.Connection, task_id: int, reason: str) -> di
     if not resp.get("ok"):
         raise LifecycleError(f"could not stop task {task_id}'s worker: {resp.get('error')}")
     if not resp.get("stopped", True):
-        raise LifecycleError(f"task {task_id}'s worker did not stop; the task is unchanged")
+        raise LifecycleError(
+            resp.get("note") or f"task {task_id}'s worker did not stop; the task is unchanged"
+        )
     return resp
 
 
-def close_task(task_id: int, reason: str) -> dict:
+def close_task(task_id: int, reason: str, *, not_the_worker: int | None = None) -> dict:
     """End a task for a reason that is not delivery, and give its slot back.
 
     Superseded, duplicated, overtaken by the user's own change, dropped on a scope
@@ -273,7 +277,9 @@ def close_task(task_id: int, reason: str) -> dict:
     conn = init_db()
     task = _task(conn, task_id)
     previous = task["status"]
-    stopped = _stop_live_worker(conn, task_id, f"task closed: {reason.strip()}")
+    stopped = _stop_live_worker(
+        conn, task_id, f"task closed: {reason.strip()}", not_the_worker=not_the_worker
+    )
     store.set_task_status(conn, task_id, "closed")
     lease_note = None
     try:

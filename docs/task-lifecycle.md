@@ -223,18 +223,33 @@ not exited 60 seconds after the interrupt is killed, so the resume carrying the
 steer can start. A worker that outlived a supervisor restart has only its
 runner row: it is interrupted through its own process group, and the row is
 closed out before the resume, so the steer is not refused as a duplicate. Only a process that provably is the worker its row started is ever signalled:
-the runner row keeps the worker's start time from launch, and the pid's start
-time must match it. A row naming a dead process, or a live one that is not
-that worker (the pid was reused, or the row is from before start times were
-kept), is closed without a signal, and a live stranger is said in an `error`
-event.
+the runner row keeps the worker's start time from launch (read in UTC), and the
+pid's start time must match it. A row naming a dead process, or a live one
+whose start time reads and differs (the pid was reused), is closed without a
+signal, and a live stranger is said in an `error` event. A live process that
+cannot be compared — the row is from before start times were kept, or `ps`
+could not read one — may be the worker, so nothing is signalled, the row is
+kept and nothing runs beside it: the steer is queued as a checkpoint steer,
+`mm resume` is refused (reason code `unproven`), and `mm task close` refuses.
+Each names the pid and says to check it with `ps -p <pid>`. If it is the
+worker, kill it and run the command again; if it is not, run the same command
+with `--not-the-worker <pid>`, which closes the row without a signal and records
+an `unproven_worker_cleared` event. `mm health` lists every such pid.
+
+While the supervisor is stopping, a steer of a live turn is queued as a
+checkpoint steer rather than interrupting it (the reply says so), and a steer of
+a task with no live turn is refused and was not queued, so it must be sent
+again.
 
 ## The supervisor's own bookkeeping
 
 - **Stopping the supervisor** first stops it starting workers: from then on
   every launch is refused, the end of an interrupted turn starts nothing (a
   queued steer, a stored answer or a deferred continuation stays queued and the
-  next supervisor delivers it on its first tick), and no worktree is removed. It
+  next supervisor delivers it on its first tick), and no worktree is removed. A
+  launch admitted just before the stop, still leasing or syncing its worktree,
+  is waited for; its worker is never started, and the task is recorded
+  `worker_stopped` ("the supervisor stopped before this worker started"). It
   then interrupts every running worker, waits up to 20 seconds in all, kills one
   that ignores the interrupt, and records each turn. A cut-short turn lands
   `worker_stopped` ("the supervisor was stopped and interrupted this turn"), so
@@ -248,15 +263,26 @@ event.
   moved the worktree onto its starting branch, and the lease is read from the
   database, so a stacked or reused slot and a supervisor restart are covered. A
   worktree git cannot read (a corrupt index, a failed `git status`) is not known
-  to be clean: its lease is kept, and an `error` event says why.
+  to be clean: its lease is kept, and an `error` event says why. Git runs
+  outside the supervisor's admission lock, so a slow `git status` holds up no
+  other dispatch or stop. A resume of that task asked for meanwhile waits up to
+  10 seconds for the release and then rebuilds the worktree; past that it is
+  refused with reason code `releasing` and a text that says to run it again (a
+  continuation refused this way stays queued and is retried).
 - **`mm reconcile`** leaves a runner alone while this supervisor's thread is still
   finishing it. Its process has exited, but the thread is still committing,
   pushing and judging the turn. Only a runner nobody is finishing, whose process
   is gone, is marked `needs_recovery`. Every git call at the end of a turn
-  (commit, add, status, fetch, push) gives up after 5 minutes and reads as a
-  failure, and a runner still finishing 10 minutes after its worker exited is
-  reported by reconcile as `stuck finishing for N min`, with one `error` event
-  naming the task.
+  (commit, add, status, the worktree checks, the shallow clone's fetch before a
+  push, the push) gives up after 5 minutes and reads as a failure. The push is
+  the exception where a repository's pre-push hook runs the full suite
+  (`--push-hook-runs-full-suite yes`): it gets an hour. A push cut at its limit
+  takes the hooks it started with it, and the remote is then asked: if it holds
+  the commit (a slow `post-receive` hook held only the reply), the push counts;
+  if not, the turn is `worker_stopped` saying the push "did not finish". A
+  runner still finishing 10 minutes after its worker exited is reported by
+  reconcile as `stuck finishing for N min`, with one `error` event naming the
+  task.
 - **A supervisor thread that dies** (a runner thread after its turn, the resume
   after a steer's interrupt, the plan tick, a request handler) records an `error`
   event naming the thread and the error, once per thread, exception type and
@@ -315,7 +341,7 @@ process group if it has not exited after 20 seconds. The interrupted turn is
 recorded as `runner_superseded`, never as `failed`. A worker that outlived a
 supervisor restart has no runner in the new supervisor, only its runner row:
 its process group (a worker runs in its own session, so that is its pid) is
-interrupted and killed the same way, and the row is closed out. Only a process that provably is the worker its row started is ever signalled: the runner row keeps the worker's start time from launch, and the pid's start time must match it. A row naming a dead process, or a live one that is not that worker (the pid was reused, or the row is from before start times were kept), is closed without a signal, and a live stranger is said in an `error` event. With a worker running and no supervisor to stop it, the close
+interrupted and killed the same way, and the row is closed out. Only a process that provably is the worker its row started is ever signalled, and it is proven again before the kill: the runner row keeps the worker's start time from launch, and the pid's start time must match it. A row naming a dead process, or a live one whose start time differs (the pid was reused), is closed without a signal, and a live stranger is said in an `error` event. A live process that cannot be compared (no start time on the row, or `ps` unreadable) is not signalled and the close is refused, naming the pid; `mm task close --not-the-worker <pid>` goes through once a person has checked it. With a worker running and no supervisor to stop it, the close
 is refused and the task is unchanged.
 
 A close can land while a launch is still leasing or starting its worker. The

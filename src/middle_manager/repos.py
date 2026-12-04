@@ -158,8 +158,15 @@ def _git(args: list[str], cwd: str | None = None) -> str:
     return proc.stdout.strip()
 
 
-def _git_ok(args: list[str], cwd: str | None = None) -> tuple[int, str, str]:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+def _git_ok(
+    args: list[str], cwd: str | None = None, *, timeout: float | None = None
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["git", *args], cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"git {' '.join(args)} did not finish in {timeout} s"
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
@@ -651,7 +658,12 @@ def _has_commit_locally(path: str, sha: str) -> bool:
 
 
 def prepare_shallow_push(
-    path: str, remote: str, branches: list[str], *, attempts: int = 3
+    path: str,
+    remote: str,
+    branches: list[str],
+    *,
+    attempts: int = 3,
+    timeout: float | None = None,
 ) -> list[str]:
     """Make sure the remote's current tips of ``branches`` exist locally before a push.
 
@@ -662,6 +674,8 @@ def prepare_shallow_push(
     branch moves every few minutes, so a tip fetched earlier is usually stale by push time. With the
     current tip fetched right before the push, the same push is 20 objects. Fetches
     stay shallow and filtered. Returns the branches it fetched. No-op for a full clone.
+    ``timeout`` bounds each network call; one that runs out fetches nothing more,
+    and the push goes ahead as it would have without the fetch.
     """
     if not is_shallow(path):
         return []
@@ -669,7 +683,7 @@ def prepare_shallow_push(
     fetched: list[str] = []
     for _ in range(attempts):
         rc, out, _err = _git_ok(
-            ["ls-remote", remote, *(f"refs/heads/{b}" for b in wanted)], cwd=path
+            ["ls-remote", remote, *(f"refs/heads/{b}" for b in wanted)], cwd=path, timeout=timeout
         )
         if rc != 0:
             return fetched
@@ -691,6 +705,7 @@ def prepare_shallow_push(
                 *(f"refs/heads/{b}" for b in missing),
             ],
             cwd=path,
+            timeout=timeout,
         )
         if rc != 0:
             return fetched

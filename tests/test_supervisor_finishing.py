@@ -504,7 +504,8 @@ def test_a_stop_after_a_restart_never_signals_a_process_it_cannot_prove(team):
     _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
     stranger = _stranger()
     try:
-        _leftover_row(task_id, stranger.pid, started=None)  # a row from before start times
+        # Both start times read, and they differ: provably not the worker.
+        _leftover_row(task_id, stranger.pid, started="Thu Jan  1 00:00:00 1970")
 
         result = Supervisor().stop_task(task_id, reason="closing")
 
@@ -513,6 +514,347 @@ def test_a_stop_after_a_restart_never_signals_a_process_it_cannot_prove(team):
         assert not _live(task_id)
     finally:
         stranger.kill()
+
+
+# --------------------------------------------------------------------------- #
+# A live process that cannot be proven is neither signalled nor run beside
+# --------------------------------------------------------------------------- #
+
+
+def _unproven_worker(team):
+    """A task whose row names a live process and kept no start time (a row from
+    before start times were kept, at the first restart after the update)."""
+    sup, added = team
+    task_id = sup.dispatch_task(repo=added.name, title="earlier turn", provider="fake")["task_id"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
+    process = _stranger()
+    _leftover_row(task_id, process.pid, started=None)
+    return task_id, process
+
+
+def test_a_stop_keeps_a_live_process_it_cannot_prove_and_says_how_to_check(team):
+    from middle_manager import lifecycle
+
+    task_id, process = _unproven_worker(team)
+    try:
+        result = Supervisor().stop_task(task_id, reason="closing")
+
+        assert process.poll() is None  # never signalled
+        assert result["stopped"] is False
+        assert result["unproven_pids"] == [process.pid]
+        assert f"ps -p {process.pid}" in result["note"]
+        assert f"--not-the-worker {process.pid}" in result["note"]
+        assert store.get_runner(init_db(), "r-left-over")["status"] == "running"  # kept
+        with pytest.raises(lifecycle.LifecycleError, match=f"pid {process.pid}"):
+            lifecycle._stop_live_worker(init_db(), task_id, "closing")
+    finally:
+        process.kill()
+
+
+def test_a_person_who_checked_the_pid_gets_through_and_it_is_recorded(team):
+    task_id, process = _unproven_worker(team)
+    try:
+        with pytest.raises(Exception, match="nothing was changed"):
+            Supervisor().stop_task(task_id, reason="closing", not_the_worker=process.pid + 1)
+        result = Supervisor().stop_task(task_id, reason="closing", not_the_worker=process.pid)
+
+        assert result["stopped"] is True
+        assert process.poll() is None  # cleared, still never signalled
+        assert store.get_runner(init_db(), "r-left-over")["status"] == "superseded"
+        [cleared] = _events(task_id, "unproven_worker_cleared")
+        assert cleared["pid"] == process.pid and cleared["command"] == "close"
+    finally:
+        process.kill()
+
+
+def test_a_resume_beside_a_live_process_it_cannot_prove_is_refused(team):
+    from middle_manager.supervisor.core import LaunchRefused
+
+    task_id, process = _unproven_worker(team)
+    try:
+        with pytest.raises(LaunchRefused, match=f"ps -p {process.pid}") as refused:
+            Supervisor().resume_task(task_id, "more")
+        assert refused.value.code == "unproven"
+        assert not _events(task_id, "resumed")
+    finally:
+        process.kill()
+
+
+def test_mm_health_lists_a_live_process_it_cannot_prove(team):
+    from middle_manager import health
+
+    task_id, process = _unproven_worker(team)
+    try:
+        [entry] = health.unproven_workers()
+        assert entry["task_id"] == task_id and entry["pid"] == process.pid
+        assert f"ps -p {process.pid}" in health.describe_unproven_worker(entry)
+    finally:
+        process.kill()
+
+
+def test_a_real_worker_with_no_start_time_is_not_run_beside_after_a_restart(team, monkeypatch):
+    """A live worker whose row kept no start time, steered by the next supervisor."""
+    sup, added = team
+    monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="outlives", instructions="HOLD:25", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: bool(_events(task_id, "worker_progress")))
+    [row] = store.live_runners_for_task(init_db(), task_id)
+    store.update_runner(init_db(), row["id"], pid_started=None)
+    try:
+        resp = Supervisor().steer_task(task_id, "turn left")
+
+        assert resp["mode"] == "checkpoint_pending"
+        assert f"ps -p {row['pid']}" in resp["note"]
+        time.sleep(0.5)
+        assert not _events(task_id, "resumed")  # nothing runs beside it
+        assert [r["id"] for r in store.live_runners_for_task(init_db(), task_id)] == [row["id"]]
+        assert _worker_alive(row["pid"])  # not interrupted
+    finally:
+        sup._runners[task_id].kill()
+
+
+def _worker_alive(pid: int) -> bool:
+    from middle_manager.supervisor.core import _worker_group_alive
+
+    return _worker_group_alive(pid)
+
+
+def test_a_time_zone_change_does_not_make_a_worker_a_stranger(monkeypatch):
+    from middle_manager.supervisor import procs
+
+    worker = _stranger()
+    try:
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        recorded = procs.process_started(worker.pid)
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        assert procs.identity(worker.pid, recorded) == procs.WORKER
+    finally:
+        worker.kill()
+
+
+def test_ps_that_cannot_be_read_leaves_a_live_process_unknown(monkeypatch):
+    from middle_manager.supervisor import procs
+
+    worker = _stranger()
+    try:
+        recorded = procs.process_started(worker.pid)
+        monkeypatch.setattr(procs, "process_started", lambda _pid: None)
+        assert procs.identity(worker.pid, recorded) == procs.UNKNOWN
+        assert procs.identity(worker.pid, None) == procs.UNKNOWN
+    finally:
+        worker.kill()
+
+
+def test_a_stop_proves_the_worker_again_before_killing_it(team, monkeypatch):
+    from middle_manager.supervisor import procs
+
+    sup, added = team
+    task_id = sup.dispatch_task(repo=added.name, title="earlier", provider="fake")["task_id"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
+    process = _stranger(ignore_int=True)
+    _leftover_row(task_id, process.pid, started=procs.process_started(process.pid))
+    after = Supervisor()
+    monkeypatch.setattr(after, "STOP_DRAIN_SECONDS", 1.0)
+    monkeypatch.setattr(after, "STOP_KILL_SECONDS", 1.0)
+    real, calls = procs.process_started, []
+
+    def first_proof_only(pid):
+        calls.append(pid)
+        # After the first proof, the pid belongs to someone else.
+        return real(pid) if len(calls) == 1 else "Thu Jan  1 00:00:00 1970"
+
+    monkeypatch.setattr(procs, "process_started", first_proof_only)
+    try:
+        result = after.stop_task(task_id, reason="closing")
+
+        time.sleep(0.3)
+        assert process.poll() is None  # the kill was not sent to a pid it could not prove
+        assert result["killed"] is False
+        assert len(calls) > 1
+    finally:
+        process.kill()
+
+
+# --------------------------------------------------------------------------- #
+# Stopping: launches admitted before it, and steers during it
+# --------------------------------------------------------------------------- #
+
+
+def _no_worker_started(task_id: int) -> bool:
+    return all(not r["pid"] for r in store.task_runners(init_db(), task_id))
+
+
+def test_a_dispatch_admitted_before_the_stop_never_starts_its_worker(team, monkeypatch):
+    from middle_manager.worktree import provision
+
+    sup, added = team
+    entered, hold = threading.Event(), threading.Event()
+    real = provision.provision_worktree
+
+    def slow(*a, **k):
+        entered.set()
+        hold.wait(30)
+        return real(*a, **k)
+
+    monkeypatch.setattr(provision, "provision_worktree", slow)
+    box: dict = {}
+
+    def dispatch():
+        box["task"] = sup.dispatch_task(
+            repo=added.name, title="late", instructions="HOLD:20", provider="fake"
+        )["task_id"]
+
+    worker = threading.Thread(target=dispatch, daemon=True)
+    worker.start()
+    assert entered.wait(15)
+    stop = threading.Thread(target=lambda: box.update(drained=sup.shutdown()), daemon=True)
+    stop.start()
+    time.sleep(0.3)
+    assert stop.is_alive(), "shutdown waits for the admitted launch"
+    hold.set()
+    stop.join(20)
+    worker.join(5)
+    assert not stop.is_alive()
+    task_id = box["task"]
+    assert _no_worker_started(task_id)
+    assert _status(task_id) == "worker_stopped"
+    assert _events(task_id, "worker_stopped")[-1]["phase"] == "not_started"
+    assert sup._active_executions() == []
+
+
+def test_a_resume_admitted_before_the_stop_never_starts_its_worker(team, monkeypatch):
+    from middle_manager import stacks
+
+    sup, added = team
+    task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and sup._active_executions() == [])
+    _wait_for(lambda: not sup._threads[task_id].is_alive())
+    started_before = sum(1 for r in store.task_runners(init_db(), task_id) if r["pid"])
+    entered, hold = threading.Event(), threading.Event()
+    real = stacks.sync_worktree_with_remote
+
+    def slow(*a, **k):
+        entered.set()
+        hold.wait(30)
+        return real(*a, **k)
+
+    monkeypatch.setattr(stacks, "sync_worktree_with_remote", slow)
+    resume = threading.Thread(target=lambda: sup.resume_task(task_id, "HOLD:20 more"), daemon=True)
+    resume.start()
+    assert entered.wait(15)
+    stop = threading.Thread(target=sup.shutdown, daemon=True)
+    stop.start()
+    time.sleep(0.3)
+    hold.set()
+    stop.join(20)
+    resume.join(5)
+    assert not stop.is_alive()
+    started = sum(1 for r in store.task_runners(init_db(), task_id) if r["pid"])
+    assert started == started_before  # the resume's runner never started a process
+    assert _status(task_id) == "worker_stopped"
+
+
+def test_an_interrupt_steer_while_stopping_is_queued_and_says_so(team, monkeypatch, gates):
+    sup, added = team
+    monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="live", instructions=gates.hold("live"), provider="fake"
+    )["task_id"]
+    _wait_for(lambda: bool(_events(task_id, "worker_progress")))
+    sup._stopping.set()  # what shutdown() does first
+    try:
+        resp = sup.steer_task(task_id, "turn left")
+
+        assert resp["mode"] == "checkpoint_pending"
+        assert "stopping" in resp["note"] and "not interrupted" in resp["note"]
+        assert not _events(task_id, "runner_superseded")
+        assert [p["message"] for _, p in sup._pending_checkpoint_steers(init_db(), task_id)] == [
+            "turn left"
+        ]
+    finally:
+        gates.release("live")
+        sup.shutdown()
+
+
+def test_a_steer_refused_while_stopping_with_no_live_turn_says_it_was_not_queued(team):
+    from middle_manager.supervisor.core import LaunchRefused
+
+    sup, added = team
+    task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
+    sup._stopping.set()
+    with pytest.raises(LaunchRefused, match="was not queued, so send it again"):
+        sup.steer_task(task_id, "also this")
+    assert sup._pending_checkpoint_steers(init_db(), task_id) == []
+
+
+# --------------------------------------------------------------------------- #
+# The pristine release runs git outside the admission lock
+# --------------------------------------------------------------------------- #
+
+
+def test_a_slow_pristine_check_holds_up_no_dispatch_and_no_stop(team, monkeypatch):
+    from middle_manager.supervisor.core import LaunchRefused
+    from middle_manager.worktree import LeaseManager
+
+    sup, added = team
+    entered, hold = threading.Event(), threading.Event()
+    real = LeaseManager.is_dirty
+
+    def slow(self, lease):
+        entered.set()
+        hold.wait(30)
+        return real(self, lease)
+
+    monkeypatch.setattr(LeaseManager, "is_dirty", slow)
+    monkeypatch.setattr(sup, "RELEASE_WAIT_SECONDS", 0.3)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="fails", instructions="FAIL", provider="fake"
+    )["task_id"]
+    assert entered.wait(20), "the failed turn's tail reached the pristine check"
+    try:
+        # A resume of the task being released waits a moment, then is refused
+        # with its own reason rather than waiting on git.
+        with pytest.raises(LaunchRefused, match="run the command again") as refused:
+            sup.resume_task(task_id, "again")
+        assert refused.value.code == "releasing"
+
+        started = time.monotonic()
+        other = sup.dispatch_task(repo=added.name, title="other", provider="fake")["task_id"]
+        assert time.monotonic() - started < 2.0
+        _wait_for(lambda: _status(other) == "worker_done" and not _live(other))
+    finally:
+        hold.set()
+    _wait_for(lambda: not sup._threads[task_id].is_alive())
+    assert task_id not in sup._releasing
+
+
+def test_a_resume_asked_for_during_a_quick_release_waits_and_launches(team, monkeypatch):
+    from middle_manager.worktree import LeaseManager
+
+    sup, added = team
+    entered, hold = threading.Event(), threading.Event()
+    real = LeaseManager.is_dirty
+
+    def held(self, lease):
+        entered.set()
+        hold.wait(30)
+        return real(self, lease)
+
+    monkeypatch.setattr(LeaseManager, "is_dirty", held)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="fails", instructions="FAIL", provider="fake"
+    )["task_id"]
+    assert entered.wait(20)
+    threading.Timer(0.3, hold.set).start()
+
+    resumed = sup.resume_task(task_id, "again")  # waits out the release, then rebuilds
+
+    assert resumed["status"] == "in_progress"
+    assert resumed["worktree_rebuilt"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
 
 
 def test_reconcile_says_a_turn_stuck_finishing_by_name(mm_home, monkeypatch):
@@ -559,6 +901,126 @@ def test_a_hung_end_of_turn_git_call_times_out(tmp_path, monkeypatch):
     monkeypatch.setattr(stacks.subprocess, "run", hung)
     assert stacks._git(str(tmp_path), "fetch") == (124, "")
     assert calls == [stacks.GIT_TIMEOUT_SECONDS]
+
+
+def test_the_shallow_fetch_before_a_push_gives_up_at_the_time_limit(tmp_path, monkeypatch):
+    calls = []
+
+    def hung(*args, **kwargs):
+        calls.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
+
+    monkeypatch.setattr(repos, "is_shallow", lambda _path: True)
+    monkeypatch.setattr(repos.subprocess, "run", hung)
+    assert repos.prepare_shallow_push(str(tmp_path), "origin", ["main"], timeout=7) == []
+    assert calls == [7]
+
+
+def _held_before_the_push(team, monkeypatch, *, title: str):
+    """A task whose worker left its commit unpushed, held just before the harness pushes."""
+    from middle_manager import turn_end
+
+    sup, added = team
+    gate, entered = threading.Event(), threading.Event()
+    real_rescue = turn_end.rescue_unpushed
+
+    def held(conn, tid, verdict):
+        entered.set()
+        gate.wait(30)
+        return real_rescue(conn, tid, verdict)
+
+    monkeypatch.setattr(turn_end, "rescue_unpushed", held)
+    task_id = sup.dispatch_task(
+        repo=added.name, title=title, instructions="NOPUSH", provider="fake"
+    )["task_id"]
+    assert entered.wait(20)
+    return task_id, gate
+
+
+def _git_out(*args: str) -> str:
+    return subprocess.run(["git", *args], capture_output=True, text=True).stdout.strip()
+
+
+def _hook(path: str, body: str) -> None:
+    import os
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write("#!/bin/sh\n" + body)
+    os.chmod(path, 0o755)
+
+
+def test_a_push_the_remote_took_is_not_recorded_as_refused_when_its_reply_is_slow(
+    team, monkeypatch
+):
+    from middle_manager import stacks
+
+    task_id, gate = _held_before_the_push(team, monkeypatch, title="slow reply")
+    task = store.get_task(init_db(), task_id)
+    wt = task["worktree_path"]
+    remote = stacks.push_remote(init_db(), task)
+    url = _git_out("-C", wt, "remote", "get-url", remote)
+    hooks = _git_out("-C", url, "rev-parse", "--absolute-git-dir") + "/hooks"
+    _hook(f"{hooks}/post-receive", "sleep 8\n")  # the update is in; the reply is not
+    monkeypatch.setattr(stacks, "GIT_TIMEOUT_SECONDS", 3)
+    gate.set()
+    _wait_for(lambda: _status(task_id) != "in_progress" and not _live(task_id), timeout=60)
+
+    head = _git_out("-C", wt, "rev-parse", "HEAD")
+    assert _git_out("-C", url, "rev-parse", f"refs/heads/{task['branch']}") == head
+    assert _status(task_id) != "worker_stopped"
+    assert not _events(task_id, "worker_stopped")
+
+
+def test_a_push_cut_at_its_limit_says_it_did_not_finish_and_takes_its_hook_with_it(
+    team, monkeypatch, tmp_path
+):
+
+    from middle_manager import stacks
+
+    task_id, gate = _held_before_the_push(team, monkeypatch, title="slow hook")
+    wt = store.get_task(init_db(), task_id)["worktree_path"]
+    child = tmp_path / "hook-child.pid"
+    # A pre-push hook whose work outlives git push unless its group is killed.
+    _hook(
+        _git_out("-C", wt, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+        + "/pre-push",
+        f"sleep 60 &\necho $! > {child}\nwait\n",
+    )
+    monkeypatch.setattr(stacks, "GIT_TIMEOUT_SECONDS", 2)
+    gate.set()
+    _wait_for(lambda: _status(task_id) != "in_progress" and not _live(task_id), timeout=60)
+
+    [stopped] = _events(task_id, "worker_stopped")
+    reason = stopped["reasons"][-1]
+    assert "did not finish" in reason and "was refused" not in reason
+    assert stopped["unpushed"] == 1
+    pid = int(child.read_text())
+    _wait_for(lambda: not _pid_running(pid), timeout=5)
+
+
+def _pid_running(pid: int) -> bool:
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_a_repo_whose_push_hook_runs_the_full_suite_gets_the_suites_time(team):
+    from middle_manager import stacks, turn_end
+
+    sup, added = team
+    conn = init_db()
+    task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
+    _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
+    task = store.get_task(conn, task_id)
+    assert turn_end.push_time_limit(conn, task) == stacks.GIT_TIMEOUT_SECONDS
+    conn.execute("UPDATE repos SET push_hook_runs_full_suite = 1 WHERE id = ?", (task["repo_id"],))
+    conn.commit()
+    assert turn_end.push_time_limit(conn, task) == turn_end.FULL_SUITE_PUSH_SECONDS
 
 
 def test_mm_supervisor_stop_prints_who_was_stopped(monkeypatch, capsys):

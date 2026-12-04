@@ -6,6 +6,11 @@ may belong to anything, and "alive and leads its own process group" is true of
 plenty of processes that are not workers. So the row also keeps the process's
 start time, read at launch, and nothing is signalled through a row unless the
 process on that pid still has the start time the row recorded.
+
+A live process that cannot be compared (the row kept no start time, as every
+row from before start times were kept, or ``ps`` could not be read) is
+``unknown``, not a stranger: it may well be the worker, so it is neither
+signalled nor run beside, and its row is kept until a person has checked it.
 """
 
 from __future__ import annotations
@@ -17,6 +22,15 @@ import subprocess
 GONE = "gone"
 WORKER = "worker"
 STRANGER = "stranger"
+UNKNOWN = "unknown"
+
+
+def how_to_check(pid: int | None) -> str:
+    """What a person does about a live pid that could not be proven, in one sentence."""
+    return (
+        f"check it with `ps -p {pid}`: if it is the worker, kill it and run the command "
+        f"again; if it is not, run the command again with --not-the-worker {pid}"
+    )
 
 
 def process_started(pid: int | None) -> str | None:
@@ -35,7 +49,9 @@ def process_started(pid: int | None) -> str | None:
             text=True,
             check=False,
             timeout=10,
-            env={**os.environ, "LC_ALL": "C"},
+            # UTC: a time-zone change, or a supervisor started from a shell with
+            # another TZ, must not change how the same start time reads.
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
         )
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
@@ -60,16 +76,20 @@ def leads_group(pid: int | None) -> bool:
 
 
 def identity(pid: int | None, recorded_start: str | None) -> str:
-    """``gone``, ``worker`` (provably the process the row started) or ``stranger``.
+    """What the live process on ``pid`` is, compared with the start time a row recorded.
 
-    A row with no recorded start time (written before start times were kept)
-    proves nothing, so a live process on its pid is a stranger too.
+    ``gone``: no such process leads a group. ``worker``: both start times read
+    and match. ``stranger``: both read and differ. ``unknown``: alive, but the
+    row recorded no start time or ``ps`` could not read the current one.
     """
     if not leads_group(pid):
         return GONE
-    if recorded_start and process_started(pid) == recorded_start:
-        return WORKER
-    return STRANGER
+    if not recorded_start:
+        return UNKNOWN
+    current = process_started(pid)
+    if current is None:
+        return UNKNOWN
+    return WORKER if current == recorded_start else STRANGER
 
 
 def row_identity(row) -> str:

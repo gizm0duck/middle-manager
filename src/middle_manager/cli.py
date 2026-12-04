@@ -952,7 +952,7 @@ def _cmd_task(args: argparse.Namespace) -> int:
         if args.task_cmd == "env":
             return _cmd_task_env(args)
         if args.task_cmd == "close":
-            res = close_task(args.task_id, args.reason)
+            res = close_task(args.task_id, args.reason, not_the_worker=args.not_the_worker)
             lease = res.get("lease") or {}
             worker = res.get("worker") or {}
             if worker.get("was_running"):
@@ -1191,6 +1191,13 @@ def _floor_gb(raw: str) -> float:
     return value
 
 
+_NOT_THE_WORKER_HELP = (
+    "a live pid on the task's runner row that could not be proven to be its worker, which "
+    "you have checked (ps -p PID) and is not; its row is closed, nothing is signalled, and "
+    "this is recorded"
+)
+
+
 def _drained(resp: dict) -> str:
     """What a supervisor stop did to the workers it found running."""
 
@@ -1222,6 +1229,7 @@ def _cmd_resume(args: argparse.Namespace) -> int:
             message=args.message,
             ends_at=args.ends_at,
             force_unreviewed=args.force_unreviewed,
+            not_the_worker=args.not_the_worker,
         )
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -1260,6 +1268,7 @@ def _cmd_steer(args: argparse.Namespace) -> int:
             delivery="replace" if args.replace else "append",
             force_unreviewed=args.force_unreviewed,
             interrupt_reason=args.reason if args.interrupt else None,
+            not_the_worker=args.not_the_worker,
         )
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -1799,6 +1808,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     plans = plan_review.all_awaiting()
     drift = health.capability_drift()
     deaths = health.supervisor_thread_deaths()
+    unproven = health.unproven_workers()
     if args.json:
         print(
             json.dumps(
@@ -1810,6 +1820,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "plans_awaiting_review": plans,
                     "capability_drift": drift,
                     "supervisor_thread_deaths": deaths,
+                    "unproven_workers": unproven,
                 },
                 indent=2,
             )
@@ -1822,6 +1833,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(f"plan awaiting review: {plan_review.describe_awaiting(plan)}")
     for death in deaths:
         print(health.describe_thread_death(death))
+    for entry in unproven:
+        print(health.describe_unproven_worker(entry))
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")
@@ -3193,6 +3206,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tkclose.add_argument("task_id", type=int)
     tkclose.add_argument("--reason", required=True, help="why this task is over")
+    tkclose.add_argument(
+        "--not-the-worker",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=_NOT_THE_WORKER_HELP,
+    )
     tkpush = tksub.add_parser(
         "push",
         help="push a task's lease worktree onto its own branch (what the harness does itself)",
@@ -3286,6 +3306,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REASON",
         help=_FORCE_UNREVIEWED_HELP,
     )
+    resume.add_argument(
+        "--not-the-worker",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=_NOT_THE_WORKER_HELP,
+    )
     resume.set_defaults(func=_cmd_resume)
 
     steer = sub.add_parser("steer", help="steer a task (checkpoint or capability-gated interrupt)")
@@ -3315,6 +3342,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     steer.add_argument("--reason", default=None, help="why interrupting is worth the risk")
+    steer.add_argument(
+        "--not-the-worker",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=_NOT_THE_WORKER_HELP,
+    )
     steer.set_defaults(func=_cmd_steer)
 
     answer = sub.add_parser("answer", help="answer a blocked task and record a durable decision")

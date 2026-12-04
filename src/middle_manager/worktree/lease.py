@@ -52,8 +52,25 @@ class Lease:
     sparse_warning: str | None = None
 
 
+#: The same bound as every other end-of-turn git call: a hung git (a lock, a
+#: credential prompt, a hook) gives up instead of holding the caller forever.
+GIT_TIMEOUT_SECONDS = 300
+
+
 def _git(args: list[str], cwd: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise LeaseError(
+            f"git {' '.join(args)} did not finish in {GIT_TIMEOUT_SECONDS} s"
+        ) from None
     if proc.returncode != 0:
         raise LeaseError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()

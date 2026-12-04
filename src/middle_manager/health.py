@@ -354,6 +354,36 @@ def supervisor_thread_deaths(
     return out
 
 
+def unproven_workers(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """Live runner rows whose pid is alive but cannot be proven to be the worker.
+
+    The supervisor neither signals such a process nor runs anything beside it,
+    so its task waits until a person has checked the pid.
+    """
+    from middle_manager.supervisor import procs
+
+    conn = conn or init_db()
+    rows = conn.execute(
+        "SELECT * FROM runners WHERE status IN ('starting', 'running') AND pid IS NOT NULL "
+        "ORDER BY task_id, started_at"
+    ).fetchall()
+    return [
+        {"task_id": row["task_id"], "runner": row["id"], "pid": row["pid"]}
+        for row in rows
+        if procs.row_identity(row) == procs.UNKNOWN
+    ]
+
+
+def describe_unproven_worker(entry: dict[str, Any]) -> str:
+    from middle_manager.supervisor import procs
+
+    return (
+        f"task {entry['task_id']}: pid {entry['pid']} on its runner row is alive but cannot be "
+        "proven to be its worker, so nothing signals it or runs beside it; "
+        f"{procs.how_to_check(entry['pid'])}"
+    )
+
+
 def describe_thread_death(entry: dict[str, Any]) -> str:
     return (
         f"supervisor thread {entry.get('thread')} died at {entry.get('at')}: "

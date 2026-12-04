@@ -108,7 +108,10 @@ names the log — and `mm status`, whose heartbeat line says the listener is arm
 
 Follow the pickup prompt from step 2 exactly as a new session would (the `handoff`
 skill's "On resume"): `mm reconcile` (a turn the old supervisor could not finish
-recording lands in `needs_recovery`), `mm health`, then `mm resume <id>` for each
+recording lands in `needs_recovery`), `mm health` (it names any live pid it cannot
+prove is a worker, such as one that outlived the old supervisor from before start
+times were kept: check it with `ps -p <pid>`, kill it if it is the worker, or pass
+`--not-the-worker <pid>` once you know it is not), then `mm resume <id>` for each
 `worker_stopped` or `needs_recovery` task — every resume
 verifies liveness and says `worker alive` or reports an incident; a resumed Codex
 worker gets its queued messages, a Claude worker its session. Read the snapshot,

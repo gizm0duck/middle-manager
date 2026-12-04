@@ -209,6 +209,13 @@ def worker_env(
     return env
 
 
+#: The statuses of a task whose launch is under way (dispatch, then resume).
+_LAUNCHING = ("requested", "in_progress")
+
+#: Why a launch admitted before a supervisor stop is not started.
+SUPERVISOR_STOPPING = "the supervisor is stopping"
+
+
 class RunnerGuardian:
     def __init__(self, adapter: ProviderAdapter) -> None:
         self.adapter = adapter
@@ -220,6 +227,8 @@ class RunnerGuardian:
         self.superseded = False
         #: When the worker process exited (monotonic), while the turn is recorded.
         self.exited_at: float | None = None
+        #: The supervisor's stopping flag: once it is up, no worker is started.
+        self.stopping: threading.Event | None = None
 
     def interrupt(self) -> None:
         """Request a cooperative stop of the running worker."""
@@ -243,9 +252,8 @@ class RunnerGuardian:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
 
-    @staticmethod
-    def _ended(conn, task_id: int, runner_id: str) -> str | None:
-        """Why this launch must not run: the task's terminal status, or a stop."""
+    def _ended(self, conn, task_id: int, runner_id: str) -> str | None:
+        """Why this launch must not run: the task's terminal status, a stop, or shutdown."""
         from middle_manager.lifecycle import TERMINAL_STATUSES
 
         task = store.get_task(conn, task_id)
@@ -253,6 +261,8 @@ class RunnerGuardian:
             return f"task {task['status']}"
         if store.is_runner_superseded(conn, runner_id):
             return "stopped before it started"
+        if self.stopping is not None and self.stopping.is_set():
+            return SUPERVISOR_STOPPING
         return None
 
     def _not_started(self, conn, spec: TaskSpec, runner_id: str, why: str) -> WorkerResult:
@@ -281,6 +291,31 @@ class RunnerGuardian:
             run_id=spec.run_id,
             task_id=spec.task_id,
         )
+        if why == SUPERVISOR_STOPPING and task is not None and task["status"] in _LAUNCHING:
+            # Admitted before the stop, so the task says it is starting; say what
+            # happened instead, as an interrupted turn is recorded.
+            from middle_manager import turn_end
+
+            summary = (
+                "the supervisor stopped before this worker started, so nothing ran; "
+                f"`mm resume {spec.task_id}` starts it once the supervisor is running"
+            )
+            store.set_task_status(conn, spec.task_id, turn_end.WORKER_STOPPED)
+            store.append_event(
+                conn,
+                kind=turn_end.WORKER_STOPPED,
+                payload={
+                    "task_id": spec.task_id,
+                    "head_sha": None,
+                    "session_id": spec.resume_session_id,
+                    "summary": summary,
+                    "reasons": [summary],
+                    "unpushed": 0,
+                    "phase": "not_started",
+                },
+                run_id=spec.run_id,
+                task_id=spec.task_id,
+            )
         return WorkerResult(status="failed", summary=f"not started: {why}")
 
     def run(
@@ -337,7 +372,12 @@ class RunnerGuardian:
         # the turn is recorded as superseded when it ends, and no status is written:
         # the task keeps the one it was given.
         ended = self._ended(conn, spec.task_id, runner_id)
-        if ended is not None:
+        if ended == SUPERVISOR_STOPPING:
+            # A shutdown that began meanwhile: interrupted like every other turn
+            # it finds, and recorded the same way (`worker_stopped`).
+            store.set_task_status(conn, spec.task_id, "in_progress")
+            self.interrupt()
+        elif ended is not None:
             self.kill()
             store.supersede_runners(conn, spec.task_id, reason=ended)
         else:

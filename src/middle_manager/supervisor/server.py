@@ -52,6 +52,10 @@ def default_socket_path() -> str:
     return os.path.join(base, f"mm-{key}.sock")
 
 
+def _pid_or_none(value) -> int | None:
+    return None if value is None else int(value)
+
+
 class SupervisorServer:
     def __init__(self, socket_path: str | None = None, *, app: bool = False) -> None:
         """``app``: also run the Command Center (the real ``mm supervisor`` paths do;
@@ -366,6 +370,7 @@ class SupervisorServer:
                         ends_at=request.get("ends_at"),
                         force_unreviewed=request.get("force_unreviewed"),
                         min_free_gb=request.get("min_free_gb"),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
                     ),
                 }
             if cmd == "steer_task":
@@ -378,6 +383,7 @@ class SupervisorServer:
                         force_unreviewed=request.get("force_unreviewed"),
                         interrupt_reason=request.get("interrupt_reason"),
                         min_free_gb=request.get("min_free_gb"),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
                     ),
                 }
             if cmd == "answer_question":
@@ -394,7 +400,11 @@ class SupervisorServer:
             if cmd == "stop_task":
                 return {
                     "ok": True,
-                    **sup.stop_task(int(request["task_id"]), reason=str(request["reason"])),
+                    **sup.stop_task(
+                        int(request["task_id"]),
+                        reason=str(request["reason"]),
+                        not_the_worker=_pid_or_none(request.get("not_the_worker")),
+                    ),
                 }
             if cmd == "reconcile":
                 return {"ok": True, **sup.reconcile()}
