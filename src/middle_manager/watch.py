@@ -388,6 +388,17 @@ def tick(
         plan_news = plan_parts.advance(conn)
     except Exception:  # noqa: BLE001 - a plan must never take the heartbeat down
         plan_news = []
+    # Notes whose work has ended retire here, and to-dos tied to that work close.
+    # A note that merely expired is named once, so the manager can renew it.
+    retired: list[dict[str, Any]] = []
+    expired: list[dict[str, Any]] = []
+    try:
+        from middle_manager import memory_items
+
+        retired = memory_items.retire_due(conn, now=now)
+        expired = memory_items.unannounced_expiries(conn)
+    except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
+        retired, expired = [], []
     marks = ",".join("?" for _ in NEEDS_ME)
     needs_me = [
         dict(r)
@@ -416,6 +427,8 @@ def tick(
         "prs": prs,
         "recorded_merges": recorded_merges,
         "plans": plan_news,
+        "retired": [r for r in retired if r.get("reason") != "expired"],
+        "notes_expired": expired,
         "usage_advisories": health.usage_advisories(conn),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
         "browser": _browser_pending(conn),
@@ -451,9 +464,14 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
         return False
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
         return False
-    if snapshot.get("plans"):
+    if snapshot.get("plans") or snapshot.get("notes_expired"):
         return False
     return not any(entry.get("ci") in ("pending", "fail") for entry in snapshot["prs"])
+
+
+def _short(text: str, limit: int = 60) -> str:
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 3].rstrip() + "..."
 
 
 def _when(snapshot: dict[str, Any]) -> str:
@@ -490,6 +508,14 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | merged: " + landed
     if snapshot.get("plans"):
         line += " | plans: " + "; ".join(snapshot["plans"])
+    if snapshot.get("notes_expired"):
+        named = "; ".join(f'#{n["id"]} "{_short(n["text"])}"' for n in snapshot["notes_expired"])
+        line += f" | notes expired: {named} (`mm note renew ID` keeps one)"
+    if snapshot.get("retired"):
+        notes = sum(1 for r in snapshot["retired"] if r["kind"] == "note")
+        todos = sum(1 for r in snapshot["retired"] if r["kind"] == "todo")
+        done = [f"{notes} note(s)" if notes else "", f"{todos} todo(s)" if todos else ""]
+        line += " | retired with their work: " + ", ".join(d for d in done if d)
     if snapshot.get("browser"):
         line += f" | browser: {snapshot['browser']} waiting (`mm app pending`)"
     if snapshot.get("usage_advisories"):

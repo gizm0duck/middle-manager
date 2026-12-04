@@ -113,6 +113,11 @@ def session_start_context(conn) -> str | None:
                     block="command-center",
                 )
             )
+    # Active notes, already bounded by memory_items (issue #153).
+    with contextlib.suppress(Exception):  # a hook must never break the harness
+        from middle_manager import memory_items
+
+        parts.extend(memory_items.session_parts(conn))
     with contextlib.suppress(Exception):  # a hook must never break the harness
         return handoff.fit_to_budget(parts, handoff.SESSION_CONTEXT_BUDGET)
     return None

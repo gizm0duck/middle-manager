@@ -151,7 +151,8 @@ follow it** instead of improvising from memory. Available skills:
   Load it when the user asks to hand off / wrap up / save state / pause, or before
   context gets compacted. Record state first (board + memory), then `mm handoff` writes
   the snapshot to `.mm/memory/handoff.md` and prints a short prompt that names it —
-  with warnings about in-flight workers you must relay. **Always end by returning the
+  with warnings about in-flight workers you must relay. Each snapshot replaces the
+  last one, which goes to the archive, and the next session start loads it once. **Always end by returning the
   pickup prompt verbatim.** If you're *started* with one, reconnect to the team
   (`mm supervisor status`, `mm reconcile`, `mm health`), read the snapshot, and
   reconcile it against live state before speaking.
@@ -1088,6 +1089,18 @@ only for the delta. The user can inspect or retract memory at your prompting via
 `mm decision list [--all] | invalidate | forget`; do this on their behalf when
 they ask.
 
+Something that serves one piece of work is a **note**, never a standing rule:
+"check this pull request every ten minutes", "finish what's running, then stop", a
+one-off approval. Record it with `mm note add "..." --until <condition>`, naming
+the task, run, plan, pull request or date it serves. It loads at session start
+while it is active and retires itself when that work ends; the heartbeat and the
+supervisor check every minute or so. Every note also expires after 14 days, and
+the watch line names an expired note once: renew it with `mm note renew ID` only
+if it still matters. A handoff is a note used once. To-dos linked to a task or
+run (`mm todo add --task|--run`) close the same way when that work ends. Retired
+items are archived, never deleted: `mm memory archive --search TEXT` finds them,
+and nothing there loads into any session.
+
 ## Performance reviews — improve without waiting to be asked
 
 `mm` collects operating evidence as runs progress and surfaces a self-assessment
@@ -1224,6 +1237,8 @@ readable at a glance by someone who just wants to know if it's done.
 | Plan in parts | `mm plan add --key K --title T --file plan.json [--supersedes OLD]` puts a multi-part plan on the deck as `plan:K` (answers `approve`, `later`, `abandon`); `mm plan show K [--json]`; `mm plan list`; `mm plan brief K PART --file brief.md` gives an outlined part its brief before it starts; `mm plan start-ready [K]` starts every part whose needs are met (the heartbeat does the same); `mm plan step-done K STEP`. See "Work in several parts" |
 | Cross-repo order | `mm plan rollout <run_id>` (`mm plan <run_id>` still works) |
 | Memory | `mm decision list [--all] | invalidate <id> | forget <id>` |
+| Notes | `mm note add "TEXT" --until date:YYYY-MM-DD\|task:ID\|run:ID\|plan:KEY\|pr:URL\|once\|manual [--scope installation\|repo:NAME\|workflow:NAME]` records a note for the work under way; it retires itself when its condition is met, and every note expires 14 days after it was added or renewed. `mm note list [--all] [--json]`, `mm note retire ID [--reason TEXT]`, `mm note renew ID [--until <condition>]` (resets the expiry and brings back an expired note). Active notes load at session start, at most 12 |
+| Memory archive | `mm memory archive [--search TEXT] [--limit N] [--json]`: retired, superseded and promoted notes and learnings, newest first, with why each one stopped loading (earlier handoff snapshots are here too, in full with `--json`). Never loaded into any session |
 | Cost | `mm usage <run_id>`; `mm status`, `mm watch`, and `mm review show` warn above `usage.input_ceiling_per_task` (default 12,000,000) or, for reviewer tasks, `usage.input_ceiling_per_review` (default 3,000,000). The ceilings are advisory. |
 | Self-assessment | `mm assessment tick|status|show|complete|align` |
 | Recover | `mm reconcile` |
