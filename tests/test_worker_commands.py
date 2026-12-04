@@ -7,7 +7,11 @@ deliver, turn merge authority on or set any task's status.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -101,10 +105,46 @@ def test_a_worker_is_refused_every_command_outside_its_protocol(as_worker, capsy
     assert "`mm progress`" in err
 
 
-def test_a_worker_may_still_ask_for_help(as_worker) -> None:
+@pytest.mark.parametrize("argv", [["--help"], ["-h"], ["progress", "--help"], ["report", "-h"]])
+def test_a_worker_may_ask_for_help_on_mm_and_its_own_commands(as_worker, argv) -> None:
     with pytest.raises(SystemExit) as exc:
-        cli.main(["review", "--help"])
+        cli.main(argv)
     assert exc.value.code == 0
+
+
+@pytest.mark.parametrize(
+    "argv", [["todo", "add", "--", "-h"], ["review", "--help"], ["deliver", "12", "-h"]]
+)
+def test_a_help_flag_does_not_open_a_manager_command_to_a_worker(as_worker, capsys, argv) -> None:
+    """C1 re-review: a `-h` anywhere in the line let `mm todo add -- -h` run."""
+    assert cli.main(argv) == 2
+    assert f"`mm {argv[0]}` is not a worker command" in capsys.readouterr().err
+
+
+def test_a_manager_command_runs_in_a_test(tmp_path, monkeypatch) -> None:
+    """Run by the next test with MM_WORKER set outside; passes on its own too.
+
+    Only the suite-wide fixture may clear the worker marker here, so this uses no
+    fixture of this file that clears it.
+    """
+    monkeypatch.setenv("MM_HOME", str(tmp_path / ".mm"))
+    assert cli.main(["note", "list"]) == 0
+
+
+def test_the_suite_runs_as_the_manager_inside_a_worker(tmp_path) -> None:
+    """C1 re-review: a worker running this suite inherited MM_WORKER, and every manager
+    command a test ran through `cli.main` or `mm` came back refused (exit 2)."""
+    env = dict(os.environ, **{worker_process.ENV: "1", worker_process.TASK_ENV: "5"})
+    test = f"{Path(__file__).resolve()}::test_a_manager_command_runs_in_a_test"
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", test],
+        env=env,
+        cwd=Path(__file__).resolve().parent.parent,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
 def test_a_worker_reports_progress_on_its_own_task_only(as_worker, capsys) -> None:

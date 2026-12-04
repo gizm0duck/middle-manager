@@ -47,10 +47,12 @@ def refusal(what: str) -> str | None:
 def command_refusal(argv: list[str]) -> str | None:
     """Why a worker may not run ``mm <argv>``, or ``None`` when it may.
 
-    Help is always allowed. A command outside :data:`WORKER_COMMANDS` is refused by
-    name, before its parser runs.
+    ``mm --help`` is allowed, and so is help on a worker command. A command outside
+    :data:`WORKER_COMMANDS` is refused by name, before its parser runs, help flag or
+    not: a ``-h`` anywhere else in the line (``mm todo add -- -h``) is an argument,
+    not a request for help.
     """
-    if not is_worker() or not argv or "-h" in argv or "--help" in argv:
+    if not is_worker() or not argv or argv in (["-h"], ["--help"]):
         return None
     command = argv[0]
     if command in WORKER_COMMANDS or command in SILENT_COMMANDS:
