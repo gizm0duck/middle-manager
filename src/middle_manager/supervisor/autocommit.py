@@ -102,8 +102,32 @@ def changed_paths(worktree: str) -> list[str]:
     return paths
 
 
+class StageError(RuntimeError):
+    """``git add`` refused, so the eligible paths are not (all) staged."""
+
+    def __init__(self, staged: list[str], excluded: list[str], error: str) -> None:
+        super().__init__(error)
+        self.staged = staged
+        self.excluded = excluded
+        self.error = error
+
+
+def _tracked(worktree: str, paths: list[str]) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", worktree, "ls-files", "-z", "--", *paths],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return {p for p in proc.stdout.split("\0") if p} if proc.returncode == 0 else set()
+
+
 def stage(worktree: str, *, rules: list[str] | None = None) -> tuple[list[str], list[str]]:
-    """Stage everything eligible; return ``(staged, excluded)``, both repo-relative."""
+    """Stage everything eligible; return ``(staged, excluded)``, both repo-relative.
+
+    Raises :class:`StageError` when ``git add`` refuses: a commit made anyway would
+    hold only part of the work and read as all of it.
+    """
     staged: list[str] = []
     excluded: list[str] = []
     for path in changed_paths(worktree):
@@ -112,11 +136,22 @@ def stage(worktree: str, *, rules: list[str] | None = None) -> tuple[list[str], 
         else:
             staged.append(path)
     if staged:
-        # `add --` also stages deletions, so a removed file is still committed.
-        subprocess.run(
-            ["git", "-C", worktree, "add", "--", *staged],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        # `add --` also stages deletions, so a removed tracked file is still
+        # committed. A path that is neither on disk nor in the index — the source
+        # of a rename the worker staged with `git mv` — is already staged, and
+        # naming it makes `git add` refuse every other path with it.
+        tracked = _tracked(worktree, staged)
+        to_add = [p for p in staged if os.path.lexists(os.path.join(worktree, p)) or p in tracked]
+        if to_add:
+            proc = subprocess.run(
+                ["git", "-C", worktree, "add", "--", *to_add],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                lines = [ln for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+                raise StageError(
+                    staged, excluded, "\n".join(lines[-20:]) or f"git add exited {proc.returncode}"
+                )
     return staged, excluded

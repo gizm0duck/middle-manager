@@ -104,6 +104,44 @@ def test_a_worker_that_pushed_and_filed_a_done_note_is_done(server, source_repo)
     assert not _events(resp["task_id"], turn_end.WORKER_STOPPED)
 
 
+def test_a_note_from_before_the_resume_does_not_decide_the_resumed_turn(
+    mm_home, source_repo
+) -> None:
+    from middle_manager import progress
+
+    added = repos.add_repo(source_repo)
+    conn = init_db()
+    run_id = store.create_run(conn, "review it")
+    task_id = store.add_task(
+        conn,
+        run_id=run_id,
+        title="review handoff",
+        repo_id=store.get_repo(conn, added.name)["id"],
+        ends_at="review",
+    )
+    store.update_task_fields(
+        conn,
+        task_id,
+        worktree_path=source_repo,
+        branch="never-pushed",
+        base_sha=_git(source_repo, "rev-parse", "HEAD"),
+    )
+    progress.record(task_id, phase="review", note="ready for the manager", conn=conn)
+    assert turn_end.why_stopped(conn, task_id).stopped is False
+
+    # Changes were requested and the task resumed; the new turn files nothing.
+    store.append_event(
+        conn, kind="resumed", payload={"task_id": task_id}, run_id=run_id, task_id=task_id
+    )
+    verdict = turn_end.why_stopped(conn, task_id)
+    assert verdict.stopped
+    assert verdict.phase is None
+    assert "no review note was filed this turn" in verdict.reasons[0]
+
+    progress.record(task_id, phase="review", note="addressed the findings", conn=conn)
+    assert turn_end.why_stopped(conn, task_id).stopped is False
+
+
 def test_review_terminal_phase_needs_review_note_and_does_not_need_a_push(
     mm_home, source_repo
 ) -> None:

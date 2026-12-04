@@ -111,11 +111,12 @@ in `worker_stopped` instead:
 "Commits no remote has" is asked by patch, not by SHA, so a branch that a stack
 cascade rebased upstream reads as pushed rather than as a pile of unpushed work.
 The check runs *before* the supervisor's end-of-task auto-commit, so the
-supervisor's own safety commit is never what makes a worker look like it withheld
-work. If git refuses that safety commit (a pre-commit hook, a signing rule), the
-work is staged but in nobody's history, so the turn lands on `worker_stopped` with
-git's own words, and the `autocommit` event says it was refused rather than
-committed.
+supervisor's safety commit is never itself a reason to stop; it is pushed with the
+rest when the turn's newest note is `done` (below). If git refuses that safety
+commit or the staging before it (a pre-commit hook, a signing rule, a locked
+index), the work is in nobody's history, so nothing is pushed, the turn lands on
+`worker_stopped` with git's own words, and the `autocommit` event says it was
+refused rather than committed.
 
 `mm run` surfaces the reason next to the event, `mm task <id>` shows it, and
 `mm resume <id>` **with no `--message`** sends the worker back in with what was cut

@@ -197,7 +197,8 @@ def test_a_worker_that_fills_its_stderr_pipe_does_not_hang_the_runner(mm_home, s
     class Chatty(FakeProvider):
         def start(self, spec):
             script = (
-                "import sys; sys.stderr.write('x' * 400_000 + '\\nthe last words\\n'); "
+                "import sys; sys.stderr.buffer.write(b'\\xff\\xfe not utf-8\\n'); "
+                "sys.stderr.write('x' * 400_000 + '\\nthe last words\\n'); "
                 "sys.stderr.flush(); print('{}')"
             )
             return ["python3", "-c", script]

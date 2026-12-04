@@ -37,8 +37,8 @@ class Finalized:
     head_sha: str | None = None
     committed: list[str] = field(default_factory=list)
     excluded: list[str] = field(default_factory=list)
-    #: Paths the auto-commit staged but git refused to commit (a hook, a signing
-    #: rule), with git's own words in ``error``. They are still staged.
+    #: Paths git refused to stage or commit (a hook, a signing rule, a locked
+    #: index), with git's own words in ``error``. They are not committed.
     refused: list[str] = field(default_factory=list)
     error: str = ""
 
@@ -55,7 +55,16 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
     """
     if not spec.worktree_path:
         return Finalized()
-    committed, excluded = autocommit.stage(spec.worktree_path)
+    try:
+        committed, excluded = autocommit.stage(spec.worktree_path)
+    except autocommit.StageError as exc:
+        head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
+        return Finalized(
+            head_sha=head or None,
+            excluded=exc.excluded,
+            refused=exc.staged,
+            error=exc.error,
+        )
     refused: list[str] = []
     error = ""
     if committed:
@@ -253,6 +262,9 @@ class RunnerGuardian:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # One undecodable byte must not end a reader: the stderr drain dying
+            # brings the full-pipe deadlock back, and stdout would crash the turn.
+            errors="replace",
             bufsize=1,
             start_new_session=True,
         )
@@ -400,7 +412,7 @@ class RunnerGuardian:
                     "summary": (
                         (
                             f"the auto-commit of {len(finalized.refused)} path(s) was refused, "
-                            f"so they are staged but not committed: {finalized.error}"
+                            f"so they are not committed: {finalized.error}"
                             if finalized.refused
                             else f"auto-committed {len(finalized.committed)} path(s)"
                         )
@@ -416,15 +428,17 @@ class RunnerGuardian:
         # thing only its own lease branch can be given, so the harness pushes it —
         # after the auto-commit, so the safety commit goes up with the rest — and
         # judges the turn again on what is true afterwards.
-        verdict, _pushed = turn_end.rescue_unpushed(conn, spec.task_id, verdict)
         # Work the safety commit could not commit is in nobody's history: the turn
-        # is not done, whatever the worker's note says.
+        # is not done, whatever the worker's note says, and the branch is not
+        # pushed, because it holds only part of the work.
         if finalized is not None and finalized.refused:
             verdict.stopped = True
             verdict.reasons.append(
                 f"the supervisor's safety commit of {len(finalized.refused)} path(s) was "
-                f"refused, so that work is staged but not committed:\n{finalized.error}"
+                f"refused, so that work is not committed:\n{finalized.error}"
             )
+        else:
+            verdict, _pushed = turn_end.rescue_unpushed(conn, spec.task_id, verdict)
 
         task_status = _TERMINAL_STATUS.get(result.status, "failed")
         if verdict.stopped:
@@ -447,7 +461,11 @@ class RunnerGuardian:
                     "phase": verdict.phase,
                     "background_command": verdict.background_command,
                     "expected_phase": verdict.expected_phase,
-                    "resume_message": verdict.resume_message(),
+                    "resume_message": verdict.resume_message(
+                        pull_request=turn_end.open_pull_request(
+                            conn, store.get_task(conn, spec.task_id)
+                        )
+                    ),
                 },
                 run_id=spec.run_id,
                 task_id=spec.task_id,

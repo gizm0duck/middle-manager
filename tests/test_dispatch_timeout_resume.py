@@ -134,7 +134,24 @@ def test_a_first_launch_that_died_before_a_session_resumes_with_its_brief(
     task_id = Supervisor().dispatch_task(
         repo=added.name, title="Add the widget", instructions=BRIEF, provider="fake"
     )["task_id"]
-    _wait_for(lambda: _status(task_id) == "failed")
+    try:
+        _wait_for(lambda: _status(task_id) == "failed")
+    except AssertionError:
+        # Once seen timing out under a full targeted run and not reproduced since;
+        # name what the task was doing so the next one can be read, not guessed.
+        conn = init_db()
+        last = conn.execute(
+            "SELECT kind, payload FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 3",
+            (task_id,),
+        ).fetchall()
+        runners = conn.execute(
+            "SELECT status, pid, exit_code FROM runners WHERE task_id = ?", (task_id,)
+        ).fetchall()
+        raise AssertionError(
+            f"task {task_id} is {_status(task_id)!r}, not 'failed'; newest events "
+            f"{[(r['kind'], r['payload'][:200]) for r in last]}; "
+            f"runners {[tuple(r) for r in runners]}"
+        ) from None
     conn = init_db()
     assert conn.execute("SELECT 1 FROM runners WHERE task_id = ?", (task_id,)).fetchone()
     assert not conn.execute("SELECT 1 FROM sessions WHERE task_id = ?", (task_id,)).fetchone()
