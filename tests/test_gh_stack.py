@@ -655,7 +655,8 @@ def _deliverable(monkeypatch, fake: FakeGh, *, create_fails_as_existing: bool = 
 
     monkeypatch.setattr(delivery, "_run", run)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
-    monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
+    # The real head: the secret-file gate checks, and the push sends, exactly this commit.
+    monkeypatch.setattr(delivery, "head_sha", lambda wt: _git(wt, "rev-parse", "HEAD"))
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
     monkeypatch.setattr(stacks, "sync_worktree_with_remote", lambda task_id: {"action": "none"})
     monkeypatch.setattr(delivery, "composition_tasks", lambda *a, **kw: [])

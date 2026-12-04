@@ -404,7 +404,8 @@ def test_delivery_pushes_and_opens_the_pr_on_the_registered_forge(
 
     monkeypatch.setattr(delivery, "_run", fake_run)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
-    monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
+    # The real head: the secret-file gate checks, and the push sends, exactly this commit.
+    monkeypatch.setattr(delivery, "head_sha", lambda wt: _git(wt, "rev-parse", "HEAD"))
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
     # The forge is the local fixture, as for the clone above: the secret-file gate
     # asks it rather than the real host.
