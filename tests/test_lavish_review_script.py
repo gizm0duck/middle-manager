@@ -88,7 +88,7 @@ def _run(args, env, cwd):
 
 
 def _poller_pid(surface):
-    return int(surface.with_name(f".{surface.name}.pid").read_text().strip())
+    return int(surface.with_name(f".{surface.name}.pid").read_text().splitlines()[0])
 
 
 def _process_is_alive(pid):
@@ -137,7 +137,32 @@ def test_open_waits_for_session_then_reuses_live_poller(tmp_path, env_with_fake_
         pidf = surface.with_name(f".{surface.name}.pid")
         if pidf.exists():
             with contextlib.suppress(ValueError, ProcessLookupError, OSError):
-                os.kill(int(pidf.read_text().strip()), 15)
+                os.kill(int(pidf.read_text().splitlines()[0]), 15)
+
+
+@pytest.mark.parametrize("second_line", ["", "Mon Jan  1 00:00:00 2001\n"])
+def test_stop_never_signals_a_pid_it_cannot_prove_is_the_poller(
+    tmp_path, env_with_fake_lavish, second_line
+):
+    """A crash or a reboot leaves the pid file; its pid may since be anyone's."""
+    surface = tmp_path / "stale.html"
+    surface.write_text("<html></html>")
+    stranger = subprocess.Popen(["sleep", "60"])
+    try:
+        pidf = surface.with_name(f".{surface.name}.pid")
+        pidf.write_text(f"{stranger.pid}\n{second_line}")
+        drained = _run(["drain", str(surface)], env_with_fake_lavish, str(tmp_path))
+        assert "poller is not running" in drained.stdout
+        stopped = _run(["stop", str(surface)], env_with_fake_lavish, str(tmp_path))
+        assert stopped.returncode == 0, stopped.stderr
+        assert f"removed a stale pid file: pid {stranger.pid} is not the poller" in stopped.stdout
+        assert "nothing was signalled" in stopped.stdout
+        time.sleep(0.2)
+        assert stranger.poll() is None
+        assert not pidf.exists()
+    finally:
+        stranger.kill()
+        stranger.wait()
 
 
 def test_poller_reopens_and_retries_once_after_not_found(tmp_path, env_with_fake_lavish):

@@ -213,6 +213,9 @@ def test_the_sign_in_page_links_only_to_this_server(app) -> None:
 
 
 def test_mm_app_opens_a_one_time_link_and_prints_no_secret(app, conn, monkeypatch, capsys) -> None:
+    from middle_manager import config
+
+    monkeypatch.delenv(config.APP_SWITCH_ENV)  # a test of the app opts in; nothing binds here
     opened: list[str] = []
     monkeypatch.setattr(server, "is_running", lambda port: True)
     monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
@@ -1132,6 +1135,29 @@ def test_the_app_port_is_validated_and_round_trips(tmp_path) -> None:
     path = config.save_config(cfg, tmp_path / "c.toml")
     assert config.load_config(path).app == AppPolicy(port=8123, check_minutes=5)
     assert "[app]" not in config._dumps_toml(config.MMConfig().to_dict())
+
+
+def test_an_unreadable_config_never_opens_a_listener_but_a_missing_one_keeps_the_default(
+    mm_home, monkeypatch
+) -> None:
+    """A fresh install before `mm setup` keeps today's first start (the app on its default
+    port); a config that exists but cannot be read turns the app off, and says why."""
+    from middle_manager import config
+
+    monkeypatch.delenv(config.APP_SWITCH_ENV)
+    assert not config.config_path().exists()
+    assert config.app_policy() == AppPolicy()
+
+    mm_home.mkdir(parents=True, exist_ok=True)
+    config.config_path().write_text("this is = = not toml\n", encoding="utf-8")
+    assert config.app_policy().enabled is False
+    assert "off while the config cannot be read" in config.app_off_reason()
+
+    config.save_config(config.MMConfig())
+    assert config.app_policy().enabled is True
+    monkeypatch.setenv(config.APP_SWITCH_ENV, "off")
+    assert config.app_policy().enabled is False
+    assert config.app_off_reason() == "turned off by MM_APP=off"
 
 
 def test_demo_seeds_every_section(tmp_path, monkeypatch, capsys) -> None:

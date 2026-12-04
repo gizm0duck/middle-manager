@@ -492,15 +492,24 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
             print("supervisor stopped")
         return 0
 
+    from middle_manager.supervisor import version
+
     client = SupervisorClient()
     try:
         if args.supervisor_cmd == "status":
-            resp = client.ping()
-            detached = daemon.running_pid("supervisor")
-            how = " (detached)" if detached == resp.get("pid") else ""
-            print(f"supervisor up (pid {resp.get('pid')}){how} at {default_socket_path()}")
+            resp = client.ping(timeout=version.PING_TIMEOUT_SECONDS)
+            outdated = version.mismatch(resp)
+            if outdated:
+                print(outdated)
+            found = daemon.recorded("supervisor")
+            how = " (detached)" if found.pid is not None and found.pid == resp.get("pid") else ""
+            code = resp.get("code_version")
+            served = f"; code {code}, schema {resp.get('schema_version')}" if code else ""
+            print(f"supervisor up (pid {resp.get('pid')}){how} at {default_socket_path()}{served}")
             if how:
                 print(f"log: {daemon.log_path('supervisor')}")
+            if found.note():
+                print(found.note())
             return 0
         if args.supervisor_cmd == "stop":
             resp = client.shutdown()
@@ -508,6 +517,10 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
             return 0
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
+        # Nothing answers: a pid file left by a crash or a reboot is stale.
+        note = daemon.recorded("supervisor").note()
+        if note:
+            print(note, file=sys.stderr)
         return 1
     return 2
 
@@ -1811,7 +1824,14 @@ def _cmd_health(args: argparse.Namespace) -> int:
         else health.quiet_threshold()
     )
     from middle_manager import compose, plan_review
+    from middle_manager.supervisor import version
 
+    try:
+        outdated = version.running_mismatch()
+    except Exception:  # noqa: BLE001 - health must report even when the check fails
+        outdated = None
+    if outdated and not args.json:
+        print(outdated)
     entries = health.check(quiet_after=quiet_after)
     tools = health.claude_tool_profile()
     stacks = compose.prunable_stacks()
@@ -1820,6 +1840,12 @@ def _cmd_health(args: argparse.Namespace) -> int:
     drift = health.capability_drift()
     deaths = health.supervisor_thread_deaths()
     unproven = health.unproven_workers()
+    from middle_manager import daemon, watch
+
+    # A heartbeat or listener left by older code: neither proven nor provably gone.
+    heartbeat = [
+        r.note() for r in (daemon.recorded("watch"), daemon.recorded(watch.FOLLOWER)) if r.unproven
+    ]
     if args.json:
         print(
             json.dumps(
@@ -1832,6 +1858,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "capability_drift": drift,
                     "supervisor_thread_deaths": deaths,
                     "unproven_workers": unproven,
+                    "supervisor_outdated": outdated,
+                    "heartbeat_unproven": heartbeat,
                 },
                 indent=2,
             )
@@ -1845,7 +1873,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
     for death in deaths:
         print(health.describe_thread_death(death))
     for entry in unproven:
-        print(health.describe_unproven_worker(entry))
+        print(health.describe_unproven_worker(entry, supervisor_outdated=bool(outdated)))
+    for line in heartbeat:
+        print(line)
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")
@@ -1865,10 +1895,51 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     """The team heartbeat: one relayable line of state per tick, on a cadence."""
     from middle_manager import daemon, watch
 
+    checked = getattr(args, "pid", None)
+    not_it = getattr(args, "not_the_watch", None)
+    if (checked is not None or not_it is not None) and not args.stop:
+        print("--pid and --not-the-watch go with --stop", file=sys.stderr)
+        return 2
     if args.stop:
-        pid = daemon.stop("watch")
-        print(f"watch stopped (pid {pid})" if pid else "no detached watch was running")
-        return 0
+        if checked is not None or not_it is not None:
+            pid = checked if checked is not None else not_it
+            outcome, command = daemon.settle_checked("watch", pid, stop_it=checked is not None)
+            clear = f"`mm watch --stop --not-the-watch {pid}` clears the file"
+            refused = {
+                "not_named": (
+                    f"run/watch.pid does not name a live pid {pid} that could not be proven"
+                ),
+                "not_a_watch": (
+                    f"pid {pid} is running: {command}; that is not a Middle Manager watch, so "
+                    f"it was not signalled; if it is not the heartbeat, {clear}"
+                ),
+                "unreadable": (
+                    f"pid {pid}'s command line could not be read, so nothing proves it is a "
+                    f"Middle Manager watch and it was not signalled; check it with `ps -p {pid}`; "
+                    f"if it is not the heartbeat, {clear}"
+                ),
+            }
+            if outcome != "done":
+                print(
+                    f"{refused[outcome]}; nothing was signalled and run/watch.pid is kept",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"stopped pid {pid} ({command}), the heartbeat from older code, and cleared "
+                "run/watch.pid"
+                if checked is not None
+                else f"cleared run/watch.pid; pid {pid} was not signalled"
+            )
+            return 0
+        found = daemon.stop("watch")
+        if found.pid:
+            print(f"watch stopped (pid {found.pid})")
+        elif found.unproven is None:
+            print("no detached watch was running")
+        if found.note():
+            print(found.note())
+        return 1 if found.unproven is not None else 0
     if args.follow:
         return _follow_watch(args)
     if args.detach:
@@ -1900,9 +1971,14 @@ def _detach_watch(args: argparse.Namespace, *, quiet: bool = False) -> int:
             )
         return 0
 
-    running = daemon.running_pid("watch")
-    if running is not None:
-        return already(running)
+    found = daemon.recorded("watch")
+    if found.pid is not None:
+        return already(found.pid)
+    if found.unproven is not None:
+        # A heartbeat from older code holds no lock: starting one now would run a
+        # second heartbeat beside it, saying everything twice.
+        print(f"watch did not start: {found.note()}", file=sys.stderr)
+        return 1
 
     def body(ready) -> None:
         import signal as _signal
@@ -1963,7 +2039,22 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     from middle_manager import daemon, watch
 
     out = out or sys.stdout
-    other = daemon.running_pid(watch.FOLLOWER)
+    not_it = getattr(args, "not_the_listener", None)
+    if (
+        not_it is not None
+        and daemon.settle_checked(watch.FOLLOWER, not_it, stop_it=False)[0] != "done"
+    ):
+        print(
+            f"run/{watch.FOLLOWER}.pid does not name a live pid {not_it} that could not be "
+            "proven; nothing was changed",
+            file=sys.stderr,
+        )
+        return 1
+    listener = daemon.recorded(watch.FOLLOWER)
+    if listener.unproven is not None:
+        print(f"listener not armed: {listener.note()}", file=sys.stderr)
+        return 1
+    other = listener.pid
     if other is not None and other != os.getpid():
         # Two listeners would share one place in the log: the one nobody reads would
         # move it past a line the manager then never sees on its replay.
@@ -1978,7 +2069,7 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     log = daemon.log_path("watch")
     log.parent.mkdir(parents=True, exist_ok=True)
     me = os.getpid()
-    daemon.pid_path(watch.FOLLOWER).write_text(str(me), encoding="utf-8")
+    daemon.write_pid_file(watch.FOLLOWER)
     position, skipped = watch.follow_start(log)
     print(f"following the heartbeat at {log} (pid {me}); a tick wakes you", file=out, flush=True)
     if skipped:
@@ -2009,7 +2100,7 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
                 polls -= 1
             owner = daemon.running_pid(watch.FOLLOWER)
             if owner is None:
-                daemon.pid_path(watch.FOLLOWER).write_text(str(me), encoding="utf-8")
+                daemon.write_pid_file(watch.FOLLOWER)
                 owner = me
             info = log.stat() if log.exists() else None
             size = info.st_size if info is not None else 0
@@ -2028,7 +2119,7 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
                 out.flush()
                 if owner == me:  # only the listener of record keeps the place
                     watch.save_follow_offset(log, position)
-            if daemon.running_pid("watch") is None:
+            if not watch.heartbeat_running():
                 if not stopped_said:
                     print(
                         "HEARTBEAT STOPPED: no detached watch is running; "
@@ -2457,6 +2548,23 @@ def _cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
+def _say_if_supervisor_outdated() -> str | None:
+    """Print, as the first line, that the supervisor runs other code than this `mm`.
+
+    Between an update and the restart, the new CLI talks to the old supervisor; every
+    status surface says so before anything else. Never fails the command.
+    """
+    try:
+        from middle_manager.supervisor import version
+
+        outdated = version.running_mismatch()
+    except Exception:  # noqa: BLE001 - a status surface must never crash on this check
+        return None
+    if outdated:
+        print(outdated)
+    return outdated
+
+
 def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
     """Is the heartbeat running, and is anything listening to it? Loud only when it matters.
 
@@ -2466,26 +2574,36 @@ def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
     """
     from middle_manager import daemon, watch
 
-    beat = daemon.running_pid("watch")
+    # Only a pid proven to be the watch (or the listener) is reported; a stale
+    # pid file is removed and said, never reported as running (see daemon.recorded).
+    found = daemon.recorded("watch")
+    listener = daemon.recorded(watch.FOLLOWER)
+    if found.unproven is not None:
+        # Neither running nor not running can be said of a pid nothing can prove.
+        extra = f"; {listener.note()}" if listener.note() else ""
+        return f"heartbeat: unknown — {found.note()}{extra}"
+    notes = "".join(f"; {n}" for n in (found.note(), listener.note()) if n)
+    beat = found.pid
     owed = busy or bool(duties)
     why = f" ({'; '.join(duties)})" if duties and not busy else ""
     fix = "arm `mm watch --follow` in your harness so its ticks wake you"
     if beat is None:
-        return "heartbeat: not running" + (f"{why} — {fix}" if owed else "")
-    if watch.listening():
-        return f"heartbeat: running (pid {beat}), listener armed"
+        return "heartbeat: not running" + (f"{why} — {fix}" if owed else "") + notes
+    if listener.pid is not None:
+        return f"heartbeat: running (pid {beat}), listener armed{notes}"
     if owed:
         return (
             f"heartbeat: running (pid {beat}), but nothing is listening to the heartbeat"
-            f"{why} — {fix}"
+            f"{why} — {fix}{notes}"
         )
-    return f"heartbeat: running (pid {beat}), no listener"
+    return f"heartbeat: running (pid {beat}), no listener{notes}"
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
     from middle_manager.paths import config_path, mm_home
     from middle_manager.repos import list_repos
 
+    _say_if_supervisor_outdated()
     print(f"mm home: {mm_home()}")
     print(f"config:  {'present' if config_path().exists() else 'missing (run mm setup)'}")
     try:
@@ -3723,6 +3841,37 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "the listener to arm in your harness: start the detached watch if none is "
             "running, then print each new tick from its log as it lands, so a tick wakes you"
+        ),
+    )
+    watch_cmd.add_argument(
+        "--pid",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=(
+            "with --stop: stop the heartbeat from older code that run/watch.pid names and "
+            "clear the file, only if `ps` shows its command line is a Middle Manager watch; "
+            "anything else is not signalled and the file is kept"
+        ),
+    )
+    watch_cmd.add_argument(
+        "--not-the-watch",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=(
+            "with --stop: you checked that the pid run/watch.pid names is not a heartbeat; "
+            "clear the file and signal nothing"
+        ),
+    )
+    watch_cmd.add_argument(
+        "--not-the-listener",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=(
+            "with --follow: you checked that the pid run/watch-follow.pid names is not a "
+            "listener; clear the file and arm this one"
         ),
     )
     watch_cmd.set_defaults(func=_cmd_watch)

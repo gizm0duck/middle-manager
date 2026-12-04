@@ -66,6 +66,41 @@ def _pgrep(pattern: str) -> list[int]:
     return [int(p) for p in out.stdout.split() if p.strip().isdigit()]
 
 
+def _session_of(pid: int) -> int | None:
+    try:
+        return os.getsid(pid)
+    except OSError:
+        return None
+
+
+def reap_tool_children(
+    run: StreamResult, pattern: str, before: set[int]
+) -> tuple[list[int], list[int]]:
+    """Kill the processes matching ``pattern`` that this run started, and only those.
+
+    Returns ``(ours, unproven)``. A process is ours when it is in the session the
+    provider led (``run.pid``): the provider started in a new session, and every
+    process it starts stays in that session unless it calls setsid itself. A new
+    match outside that session cannot be told apart from one the person started
+    meanwhile, so it is listed and left alone; one that ran before the run started
+    (``before``) is never looked at. Matching the command line alone killed every
+    `sleep 20` on the machine.
+    """
+    ours: list[int] = []
+    unproven: list[int] = []
+    for pid in _pgrep(pattern):
+        if pid in before:
+            continue
+        if run.pid is not None and _session_of(pid) == run.pid:
+            ours.append(pid)
+        else:
+            unproven.append(pid)
+    for pid in ours:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    return ours, unproven
+
+
 def run_provider(spec: ProviderSpec, evidence_dir: str) -> CapabilityRecord:
     caps = Capabilities()
     scenarios: list[ScenarioResult] = []
@@ -311,6 +346,7 @@ def _interrupt_then_resume(
 def _sigint_tool(spec: ProviderSpec, evidence_dir: str, caps: Capabilities) -> ScenarioResult:
     fixture = make_repo()
     try:
+        before = set(_pgrep("sleep 20"))
         run = run_streaming(
             spec.base_argv(spec.tool_prompt, fixture.root, spec.model),
             cwd=fixture.root,
@@ -327,12 +363,9 @@ def _sigint_tool(spec: ProviderSpec, evidence_dir: str, caps: Capabilities) -> S
 
         # Did the tool child survive the process-group signal?
         time.sleep(1.0)
-        survivors = _pgrep("sleep 20")
+        survivors, unproven = reap_tool_children(run, "sleep 20", before)
         if survivors:
             caps.orphan_tool_process = True
-            for pid in survivors:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(pid, signal.SIGKILL)
         dirty = git_dirty(fixture.root)
 
         detail = (
@@ -340,6 +373,11 @@ def _sigint_tool(spec: ProviderSpec, evidence_dir: str, caps: Capabilities) -> S
             f"interrupted={run.interrupted}; orphan_sleep={bool(survivors)}; "
             f"worktree_dirty={dirty}"
         )
+        if unproven:
+            detail += (
+                f"; new `sleep 20` outside the run's session left alone: "
+                f"{', '.join(str(p) for p in unproven)}"
+            )
         if not run.interrupted or not sid:
             return ScenarioResult(
                 "sigint_tool",

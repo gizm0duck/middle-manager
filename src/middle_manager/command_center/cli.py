@@ -275,7 +275,9 @@ def _cmd_app(args: argparse.Namespace) -> int:
     url = server.url(policy.port)
     print(url)
     if not policy.enabled:
-        print("the Command Center is turned off ([app] enabled = false in config.toml)")
+        from middle_manager.config import app_off_reason
+
+        print(f"the Command Center is off: {app_off_reason()}")
         return 0
     if not server.is_running(policy.port):
         print(
