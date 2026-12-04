@@ -1184,10 +1184,10 @@ def _held_before_the_push(team, monkeypatch, *, title: str):
     gate, entered = threading.Event(), threading.Event()
     real_rescue = turn_end.rescue_unpushed
 
-    def held(conn, tid, verdict):
+    def held(conn, tid, verdict, **kwargs):
         entered.set()
         gate.wait(30)
-        return real_rescue(conn, tid, verdict)
+        return real_rescue(conn, tid, verdict, **kwargs)
 
     monkeypatch.setattr(turn_end, "rescue_unpushed", held)
     task_id = sup.dispatch_task(

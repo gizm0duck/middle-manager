@@ -29,8 +29,9 @@ TASK_ENV = "MM_TASK_ID"
 WORKER_COMMANDS = frozenset({"progress", "reflect", "report"})
 
 #: Commands a worker process ignores rather than refuses: harness hooks fire on every
-#: turn of a worker whose worktree carries them, and must neither fail nor act.
-SILENT_COMMANDS = frozenset({"hook"})
+#: turn of a worker whose worktree carries them, and a status line may run ``mm context
+#: record``; they must neither fail nor act.
+SILENT_COMMANDS = frozenset({"hook", "context"})
 
 
 def is_worker() -> bool:

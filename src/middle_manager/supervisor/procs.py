@@ -96,3 +96,41 @@ def row_identity(row) -> str:
     """:func:`identity` for a runner row (``sqlite3.Row`` or dict)."""
     keys = row.keys()
     return identity(row["pid"], row["pid_started"] if "pid_started" in keys else None)
+
+
+_THIS_PROCESS: tuple[int, str | None] | None = None
+
+
+def this_process() -> tuple[int, str | None]:
+    """This process's pid and start time: how a row names the supervisor that owns it.
+
+    Read once per process (a forked child reads its own).
+    """
+    global _THIS_PROCESS
+    pid = os.getpid()
+    if _THIS_PROCESS is None or _THIS_PROCESS[0] != pid:
+        _THIS_PROCESS = (pid, process_started(pid))
+    return _THIS_PROCESS
+
+
+def still_running(pid: int | None, recorded_start: str | None) -> bool:
+    """True while the process a row named as its owner is still that process.
+
+    A row that names no owner has none to find. A live pid whose start time
+    cannot be compared (none recorded, or ``ps`` unreadable) is believed: the
+    row's own staleness bound still applies to it.
+    """
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except (OverflowError, ValueError):
+        return False
+    if not recorded_start:
+        return True
+    current = process_started(pid)
+    return current is None or current == recorded_start
