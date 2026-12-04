@@ -157,6 +157,30 @@ def test_an_instant_failure_on_a_stacked_slot_gives_its_lease_back(team):
     assert _events(child, "lease_released")[-1]["reason"] == "failed, pristine"
 
 
+def test_a_pristine_failure_keeps_its_worktree_for_a_resume_already_admitted(team, monkeypatch):
+    """`mm answer` admitted as the failed turn ended: its worktree was removed under it."""
+    sup, added = team
+    with monkeypatch.context() as m:
+        m.setattr(sup, "_release_lease_if_pristine", lambda task_id: None)
+        task_id = sup.dispatch_task(
+            repo=added.name, title="doomed", instructions="FAIL", provider="fake"
+        )["task_id"]
+        _wait_for(lambda: _status(task_id) == "failed" and not _live(task_id))
+        _wait_for(lambda: not any(t.is_alive() for t in list(sup._threads.values())))
+    worktree = store.get_task(init_db(), task_id)["worktree_path"]
+
+    resume = sup._admit(init_db(), limit=4, task_id=task_id)  # a resume, mid-launch
+    try:
+        sup._release_lease_if_pristine(task_id)  # the failed turn's own tail, late
+    finally:
+        sup._release(resume)
+
+    from pathlib import Path
+
+    assert Path(worktree).is_dir()
+    assert _active_lease(task_id) is not None
+
+
 def test_an_instant_failure_gives_its_lease_back_after_a_restart(team, monkeypatch):
     sup, added = team
     # The supervisor that ran the worker went away before it could hand the lease back.

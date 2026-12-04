@@ -2101,6 +2101,16 @@ class Supervisor:
         if self._stopping.is_set():
             # A stop removes no worktree: whatever the turn left is there to resume.
             return
+        # Under the admission lock: a resume admitted once the worker exited (an
+        # `mm answer`, an `mm resume`) runs in this worktree. Releasing it then
+        # removed the checkout under that launch; now the release waits for the
+        # admission, or the admission for the release, which the resume rebuilds.
+        with self._lock:
+            if any(e.task_id == task_id for e in self._executions.values()):
+                return
+            self._release_pristine(task_id)
+
+    def _release_pristine(self, task_id: int) -> None:
         conn = init_db()
         task = store.get_task(conn, task_id)
         if task is None or task["status"] != "failed":
@@ -2155,8 +2165,7 @@ class Supervisor:
             lifecycle.release_task_lease(task_id, reason="failed, pristine", remove_branch=True)
         except lifecycle.LifecycleError:
             return
-        with self._lock:
-            self._leases.pop(task_id, None)
+        self._leases.pop(task_id, None)
 
     def _maybe_auto_answer(self, spec: TaskSpec, question: str) -> None:
         """Resolve a blocking question from durable decisions, or leave it for a human.
