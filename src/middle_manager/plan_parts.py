@@ -88,6 +88,19 @@ NEWS_KINDS = (
 #: A linked task in one of these is said as such, with the `mm resume` that continues it.
 UNHEALTHY = ("failed", "needs_recovery", "worker_stopped", "blocked")
 
+
+def _how_on(conn: sqlite3.Connection, task_id: int) -> str:
+    """How an unhealthy task goes on: a blocked note is answered, never bare-resumed."""
+    from middle_manager import turn_end
+
+    if turn_end.pending_question(conn, task_id) is not None:
+        return f'`mm answer {task_id} --answer "..."` answers what it is blocked on'
+    task = store.get_task(conn, task_id)
+    if task is not None and task["status"] == "blocked":
+        return f"`mm resume {task_id} --message ...` says how to go on"
+    return f"`mm resume {task_id}` continues it"
+
+
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 _PLAN_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -1570,9 +1583,7 @@ def _say_lost_refusal(
         conn,
         said,
         f"plan {plan.key}: part {part.id}'s start was refused after it was linked to task "
-        f"{tid}, which is {task['status']}: `mm resume {tid}` continues it ("
-        + text.splitlines()[0]
-        + ")",
+        f"{tid}, which is {task['status']}: {_how_on(conn, tid)} (" + text.splitlines()[0] + ")",
         kind="plan_part_refused",
         payload={"plan": plan.key, "part": part.id, "error": text, "task_id": tid},
         run_id=run_id,
@@ -1622,7 +1633,7 @@ def _record_start(
     status = task["status"] if task is not None else None
     if status in UNHEALTHY:
         # A start whose answer never came may have ended badly; say so, and how on.
-        text += f", which is {status}: `mm resume {task_id}` continues it"
+        text += f", which is {status}: {_how_on(conn, task_id)}"
     _news(
         conn,
         said,

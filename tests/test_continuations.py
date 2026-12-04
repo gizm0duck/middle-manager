@@ -172,7 +172,7 @@ def test_a_stored_answer_refused_by_capacity_stays_pending_and_is_applied_once(
     assert deferred["question"] == "which endpoint?"
     assert _events(task_id, "auto_answered") == []
     assert _status(task_id) == "blocked"  # still actionable for a human, truthfully
-    assert supervisor._auto_answered.get(task_id, set()) == set()
+    assert not core._auto_answered_before(init_db(), task_id, "which endpoint?")
 
     _wait_for(lambda: _status(taken[0]) == "worker_done")
     _wait_for(lambda: _events(task_id, "resumed") != [])
@@ -181,7 +181,8 @@ def test_a_stored_answer_refused_by_capacity_stays_pending_and_is_applied_once(
     assert resumed["answered_question"] == "which endpoint?"
     _wait_for(lambda: _status(task_id) == "worker_done")
     assert len(_events(task_id, "auto_answered")) == 1
-    assert decisions.fingerprint("which endpoint?") in supervisor._auto_answered[task_id]
+    assert core._auto_answered_before(init_db(), task_id, "which endpoint?")
+    assert _events(task_id, "auto_answered")[0]["decision_id"] is not None
 
 
 # --------------------------------------------------------------------------- #

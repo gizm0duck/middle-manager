@@ -49,6 +49,11 @@ def record(
         )
     if phase == "plan" and not note.strip():
         raise ProgressError("a plan report needs a note describing the approach")
+    if phase == "blocked" and not note.strip():
+        raise ProgressError(
+            "a blocked note needs its text: the question, the options you see, and what "
+            "you will do with each answer (or what is in the way)"
+        )
     # A worker that says COMPOSE_PROJECT_NAME=... has just told us which stack to
     # tear down when the task ends; record it rather than make anyone re-state it.
     from middle_manager import compose

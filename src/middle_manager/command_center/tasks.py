@@ -297,8 +297,14 @@ def _event_item(
                 size += len(text)
         return item(WORKER, "Reflection", "".join(parts), size)
     if kind == "question":
+        # A blocked note may be a statement as well as a question, so it is shown
+        # as "Blocked". A real worker's note is already in the conversation as its
+        # `blocked` progress note; the question event repeats it word for word.
         text = str(p.get("question") or "")
-        return item(WORKER, "Question", _text(text), len(text))
+        last = next((i for i in reversed(said) if i.speaker == WORKER), None)
+        if last is not None and last.label == "Blocked" and last.body == merge_card.text_html(text):
+            return None
+        return item(WORKER, "Blocked", merge_card.text_html(text), len(text))
     if kind == "final_report":
         body, size = _report_html(conn, p.get("report_id"))
         if not body:
@@ -317,7 +323,7 @@ def _event_item(
         if not message.strip() or p.get("steer_events") or (steers and steers[-1] == message):
             return item(SYSTEM, "Resumed", "<p>The worker picked the task up again.</p>")
         asked = next((i for i in reversed(said) if i.speaker != SYSTEM), None)
-        label = "Answer" if asked is not None and asked.label == "Question" else "Message"
+        label = "Answer" if asked is not None and asked.label == "Blocked" else "Message"
         return item(MANAGER, label, _text(message), len(message))
     if kind == "auto_answered":
         text = str(p.get("answer") or "")

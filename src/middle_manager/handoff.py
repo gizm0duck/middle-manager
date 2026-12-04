@@ -236,8 +236,8 @@ def warnings_for(data: dict[str, Any]) -> list[str]:
     for run in data["open_runs"]:
         for e in run["needs_me"]:
             if e["status"] == "blocked":
-                q = f': "{e["question"]}"' if e.get("question") else ""
-                out.append(f'Task {e["id"]} "{e["title"]}" is idle waiting on an answer{q}.')
+                q = f'. Blocked: "{e["question"]}"' if e.get("question") else ""
+                out.append(f'Task {e["id"]} "{e["title"]}" is idle waiting on you{q}.')
             elif e["status"] == "worker_done" and e.get("review") == "not reviewed":
                 out.append(f'Task {e["id"]} "{e["title"]}" is finished and waiting on review.')
             elif e["status"] in ("needs_recovery", "failed"):
@@ -283,7 +283,7 @@ def _task_brief(e: dict[str, Any]) -> str:
         if e["progress"].get("note"):
             s += f' ("{e["progress"]["note"]}")'
     if e.get("question"):
-        s += f' · question: "{e["question"]}"'
+        s += f' · Blocked: "{e["question"]}"'
     if e.get("review") and e["review"] != "not reviewed":
         s += f" · review {e['review']}"
     return s

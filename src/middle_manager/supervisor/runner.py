@@ -440,6 +440,23 @@ class RunnerGuardian:
         else:
             verdict, _pushed = turn_end.rescue_unpushed(conn, spec.task_id, verdict)
 
+        # A worker that filed a `blocked` note this turn asked a question and
+        # stopped. Claude and Codex report only completed or failed, so the note is
+        # the only way a real worker blocks; its text is the question, verbatim.
+        # A turn that failed or stopped after its blocked note keeps that status,
+        # which is how it ended, but its question is still recorded and quoted, so
+        # `mm answer` can answer it and a bare resume is not sent back with nothing.
+        unanswered: str | None = None
+        if result.status == "completed":
+            question = turn_end.turn_question(conn, spec.task_id)
+            if question is not None:
+                result.status = "blocked"
+                result.question = question
+                verdict = turn_end.StopVerdict()
+        elif result.status != "blocked":
+            unanswered = turn_end.turn_question(conn, spec.task_id)
+        blocked_line = f' Blocked: "{unanswered}"' if unanswered else ""
+
         task_status = _TERMINAL_STATUS.get(result.status, "failed")
         if verdict.stopped:
             task_status = turn_end.WORKER_STOPPED
@@ -455,7 +472,7 @@ class RunnerGuardian:
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
                     "session_id": session_id,
-                    "summary": verdict.summary,
+                    "summary": f"{verdict.summary}{blocked_line}",
                     "reasons": verdict.reasons,
                     "unpushed": verdict.unpushed,
                     "phase": verdict.phase,
@@ -502,10 +519,23 @@ class RunnerGuardian:
                 kind="error",
                 payload={
                     "task_id": spec.task_id,
-                    "summary": result.summary,
+                    "summary": f"{result.summary or 'the turn failed'}{blocked_line}",
                     "exit_code": exit_code,
                     "session_id": session_id,
                     "stderr": stderr[-2000:],
+                },
+                run_id=spec.run_id,
+                task_id=spec.task_id,
+            )
+        if unanswered:
+            store.append_event(
+                conn,
+                kind="question",
+                payload={
+                    "task_id": spec.task_id,
+                    "question": unanswered,
+                    "session_id": session_id,
+                    "turn_ended": task_status,
                 },
                 run_id=spec.run_id,
                 task_id=spec.task_id,

@@ -59,7 +59,8 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
   <evidence>"` per claim, where the evidence is what you ran or read, then exactly one
   of `--approve [--message ...]` or `--request-changes --findings <file>`. The command
   refuses without a `--checked` entry. The message or findings reach the worker on
-  the next `mm resume`, which needs no `--message` of its own. `mm review show`
+  the next `mm resume`, which needs no `--message` of its own and sends only the
+  review. `mm review show`
   prints the record as a "Manager fact-check" block for the PR body.
 - `--force-unreviewed <reason>` on `mm resume` or `mm steer` exists for a plan you
   genuinely cannot review yet; the reason goes on the record and into your own

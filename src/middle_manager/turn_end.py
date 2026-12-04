@@ -115,11 +115,85 @@ def hold_push_line(branch: str | None, pull_request: str) -> str:
     )
 
 
-def _phase(row) -> str | None:
+def _payload(row) -> dict:
     try:
-        return json.loads(row["payload"]).get("phase")
+        payload = json.loads(row["payload"])
     except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _phase(row) -> str | None:
+    return _payload(row).get("phase")
+
+
+def turn_boundary(conn, task_id: int) -> int:
+    """The event id the task's newest turn started after: its latest ``resumed``.
+
+    A first turn, with no resume, starts at 0 and so counts every event. Every
+    "this turn" question (a note, a question, an answer) is asked against this
+    one boundary.
+    """
+    started = conn.execute(
+        "SELECT MAX(id) AS id FROM events WHERE task_id = ? AND kind = 'resumed'", (task_id,)
+    ).fetchone()
+    return int(started["id"] or 0) if started is not None else 0
+
+
+def _newest_note(conn, task_id: int) -> tuple[object | None, bool]:
+    """The task's newest progress note, and whether it was filed this turn."""
+    row = conn.execute(
+        "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'worker_progress' "
+        "AND json_extract(payload, '$.phase') IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None, False
+    return row, int(row["id"]) > turn_boundary(conn, task_id)
+
+
+#: What mm says for a blocked note with no text. `mm progress` refuses an empty
+#: blocked note, so this is only ever seen for a row written some other way, and it
+#: is never stored as, or answered from, a decision: it would match every other
+#: empty note in every task.
+NO_REASON = "the worker is blocked and gave no reason"
+
+
+def turn_question(conn, task_id: int) -> str | None:
+    """The question a worker asked this turn, or None.
+
+    A worker that cannot go on files ``mm progress --phase blocked`` with its
+    question and stops. Real providers never report a blocked result of their
+    own, so this note is what makes the turn a question: the task lands
+    ``blocked`` and the note's text, verbatim, is the question ``mm answer`` and
+    a stored decision answer.
+    """
+    row, this_turn = _newest_note(conn, task_id)
+    if row is None or not this_turn:
         return None
+    payload = _payload(row)
+    if payload.get("phase") != "blocked":
+        return None
+    return str(payload.get("note") or "").strip() or NO_REASON
+
+
+def pending_question(conn, task_id: int) -> str | None:
+    """The question recorded in the task's newest turn, or None once it is answered.
+
+    An answer resumes the task, and the resume starts a new turn, so a question
+    from before the newest ``resumed`` event has been answered (or overtaken) and
+    is never answered again.
+    """
+    row = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind IN ('question', 'blocked') "
+        "AND json_extract(payload, '$.question') IS NOT NULL AND id > ? "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, turn_boundary(conn, task_id)),
+    ).fetchone()
+    if row is None:
+        return None
+    question = str(_payload(row).get("question") or "").strip()
+    return question or None
 
 
 def _turn_phases(conn, task_id: int) -> tuple[str | None, str | None]:
@@ -133,18 +207,10 @@ def _turn_phases(conn, task_id: int) -> tuple[str | None, str | None]:
     to be typed ``progress`` is recorded under the same kind and says nothing
     about the gate.
     """
-    row = conn.execute(
-        "SELECT id, payload FROM events WHERE task_id = ? AND kind = 'worker_progress' "
-        "AND json_extract(payload, '$.phase') IS NOT NULL ORDER BY id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
+    row, this_turn = _newest_note(conn, task_id)
     if row is None:
         return None, None
-    started = conn.execute(
-        "SELECT MAX(id) AS id FROM events WHERE task_id = ? AND kind = 'resumed'", (task_id,)
-    ).fetchone()
-    boundary = int(started["id"] or 0) if started is not None else 0
-    if int(row["id"]) > boundary:
+    if this_turn:
         return _phase(row), None
     return None, _phase(row)
 

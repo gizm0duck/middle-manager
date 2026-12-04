@@ -1059,11 +1059,24 @@ def _cmd_task_show(args: argparse.Namespace) -> int:
     from middle_manager import progress, turn_end
     from middle_manager.state import init_db
 
+    conn = init_db()
+    blocked = turn_end.pending_question(conn, args.task_id)
     if task.get("status") == turn_end.WORKER_STOPPED:
-        verdict = turn_end.latest_stop_verdict(init_db(), args.task_id)
+        verdict = turn_end.latest_stop_verdict(conn, args.task_id)
         if verdict is not None:
             print(f"stopped: {verdict.summary}")
-            print("resume with `mm resume` (no --message needed) to send it back with that reason")
+            if blocked is None and verdict.phase == "plan":
+                print(
+                    f"it waits on its plan review: `mm review plan {args.task_id} ...`, then "
+                    "`mm resume` sends it the review"
+                )
+            elif blocked is None:
+                print(
+                    "resume with `mm resume` (no --message needed) to send it back with that reason"
+                )
+    if blocked is not None:
+        print(f"Blocked: {blocked}")
+        print(f'answer with `mm answer {args.task_id} --answer "..."`')
     print(f"progress: {progress.describe(progress.latest(args.task_id))}")
     return 0
 
@@ -1228,9 +1241,13 @@ def _cmd_answer(args: argparse.Namespace) -> int:
     if not resp.get("ok"):
         print(f"answer failed: {resp.get('error')}", file=sys.stderr)
         return 1
-    print(
-        f"recorded decision {resp.get('decision_id')} ({args.scope}); resuming task {args.task_id}"
-    )
+    if resp.get("decision_id") is None:
+        print(f"resuming task {args.task_id}; no decision stored (the note had no text)")
+    else:
+        print(
+            f"recorded decision {resp.get('decision_id')} ({args.scope}); "
+            f"resuming task {args.task_id}"
+        )
     return 0
 
 
@@ -3197,7 +3214,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     answer = sub.add_parser("answer", help="answer a blocked task and record a durable decision")
     answer.add_argument("task_id", type=int)
-    answer.add_argument("--answer", required=True, help="the answer to the pending question")
+    answer.add_argument("--answer", required=True, help="the answer to what the task is blocked on")
     answer.add_argument(
         "--scope",
         default="run",

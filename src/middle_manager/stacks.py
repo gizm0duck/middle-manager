@@ -272,6 +272,40 @@ def _sync_worktree(conn, task) -> dict:
     if not state.rewritten_upstream:
         return {"task_id": task_id, "action": "none", "note": "worktree matches the remote branch"}
 
+    # The move is a hard reset, which throws away uncommitted edits to tracked
+    # files (work a refused auto-commit left behind on purpose, or a stopped
+    # worker's edits) and overwrites an untracked file whose path the remote
+    # tracks. Both are refused, never moved over. Other untracked files survive.
+    wt = task["worktree_path"]
+    rc, dirty = _git(wt, "diff", "--name-only", "HEAD", "--")
+    paths = [line for line in dirty.splitlines() if line.strip()] if rc == 0 else []
+    what = "uncommitted changes to {}"
+    if rc == 0 and not paths:
+        rc, incoming = _git(
+            wt,
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "HEAD",
+            state.remote_sha or "",
+            "--",
+        )
+        paths = [
+            p for p in incoming.splitlines() if p.strip() and os.path.lexists(os.path.join(wt, p))
+        ]
+        what = "untracked files the remote now tracks: {}"
+    if rc != 0 or paths:
+        shown = ", ".join(paths[:10]) + (f" and {len(paths) - 10} more" if len(paths) > 10 else "")
+        what = what.format(shown) if paths else "a state git cannot read"
+        raise StackError(
+            f"task {task_id}: {state.remote}/{state.branch} was rewritten upstream (a stack "
+            f"cascade), but the worktree holds {what}. Moving it onto the remote is a hard "
+            "reset that would throw that away, so nothing was moved. To keep them, commit "
+            f"them in the worktree, then `git -C {wt} rebase {state.remote}/{state.branch}` "
+            "(it drops the commits the remote already holds and replays yours), then resume."
+        )
+
     rc, _out = _git(
         task["worktree_path"], "reset", "--hard", "--quiet", state.remote_sha or "", "--"
     )

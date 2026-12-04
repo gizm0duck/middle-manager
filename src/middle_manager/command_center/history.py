@@ -45,7 +45,7 @@ LABELS = {
     "worker_stopped": "Worker stopped before finishing",
     "worker_quiet": "Worker went quiet",
     "plan_missing": "No plan posted",
-    "question": "Worker asked a question",
+    "question": "Worker is blocked",
     "answer": "Question answered",
     "auto_answered": "Question answered from an earlier decision",
     "blocked": "Blocked",
@@ -196,7 +196,7 @@ def event_body(conn: sqlite3.Connection, kind: str, p: dict[str, Any]) -> str:
         return link + _p(f"Branch {p.get('branch') or '?'} at {str(p.get('head_sha') or '')[:8]}")
     text = p.get("summary") or p.get("note") or p.get("message") or p.get("reason")
     if kind == "question":
-        text = p.get("question") or text
+        text = f"Blocked: {p.get('question') or text}"
     if kind in ("answer", "auto_answered"):
         text = p.get("answer") or text
     return _p(text)
