@@ -74,20 +74,45 @@ def _committed_paths(worktree) -> set[str]:
     ("path", "excluded"),
     [
         ("src/app.py", False),
-        ("evidence/after.png", True),
-        ("evidence/notes.md", True),
-        ("backend/evidence/gate.txt", True),
-        ("receipts/run.json", True),
-        ("shot.png", True),
-        ("src/ui/preview.png", True),
+        (".mm-evidence/after.png", True),
+        (".mm-evidence/gate/output.txt", True),
+        # A user's source is work whatever it is called (finding A9).
+        ("src/receipts/model.py", False),
+        ("app/evidence/handler.py", False),
+        ("static/logo.png", False),
+        ("shot.png", False),
+        ("shot.jpg", False),
+        ("evidence/notes.md", False),
+        ("receipts/run.json", False),
+        ("docs/evidence/receipt.txt", False),
         ("docs/architecture.png", False),
-        ("docs/images/flow.png", False),
-        ("evidence.md", False),
-        ("src/evidence_helper.py", False),
+        # Only the receipt directory at the worktree root is mm's.
+        ("pkg/.mm-evidence/x.txt", False),
+        (".mm-evidence-notes.md", False),
     ],
 )
-def test_the_default_rules_hold_back_evidence_but_keep_docs_images(path, excluded, tmp_path):
+def test_the_default_rules_hold_back_only_what_mm_writes(path, excluded, tmp_path):
     assert autocommit.is_excluded(path, worktree=str(tmp_path)) is excluded
+
+
+def test_the_default_receipt_directory_is_the_one_the_environment_block_pins():
+    from middle_manager import environment
+
+    assert f"{environment.DEFAULT_EVIDENCE_DIR}/" in autocommit.DEFAULT_EXCLUDES
+
+
+def test_a_repository_evidence_dir_is_held_back_at_the_root_only(tmp_path):
+    def held(path):
+        return autocommit.is_excluded(path, worktree=str(tmp_path), evidence_dir="qa/receipts/")
+
+    assert held("qa/receipts/after.png") is True
+    assert held("src/qa/receipts/model.py") is False
+    assert held("qa/receipts.py") is False
+
+
+def test_the_evidence_dir_is_held_back_even_when_the_list_is_replaced(monkeypatch, tmp_path):
+    monkeypatch.setenv(autocommit.EXCLUDE_ENV, "!qa/")
+    assert autocommit.is_excluded("qa/out.txt", worktree=str(tmp_path), evidence_dir="qa") is True
 
 
 def test_the_default_rules_name_the_scratch_directory():
@@ -122,30 +147,69 @@ def test_the_rules_are_configurable(monkeypatch, tmp_path):
 def test_the_commit_takes_the_work_and_leaves_the_evidence(worktree):
     _write(worktree, "src/app.py", "print('hi')\n")
     _write(worktree, "docs/diagram.png", "fake png\n")
-    _write(worktree, "evidence/after.png")
-    _write(worktree, "receipts/gate.json")
-    _write(worktree, "screenshot.png")
+    _write(worktree, ".mm-evidence/after.png")
+    _write(worktree, ".mm-evidence/gate.json")
 
     finalized = _finalize_worktree(_spec(worktree), "polish the sheet")
 
     assert _committed_paths(worktree) == {"src/app.py", "docs/diagram.png"}
-    assert sorted(finalized.excluded) == [
-        "evidence/after.png",
-        "receipts/gate.json",
-        "screenshot.png",
-    ]
+    assert sorted(finalized.excluded) == [".mm-evidence/after.png", ".mm-evidence/gate.json"]
     assert sorted(finalized.committed) == ["docs/diagram.png", "src/app.py"]
     assert finalized.head_sha
 
 
+def test_user_source_named_like_evidence_is_committed(worktree):
+    """Finding A9: these were held back as if they were review receipts."""
+    work = ["src/receipts/model.py", "app/evidence/handler.py", "static/logo.png"]
+    for path in work:
+        _write(worktree, path)
+
+    finalized = _finalize_worktree(_spec(worktree), "s")
+
+    assert sorted(finalized.committed) == sorted(work)
+    assert finalized.excluded == []
+    assert _committed_paths(worktree) == set(work)
+
+
+def test_the_repository_evidence_dir_is_held_back(worktree):
+    _write(worktree, "src/app.py")
+    _write(worktree, "qa/receipts/after.png")
+    spec = _spec(worktree)
+    spec.evidence_dir = "qa/receipts"
+
+    finalized = _finalize_worktree(spec, "s")
+
+    assert finalized.committed == ["src/app.py"]
+    assert finalized.excluded == ["qa/receipts/after.png"]
+
+
 def test_what_was_excluded_is_left_in_the_worktree_not_destroyed(worktree):
     _write(worktree, "src/app.py")
-    _write(worktree, "evidence/after.png")
+    _write(worktree, ".mm-evidence/after.png")
 
     _finalize_worktree(_spec(worktree), "s")
 
-    assert (worktree / "evidence/after.png").exists()
-    assert "evidence/after.png" in _git(worktree, "status", "--porcelain", "-uall")
+    assert (worktree / ".mm-evidence/after.png").exists()
+    assert ".mm-evidence/after.png" in _git(worktree, "status", "--porcelain", "-uall")
+
+
+def test_held_back_receipts_are_not_work_left_behind(worktree):
+    """They stay untracked in the slot, so they must not keep it dirty for ever."""
+    _write(worktree, "src/app.py")
+    _write(worktree, ".mm-evidence/after.png")
+    _write(worktree, "qa/out.txt")
+    _finalize_worktree(_spec(worktree), "s")
+
+    assert autocommit.work_left_behind(str(worktree)) == []
+    assert autocommit.work_left_behind(str(worktree), evidence_dir="elsewhere") == []
+    # A file the auto-commit would have committed is work, and so is any tracked
+    # change, whatever the rules say.
+    _write(worktree, "src/later.py")
+    assert autocommit.work_left_behind(str(worktree)) == ["src/later.py"]
+
+
+def test_work_left_behind_is_none_when_git_cannot_read(tmp_path):
+    assert autocommit.work_left_behind(str(tmp_path)) is None
 
 
 def test_gitignored_paths_are_never_candidates(worktree):
@@ -174,12 +238,12 @@ def test_a_deletion_is_still_committed(worktree):
 
 def test_nothing_is_committed_when_only_excluded_paths_changed(worktree):
     before = _git(worktree, "rev-parse", "HEAD")
-    _write(worktree, "evidence/after.png")
+    _write(worktree, ".mm-evidence/after.png")
 
     finalized = _finalize_worktree(_spec(worktree), "s")
 
     assert finalized.committed == []
-    assert finalized.excluded == ["evidence/after.png"]
+    assert finalized.excluded == [".mm-evidence/after.png"]
     assert finalized.head_sha == before, "an evidence-only worktree must not create a commit"
 
 
@@ -269,7 +333,12 @@ def _events(task_id, kind):
     return [json.loads(r["payload"]) for r in rows]
 
 
-def test_the_task_event_names_what_the_autocommit_left_out(server, source_repo):
+def test_the_task_event_names_what_the_autocommit_left_out(server, source_repo, monkeypatch):
+    """Dispatch lists the receipt directory in git's exclude file; when it cannot,
+    the auto-commit's own rule is what keeps the receipts off the branch."""
+    from middle_manager import environment
+
+    monkeypatch.setattr(environment, "ensure_excluded", lambda *_a, **_k: False)
     srv, client = server
     added = repos.add_repo(source_repo)
     task_id = client.dispatch_task(repo=added.name, title="ship", instructions="NOCOMMIT")[
@@ -281,16 +350,16 @@ def test_the_task_event_names_what_the_autocommit_left_out(server, source_repo):
 
     recorded = _events(task_id, "autocommit")
     assert recorded, "an auto-commit must say what it did"
-    assert recorded[-1]["excluded"] == ["evidence/after.png"]
+    assert recorded[-1]["excluded"] == [".mm-evidence/after.png"]
     assert recorded[-1]["committed"] == [f"mm-fake-{task_id}.txt"]
-    assert "evidence/after.png" in recorded[-1]["summary"]
+    assert ".mm-evidence/after.png" in recorded[-1]["summary"]
 
     done = _events(task_id, "worker_done")
-    assert done[-1]["excluded_from_commit"] == ["evidence/after.png"]
+    assert done[-1]["excluded_from_commit"] == [".mm-evidence/after.png"]
 
     worktree = store.get_task(init_db(), task_id)["worktree_path"]
     assert _committed_paths(worktree) == {f"mm-fake-{task_id}.txt"}
-    assert Path(worktree, "evidence/after.png").exists()
+    assert Path(worktree, ".mm-evidence/after.png").exists()
 
 
 def test_a_refused_safety_commit_stops_the_turn_instead_of_finishing_it(

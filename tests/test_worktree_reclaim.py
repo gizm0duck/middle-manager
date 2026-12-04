@@ -171,6 +171,38 @@ def test_prune_skips_a_dirty_worktree_and_says_why(repo):
     assert Path(lease.worktree_path).exists()
 
 
+def test_held_back_receipts_do_not_keep_a_finished_slot(repo):
+    """Finding A9: the auto-commit leaves mm's receipts untracked in the slot, and
+    prune read them as uncommitted work, so the slot was never reclaimed."""
+    repos.set_settings(repo.name, evidence_dir="qa/receipts")
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    Path(lease.worktree_path, ".mm-evidence").mkdir()
+    Path(lease.worktree_path, ".mm-evidence", "after.png").write_text("screenshot\n")
+    Path(lease.worktree_path, "qa", "receipts").mkdir(parents=True)
+    Path(lease.worktree_path, "qa", "receipts", "gate.txt").write_text("ok\n")
+
+    entry = {e.task_id: e for e in list_worktrees()}[task_id]
+    assert entry.dirty is False and entry.reclaimable is True
+    assert "2 file(s) the auto-commit held back" in entry.reason
+
+    res = prune()
+
+    assert [r["task_id"] for r in res["removed"]] == [task_id]
+    assert not Path(lease.worktree_path).exists()
+
+
+def test_a_user_file_named_like_evidence_still_keeps_the_slot(repo):
+    task_id, lease = _lease_a_task(repo, status="delivered")
+    Path(lease.worktree_path, "src", "receipts").mkdir(parents=True)
+    Path(lease.worktree_path, "src", "receipts", "model.py").write_text("work\n")
+
+    res = prune()
+
+    assert res["removed"] == []
+    assert res["skipped"][0]["dirty"] is True
+    assert Path(lease.worktree_path).exists()
+
+
 def test_prune_skips_a_worktree_holding_commits_no_remote_has(repo):
     task_id, lease = _lease_a_task(repo, status="delivered")
     _commit_in(lease.worktree_path)

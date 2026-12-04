@@ -8,7 +8,8 @@ or reclaim them was `du` plus a hand-written `git worktree remove`.
 Reclamation is deliberately conservative. A worktree is removed only when its
 task is over **and** the checkout holds nothing that exists nowhere else:
 
-- no uncommitted changes (``git status --porcelain`` is empty), and
+- no uncommitted changes (``git status --porcelain`` is empty, apart from the
+  untracked receipts the end-of-task auto-commit held back as mm's own), and
 - no commits missing from a remote (``git rev-list HEAD --not --remotes`` is 0).
 
 A ``delivered`` task is over only once its pull request is: merged (recorded on
@@ -54,6 +55,7 @@ from pathlib import Path
 
 from middle_manager.paths import repos_dir, treehouse_home, worktree_pools_dir
 from middle_manager.state import init_db, store
+from middle_manager.supervisor import autocommit
 from middle_manager.worktree.lease import Lease, LeaseError, LeaseManager
 
 # A task in one of these is over: nothing will run in its worktree again.
@@ -92,6 +94,11 @@ class WorktreeEntry:
     #: Heads ``mm deliver`` pushed for a task whose merge is recorded. Their commits
     #: are held by that merge even after a squash and the branch's deletion.
     merged_heads: tuple[str, ...] = ()
+    #: The repository's receipt directory, worktree-relative. Untracked files the
+    #: auto-commit holds back there are mm's leftovers, not work.
+    evidence_dir: str = ""
+    #: How many such held-back files the slot still has; they go with it.
+    held_back: int = 0
 
     @property
     def slot(self) -> str:
@@ -151,11 +158,14 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
         return entry
 
     entry.size_bytes = directory_size(entry.path)
-    rc, out = _git(["status", "--porcelain"], entry.checkout)
-    if rc != 0:
+    work = autocommit.work_left_behind(entry.checkout, evidence_dir=entry.evidence_dir or None)
+    if work is None:
         entry.reason = "not a readable git worktree; leaving it alone"
         return entry
-    entry.dirty = bool(out.strip())
+    # What the auto-commit held back stays untracked in the slot. It never belongs
+    # on the branch, so counting it as uncommitted work kept the slot for ever.
+    entry.dirty = bool(work)
+    entry.held_back = len(autocommit.changed_paths(entry.checkout)) - len(work)
 
     held = [
         sha
@@ -191,6 +201,10 @@ def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
         if entry.orphaned
         else f"task {entry.task_status}, clean, every commit is on a remote"
     )
+    if entry.held_back:
+        entry.reason += (
+            f"; {entry.held_back} file(s) the auto-commit held back as mm's receipts go with it"
+        )
     return entry
 
 
@@ -453,6 +467,10 @@ def orphan_slots(
             ):
                 held_heads[key] = (*held_heads.get(key, ()), *heads)
     repos_by_path = managed_base_clones(conn)
+    evidence_dirs = {
+        row["name"]: row["evidence_dir"] or ""
+        for row in conn.execute("SELECT name, evidence_dir FROM repos").fetchall()
+    }
 
     entries: list[WorktreeEntry] = []
     for root in pool_roots(conn):
@@ -496,6 +514,7 @@ def orphan_slots(
                 merged_heads=(
                     held_heads.get(_resolved(slot)) or held_heads.get(_resolved(checkout)) or ()
                 ),
+                evidence_dir=evidence_dirs.get(owner or "", ""),
             )
             entries.append(_inspect(entry))
     return entries
@@ -539,7 +558,8 @@ def list_worktrees(repo: str | None = None, *, include_orphans: bool = True) -> 
     rows = conn.execute(
         """
         SELECT l.id AS lease_id, l.worktree_path, l.branch, l.task_id, l.backend,
-               r.name AS repo_name, r.local_path AS repo_path, t.status AS task_status
+               r.name AS repo_name, r.local_path AS repo_path, r.evidence_dir AS evidence_dir,
+               t.status AS task_status
         FROM leases l
         LEFT JOIN repos r ON r.id = l.repo_id
         LEFT JOIN tasks t ON t.id = l.task_id
@@ -564,6 +584,7 @@ def list_worktrees(repo: str | None = None, *, include_orphans: bool = True) -> 
                     repo_path=row["repo_path"] or "",
                     awaiting_merge=awaiting_merge(conn, row["task_id"]),
                     merged_heads=merged_heads(conn, row["task_id"]),
+                    evidence_dir=row["evidence_dir"] or "",
                 )
             )
         )
