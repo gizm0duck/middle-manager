@@ -15,7 +15,8 @@ import time
 import pytest
 
 from middle_manager import delivery, repos
-from middle_manager.delivery import deliver, extract_pr_url
+from middle_manager.cli import main
+from middle_manager.delivery import PullRequestNotOpened, deliver, extract_pr_url
 from middle_manager.review import record_review
 from middle_manager.state import init_db
 from middle_manager.supervisor.client import SupervisorClient
@@ -163,9 +164,49 @@ def test_retry_against_an_existing_pr_records_it_instead_of_failing(monkeypatch,
     assert "already open" in result.note
 
 
-def test_a_genuine_creation_failure_still_says_so(monkeypatch, approved_task) -> None:
+def _status(task_id: int) -> str:
+    return init_db().execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+
+
+def _delivered_events(task_id: int) -> int:
+    return (
+        init_db()
+        .execute("SELECT COUNT(*) FROM events WHERE task_id = ? AND kind = 'delivered'", (task_id,))
+        .fetchone()[0]
+    )
+
+
+def test_a_genuine_creation_failure_is_not_a_delivery(monkeypatch, approved_task) -> None:
+    """No pull request means nothing a person can merge: the task stays where it was."""
     _stub_tool(monkeypatch, "/usr/bin/gh", {"create": (1, "", "GraphQL: something broke")})
+    with pytest.raises(PullRequestNotOpened) as exc:
+        deliver(approved_task, push=True, open_pr=True)
+    assert "PR creation failed: GraphQL: something broke" in str(exc.value)
+    assert f"mm deliver {approved_task}" in str(exc.value)
+    assert _status(approved_task) == "worker_done"
+    assert _delivered_events(approved_task) == 0
+
+    # The same command is the retry, and it delivers once the pull request opens.
+    _stub_tool(monkeypatch, "/usr/bin/gh", {"create": (0, PR + "\n", "")})
     result = deliver(approved_task, push=True, open_pr=True)
+    assert result.pr_url == PR
+    assert _status(approved_task) == "delivered"
+
+
+def test_no_pr_tool_is_not_a_delivery_and_the_cli_exits_non_zero(
+    monkeypatch, approved_task, capsys
+) -> None:
+    monkeypatch.setattr(delivery, "_pr_tool", lambda: None)
+    assert main(["deliver", str(approved_task)]) == 1
+    err = capsys.readouterr().err
+    assert "delivery incomplete" in err
+    assert "no gh/gh-axi found, PR not opened" in err
+    assert _status(approved_task) == "worker_done"
+    assert _delivered_events(approved_task) == 0
+
+
+def test_no_pr_asked_for_is_still_a_delivery(monkeypatch, approved_task) -> None:
+    monkeypatch.setattr(delivery, "_pr_tool", lambda: None)
+    result = deliver(approved_task, push=True, open_pr=False)
     assert result.pr_url is None
-    assert result.pr_exists is False
-    assert "PR creation failed: GraphQL: something broke" in result.note
+    assert _status(approved_task) == "delivered"

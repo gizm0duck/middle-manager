@@ -61,6 +61,7 @@ def record_review(
     *,
     head: str | None = None,
     note: str = "",
+    pinned: bool | None = None,
 ) -> dict:
     """Record a verdict against the exact commit it examined.
 
@@ -87,10 +88,15 @@ def record_review(
         (task_id, base, head, verdict, findings, note, datetime.now(UTC).isoformat()),
     )
     conn.commit()
+    payload = {"task_id": task_id, "verdict": verdict, "head_sha": head, "note": note}
+    if pinned is not None:
+        # Whether the reviewer named the commit they reviewed (`--head`), or the
+        # approval took whatever the head was when it ran.
+        payload["pinned"] = pinned
     store.append_event(
         conn,
         kind="review_requested" if verdict == "changes_requested" else "reviewed",
-        payload={"task_id": task_id, "verdict": verdict, "head_sha": head, "note": note},
+        payload=payload,
         run_id=task["run_id"],
         task_id=task_id,
     )

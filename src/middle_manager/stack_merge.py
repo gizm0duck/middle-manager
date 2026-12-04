@@ -58,6 +58,36 @@ def _require_merge_authority() -> None:
         )
 
 
+def _refuse_live_workers(identifier: int) -> None:
+    """Refuse, before anything touches the forge, a stack with a layer still being worked.
+
+    Once a layer merges on the forge its merge is recorded whatever its worker is
+    doing, so the only safe moment to stop is before the first merge. Read from
+    state only: the same layers ``stacks.stack_layers`` would walk, unmerged ones.
+    """
+    from middle_manager.delivery import live_worker, refusal_for_live_worker
+
+    conn = init_db()
+    if store.get_task(conn, identifier) is not None:
+        chain = stacks._chain_for_task(conn, identifier)
+    elif store.get_run(conn, identifier) is not None:
+        chain = conn.execute(
+            "SELECT * FROM tasks WHERE run_id = ? ORDER BY id", (identifier,)
+        ).fetchall()
+    else:
+        return  # stack_layers names the missing task or run
+    for task in chain:
+        if task["merged_at"]:
+            continue
+        live = live_worker(conn, task)
+        if live:
+            raise StackError(
+                "layer "
+                + refusal_for_live_worker(task, live, action="merge this stack")
+                + " Nothing was merged."
+            )
+
+
 # --------------------------------------------------------------------------- #
 # Checks
 # --------------------------------------------------------------------------- #
@@ -336,6 +366,7 @@ def merge_stack(
     from middle_manager import forge
 
     _require_merge_authority()
+    _refuse_live_workers(identifier)
     result = StackMergeResult(identifier)
     if not layer_by_layer and forge.is_bitbucket():
         result.notes.append(f"{forge.NO_STACKS}, so this stack merges layer by layer")

@@ -284,6 +284,8 @@ def test_layer_by_layer_stack_merge_retargets_then_stops_on_the_next_red_check(
         stacked_on="stack/middle",
         stacked_on_task=middle,
     )
+    for layer in (bottom, middle, top):  # delivered layers: no worker is running
+        store.set_task_status(conn, layer, "delivered")
     prs = {
         "stack/bottom": {
             "number": 11,

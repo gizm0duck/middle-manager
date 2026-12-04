@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -1282,6 +1283,22 @@ def _cmd_review(args: argparse.Namespace) -> int:
             conn = init_db()
             task = store.get_task(conn, args.task_id)
             head = head_sha(task["worktree_path"]) if task is not None else ""
+            expected = (args.head or "").strip().lower()
+            if args.head is not None and not re.fullmatch(r"[0-9a-f]{7,40}", expected):
+                print(
+                    f"review error: --head wants the commit you reviewed (7-40 hex "
+                    f"characters); {args.head!r} is not one",
+                    file=sys.stderr,
+                )
+                return 1
+            if expected and not head.lower().startswith(expected):
+                print(
+                    f"review error: task {args.task_id}'s head moved: you reviewed "
+                    f"{expected[:8]}, it is now {head[:8] or 'unknown'}. Review it again "
+                    f"(`mm review show {args.task_id}`) before approving.",
+                    file=sys.stderr,
+                )
+                return 1
             try:
                 # Check every override (and that there is a report to override) before
                 # the approval is written, so a typo cannot leave half a review behind.
@@ -1292,8 +1309,22 @@ def _cmd_review(args: argparse.Namespace) -> int:
             except final_report.ReportError as exc:
                 print(f"review error: {exc}", file=sys.stderr)
                 return 1
-            res = record_review(args.task_id, "approved", args.findings or "", note=args.note or "")
+            res = record_review(
+                args.task_id,
+                "approved",
+                args.findings or "",
+                head=head if expected else None,
+                note=args.note or "",
+                pinned=bool(expected),
+            )
             print(f"approved task {args.task_id} at {res['head_sha'][:8]}")
+            if not expected:
+                print(
+                    f"warning: approved without --head: bound to {res['head_sha'][:8]}, the "
+                    "head right now; pass the head `mm review show` printed so a commit "
+                    "that lands in between is never approved unseen",
+                    file=sys.stderr,
+                )
             if res["note"]:
                 print(f"note recorded with the approval: {res['note']}")
             if args.risk:
@@ -1330,11 +1361,16 @@ def _cmd_review(args: argparse.Namespace) -> int:
 
 def _cmd_deliver(args: argparse.Namespace) -> int:
     from middle_manager import compose
-    from middle_manager.delivery import DeliveryError, deliver, record_merged
+    from middle_manager.delivery import (
+        DeliveryError,
+        PullRequestNotOpened,
+        deliver,
+        record_merged,
+    )
 
     try:
         if args.merged:
-            res = record_merged(args.task_id, args.merged)
+            res = record_merged(args.task_id, args.merged, refuse_live_worker=True)
             print(f"task {res.task_id}: {res.note}")
             line = compose.describe(res.compose)
             if line:
@@ -1349,6 +1385,9 @@ def _cmd_deliver(args: argparse.Namespace) -> int:
             title=args.title,
             body_file=args.body_file,
         )
+    except PullRequestNotOpened as exc:
+        print(f"delivery incomplete: {exc}", file=sys.stderr)
+        return 1
     except DeliveryError as exc:
         print(f"delivery refused: {exc}", file=sys.stderr)
         return 1
@@ -2933,6 +2972,15 @@ def build_parser() -> argparse.ArgumentParser:
                     "what you checked and accepted, in your own words; stored against the "
                     "commit you approved, printed by `mm review status|show`, and quoted "
                     "in the pull request `mm deliver` opens"
+                ),
+            )
+            p.add_argument(
+                "--head",
+                default=None,
+                metavar="SHA",
+                help=(
+                    "the head you reviewed (from `mm review show`); the approval is "
+                    "refused if the task's head has moved since"
                 ),
             )
             p.add_argument(
