@@ -40,7 +40,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -254,13 +254,35 @@ _SPEAKER = r"(?:[Tt]he user|[Uu]ser|[A-Z][a-z][\w-]*)"
 _QUOTE = re.compile(
     rf"(?:\b{_SPEAKER}\b[^\"“\n]{{0,40}}?\b(?:said|says|asked|wrote|replied|told \w+)\b"
     rf"[,:]?\s*|\b{_SPEAKER}\s*(?:\([^)\n]{{0,30}}\))?:\s*"
-    r"|\((?:[A-Z][\w-]*|user),?\s+20\d\d-\d\d-\d\d\):?\s*)"
-    r"[“\"]([^”\"\n]{4,})[”\"]"
+    r"|\((?:[A-Z][\w-]*|user),?\s+20\d\d-\d\d-\d\d\):?\s*"
+    r"|\((?:[A-Z][\w-]*|user)\):\s*)"
+    r"(?:\*{1,2}\s*)?[“\"]([^”\"\n]{4,})[”\"]"
 )
 #: Capitalised words that open a label, not a speaker: ``Note: "..."``.
 _NOT_SPEAKERS = frozenset(
-    "note example rule why how also see title label status message text error output "
-    "command usage default warning tip result reason".split()
+    [
+        "note",
+        "example",
+        "rule",
+        "why",
+        "how",
+        "also",
+        "see",
+        "title",
+        "label",
+        "status",
+        "message",
+        "text",
+        "error",
+        "output",
+        "command",
+        "usage",
+        "default",
+        "warning",
+        "tip",
+        "result",
+        "reason",
+    ]
 )
 _SAID = re.compile(
     r"\b(?:user|they|he|she)\s+(?:said|says|asked|wants|told|prefers|corrected)\b", re.I
@@ -466,9 +488,44 @@ def _context(conn: sqlite3.Connection) -> tuple[Facts, list[str]]:
     return memory_sweep.facts_from_state(conn), [r["name"] for r in store.list_repos(conn)]
 
 
-def suggestions(conn: sqlite3.Connection) -> list[Suggestion]:
+def suggestions(conn: sqlite3.Connection, *, today: date | None = None) -> list[Suggestion]:
     facts, repos = _context(conn)
-    return triage_suggestions(blocks(conn), facts=facts, repos=repos)
+    found = triage_suggestions(blocks(conn), facts=facts, repos=repos, today=today)
+    return _age_todos(conn, found, today or datetime.now(UTC).date())
+
+
+def _age_todos(conn: sqlite3.Connection, found: list[Suggestion], today: date) -> list[Suggestion]:
+    """An old to-do nobody touched is retired, unless it waits on the user.
+
+    A to-do is a note by nature: it serves work under way. One left untouched for
+    longer than DATED_WORK_DAYS is suggested for retirement with its last-touched
+    date, whatever its text looks like (an old status snapshot reads like a lesson).
+    A to-do waiting on the user stays theirs to decide.
+    """
+    rows = {f"todo:{r['id']}": r for r in store.list_todos(conn, status="open")}
+    out = []
+    for s in found:
+        row = rows.get(s.label)
+        if row is not None and s.cls != "retire" and not row["blocked_on"]:
+            touched = _date_of(row["updated_at"] or row["created_at"])
+            if touched is not None and (today - touched).days > DATED_WORK_DAYS:
+                s = replace(
+                    s,
+                    cls="retire",
+                    rule="stale-todo",
+                    reason=f"an old to-do: untouched since {touched.isoformat()} and not "
+                    "waiting on you",
+                    retire_when="",
+                )
+        out.append(s)
+    return out
+
+
+def _date_of(value: str | None) -> date | None:
+    try:
+        return datetime.fromisoformat(str(value)).date() if value else None
+    except ValueError:
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -547,7 +604,7 @@ def triage(conn: sqlite3.Connection, *, today: date | None = None) -> TriageResu
     from middle_manager.command_center import docs
 
     today = today or datetime.now(UTC).date()
-    found = suggestions(conn)
+    found = suggestions(conn, today=today)
     result = TriageResult(found)
     if not found:
         result.note = "nothing to triage: no entries in the memory files or the to-do list"
@@ -728,7 +785,8 @@ def apply(conn: sqlite3.Connection, *, today: date | None = None) -> ApplyResult
         if found:
             _apply_file(conn, label, path, found, result, today)
     todos = [(f"todo:{r['id']}", r["text"]) for r in store.list_todos(conn, status="open")]
-    for s in triage_suggestions(todos, facts=facts, repos=repos, today=today):
+    found = triage_suggestions(todos, facts=facts, repos=repos, today=today)
+    for s in _age_todos(conn, found, today):
         if s.cls == "retire":
             todo_id = int(s.label[5:])
             store.update_todo(conn, todo_id, status="dropped", closed_reason=f"triage: {s.reason}")
