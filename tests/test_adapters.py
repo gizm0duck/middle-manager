@@ -8,6 +8,7 @@ from __future__ import annotations
 from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.claude import ClaudeAdapter
 from middle_manager.providers.codex import CodexAdapter
+from middle_manager.providers.command_rules import PUSH_HEADING
 
 
 def _spec(provider, **kw):
@@ -96,7 +97,12 @@ def test_claude_missing_result_is_failed() -> None:
 
 def test_codex_start_argv() -> None:
     argv = CodexAdapter().start(_spec("codex", model="gpt-5-codex", reasoning="medium"))
-    assert argv[:3] == ["codex", "exec", "do the thing"]
+    assert argv[:2] == ["codex", "exec"]
+    # The push rule, then the brief, last (verdict 20: every provider is told not to push).
+    prompt = argv[2]
+    assert prompt.startswith(f"## {PUSH_HEADING}")
+    assert prompt.count("**Do not push.**") == 1
+    assert prompt.endswith("do the thing")
     assert "--json" in argv
     assert "-s" in argv and "workspace-write" in argv
     assert "--model" in argv and "gpt-5-codex" in argv
@@ -132,8 +138,11 @@ def test_codex_resume_keeps_the_sandbox_start_chose() -> None:
 def test_codex_start_prepends_memory_preamble() -> None:
     spec = _spec("codex", memory_preamble="Shared repo memory: read notes.md, log tasks.md")
     prompt = CodexAdapter().start(spec)[2]
-    assert prompt.startswith("Shared repo memory:")
-    assert "do the thing" in prompt
+    # The push rule, then the memory preamble, then the brief, last.
+    assert prompt.startswith(f"## {PUSH_HEADING}")
+    assert prompt.count("**Do not push.**") == 1
+    assert prompt.index("**Do not push.**") < prompt.index("Shared repo memory:")
+    assert prompt.endswith("do the thing")
 
 
 def test_codex_result_and_usage() -> None:
