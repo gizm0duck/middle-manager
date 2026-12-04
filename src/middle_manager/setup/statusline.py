@@ -1,24 +1,31 @@
-"""Make the status line record the context figure, without replacing anyone's.
+"""Make the status line record the context figure, without taking over anyone's.
 
 Claude Code hands the context figure (``context_window.remaining_percentage``) only
-to the status line command, so ``mm context record`` has to run there. How
-``mm setup`` gets it there depends on what the user already has:
+to the status line command, so ``mm context record`` has to run there. What
+``mm setup`` does depends on what the user already has:
 
-- **A status line script that reads its input into a variable** (``input=$(cat)``):
-  one line is added after that read, piping the same input to ``mm context
-  record``. The script's own output is untouched, and the original is kept next to
-  it as ``<script>.mm-backup`` first.
-- **No status line anywhere:** ``statusLine`` is set to ``mm context statusline``
-  in this installation's ``.claude/settings.local.json`` (machine-local), merged
-  into whatever that file holds.
-- **Anything else** (an inline command, a script that reads its input another way,
-  a file that cannot be written): nothing is changed. Setup prints the one line to
-  add by hand, and until then the hooks estimate the figure from the session
-  transcript.
+- **No status line at any level** (user, project or local settings): ``statusLine``
+  is set to ``mm context statusline`` in this installation's
+  ``.claude/settings.local.json`` (machine-local), merged into what that file holds.
+  Only then: Claude Code's local setting wins over the user's, so setting it while
+  the user has one would hide theirs in this project.
+- **A status line already exists:** nothing is changed by default. A user's script
+  serves every project on the machine, and it is theirs. The hooks estimate the
+  figure from the session transcript, and ``mm doctor`` prints the exact line that
+  would record it instead.
+- **``mm setup --statusline``** opts in to editing the script: when it reads its input
+  into a variable (``input=$(cat)``), one line is added after that read, and the
+  original is kept as ``<script>.mm-backup`` first.
 
-``inspect`` reports which of these holds without changing anything (``mm doctor``);
-``install`` makes the change (``mm setup``). Nothing here ever overwrites a settings
-file it cannot parse.
+The added line is cheap and cannot hurt the status line: it filters in the shell,
+starting ``mm`` only when the session's JSON names a directory inside this
+installation, and then runs it in the background with its output discarded. Each
+installation's line is tagged with that installation's path, so two installations on
+one machine each add their own and neither mistakes the other's for its own.
+
+``inspect`` reports which case holds without changing anything (``mm doctor``);
+``install`` makes the change (``mm setup``). Nothing here overwrites a settings file
+it cannot parse.
 """
 
 from __future__ import annotations
@@ -33,8 +40,8 @@ from pathlib import Path
 
 from middle_manager.paths import mm_home
 
-#: Marks the added line, so a re-run finds it and never adds a second.
-MARKER = "middle-manager: record the context left"
+#: Starts the comment that tags an added line; the installation's path follows it.
+MARKER = "middle-manager: record the context left for"
 BACKUP_SUFFIX = ".mm-backup"
 
 _SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
@@ -44,11 +51,11 @@ _READ = re.compile(
 )
 
 # Statuses
-RECORDING = "recording"  # the figure is recorded already
-ADDED = "added"  # install added the line to the user's script
+RECORDING = "recording"  # this installation's figure is recorded already
+ADDED = "added"  # install added this installation's line to the script
 INSTALLED = "installed"  # install set mm's own status line (there was none)
-MISSING = "missing"  # inspect: no status line; install would set mm's own
-ADDABLE = "addable"  # inspect: a script install can add the line to
+MISSING = "missing"  # inspect: no status line anywhere; setup sets mm's own
+ADDABLE = "addable"  # a script `mm setup --statusline` can add the line to
 MANUAL = "manual"  # a status line mm will not edit; the user adds the line
 
 
@@ -59,7 +66,12 @@ class StatusLine:
     scope: str | None = None  # "local", "project" or "user"
     path: str | None = None  # the script or settings file in question
     backup: str | None = None
-    line: str | None = None  # the line to add by hand, for MANUAL
+    line: str | None = None  # the line that would record the figure, to add by hand
+
+    @property
+    def recording(self) -> bool:
+        """Whether this installation's figure is recorded by the status line."""
+        return self.status in (RECORDING, ADDED, INSTALLED)
 
 
 def project_root() -> Path:
@@ -76,10 +88,27 @@ def claude_config_dir() -> Path:
     return Path(override).expanduser() if override else Path.home() / ".claude"
 
 
+def tag() -> str:
+    """The comment that ends this installation's line."""
+    return f"# {MARKER} {project_root()}"
+
+
 def record_line(variable: str = "input") -> str:
+    """The one line that records the figure for this installation.
+
+    The ``case`` is the shell-side filter: the status line JSON names the session's
+    directories as quoted strings, so ``mm`` starts only when one is this
+    installation's root or under it. ``mm context record`` checks the same thing
+    exactly. The ``( ... &)`` puts it in the background with its output discarded,
+    so it can neither fail nor delay the status line.
+    """
+    root = str(project_root())
+    exact = shlex.quote(f'"{root}"')
+    under = shlex.quote(f'"{root}/')
     return (
-        f"printf '%s' \"${variable}\" | {shlex.quote(str(launcher()))} context record "
-        f">/dev/null 2>&1 || true  # {MARKER}"
+        f'case "${variable}" in *{exact}*|*{under}*) '
+        f"(printf '%s' \"${variable}\" | {shlex.quote(str(launcher()))} context record "
+        f">/dev/null 2>&1 &) ;; esac  {tag()}"
     )
 
 
@@ -166,12 +195,20 @@ def _read_variable(lines: list[str]) -> tuple[int, str] | None:
     return None
 
 
+def _has_own_line(lines: list[str]) -> bool:
+    mine = tag()
+    return any(line.rstrip().endswith(mine) for line in lines)
+
+
 def _uses_mm_status_line(command: str) -> bool:
-    return "context statusline" in command and "mm" in command
+    return command.strip() == _own_command()
+
+
+_ESTIMATE = "the figure is estimated from the session transcript"
 
 
 def inspect() -> StatusLine:
-    """What ``install`` would find, and do; changes nothing."""
+    """What holds for this installation, and what ``install`` would do; changes nothing."""
     found = _effective()
     if found is None:
         return StatusLine(
@@ -184,13 +221,23 @@ def inspect() -> StatusLine:
         return StatusLine(
             RECORDING, f"mm's own status line ({scope} settings)", scope, str(settings)
         )
+    if "context statusline" in command:
+        return StatusLine(
+            MANUAL,
+            f"the {scope} status line is another Middle Manager installation's "
+            f"({command!r}); {_ESTIMATE} here. To record it exactly, point a status line "
+            "of your own at this installation, or add this line to a script status line:",
+            scope,
+            str(settings),
+            line=record_line(),
+        )
     script = script_of(command)
     if script is None:
         return StatusLine(
             MANUAL,
-            f"the {scope} status line ({command!r}) is not a shell script mm can add a line "
-            "to; add the line below where it has read its input, or rely on the "
-            "transcript estimate",
+            f"the {scope} status line ({command!r}) is not a shell script mm can add a "
+            f"line to; {_ESTIMATE}. To record it exactly, add this line where it has read "
+            "its input (change `$input` to its variable):",
             scope,
             str(settings),
             line=record_line(),
@@ -199,7 +246,7 @@ def inspect() -> StatusLine:
         lines = script.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         lines = []
-    if any(MARKER in line for line in lines):
+    if _has_own_line(lines):
         return StatusLine(
             RECORDING, f"{script} records it ({scope} status line)", scope, str(script)
         )
@@ -208,22 +255,25 @@ def inspect() -> StatusLine:
         why = "reads its input in a way mm does not recognise" if read is None else "is read-only"
         return StatusLine(
             MANUAL,
-            f"{script} {why}; add the line below after it reads its input (change "
-            "`$input` to its variable), or rely on the transcript estimate",
+            f"{script} {why}; {_ESTIMATE}. To record it exactly, add this line after it "
+            "reads its input (change `$input` to its variable):",
             scope,
             str(script),
             line=record_line(read[1] if read else "input"),
         )
     return StatusLine(
         ADDABLE,
-        f"`mm setup` adds one line to {script} after `{read[1]}=$(cat)` (a backup is kept)",
+        f"your {scope} status line ({script}) is left as it is; {_ESTIMATE}. To record it "
+        f"exactly, run `mm setup --statusline` (adds this line after `{read[1]}=$(cat)`, "
+        "keeping a backup) or add it yourself:",
         scope,
         str(script),
+        line=record_line(read[1]),
     )
 
 
-def install() -> StatusLine:
-    """Make the status line record the figure; see the module docstring."""
+def install(*, edit_script: bool = False) -> StatusLine:
+    """Set mm's own status line when there is none; edit a script only on request."""
     state = inspect()
     if state.status == MISSING:
         path = project_root() / ".claude" / "settings.local.json"
@@ -231,13 +281,13 @@ def install() -> StatusLine:
         if data is None:
             return StatusLine(
                 MANUAL,
-                f"{path} is not a JSON object mm can merge into; it was left as it is. Set "
-                f'"statusLine": {{"type": "command", "command": "{launcher()} context '
-                'statusline"} there by hand',
+                f"{path} is not a JSON object mm can merge into; it was left as it is and "
+                f"{_ESTIMATE}. Set this there by hand:",
                 "local",
                 str(path),
+                line=json.dumps({"statusLine": {"type": "command", "command": _own_command()}}),
             )
-        data["statusLine"] = {"type": "command", "command": f"{launcher()} context statusline"}
+        data["statusLine"] = {"type": "command", "command": _own_command()}
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return StatusLine(
@@ -246,26 +296,32 @@ def install() -> StatusLine:
             "local",
             str(path),
         )
-    if state.status != ADDABLE or state.path is None:
+    if state.status != ADDABLE or state.path is None or not edit_script:
         return state
     script = Path(state.path)
-    text = script.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
+    lines = script.read_text(encoding="utf-8").splitlines(keepends=True)
     read = _read_variable([line.rstrip("\n") for line in lines])
     assert read is not None  # inspect found it
     index, variable = read
     backup = script.with_name(script.name + BACKUP_SUFFIX)
     if not backup.exists():
         shutil.copy2(script, backup)
-    indent = re.match(r"\s*", lines[index]).group(0)
-    lines.insert(index + 1, f"{indent}{record_line(variable)}\n")
     if not lines[index].endswith("\n"):
         lines[index] += "\n"
+    indent = re.match(r"\s*", lines[index]).group(0)
+    added = record_line(variable)
+    lines.insert(index + 1, f"{indent}{added}\n")
     script.write_text("".join(lines), encoding="utf-8")
     return StatusLine(
         ADDED,
-        f"added one line to {script} to record the context left (original kept as {backup})",
+        f"added one line to {script} after `{variable}=$(cat)` to record the context left "
+        f"(the original is kept as {backup}):",
         state.scope,
         str(script),
         backup=str(backup),
+        line=added,
     )
+
+
+def _own_command() -> str:
+    return f"{shlex.quote(str(launcher()))} context statusline"

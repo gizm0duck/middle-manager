@@ -1267,15 +1267,19 @@ this ship in the repository's harness settings and `mm setup` checks them, so ev
 installation has them; you never wire them yourself.
 
 - **The figure.** Only the status line is told how much context is left (measured
-  against the auto-compact window, about 400k tokens on a 1M model). `mm setup`
-  adds one line to the user's own status line script so it records the figure per
-  session under `.mm/sessions/<session id>/` (the original is kept as
-  `<script>.mm-backup`), or sets mm's own status line (`mm context statusline`) in
-  `.claude/settings.local.json` when there is none. It never replaces a status line
-  the user has. Where it cannot add the line, `mm doctor` shows the line to add by
-  hand, and until then the hooks estimate the figure from the session transcript.
-  `mm context show` prints the figure, when it was recorded (compare it with the
-  clock, not a guess), what has been said and where the pickup is.
+  against the auto-compact window, about 400k tokens on a 1M model). With no status
+  line at any level, `mm setup` sets mm's own (`mm context statusline`) in
+  `.claude/settings.local.json`, and it records the figure per session under
+  `.mm/sessions/<session id>/`. A status line the user already has is theirs and
+  serves every project, so setup leaves it alone: the hooks estimate the figure from
+  the session transcript, and every notice and `mm doctor` say "estimated" when they
+  do. `mm doctor` prints the one line that would record it exactly, and `mm setup
+  --statusline` adds that line to the user's script, keeping the original as
+  `<script>.mm-backup`. The line starts `mm` only for sessions inside this
+  installation, in the background, so it never fails or slows the status line; each
+  installation on a machine adds its own. `mm context show` prints the figure, when
+  it was recorded (compare it with the clock, not a guess), what has been said and
+  where the pickup is.
 - **At 40% left** (`[context] save_at`), a hook tells you once: start no new work
   (no dispatches, no new to-dos picked up), let in-flight work finish, and run the
   `handoff` skill now, ending with `mm handoff --session <id>`, which writes this
@@ -1285,9 +1289,10 @@ installation has them; you never wire them yourself.
   sessions send you messages, send each a pause notice (hold messages to me until
   my resume notice; keep doing your own work) and record it with `mm context
   pause`. If the compaction does not come, tell them and `mm context unpause`.
-- **Before the compaction,** the summary is told to name the pickup file first. If
-  you never handed off, the hook writes a pickup from durable state, so there is
-  always one.
+- **Before the compaction,** the summary is told to name the pickup file first,
+  with how long ago it was saved. A pickup you wrote is never refreshed by the hook;
+  if you never handed off, the hook writes one from durable state, so there is always
+  one.
 - **After the compaction** (or a `/clear`), the session start names the pickup file
   and three steps, before any other work: read it in full; send the resume notice to
   every peer it names, saying whether a pause notice went out; continue from its
@@ -1295,8 +1300,12 @@ installation has them; you never wire them yourself.
 
 Each stage is said once per session, and everything is per session id, so two
 manager sessions in one installation never overwrite each other. The lines are
-`mm config context --save-at N --pause-at N`. A subagent's tool calls and framework
-development (`MM_DEV`) get no notice; workers never run any of it. A Codex manager
+`mm config context --save-at N --pause-at N`. A subagent's tool calls get no notice,
+and workers never run any of it. A framework-development session (`MM_DEV`) gets the
+same notices and resume steps, but keeps its files in `.mm/dev-sessions/<session
+id>/` and writes its own pickup there (`pickup.md`): `mm handoff --session` refuses
+under `MM_DEV`, and no hook writes the installation's manager state for it. A Codex
+manager
 gets both notices (its rollout records the window), but Codex has no status line and
 mm does not wire its pre-compaction hook, so after a Codex compaction run the
 `handoff` skill's resume steps yourself.
@@ -1496,7 +1505,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Environment & drift | `mm doctor` |
 | Configure | `mm setup --non-interactive ...` (on an installation that has a config, it keeps it and changes only the flags given; `--reset` rebuilds it from defaults and keeps the old file as `config.toml.bak`), `mm config show|models|authority|assessments|health|claude` |
 | Claude worker tools | `mm config claude --allowed-tools '...'` / `--reset`; `mm health` prints the effective profile. `mm config claude --permission-mode auto` launches workers in Claude Code's auto mode (the default is `acceptEdits`): use it when a managed `allowManagedPermissionRulesOnly` policy makes Claude Code ignore `--allowedTools`, so every command that isn't read-only would be denied. Bypass modes are refused. `MM_CLAUDE_ALLOWED_TOOLS` overrides the config for one session; an empty profile makes `mm dispatch --provider claude` refuse rather than launch a worker with no shell, and so does every other Claude launch: `mm resume`, a steer that resumes or interrupts, and the supervisor's own continuations (a refused continuation stays queued with the reason). The refusal names the list that is empty: an empty `MM_CLAUDE_ALLOWED_TOOLS` in the supervisor's environment wins over the config, so the remedy there is restarting the supervisor without it, not `--reset`. Those launches also pass the disk floor, and, when the worktree must be rebuilt, the pool's free-slot check |
-| Low context | `mm context show [--session ID] [--json]` (the figure, its source and when it was recorded, the stage said, the pause marker, the pickup); `mm handoff --session ID` writes that session's pickup file as well as the snapshot; `mm context pause\|unpause [--session ID]` records whether the pause notice went out; `mm config context [--save-at 40] [--pause-at 15] [--window-tokens N]`; `mm setup --skip-statusline` leaves the status line alone. `mm context record` and `mm context statusline` are what the status line runs. See "When the context runs low" |
+| Low context | `mm context show [--session ID] [--json]` (the figure, its source and when it was recorded, the stage said, the pause marker, the pickup); `mm handoff --session ID` writes that session's pickup file as well as the snapshot; `mm context pause\|unpause [--session ID]` records whether the pause notice went out; `mm config context [--save-at 40] [--pause-at 15] [--window-tokens N]`; `mm setup --statusline` adds the recording line to the user's own status line script (by default setup changes no status line the user has). `mm context record` and `mm context statusline` are what the status line runs. See "When the context runs low" |
 | Companion tools | `mm tools install [--force]`, `mm tools status` |
 | Repositories | `mm repo add <url|path> [--forge-url <url>]`, `mm repo list`, `mm repo sync <name> [--clean-stray-mm]`, `mm repo rules <name> [--json] [--read PATH ... \| --read-all] [--note PATH "TEXT"]`: registration records the **forge**: a URL registration is its own forge, a path registration inherits the forge from that path's `origin`, and a path whose origin is local (or missing) is refused until `--forge-url` names one, because a repo with nowhere to open a pull request strands every delivery. `mm repo list` shows it, sync fetches from it, add and sync record the **forge's** default branch (its own `HEAD`, not the clone's) and point the base clone's `origin/HEAD` at it, `mm deliver` pushes and opens the pull request there, and `mm doctor` flags any repo without one. Sync fast-forwards the base clone's default branch to the remote tip and records *that* commit, so a dispatch without an explicit starting branch cannot begin from stale code; it refuses (changing nothing) when the base clone has uncommitted or untracked files, naming them, and it reports a stray `.mm/` directory left inside the clone by an `mm` command run from that directory without the launcher (`--clean-stray-mm` removes it). **Freshness and the repo's own rules:** sync also prints how many commits the base clone was behind before it moved, and `mm repo list` shows the same count from the last fetch (no network). mm keeps an index of where each repo keeps its own rules (`AGENTS.md` and `CLAUDE.md` at any depth, `CONTRIBUTING`, `CODEOWNERS`, pull request templates, CI workflows, hooks, harness settings, skills, decision records): path, kind, git blob id and your one-line note, never the file's text. `mm repo add` builds it (every file starts as `new`), and sync and list print one line saying how many rule files changed, are new, or were removed since you last read them. `mm repo rules <name>` fetches and lists every rule file at the remote default branch's tip as `new`, `changed since read` (with its diff since the version you read), `unchanged` or `removed`, without touching the base clone's files; `--read PATH ...` or `--read-all` records that you read them at the version listed, and `--note PATH "TEXT"` stores what a file governs. Every brief's environment block names the repo's rule files as `path@blob`, so the worker and the reviewers can tell if a rule changed under them. **Large repos:** `mm repo add <url> --sparse [DIR ...]` makes a partial, cone-mode sparse clone that materializes only those directories (bare `--sparse`: root files only) in the base clone and every worker worktree; `--depth N` (alone or with `--sparse`) makes it a shallow clone of the default branch's last N commits, and mm keeps it shallow: sync and dispatch fetch only the default branch's tip, a task's or stack parent's branch is fetched only as deep as it takes to join history the clone already holds (never cut off, never fetched whole), and a push first fetches the server's current tip, so it sends only the new objects; `mm repo set <name> --sparse DIR ... \| --no-sparse` changes it later, a worktree that could not be made sparse is a dispatch WARNING, and a worker widens its own worktree with `git sparse-checkout add <dir>` |
 | Worktree head start | `mm repo provision <name>` shows what a fresh worktree gets before its worker starts; `--command "uv sync --frozen"` runs that in each new worktree (its exit status is recorded, and a failure never fails the dispatch), `--reuse-venv backend/.venv` links the virtualenv the base clone already has into the same place, `--clear` turns both off. Opt-in per repo — a repo with nothing configured behaves exactly as before. Every worker already gets a writable `UV_CACHE_DIR` (shared, under `.mm/cache/uv`, so the second dispatch is warm) and a writable `MM_HOME`, so `mm progress` and `uv` never need a sandbox escalation |

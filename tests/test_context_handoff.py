@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -183,15 +184,48 @@ def test_mm_config_context_changes_the_thresholds(home, capsys) -> None:
     assert load_config().context == ContextPolicy(save_at=50, pause_at=20)
 
 
-def test_no_nudge_for_a_subagent_in_development_or_without_inputs(home, monkeypatch) -> None:
+def test_no_nudge_for_a_subagent_or_without_inputs(home) -> None:
     _record(home, 20)
     sub = _tool_call(agent_id="agent-1", agent_type="Explore")
     assert hooks.handle_hook_stdin("PostToolUse", sub) == {}
     assert hooks.handle_hook_stdin("PostToolUse", "{}") == {}
     assert hooks.handle_hook_stdin("PostToolUse", "not json") == {}
     assert hooks.handle_hook_stdin("PostToolUse", _tool_call(sid="../x")) == {}
+
+
+def test_a_development_session_is_nudged_and_resumes_without_touching_manager_state(
+    home, monkeypatch, capsys
+) -> None:
     monkeypatch.setenv("MM_DEV", "1")
-    assert hooks.handle_hook_stdin("PostToolUse", _tool_call()) == {}
+    init_db()
+    dev = home / "dev-sessions" / SID
+    _record(home, 30)
+    assert (dev / "context.json").exists() and not (home / "sessions").exists()
+
+    save = _context(hooks.handle_hook_stdin("PostToolUse", _tool_call()))
+    assert "start no new work" in save
+    assert f"your pickup file, {dev / 'pickup.md'}" in save
+    assert "do not run `mm handoff`" in save
+    assert hooks.handle_hook_stdin("PostToolUse", _tool_call()) == {}  # said once
+    assert cli.main(["handoff", "--session", SID]) == 2
+    assert "development session" in capsys.readouterr().err
+
+    # no pickup saved: PreCompact says so and writes none from manager state
+    out = hooks.hook_stdout("PreCompact", json.dumps({"session_id": SID}))
+    assert "no pickup file was saved" in out and not (dev / "pickup.md").exists()
+
+    (dev / "pickup.md").write_text("# my dev pickup\n")
+    assert str(dev / "pickup.md") in hooks.hook_stdout(
+        "PreCompact", json.dumps({"session_id": SID})
+    )
+    resumed = _context(
+        hooks.handle_hook_stdin(
+            "SessionStart", json.dumps({"session_id": SID, "source": "compact"})
+        )
+    )
+    assert f"1. Read the pickup file {dev / 'pickup.md'} in full." in resumed
+    assert not (home / "memory" / "handoff.md").exists()
+    assert not (home / "sessions").exists()
 
 
 def test_tool_calls_and_prompts_are_not_written_to_the_event_log(home) -> None:
@@ -248,11 +282,17 @@ def test_the_transcript_stands_in_when_no_status_line_recorded(home, tmp_path) -
     )
     reading = context_window.transcript_reading(str(transcript))
     assert reading is not None and reading.left == pytest.approx(35.0)
-    assert reading.source == "estimated from the transcript"
+    assert reading.source.startswith("estimated from the session transcript")
 
     response = hooks.handle_hook_stdin("PostToolUse", _tool_call(transcript_path=str(transcript)))
     assert "about 35%" in _context(response)
-    assert "estimated from the transcript" in _context(response)
+    assert "(estimated from the session transcript; no status line has recorded it)" in (
+        _context(response)
+    )
+    context_window.mark_paused(SID)  # the session exists now, with no figure recorded
+    assert "estimated from the session transcript" in context_window.render_description(
+        context_window.describe(SID)
+    )
 
 
 def test_the_transcript_says_nothing_after_a_compaction(home, tmp_path) -> None:
@@ -333,7 +373,16 @@ def test_pre_compact_tells_the_summary_to_name_the_pickup_first(home) -> None:
     assert not out.startswith("{")  # plain text: PreCompact stdout is summary guidance
     pickup = home / "sessions" / SID / "pickup.md"
     assert f"the first line of the summary must name this session's pickup file, {pickup}" in out
+    assert "(last saved less than a minute ago)" in out
     assert "whether a pause notice went out" in out
+
+    # an existing pickup is never refreshed; its age is said instead
+    old = pickup.stat().st_mtime - 47 * 60
+    os.utime(pickup, (old, old))
+    text = pickup.read_text()
+    out = hooks.hook_stdout("PreCompact", json.dumps({"session_id": SID}))
+    assert "(last saved 47 min ago)" in out
+    assert pickup.read_text() == text
 
 
 def test_pre_compact_writes_a_pickup_when_no_handoff_ran(home) -> None:
@@ -409,15 +458,20 @@ def test_mm_context_pause_show_and_unpause(home, capsys) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# The status line: one line added, never replaced
+# The status line: never taken over, a line added only on request
 
 
-def _launcher(root: Path) -> None:
-    """A bin/mm for the installation under test that runs this checkout's mm."""
+def _launcher(root: Path, *, started: Path | None = None) -> None:
+    """A bin/mm for the installation under test that runs this checkout's mm.
+
+    With ``started``, each start also appends a line to that file, so a test can tell
+    whether the status line started mm at all.
+    """
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     launcher = bin_dir / "mm"
-    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m middle_manager "$@"\n')
+    note = f'echo started >> "{started}"\n' if started else ""
+    launcher.write_text(f'#!/bin/sh\n{note}exec "{sys.executable}" -m middle_manager "$@"\n')
     launcher.chmod(0o755)
 
 
@@ -430,70 +484,164 @@ def _user_settings(command: str) -> Path:
     return path
 
 
-def test_setup_adds_one_line_to_the_users_status_line_and_its_output_passes_through(
-    home, tmp_path
-) -> None:
-    _launcher(home.parent)
-    script = tmp_path / "status.sh"
-    original = (
-        "#!/usr/bin/env bash\n"
-        "# the user's own status line\n"
-        "input=$(cat)\n"
-        "model=$(printf '%s' \"$input\" | python3 -c "
-        '\'import json,sys; print(json.load(sys.stdin)["model"]["display_name"])\')\n'
-        'echo "[$model] all mine"\n'
-    )
-    script.write_text(original)
-    settings = _user_settings(f"bash {script}")
-    payload = json.dumps(_status_line(33, where=home.parent))
+_SCRIPT = (
+    "#!/usr/bin/env bash\n"
+    "# the user's own status line\n"
+    "input=$(cat)\n"
+    "model=$(printf '%s' \"$input\" | python3 -c "
+    '\'import json,sys; print(json.load(sys.stdin)["model"]["display_name"])\')\n'
+    'echo "[$model] all mine"\n'
+)
+
+
+def _run(script: Path, payload: dict, home: Path) -> str:
     env = {**os.environ, "MM_HOME": str(home), "PYTHONPATH": str(ROOT / "src")}
+    done = subprocess.run(
+        ["bash", str(script)],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    return done.stdout
 
-    def run() -> str:
-        done = subprocess.run(
-            ["bash", str(script)],
-            input=payload,
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-        return done.stdout
 
-    before = run()
-    assert statusline.inspect().status == statusline.ADDABLE
+def _wait_for(predicate, seconds: float = 15.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return predicate()
+
+
+def test_setup_leaves_the_users_status_line_alone_by_default(home, tmp_path) -> None:
+    script = tmp_path / "status.sh"
+    script.write_text(_SCRIPT)
+    settings = _user_settings(f"bash {script}")
+    before = settings.read_text()
 
     result = statusline.install()
+    assert result.status == statusline.ADDABLE and not result.recording
+    assert "is left as it is" in result.detail and "estimated" in result.detail
+    assert "mm setup --statusline" in result.detail
+    assert result.line == statusline.record_line("input")
+    assert script.read_text() == _SCRIPT
+    assert settings.read_text() == before
+    # a user-level status line exists, so the local setting would hide it: none is set
+    assert not (home.parent / ".claude" / "settings.local.json").exists()
+
+
+def test_statusline_opt_in_adds_one_line_and_the_output_passes_through(home, tmp_path) -> None:
+    _launcher(home.parent)
+    script = tmp_path / "status.sh"
+    script.write_text(_SCRIPT)
+    settings = _user_settings(f"bash {script}")
+    payload = _status_line(33, where=home.parent)
+    before = _run(script, payload, home)
+
+    result = statusline.install(edit_script=True)
     assert result.status == statusline.ADDED
-    assert Path(result.backup).read_text() == original
+    assert Path(result.backup).read_text() == _SCRIPT
+    assert str(script) in result.detail and result.line
     lines = script.read_text().splitlines()
     assert lines[2] == "input=$(cat)"
-    assert statusline.MARKER in lines[3] and "context record" in lines[3]
+    assert lines[3] == result.line
+    assert lines[3].endswith(f"# {statusline.MARKER} {home.parent}")
     assert json.loads(settings.read_text())["statusLine"]["command"] == f"bash {script}"
 
-    assert run() == before == "[Opus] all mine\n"
+    assert _run(script, payload, home) == before == "[Opus] all mine\n"
+    assert _wait_for(lambda: context_window.recorded(SID) is not None)
     assert context_window.recorded(SID)["remaining_percentage"] == 33
 
-    again = statusline.install()
-    assert again.status == statusline.RECORDING
+    again = statusline.install(edit_script=True)
+    assert again.status == statusline.RECORDING and again.recording
     assert script.read_text().count(statusline.MARKER) == 1
+
+
+def test_the_added_line_starts_no_mm_for_a_session_outside_the_installation(home, tmp_path) -> None:
+    started = tmp_path / "started.log"
+    _launcher(home.parent, started=started)
+    script = tmp_path / "status.sh"
+    script.write_text(_SCRIPT)
+    _user_settings(f"bash {script}")
+    statusline.install(edit_script=True)
+
+    outside = _status_line(33, where=Path("/elsewhere/another-project"))
+    sibling = _status_line(33, where=Path(f"{home.parent}-sibling"))  # shares a prefix
+    assert _run(script, outside, home) == "[Opus] all mine\n"
+    assert _run(script, sibling, home) == "[Opus] all mine\n"
+    time.sleep(0.5)
+    assert not started.exists()
+
+    inside = _status_line(33, where=home.parent / "sub" / "dir")
+    assert _run(script, inside, home) == "[Opus] all mine\n"
+    assert _wait_for(started.exists)
+
+
+def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) -> None:
+    bin_dir = home.parent / "bin"
+    bin_dir.mkdir(parents=True)
+    slow = bin_dir / "mm"
+    slow.write_text("#!/bin/sh\nsleep 5\nexit 3\n")  # a broken, slow mm
+    slow.chmod(0o755)
+    script = tmp_path / "status.sh"
+    script.write_text("#!/usr/bin/env bash\nset -e\ninput=$(cat)\necho fine\n")
+    _user_settings(f"bash {script}")
+    statusline.install(edit_script=True)
+
+    began = time.monotonic()
+    assert _run(script, _status_line(33, where=home.parent), home) == "fine\n"
+    assert time.monotonic() - began < 3
+
+
+def test_two_installations_each_add_and_recognise_their_own_line(
+    home, tmp_path, monkeypatch
+) -> None:
+    script = tmp_path / "status.sh"
+    script.write_text(_SCRIPT)
+    _user_settings(f"bash {script}")
+    first = statusline.install(edit_script=True)
+    assert first.status == statusline.ADDED
+
+    other = tmp_path / "second-install" / ".mm"
+    monkeypatch.setenv("MM_HOME", str(other))
+    state = statusline.inspect()
+    assert state.status == statusline.ADDABLE and not state.recording
+    assert "[estimate only]" in doctor.render_text(doctor.collect())
+
+    second = statusline.install(edit_script=True)
+    assert second.status == statusline.ADDED
+    text = script.read_text()
+    assert f"# {statusline.MARKER} {home.parent}\n" in text
+    assert f"# {statusline.MARKER} {other.parent}\n" in text
+    assert statusline.inspect().recording
+    monkeypatch.setenv("MM_HOME", str(home))
+    assert statusline.inspect().recording
 
 
 def test_a_status_line_mm_cannot_edit_is_left_alone_with_the_line_to_add(home, tmp_path) -> None:
     settings = _user_settings("jq -r '.model.display_name'")
     before = settings.read_text()
-    result = statusline.install()
+    result = statusline.install(edit_script=True)
     assert result.status == statusline.MANUAL
-    assert "context record" in result.line
+    assert "context record" in result.line and "estimated" in result.detail
     assert settings.read_text() == before
 
     script = tmp_path / "reads-differently.sh"
     script.write_text("#!/bin/sh\nread -r line\necho hi\n")
     _user_settings(f"sh {script}")
-    assert statusline.install().status == statusline.MANUAL
+    assert statusline.install(edit_script=True).status == statusline.MANUAL
     assert script.read_text() == "#!/bin/sh\nread -r line\necho hi\n"
 
+    _user_settings("/other/install/bin/mm context statusline")  # another installation's own
+    assert statusline.install(edit_script=True).status == statusline.MANUAL
 
-def test_with_no_status_line_setup_sets_mms_own_and_keeps_local_settings(home) -> None:
+
+def test_with_no_status_line_anywhere_setup_sets_mms_own_and_keeps_local_settings(
+    home,
+) -> None:
     local = home.parent / ".claude" / "settings.local.json"
     local.parent.mkdir(parents=True)
     local.write_text(json.dumps({"permissions": {"allow": ["Bash(ls:*)"]}}))
@@ -503,13 +651,21 @@ def test_with_no_status_line_setup_sets_mms_own_and_keeps_local_settings(home) -
     data = json.loads(local.read_text())
     assert data["permissions"] == {"allow": ["Bash(ls:*)"]}
     assert data["statusLine"]["command"].endswith("bin/mm context statusline")
-    assert statusline.inspect().status == statusline.RECORDING
+    assert statusline.inspect().recording
 
     local.write_text("{ not json")
     other = home.parent / ".claude" / "settings.json"
     other.write_text("{}")
     assert statusline.install().status == statusline.MANUAL
     assert local.read_text() == "{ not json"
+
+
+def test_a_project_status_line_also_stops_mm_setting_its_own(home) -> None:
+    project = home.parent / ".claude" / "settings.json"
+    project.parent.mkdir(parents=True)
+    project.write_text(json.dumps({"statusLine": {"type": "command", "command": "echo hi"}}))
+    assert statusline.install().status == statusline.MANUAL
+    assert not (home.parent / ".claude" / "settings.local.json").exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -593,14 +749,28 @@ def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
     assert "Low-context handoff:" in report
     assert "hand off at 40% of context left, pause at 15%" in report
     assert "claude   [ok] hooks: SessionStart, Stop, SessionEnd, PostToolUse" in report
-    assert "status   [ok] mm's own status line" in report
+    assert "status   [recording] mm's own status line" in report
 
 
-def test_setup_can_leave_the_status_line_alone(home, monkeypatch, capsys, tmp_path) -> None:
+def test_setup_edits_a_users_status_line_only_with_statusline(
+    home, monkeypatch, capsys, tmp_path
+) -> None:
     monkeypatch.setattr(wizard, "discover", _claude_only)
     script = tmp_path / "status.sh"
     script.write_text("#!/bin/bash\ninput=$(cat)\necho hi\n")
     _user_settings(f"bash {script}")
-    assert cli.main(["setup", "--non-interactive", "--skip-tools", "--skip-statusline"]) == 0
-    assert "status line: left as it is" in capsys.readouterr().out
+
+    assert cli.main(["setup", "--non-interactive", "--skip-tools"]) == 0
+    out = capsys.readouterr().out
+    assert "is left as it is" in out and statusline.record_line("input") in out
     assert script.read_text() == "#!/bin/bash\ninput=$(cat)\necho hi\n"
+    report = doctor.render_text(doctor.collect())
+    assert "status   [estimate only]" in report
+    assert statusline.record_line("input") in report
+
+    assert cli.main(["setup", "--non-interactive", "--skip-tools", "--statusline"]) == 0
+    out = capsys.readouterr().out
+    assert f"added one line to {script}" in out
+    assert statusline.record_line("input") in out
+    assert statusline.record_line("input") in script.read_text()
+    assert "status   [recording]" in doctor.render_text(doctor.collect())

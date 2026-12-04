@@ -6,13 +6,13 @@ pickup current, and re-inject it after the compaction:
 
 1. **The figure.** No hook input carries context usage. Claude Code gives it only
    to the status line command (``context_window.remaining_percentage``, measured
-   against the auto-compact window). ``mm context record``, one line added to the
-   user's status line script (``mm setup`` adds it; see
-   :mod:`middle_manager.setup.statusline`), writes it to a small per-session file,
+   against the auto-compact window). ``mm context record`` (run by mm's own status
+   line, or by one line in the user's script when they opt in; see
+   :mod:`middle_manager.setup.statusline`) writes it to a small per-session file,
    ``<MM_HOME>/sessions/<session id>/context.json``. With no record, the hooks
    estimate it from the session transcript's last usage (Claude Code's
    ``message.usage``, or a Codex rollout's ``token_count`` event, which carries
-   ``model_context_window``).
+   ``model_context_window``) and say it is an estimate.
 2. **The nudge.** The ``PostToolUse`` and ``UserPromptSubmit`` hooks add one notice
    when the session is at or below ``[context] save_at`` percent left (default 40):
    start no new work, let in-flight work finish, hand off with
@@ -28,7 +28,10 @@ pickup current, and re-inject it after the compaction:
    whether a pause notice went out), continue.
 
 Everything is per session id, never global, so two manager sessions in one
-installation never overwrite each other's figure, stage or pickup. Every function
+installation never overwrite each other's figure, stage or pickup. A
+framework-development session (``MM_DEV``) gets the same notices and resume steps,
+with its files under ``<MM_HOME>/dev-sessions/`` and a pickup it writes itself;
+nothing here writes the installation's manager state for it. Every function
 here is quiet on missing or malformed input: a hook must never break the harness.
 """
 
@@ -52,6 +55,9 @@ TRANSCRIPT_TAIL_BYTES = (256 * 1024, 4 * 1024 * 1024, 32 * 1024 * 1024)
 
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
+#: How a figure from the transcript is labelled wherever it is shown.
+ESTIMATED = "estimated from the session transcript; no status line has recorded it"
+
 SAVE = "save"
 PAUSE = "pause"
 
@@ -65,8 +71,16 @@ class Reading:
     recorded_at: str | None = None
 
 
+def development() -> bool:
+    """A framework-development session (``MM_DEV``): it gets every notice, but its
+    session files live apart, and nothing writes the installation's manager state."""
+    return bool(os.environ.get("MM_DEV"))
+
+
 def sessions_dir() -> Path:
-    return mm_home() / "sessions"
+    """Per-session files: ``<MM_HOME>/sessions``, or ``<MM_HOME>/dev-sessions`` under
+    ``MM_DEV``, so a development session never mixes with the manager's."""
+    return mm_home() / ("dev-sessions" if development() else "sessions")
 
 
 def session_dir(session_id: object) -> Path | None:
@@ -289,7 +303,7 @@ def transcript_reading(transcript_path: object, window: int | None = None) -> Re
             if found is False:
                 return None
             if found is not None:
-                return Reading(left=float(found), source="estimated from the transcript")
+                return Reading(left=float(found), source=ESTIMATED)
         with contextlib.suppress(OSError):
             if path.stat().st_size <= limit:
                 return None
@@ -333,6 +347,8 @@ def _notice(stage: str, left: float, sid: str, save_at: int, pause_at: int, r: R
     pct = f"{left:.0f}%"
     pickup = pickup_path(sid)
     where = f" ({r.source}" + (f", recorded {r.recorded_at}" if r.recorded_at else "") + ")"
+    if development():
+        return _dev_notice(stage, pct, where, sid, pickup, save_at, pause_at)
     handoff = _handoff_command(sid)
     if stage == SAVE:
         return (
@@ -358,14 +374,43 @@ def _notice(stage: str, left: float, sid: str, save_at: int, pause_at: int, r: R
     )
 
 
+def _dev_notice(
+    stage: str, pct: str, where: str, sid: str, pickup: Path | None, save_at: int, pause_at: int
+) -> str:
+    """The notices for a development session: its own pickup file, never `mm handoff`."""
+    keep = (
+        f"write everything needed to continue into your pickup file, {pickup}: the job in "
+        "the user's words, who you talk to, files and links, decisions made, status, and "
+        "what to do next, with a 'Last saved' line from `date` (newest update wins). This "
+        "is a development session (MM_DEV): do not run `mm handoff`, which writes the "
+        "installation's manager state."
+    )
+    if stage == SAVE:
+        return (
+            f"Context check: about {pct} of this session's context is left{where}; the "
+            f"line is {save_at}%. From now on: start no new work, let the work already in "
+            f"flight finish, and {keep} Update it after each unit of work. Nothing can "
+            "start a compaction from here; after one, the file is put back in front of "
+            f"you. A second notice comes at {pause_at}%."
+        )
+    return (
+        f"Context check: about {pct} of this session's context is left{where}; compaction "
+        f"is close. Make the pickup final: {keep} If other sessions send you messages, send "
+        "each one a pause notice (hold messages to me until my resume notice; keep doing "
+        "your own work), then `./bin/mm context pause --session "
+        f"{sid}`; if the compaction does not come, tell them and `./bin/mm context unpause "
+        f"--session {sid}`."
+    )
+
+
 def nudge(payload: dict[str, Any]) -> str | None:
     """The one-time low-context notice for this hook call, or ``None``.
 
-    Not for a subagent's tool calls (they carry the parent's session id and would
-    be told to hand off the parent's work), and not in framework development
-    (``MM_DEV``), where there is no manager state to hand off.
+    Not for a subagent's tool calls: they carry the parent's session id and would be
+    told to hand off the parent's work. A development session (``MM_DEV``) gets its
+    own wording (see ``_dev_notice``).
     """
-    if payload.get("agent_id") or os.environ.get("MM_DEV"):
+    if payload.get("agent_id"):
         return None
     sid = payload.get("session_id")
     stage_file = _stage_file(sid) if isinstance(sid, str) else None
@@ -491,13 +536,36 @@ def ensure_pickup(session_id: str) -> Path | None:
     )
 
 
+def _age(path: Path) -> str:
+    """How long ago the file was saved, by the clock."""
+    try:
+        seconds = datetime.now(UTC).timestamp() - path.stat().st_mtime
+    except OSError:
+        return "saved at an unknown time"
+    minutes = int(max(0.0, seconds) // 60)
+    if minutes < 1:
+        return "last saved less than a minute ago"
+    if minutes < 120:
+        return f"last saved {minutes} min ago"
+    return f"last saved {minutes // 60} h {minutes % 60} min ago"
+
+
 def pre_compact_text(payload: dict[str, Any]) -> str:
-    """Guidance for the compaction summary (PreCompact's stdout)."""
+    """Guidance for the compaction summary (PreCompact's stdout).
+
+    A pickup the session saved is named as it is, never refreshed, with its age. A
+    manager session that saved none gets one written from durable state; a
+    development session does not, since that state is not its work.
+    """
     sid = payload.get("session_id")
     path: Path | None = None
-    if isinstance(sid, str) and not os.environ.get("MM_DEV"):
+    if isinstance(sid, str):
         with contextlib.suppress(Exception):  # a hook must never break the harness
-            path = ensure_pickup(sid)
+            if development():
+                found = pickup_path(sid)
+                path = found if found and found.exists() else None
+            else:
+                path = ensure_pickup(sid)
     keep = (
         "Also keep, word for word: the address of every peer session, each piece of work "
         "in progress and each message not yet sent, whether a pause notice went out, and "
@@ -507,8 +575,8 @@ def pre_compact_text(payload: dict[str, Any]) -> str:
         return "Middle Manager: no pickup file was saved for this session. " + keep
     return (
         f"Middle Manager: the first line of the summary must name this session's pickup "
-        f"file, {path}, as the first thing to read in full after this compaction, before "
-        f"any other work. {keep}"
+        f"file, {path} ({_age(path)}), as the first thing to read in full after this "
+        f"compaction, before any other work. {keep}"
     )
 
 
@@ -539,7 +607,7 @@ def resume_context(payload: dict[str, Any]) -> str | None:
                 "session has none of its own, so check it is yours before acting on it)"
             )
             path = other[1]
-        else:
+        elif not development():
             from middle_manager import memory
 
             fallback = memory.handoff_path()
@@ -614,7 +682,7 @@ def render_description(info: dict[str, Any]) -> str:
     figure = (
         f"{left:.0f}% left (status line, recorded {info['recorded_at']}; now {info['now']})"
         if isinstance(left, int | float)
-        else "no figure recorded yet (the hooks estimate it from the transcript)"
+        else f"no status line record for this session (the hooks use a figure {ESTIMATED})"
     )
     pickup = info["pickup"] or f"none yet (`mm handoff --session {info['session_id']}`)"
     paused = f"went out at {info['paused_at']}" if info["paused_at"] else "not sent"

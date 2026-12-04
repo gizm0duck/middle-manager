@@ -102,6 +102,12 @@ After the compaction, the session start names the pickup file and three steps: r
 it in full, send each peer the resume notice (saying whether a pause notice went
 out), and continue. Do them before anything else, then the resume steps below.
 
+In a framework-development session (`MM_DEV`) the notices name a pickup under
+`.mm/dev-sessions/<id>/` that you write yourself (the job, who you talk to,
+decisions, status, next steps, and a "Last saved" line from `date`); `mm handoff`
+writes the installation's manager state, so it is not part of that session's
+handoff.
+
 ## On resume (the other side)
 
 When a session starts with a pickup prompt, do what it says *before speaking*:

@@ -121,10 +121,11 @@ works end to end right now:
 - **A compaction doesn't make me forget.** When my own context drops to 40%, a hook
   tells me: I take on nothing new, let what's running finish, and write a pickup
   file for this session, which I keep current from then on. When the conversation
-  is compacted, I'm handed that file and pick up where I was. Setup adds one line
-  to your status line script so it records how much context is left (your script
-  is backed up first, and its output doesn't change); `--skip-statusline` opts
-  out.
+  is compacted, I'm handed that file and pick up where I was. If you have no
+  status line, setup gives me one that records how much context is left. If you
+  have one, I leave it alone and estimate from the transcript; `mm setup
+  --statusline` adds one line to your script for an exact figure (backed up first;
+  its output doesn't change).
 - **Cross-repo aware.** Multi-repo runs are modeled as one run of dependency-linked
   tasks, and I can compute a rollout order (`mm plan rollout`) so shared-contract
   changes ship in a sane sequence.

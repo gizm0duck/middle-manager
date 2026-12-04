@@ -155,7 +155,8 @@ def _context_handoff() -> dict:
         policy = context_policy()
         out["save_at"], out["pause_at"] = policy.save_at, policy.pause_at
         out["hooks"] = harness_hooks.status()
-        out["statusline"] = asdict(statusline.inspect())
+        state = statusline.inspect()
+        out["statusline"] = {**asdict(state), "recording": state.recording}
         latest = context_window.latest_session()
         out["latest"] = context_window.describe(latest) if latest else None
     except Exception as exc:  # noqa: BLE001 - diagnostics must not crash
@@ -323,7 +324,8 @@ def _render_context_handoff(ctx: dict) -> list[str]:
             lines.append(f"  {h['harness']:<8} [ok] hooks: {', '.join(h['wired'])}")
     sl = ctx.get("statusline") or {}
     if sl:
-        mark = {"recording": "ok", "manual": "BY HAND"}.get(sl.get("status"), "NOT YET")
+        # For this installation only: another installation's line never counts.
+        mark = "recording" if sl.get("recording") else "estimate only"
         lines.append(f"  status   [{mark}] {sl.get('detail')}")
         if sl.get("line"):
             lines.append(f"           {sl['line']}")

@@ -92,14 +92,14 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     )
     if cfg.forge.kind != "github":
         print(f"forge {cfg.forge.kind} (twg); check access with `mm doctor`")
-    _setup_context_handoff(skip_statusline=args.skip_statusline)
+    _setup_context_handoff(edit_statusline=args.statusline)
     if not args.skip_tools:
         print("provisioning companion tools (treehouse, lavish-axi, gh-axi)…")
         _print_provision(_provision(force=False))
     return 0
 
 
-def _setup_context_handoff(*, skip_statusline: bool) -> None:
+def _setup_context_handoff(*, edit_statusline: bool) -> None:
     """Wire the low-context handoff: the harness hooks, then the status line's record."""
     from middle_manager.setup import harness_hooks, statusline
 
@@ -112,10 +112,7 @@ def _setup_context_handoff(*, skip_statusline: bool) -> None:
             )
         elif result.get("added"):
             print(f"hooks: added {', '.join(result['added'])} to {result['path']}")
-    if skip_statusline:
-        print(f"status line: left as it is ({statusline.inspect().detail})")
-        return
-    state = statusline.install()
+    state = statusline.install(edit_script=edit_statusline)
     print(f"status line: {state.detail}")
     if state.line:
         print(f"  {state.line}")
@@ -1831,6 +1828,14 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
     if args.session and context_window.session_dir(args.session) is None:
         print(f"handoff: {args.session!r} is not a session id", file=sys.stderr)
         return 2
+    if args.session and context_window.development():
+        print(
+            "handoff: this is a development session (MM_DEV); `mm handoff` writes the "
+            "installation's manager state. Write your own pickup at "
+            f"{context_window.pickup_path(args.session)} instead",
+            file=sys.stderr,
+        )
+        return 2
     result = build_handoff()
     if args.session:
         snapshot = Path(result["snapshot"]).read_text(encoding="utf-8")
@@ -2750,12 +2755,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="do not provision companion tools during setup",
     )
     setup.add_argument(
-        "--skip-statusline",
-        dest="skip_statusline",
+        "--statusline",
+        dest="statusline",
         action="store_true",
-        help="leave the status line as it is (by default setup adds one line to your status "
-        "line script so it records the context left, keeping a backup, or sets mm's own "
-        "when there is none)",
+        help="add one line to your existing status line script so it records the context "
+        "left exactly (a backup is kept). Without it, setup changes no status line you have: "
+        "it sets mm's own only when there is none at any level, and the figure is otherwise "
+        "estimated from the transcript",
     )
     setup.add_argument(
         "--reset",
