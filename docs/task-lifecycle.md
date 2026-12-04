@@ -11,7 +11,7 @@ the manager schedules, nags, and reports off it, and the heartbeat treats
 | `requested` | The task row exists; no worker has started. |
 | `in_progress` | A worker session is live, or is being started right now. |
 | `worker_done` | The worker finished a turn and reached its stored terminal phase. A `done` task also has nothing unpushed; a `review` task stays local for manager review and delivery. Neither may leave a backgrounded command hanging. |
-| `worker_stopped` | The turn ended mid-gate. Not terminal, not a failure — the work is there and unfinished, and `mm resume` picks it up. |
+| `worker_stopped` | The turn ended mid-gate, or ran over its time limit, or a supervisor stop cut it short. Not terminal, not a failure — the work is there and unfinished, and `mm resume` picks it up. |
 | `blocked` | The worker filed a blocked note and ended its turn: its newest note this turn is `--phase blocked`, and that note's text (a question or a statement of what is in the way) is shown as "Blocked: <note>". A bare `mm resume` is refused; `mm answer` (or a stored decision) resumes it. |
 | `failed` | The worker's *current* session ended without a result. |
 | `needs_recovery` | The runner process vanished without recording a result. |
@@ -200,6 +200,32 @@ own words rather than a guess. `mm task push <id>` is the same push run by hand 
 for that task once the hook is fixed, or for any task whose lease worktree is
 still on disk. It prints the SHA it pushed, or the refusal it got.
 
+## A turn's time limit
+
+A worker that hung held its slot until somebody noticed: nothing ever stopped it.
+Each turn now has a time limit, counted from that turn's launch, so a resume is a
+new turn with a new clock. It is 4 hours unless set: `mm config health
+--turn-limit 6h` (`[health] turn_limit`, also `90m` or `45s`) for every task, and
+`mm dispatch --time-limit ...` for one task and all its turns (kept as the task's
+`turn_limit` fact, `mm task env`). 0 or nothing means the default, the task's
+falling back to the configured one; only the word `none` means no limit.
+
+At the limit the supervisor interrupts the worker, as a stop does, and kills its
+process group if it has not exited 20 seconds later. The turn's ordinary end then
+runs: the auto-commit commits the work so far to the task's own branch, the push
+gate pushes it when the newest note is `done`, and the turn is judged. It lands
+`worker_stopped` with "ran 4 h, over the limit" as its first reason, never
+`failed`, and `mm resume` picks it up. The `worker_stopped` event carries that
+reason as `over_limit`, and the heartbeat says it once ("over time: task N ran 4
+h, over the limit"), on the tick that reads that event. A turn whose worker had
+already finished when the limit came (it is committing, pushing or being judged)
+is left to finish: the limit is about a worker that will not stop, not a slow
+hook.
+
+Time spent waiting on the manager does not count. A worker with a question files
+its blocked note and ends its turn, so the clock stops with that turn; `mm
+answer` or a stored decision starts the next one.
+
 ## Steering a live worker
 
 `mm steer <task> --message ...` picks its mode from the provider's proven
@@ -259,6 +285,29 @@ again.
   `mm resume` picks it up. `mm supervisor stop`, and Ctrl-C on `mm supervisor
   serve`, print the tasks interrupted, the ones killed, and any turn still being
   recorded when the supervisor exited.
+- **Every way of stopping the supervisor runs that one drain**, once: `mm
+  supervisor stop`, Ctrl-C on `mm supervisor serve`, and SIGTERM to either a
+  `serve` in a terminal or a detached one (`mm supervisor start`, `serve
+  --detach`). A detached supervisor used to take SIGTERM as "leave the serve
+  loop": the socket and pid file went, the runner threads died with the process,
+  and each worker kept running with no supervisor and a runner row nobody closed.
+  Now the signal drains before the owner lock and socket are let go, so no second
+  supervisor starts beside the workers being stopped, and a detached one writes
+  the same summary to its log. A second Ctrl-C or SIGTERM while the drain runs is
+  said ("already stopping") and changes nothing: the drain is already bounded,
+  and cutting it short is what would leave turns unrecorded. Workers run in
+  sessions of their own, so a terminal's Ctrl-C reaches them only through that
+  drain, one interrupt each. A SIGINT ignored when the supervisor started stays
+  ignored by the supervisor, but never by its workers: exec keeps an ignored
+  signal, so a worker launched then is started through a short step that puts
+  SIGINT back to its default, and the drain's interrupt stops it instead of the
+  kill 20 seconds later.
+- **A serve loop that crashes** (an exception, not a kill) records the thread's
+  death as an `error` event and then runs the same drain before it exits, so its
+  workers are recorded `worker_stopped` rather than left running with no
+  supervisor. A supervisor killed outright (SIGKILL, a reboot) runs nothing, and
+  the next start does not look back: what it left (open runner rows, workers
+  still running) is found by `mm health` and `mm reconcile`, as before.
 - **A worker that fails on its first instant** (a rejected model name, a launch
   that crashed) leaves a worktree with no edits and no commits beyond where the
   work started. Its lease is handed back so the pool does not fill with dead

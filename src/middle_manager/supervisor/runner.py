@@ -11,7 +11,10 @@ from __future__ import annotations
 import collections
 import contextlib
 import os
+import shutil
+import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -212,6 +215,68 @@ def worker_env(
 #: The statuses of a task whose launch is under way (dispatch, then resume).
 _LAUNCHING = ("requested", "in_progress")
 
+#: The task fact (`mm task env`) holding one task's own turn limit, set by
+#: `mm dispatch --time-limit`; absent, the configured limit applies.
+TURN_LIMIT_KEY = "turn_limit"
+
+#: How long a worker over its turn limit has to stop after the interrupt before
+#: its process group is killed: the same 20 seconds a supervisor stop gives.
+TURN_LIMIT_GRACE_SECONDS = 20.0
+
+#: Runs first in a worker launched while SIGINT is ignored: puts SIGINT back to
+#: its default, then becomes the worker (same pid, same process group).
+_DEFAULT_SIGINT = (
+    "import os,signal,sys;signal.signal(signal.SIGINT,signal.SIG_DFL);"
+    "os.execvp(sys.argv[1],sys.argv[1:])"
+)
+
+
+def interruptible_argv(argv: list[str], env: dict[str, str]) -> list[str]:
+    """``argv``, started so the worker can be interrupted whatever the supervisor ignores.
+
+    Exec resets a signal the parent *handles* to its default, but keeps one it
+    *ignores*. A supervisor started with SIGINT ignored (from a non-interactive
+    shell's background job, say) passed that to every worker, so the interrupt
+    a stop, a steer or a time limit sends did nothing and each worker died only
+    at the kill 20 seconds later. Then the worker is started through a two-line
+    Python step that resets SIGINT and execs it. ``-I -S`` keep that step from
+    importing anything from the worktree it starts in. A program that is not on
+    the worker's ``PATH`` still fails here, as it would without the step.
+    """
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+        return argv
+    program = shutil.which(argv[0], path=env.get("PATH")) if argv else None
+    if program is None:
+        raise FileNotFoundError(f"no such worker program on PATH: {argv[0] if argv else ''!r}")
+    return [sys.executable, "-I", "-S", "-c", _DEFAULT_SIGINT, program, *argv[1:]]
+
+
+def turn_limit_for(conn, task_id: int) -> float | None:
+    """Seconds this task's turns may run, or None for no limit (asked for by name).
+
+    The task's own limit (`mm dispatch --time-limit`) wins; zero or nothing there
+    means the configured one, and the configuration's own zero or nothing means
+    4 hours. A stored value that no longer parses falls back the same way rather
+    than leaving the turn unlimited.
+    """
+    from middle_manager import config
+
+    configured = config.turn_limit_seconds()
+    try:
+        return config.parse_turn_limit(
+            store.get_task_env(conn, task_id, TURN_LIMIT_KEY), default=configured
+        )
+    except config.ConfigError:
+        return configured
+
+
+def over_limit_reason(seconds: float) -> str:
+    """The stop reason for a turn that hit its limit: "ran 4 h, over the limit"."""
+    from middle_manager.config import describe_duration
+
+    return f"ran {describe_duration(seconds)}, over the limit"
+
+
 #: Why a launch admitted before a supervisor stop is not started.
 SUPERVISOR_STOPPING = "the supervisor is stopping"
 
@@ -229,6 +294,12 @@ class RunnerGuardian:
         self.exited_at: float | None = None
         #: The supervisor's stopping flag: once it is up, no worker is started.
         self.stopping: threading.Event | None = None
+        #: Set when the worker's output has ended and its turn is being recorded;
+        #: from then on the turn limit no longer applies to it.
+        self._output_ended = threading.Event()
+        self._limit_lock = threading.Lock()
+        #: The limit, in seconds, this turn ran over, once it did.
+        self.over_limit: float | None = None
 
     def interrupt(self) -> None:
         """Request a cooperative stop of the running worker."""
@@ -346,7 +417,7 @@ class RunnerGuardian:
             return self._not_started(conn, spec, runner_id, ended)
 
         self._proc = subprocess.Popen(
-            argv,
+            interruptible_argv(argv, env),
             cwd=spec.worktree_path,
             env=env,
             stdout=subprocess.PIPE,
@@ -384,6 +455,8 @@ class RunnerGuardian:
             )
         else:
             store.set_task_status(conn, spec.task_id, "in_progress")
+        # Each turn has its own clock, started at its launch: a resume is a new turn.
+        self._watch_turn_limit(spec, turn_limit_for(conn, spec.task_id))
 
         # Drain stderr while stdout is read. Reading stdout to EOF first left a
         # worker that filled the stderr pipe blocked on its write, and the runner
@@ -431,6 +504,9 @@ class RunnerGuardian:
             if on_event:
                 on_event(ev.kind, ev.raw)
 
+        with self._limit_lock:
+            # Recording the turn is never cut short by the limit (see _limit_reached).
+            self._output_ended.set()
         # The worker's output has ended. Before its process is reaped (until then
         # its pid still answers), the row says the turn is being recorded, so no
         # other command takes the gone pid for a vanished worker: health, reconcile,
@@ -446,6 +522,42 @@ class RunnerGuardian:
             )
         finally:
             refresher.stop()
+
+    def _watch_turn_limit(self, spec: TaskSpec, limit: float | None) -> None:
+        """Stop this turn if its worker is still working ``limit`` seconds after launch."""
+        if limit is None:
+            return
+        guarded_thread(
+            f"task-{spec.task_id}-turn-limit",
+            self._limit_reached,
+            limit,
+            task_id=spec.task_id,
+            run_id=spec.run_id,
+        ).start()
+
+    def _limit_reached(self, limit: float) -> None:
+        """Wait out the limit; then interrupt the worker, and kill it if it will not stop.
+
+        A worker whose output has already ended is finishing its turn (committing,
+        pushing, being judged), which the limit never cuts short. The stop goes
+        through the same interrupt a supervisor stop sends, so the turn is
+        recorded by the ordinary end of turn: auto-commit, push gate and verdict.
+        """
+        if self._output_ended.wait(limit):
+            return
+        with self._limit_lock:
+            if self._output_ended.is_set():
+                return
+            self.over_limit = limit
+        self.interrupt()
+        if not self._output_ended.wait(TURN_LIMIT_GRACE_SECONDS):
+            # The whole group, even when its leader has exited: a child still
+            # holding the output open is a hang too. The leader is not reaped
+            # until the output ends, so its pid (the group's id) is not reused.
+            proc = self._proc
+            if proc is not None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
 
     def _turn_over(self, conn, task_id: int, runner_id: str) -> TurnOver | None:
         """Why this turn is no longer the task's, or None while it still is (`turn_over`)."""
@@ -530,7 +642,8 @@ class RunnerGuardian:
         from middle_manager import turn_end
 
         verdict = turn_end.StopVerdict()
-        if result.status == "completed":
+        over_limit = over_limit_reason(self.over_limit) if self.over_limit is not None else None
+        if result.status == "completed" or over_limit:
             verdict = turn_end.why_stopped(conn, spec.task_id)
         elif self._interrupt.is_set():
             # Only a supervisor stop interrupts a runner it has not retired first (a
@@ -545,14 +658,19 @@ class RunnerGuardian:
             )
 
         # For a completed task, guarantee a reviewable commit and record head.
+        # A turn stopped at its limit gets the same pass: its work is committed to
+        # its own branch, and pushed when its newest note is the done note.
         finalized = None
-        if result.status == "completed" and not result.head_sha:
+        if (result.status == "completed" or over_limit) and not result.head_sha:
             over = self._turn_over(conn, spec.task_id, runner_id)
             if over is not None:
                 return self._record_superseded(
                     conn, spec, runner_id, exit_code, session_id, result, over
                 )
-            finalized = _finalize_worktree(spec, result.summary)
+            finalized = _finalize_worktree(
+                spec,
+                result.summary if result.status == "completed" else f"work so far ({over_limit})",
+            )
             result.head_sha = finalized.head_sha
             # Say out loud what the auto-commit staged and what it held back, so a
             # missing file is a recorded decision rather than a surprise at review.
@@ -620,8 +738,15 @@ class RunnerGuardian:
         # A turn that failed or stopped after its blocked note keeps that status,
         # which is how it ended, but its question is still recorded and quoted, so
         # `mm answer` can answer it and a bare resume is not sent back with nothing.
+        # Over its limit, the turn is a stop whatever else it says; first among the
+        # reasons, and again after a push that judged the turn afresh.
+        if over_limit:
+            verdict.stopped = True
+            if over_limit not in verdict.reasons:
+                verdict.reasons.insert(0, over_limit)
+
         unanswered: str | None = None
-        if result.status == "completed":
+        if result.status == "completed" and not over_limit:
             question = turn_end.turn_question(conn, spec.task_id)
             if question is not None:
                 result.status = "blocked"
@@ -667,6 +792,7 @@ class RunnerGuardian:
                     "phase": verdict.phase,
                     "background_command": verdict.background_command,
                     "expected_phase": verdict.expected_phase,
+                    "over_limit": over_limit,
                     "resume_message": verdict.resume_message(
                         pull_request=turn_end.open_pull_request(
                             conn, store.get_task(conn, spec.task_id)

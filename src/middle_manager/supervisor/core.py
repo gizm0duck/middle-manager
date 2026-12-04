@@ -27,7 +27,7 @@ from middle_manager.schemas import SchemaError, validate_task
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import procs
 from middle_manager.supervisor import runner as runner_mod
-from middle_manager.supervisor.runner import RunnerGuardian
+from middle_manager.supervisor.runner import TURN_LIMIT_KEY, RunnerGuardian
 from middle_manager.supervisor.threads import guarded_thread
 from middle_manager.worktree import Lease, LeaseError, LeaseManager
 
@@ -360,6 +360,7 @@ class Supervisor:
         accepted_preflight: list[dict] | None = None,
         preflight_reason: str | None = None,
         min_free_gb: object = None,
+        time_limit: str | None = None,
     ) -> dict:
         # A caller that names no provider gets the configured worker provider. It
         # used to get `fake`, which on 2026-09-04 sent a real task to a stub worker
@@ -378,6 +379,7 @@ class Supervisor:
             ends_at = environment.validate_ends_at(ends_at)
         except environment.RepoEnvironmentError as exc:
             raise SupervisorError(str(exc)) from exc
+        time_limit = _checked_turn_limit(time_limit)
 
         # A stack is a chain of tasks. Naming the task this one builds on derives
         # the starting branch from its lease, so the manager never has to look up
@@ -469,6 +471,7 @@ class Supervisor:
                 prior_attempt=prior_attempt,
                 brief_path=brief_path,
                 ends_at=ends_at,
+                time_limit=time_limit,
                 trust={
                     "expect_base": expect_base,
                     "starting_sha": starting_sha,
@@ -548,6 +551,7 @@ class Supervisor:
         prior_attempt: int | None = None,
         brief_path: str | None = None,
         trust: dict | None = None,
+        time_limit: str | None = None,
     ) -> dict:
         if run_id is None:
             run_id = store.create_run(conn, title)
@@ -562,6 +566,9 @@ class Supervisor:
             reasoning=reasoning,
             ends_at=ends_at,
         )
+        if time_limit:
+            # Every turn of this task, resumes included, runs under it.
+            store.set_task_env(conn, task_id, TURN_LIMIT_KEY, time_limit, source="dispatch")
         with self._lock:
             execution.task_id = task_id  # so a stop can name a launch still in flight
         # Everything durable about the task is settled before the lease, which on a
@@ -3264,6 +3271,19 @@ _RECORDING_NOT_INTERRUPTED = (
     "(committing, pushing), so there is nothing left to interrupt: the turn is recorded "
     "and the steer travels with the resume that follows it"
 )
+
+
+def _checked_turn_limit(value: object) -> str | None:
+    """A dispatch's own turn limit as it will be stored, or None for the configured one."""
+    from middle_manager.config import ConfigError, parse_turn_limit
+
+    if value is None or str(value).strip() == "":
+        return None
+    try:
+        parse_turn_limit(str(value))
+    except ConfigError as exc:
+        raise SupervisorError(f"--time-limit: {exc}") from exc
+    return str(value).strip()
 
 
 def _is_over(conn, task_id: int) -> bool:

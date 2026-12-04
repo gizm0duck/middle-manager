@@ -12,6 +12,12 @@ without any model. Behavior is driven by instruction markers:
 - ``FAIL`` -> emit no result event and exit non-zero (failure path).
 - ``HOLD:<seconds>`` -> stay in a live turn for that long before finishing, so a
   test can steer, interrupt, or supersede a worker that is genuinely mid-turn.
+- ``PARTIAL`` -> write an uncommitted file before any hold, so a turn cut short
+  still has work for the supervisor's end-of-turn auto-commit.
+- ``SIGLOG:<path>`` -> append one line to that file for every SIGINT received.
+- ``LINGER:<seconds>`` -> on SIGINT, keep running that long, then exit 130 with no
+  result, as a worker that takes a while to wind down does.
+- ``IGNOREINT`` -> ignore SIGINT altogether, as a hung worker does.
 - ``NOCOMMIT`` -> write work AND an evidence directory, then finish without
   committing, so the supervisor's end-of-task auto-commit is what runs.
 - ``NODONE`` -> finish without filing a ``--phase done`` progress note.
@@ -147,6 +153,52 @@ def _hold_until(instructions: str) -> str | None:
     return None
 
 
+def _token(instructions: str, prefix: str) -> str | None:
+    for token in instructions.split():
+        if token.startswith(prefix):
+            return token[len(prefix) :] or None
+    return None
+
+
+def _install_interrupt_markers(instructions: str) -> None:
+    """``SIGLOG``, ``LINGER`` and ``IGNOREINT``: how this worker answers SIGINT."""
+    import signal
+
+    log = _token(instructions, "SIGLOG:")
+    linger = _token(instructions, "LINGER:")
+    if "IGNOREINT" in instructions:
+        if log:
+
+            def ignore(_signum, _frame) -> None:
+                with open(log, "a", encoding="utf-8") as fh:
+                    fh.write("SIGINT\n")
+
+            signal.signal(signal.SIGINT, ignore)
+        else:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        return
+    if not (log or linger):
+        return
+
+    def interrupted(_signum, _frame) -> None:
+        if log:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write("SIGINT\n")
+        if linger:
+            # Further interrupts are only counted while it winds down.
+            signal.signal(signal.SIGINT, lambda *_: _count(log))
+            time.sleep(float(linger))
+        os._exit(130)
+
+    signal.signal(signal.SIGINT, interrupted)
+
+
+def _count(log: str | None) -> None:
+    if log:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write("SIGINT\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec", required=True)
@@ -154,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     spec = json.loads(args.spec)
 
     session_id = spec.get("resume_session_id") or uuid.uuid4().hex
+    _install_interrupt_markers(spec.get("instructions", ""))
     _emit({"type": "session", "session_id": session_id})
     _emit({"type": "assistant", "session_id": session_id, "text": f"starting {spec['title']}"})
     try:
@@ -177,6 +230,9 @@ def _work(spec: dict, session_id: str) -> int:
         _emit({"type": "error", "session_id": session_id, "text": "instructed to fail"})
         return 3
 
+    if "PARTIAL" in instructions:
+        with open(f"{worktree}/mm-fake-partial.txt", "a", encoding="utf-8") as fh:
+            fh.write("partial work, not committed yet\n")
     hold = _hold_seconds(instructions)
     if hold:
         # A genuinely live turn. An interrupt lands here and exits non-zero with no

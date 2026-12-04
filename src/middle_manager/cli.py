@@ -251,12 +251,18 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 cfg.health.max_stale_stacks = args.max_stale_stacks
             if getattr(args, "min_free_gb", None) is not None:
                 cfg.health.min_free_gb = args.min_free_gb
+            if getattr(args, "turn_limit", None) is not None:
+                cfg.health.turn_limit = args.turn_limit
             save_config(cfg)
+            from middle_manager.config import describe_duration, parse_turn_limit
+
+            limit = parse_turn_limit(cfg.health.turn_limit)
             print(
                 f"worker health: flag a worker after {cfg.health.quiet_minutes}m of silence, "
                 f"or {cfg.health.plan_minutes}m without a plan; refuse dispatch above "
                 f"{cfg.health.max_stale_stacks} stale compose stack(s); a new worktree needs "
-                f"{cfg.health.min_free_gb:g} GB free"
+                f"{cfg.health.min_free_gb:g} GB free; stop a worker turn after "
+                + (describe_duration(limit) if limit is not None else "no limit (none)")
             )
             return 0
         if args.config_cmd == "context":
@@ -498,19 +504,22 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         # under memory pressure (issue #80). The parent returns once the child
         # holds the owner lock and is listening.
         def body(ready) -> None:
-            import signal as _signal
-
             server = SupervisorServer(app=True)
             try:
                 server._bind()
             except SupervisorOwned as exc:
                 ready(f"refused: {exc}")
                 return
-            _signal.signal(_signal.SIGTERM, lambda *_: server._stop.set())
+            # SIGTERM (how a detached supervisor is usually ended) drains like
+            # `mm supervisor stop`; what it did goes to the log.
+            server.stop_on_signals()
             print(f"supervisor listening on {server.socket_path} (detached)", flush=True)
             print(_app_line(server), flush=True)
             ready("ok")
             server._serve_loop()
+            if server.drained is not None:
+                print(_drained(server.drained), flush=True)
+            print("supervisor stopped", flush=True)
 
         try:
             pid, log = daemon.detach("supervisor", body)
@@ -527,15 +536,15 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         except SupervisorOwned as exc:
             print(f"refusing to start: {exc}", file=sys.stderr)
             return 1
-        print(f"supervisor listening on {server.socket_path} (Ctrl-C to stop)")
-        print(_app_line(server))
-        try:
-            server._serve_loop()
-        except KeyboardInterrupt:
-            # Ctrl-C drains like `mm supervisor stop`: each running turn is recorded.
-            print(_drained(server.supervisor.shutdown()))
-            server.stop()
-            print("supervisor stopped")
+        # Ctrl-C and SIGTERM drain like `mm supervisor stop`: each running turn is
+        # recorded, and a second press while that runs does not cut it short.
+        server.stop_on_signals()
+        print(f"supervisor listening on {server.socket_path} (Ctrl-C to stop)", flush=True)
+        print(_app_line(server), flush=True)
+        server._serve_loop()
+        if server.drained is not None:
+            print(_drained(server.drained), flush=True)
+        print("supervisor stopped", flush=True)
         return 0
 
     from middle_manager.supervisor import version
@@ -790,6 +799,7 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
             prior_attempt=args.prior_attempt,
             brief_path=str(Path(args.brief).expanduser().resolve()) if args.brief else None,
             ends_at=args.ends_at,
+            time_limit=args.time_limit,
             expect_base=trust.expect_base,
             starting_sha=trust.starting_sha,
             accepted_preflight=trust.accepted(),
@@ -1255,6 +1265,17 @@ _NOT_THE_WORKER_HELP = (
     "you have checked (ps -p PID) and is not; its row is closed, nothing is signalled, and "
     "this is recorded"
 )
+
+
+def _turn_limit_arg(value: str) -> str:
+    """A `--time-limit` / `--turn-limit` value, checked here and kept as written."""
+    from middle_manager.config import ConfigError, parse_turn_limit
+
+    try:
+        parse_turn_limit(value)
+    except ConfigError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return value.strip()
 
 
 def _drained(resp: dict) -> str:
@@ -3001,6 +3022,17 @@ def build_parser() -> argparse.ArgumentParser:
     health_cfg.add_argument("--plan-minutes", dest="plan_minutes", type=int, default=None)
     health_cfg.add_argument("--max-stale-stacks", dest="max_stale_stacks", type=int, default=None)
     health_cfg.add_argument(
+        "--turn-limit",
+        dest="turn_limit",
+        type=_turn_limit_arg,
+        default=None,
+        help=(
+            "how long one worker turn may run, from its launch, before the supervisor "
+            "stops it (resumable): '4h' (the default), '90m', '45s'; 0 is the default; "
+            "'none' for no limit"
+        ),
+    )
+    health_cfg.add_argument(
         "--min-free-gb",
         dest="min_free_gb",
         type=_floor_gb,
@@ -3301,6 +3333,17 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["review", "done"],
         default="done",
         help="worker terminal progress phase (default: done)",
+    )
+    dispatch.add_argument(
+        "--time-limit",
+        dest="time_limit",
+        type=_turn_limit_arg,
+        default=None,
+        help=(
+            "how long each of this task's worker turns may run before the supervisor "
+            "stops it (resumable): '6h', '90m', '45s'; 0 or unset is the configured limit "
+            "(`mm config health --turn-limit`, default 4h); 'none' for no limit"
+        ),
     )
     dispatch.add_argument(
         "--brief",

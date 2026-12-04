@@ -173,6 +173,78 @@ class HealthPolicy:
     #: The free disk space, in GB, a launch that creates or rebuilds a worktree
     #: needs. `MM_MIN_FREE_GB` on a single command overrides it for that launch.
     min_free_gb: float = 5.0
+    #: How long one worker turn may run, counted from its launch, before the
+    #: supervisor stops it (`worker_stopped`, resumable). Hours as a number, or a
+    #: string such as "4h", "90m" or "45s"; 0 means the default (4 hours); "none"
+    #: is the only way to ask for no limit. `mm dispatch --time-limit` sets one task's.
+    turn_limit: float | str = "4h"
+
+
+#: A worker turn's time limit when nothing else sets one.
+DEFAULT_TURN_LIMIT_SECONDS = 4 * 3600.0
+#: The one word that asks for no time limit on a worker turn.
+NO_TURN_LIMIT = "none"
+_LIMIT_UNITS = {"h": 3600.0, "m": 60.0, "min": 60.0, "s": 1.0}
+
+
+def parse_turn_limit(
+    value: object, *, default: float | None = DEFAULT_TURN_LIMIT_SECONDS
+) -> float | None:
+    """Seconds a worker turn may run, or None when ``value`` asks for no limit by name.
+
+    A number is hours; a string is a number with an optional unit (``h``, ``m``,
+    ``min`` or ``s``; hours when none is given). Zero, an empty string and a
+    missing value all mean ``default``: 4 hours, unless the caller has a default
+    of its own, as one task's limit falls back to the configured one. Only the
+    word ``none`` turns the limit off: a hung worker holding a slot forever is
+    the failure this exists for, so no other spelling (a negative number, "off")
+    may mean "never".
+    """
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ConfigError(f"a turn limit is a duration or {NO_TURN_LIMIT!r}, not {value!r}")
+    if isinstance(value, int | float):
+        number, unit = float(value), 3600.0
+    elif isinstance(value, str):
+        text = value.strip().lower()
+        if text == NO_TURN_LIMIT:
+            return None
+        for suffix in sorted(_LIMIT_UNITS, key=len, reverse=True):
+            if text.endswith(suffix):
+                text, unit = text[: -len(suffix)].strip(), _LIMIT_UNITS[suffix]
+                break
+        else:
+            unit = 3600.0
+        try:
+            number = float(text)
+        except ValueError:
+            number = math.nan
+    else:
+        raise ConfigError(f"a turn limit is a duration or {NO_TURN_LIMIT!r}, not {value!r}")
+    if not math.isfinite(number) or number < 0:
+        raise ConfigError(
+            f"a turn limit is a duration such as '4h', '90m' or '45s' (0 means the default "
+            f"of 4 hours), or {NO_TURN_LIMIT!r} for no limit; got {value!r}"
+        )
+    return number * unit if number else default
+
+
+def describe_duration(seconds: float) -> str:
+    """A turn limit in words: "4 h", "90 min", "45 s"."""
+    if seconds >= 3600:
+        return f"{round(seconds / 3600, 1):g} h"
+    if seconds >= 60:
+        return f"{round(seconds / 60, 1):g} min"
+    return f"{round(seconds, 1):g} s"
+
+
+def turn_limit_seconds() -> float | None:
+    """The configured per-turn limit; the default when there is no usable config."""
+    try:
+        return parse_turn_limit(load_config().health.turn_limit)
+    except (ConfigError, OSError, TypeError, ValueError):
+        return DEFAULT_TURN_LIMIT_SECONDS
 
 
 @dataclass
@@ -366,6 +438,10 @@ class MMConfig:
             or self.health.min_free_gb < 0
         ):
             raise ConfigError("health.min_free_gb must be a finite number of GB, zero or greater")
+        try:
+            parse_turn_limit(self.health.turn_limit)
+        except ConfigError as exc:
+            raise ConfigError(f"health.turn_limit: {exc}") from exc
         for name in ("input_ceiling_per_task", "input_ceiling_per_review"):
             value = getattr(self.usage, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
