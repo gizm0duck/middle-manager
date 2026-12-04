@@ -862,6 +862,12 @@ def run(
         return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, None)
     from middle_manager import daemon
 
+    if not detached:
+        # A heartbeat from older code holds no lock, so the lock cannot refuse a
+        # second one beside it; the pid file it left can.
+        found = daemon.recorded("watch")
+        if found.unproven is not None:
+            raise WatchOwned(found.note() or "a heartbeat may already be running")
     lock_fd = None if detached else acquire_owner_lock()
     me = os.getpid()
     tee: TextIO | None = None

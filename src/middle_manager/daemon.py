@@ -207,9 +207,10 @@ class PidRecord:
     ``pid`` is set only when the live process is proven to be the one the file
     recorded. ``stale`` is a pid the file named that is provably not it; the file
     was removed and nothing was signalled. ``unproven`` is a live pid that could
-    not be compared (its lock is held but ``ps`` could not read its start time, or
-    the file is from before start times were kept and the lock names another pid):
-    it is neither signalled, nor reported as running, nor removed.
+    not be compared: it is neither signalled, nor reported as running or as not
+    running, nor removed. ``older`` says why: the file is from before start times
+    were kept, so the process may be the one older code started, which held no
+    lock (the watch and the listener) or wrote only its pid.
     """
 
     name: str
@@ -217,6 +218,7 @@ class PidRecord:
     stale: int | None = None
     unproven: int | None = None
     started: str | None = None
+    older: bool = False
 
     @property
     def label(self) -> str:
@@ -230,12 +232,33 @@ class PidRecord:
                 f"removed a stale {where}: pid {self.stale} is not the {self.label}, "
                 "so nothing was signalled"
             )
-        if self.unproven is not None:
+        if self.unproven is None:
+            return None
+        pid = self.unproven
+        if self.older and self.name == "watch":
             return (
-                f"pid {self.unproven} in {where} could not be proven to be the "
-                f"{self.label}, so nothing was signalled; check it with `ps -p {self.unproven}`"
+                f"a heartbeat from older code may be running as pid {pid}; check it with "
+                f"`ps -p {pid}`: if it is `mm watch`, stop it with `mm watch --stop --pid {pid}`, "
+                f"then start the new one; if it is not, `mm watch --stop --not-the-watch {pid}` "
+                "clears the file. Nothing was signalled or removed"
             )
-        return None
+        if self.older and self.name == "watch-follow":
+            return (
+                f"a listener from older code may be running as pid {pid}; check it with "
+                f"`ps -p {pid}`: if it is `mm watch --follow`, end it (its harness task, or "
+                f"`kill {pid}`) and arm the new one; if it is not, "
+                f"`mm watch --follow --not-the-listener {pid}` arms the new one. "
+                "Nothing was signalled or removed"
+            )
+        if self.older:
+            return (
+                f"a {self.label} from older code may be running as pid {pid}; check it with "
+                f"`ps -p {pid}`. Nothing was signalled or removed"
+            )
+        return (
+            f"pid {pid} in {where} could not be proven to be the {self.label}, "
+            f"so nothing was signalled; check it with `ps -p {pid}`"
+        )
 
 
 def _alive(pid: int) -> bool:
@@ -271,11 +294,18 @@ def lock_held(lock: Path) -> bool:
     return not _if_lock_free(lock, lambda: None)
 
 
-def _if_lock_free(lock: Path, then: Callable[[], None]) -> bool:
-    """Run ``then`` while holding ``lock`` if nobody else holds it; say whether it was free."""
+def _if_lock_free(lock: Path, then: Callable[[], None], *, missing_is_free: bool = True) -> bool:
+    """Run ``then`` while holding ``lock`` if nobody else holds it; say whether it was free.
+
+    A missing lock file means nobody holds the lock. It does not mean nothing runs:
+    older code ran the watch with no lock at all, so a pid file is never judged
+    stale by a missing lock (``missing_is_free=False``).
+    """
     try:
         fd = os.open(str(lock), os.O_RDONLY)
     except FileNotFoundError:
+        if not missing_is_free:
+            return False
         then()
         return True
     except OSError:
@@ -301,14 +331,16 @@ def _remove_if_names(name: str, pid: int) -> None:
 def recorded(name: str) -> PidRecord:
     """Check ``<MM_HOME>/run/<name>.pid``: which pid, if any, is proven to be ours.
 
-    For a process that holds a lock (the supervisor, the watch) the first proof is
-    that lock: if it is free, nothing of ours runs and the file is stale. Then, for
-    those and for the listener, which holds no lock, the start time stored beside
-    the pid must match the live process's. A file from before start times were
-    kept is proven, for a lock holder, by naming the pid the holder wrote inside
-    the lock. A stale file is removed (while holding its lock, where there is one,
-    so a starting owner's fresh file is never the one removed). Nothing is ever
-    signalled here.
+    A dead pid is stale. A file from before start times were kept, naming a live
+    process, is proven only when its lock (the supervisor's, the watch's) is held
+    and names that pid inside; otherwise it is ``unproven`` and ``older``: the
+    code that wrote it may have held no lock at all (the old watch held none), so
+    neither a free nor a missing lock says it has stopped. A file with a start
+    time is stale when its lock exists and is free (the code that writes start
+    times always holds it); then the stored start time must match the live
+    process's. A stale file is removed (while holding its lock, where there is
+    one, so a starting owner's fresh file is never the one removed). Nothing is
+    ever signalled here.
     """
     from middle_manager.supervisor import procs
 
@@ -318,19 +350,17 @@ def recorded(name: str) -> PidRecord:
     if pid == os.getpid():
         return PidRecord(name, pid=pid, started=started)
     lock = lock_path(name)
-    if lock is not None and _if_lock_free(lock, lambda: _remove_if_names(name, pid)):
-        return PidRecord(name, stale=pid)
     if not _alive(pid):
         _remove_if_names(name, pid)
         return PidRecord(name, stale=pid)
     if started is None:
-        if lock is not None and _lock_owner(lock) == pid:
+        if lock is not None and lock_held(lock) and _lock_owner(lock) == pid:
             return PidRecord(name, pid=pid)
-        if lock is None:
-            # Neither a lock nor a start time: nothing could ever prove it.
-            _remove_if_names(name, pid)
-            return PidRecord(name, stale=pid)
-        return PidRecord(name, unproven=pid)
+        return PidRecord(name, unproven=pid, older=True)
+    if lock is not None and _if_lock_free(
+        lock, lambda: _remove_if_names(name, pid), missing_is_free=False
+    ):
+        return PidRecord(name, stale=pid)
     current = procs.process_started(pid)
     if current is None:
         return PidRecord(name, unproven=pid)
@@ -338,6 +368,33 @@ def recorded(name: str) -> PidRecord:
         _remove_if_names(name, pid)
         return PidRecord(name, stale=pid)
     return PidRecord(name, pid=pid, started=started)
+
+
+def settle_checked(name: str, pid: int, *, stop_it: bool, grace: float = 5.0) -> bool:
+    """Act on a pid a person checked by hand, when the file names it and nothing proves it.
+
+    ``stop_it``: the person found it is the process the file says (an older
+    heartbeat), so it is asked to stop (SIGKILL after ``grace``, only while it is
+    still the same process) and the file is removed. Otherwise the person found it
+    is not, so only the file is removed. False, with nothing done, unless the file
+    still names ``pid`` as live and unproven.
+    """
+    from middle_manager.supervisor import procs
+
+    if recorded(name).unproven != pid:
+        return False
+    if stop_it:
+        started = procs.process_started(pid)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+        if _alive(pid) and started is not None and procs.process_started(pid) == started:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+    _remove_if_names(name, pid)
+    return True
 
 
 def running_pid(name: str) -> int | None:

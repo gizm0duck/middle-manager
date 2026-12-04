@@ -1840,6 +1840,12 @@ def _cmd_health(args: argparse.Namespace) -> int:
     drift = health.capability_drift()
     deaths = health.supervisor_thread_deaths()
     unproven = health.unproven_workers()
+    from middle_manager import daemon, watch
+
+    # A heartbeat or listener left by older code: neither proven nor provably gone.
+    heartbeat = [
+        r.note() for r in (daemon.recorded("watch"), daemon.recorded(watch.FOLLOWER)) if r.unproven
+    ]
     if args.json:
         print(
             json.dumps(
@@ -1853,6 +1859,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "supervisor_thread_deaths": deaths,
                     "unproven_workers": unproven,
                     "supervisor_outdated": outdated,
+                    "heartbeat_unproven": heartbeat,
                 },
                 indent=2,
             )
@@ -1867,6 +1874,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_thread_death(death))
     for entry in unproven:
         print(health.describe_unproven_worker(entry, supervisor_outdated=bool(outdated)))
+    for line in heartbeat:
+        print(line)
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")
@@ -1886,12 +1895,35 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     """The team heartbeat: one relayable line of state per tick, on a cadence."""
     from middle_manager import daemon, watch
 
+    checked = getattr(args, "pid", None)
+    not_it = getattr(args, "not_the_watch", None)
+    if (checked is not None or not_it is not None) and not args.stop:
+        print("--pid and --not-the-watch go with --stop", file=sys.stderr)
+        return 2
     if args.stop:
+        if checked is not None or not_it is not None:
+            pid = checked if checked is not None else not_it
+            if not daemon.settle_checked("watch", pid, stop_it=checked is not None):
+                print(
+                    f"run/watch.pid does not name a live pid {pid} that could not be proven; "
+                    "nothing was signalled or removed",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"stopped pid {pid}, the heartbeat from older code, and cleared run/watch.pid"
+                if checked is not None
+                else f"cleared run/watch.pid; pid {pid} was not signalled"
+            )
+            return 0
         found = daemon.stop("watch")
-        print(f"watch stopped (pid {found.pid})" if found.pid else "no detached watch was running")
+        if found.pid:
+            print(f"watch stopped (pid {found.pid})")
+        elif found.unproven is None:
+            print("no detached watch was running")
         if found.note():
             print(found.note())
-        return 0
+        return 1 if found.unproven is not None else 0
     if args.follow:
         return _follow_watch(args)
     if args.detach:
@@ -1923,9 +1955,14 @@ def _detach_watch(args: argparse.Namespace, *, quiet: bool = False) -> int:
             )
         return 0
 
-    running = daemon.running_pid("watch")
-    if running is not None:
-        return already(running)
+    found = daemon.recorded("watch")
+    if found.pid is not None:
+        return already(found.pid)
+    if found.unproven is not None:
+        # A heartbeat from older code holds no lock: starting one now would run a
+        # second heartbeat beside it, saying everything twice.
+        print(f"watch did not start: {found.note()}", file=sys.stderr)
+        return 1
 
     def body(ready) -> None:
         import signal as _signal
@@ -1986,7 +2023,19 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
     from middle_manager import daemon, watch
 
     out = out or sys.stdout
-    other = daemon.running_pid(watch.FOLLOWER)
+    not_it = getattr(args, "not_the_listener", None)
+    if not_it is not None and not daemon.settle_checked(watch.FOLLOWER, not_it, stop_it=False):
+        print(
+            f"run/{watch.FOLLOWER}.pid does not name a live pid {not_it} that could not be "
+            "proven; nothing was changed",
+            file=sys.stderr,
+        )
+        return 1
+    listener = daemon.recorded(watch.FOLLOWER)
+    if listener.unproven is not None:
+        print(f"listener not armed: {listener.note()}", file=sys.stderr)
+        return 1
+    other = listener.pid
     if other is not None and other != os.getpid():
         # Two listeners would share one place in the log: the one nobody reads would
         # move it past a line the manager then never sees on its replay.
@@ -2510,6 +2559,10 @@ def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
     # pid file is removed and said, never reported as running (see daemon.recorded).
     found = daemon.recorded("watch")
     listener = daemon.recorded(watch.FOLLOWER)
+    if found.unproven is not None:
+        # Neither running nor not running can be said of a pid nothing can prove.
+        extra = f"; {listener.note()}" if listener.note() else ""
+        return f"heartbeat: unknown — {found.note()}{extra}"
     notes = "".join(f"; {n}" for n in (found.note(), listener.note()) if n)
     beat = found.pid
     owed = busy or bool(duties)
@@ -3769,6 +3822,36 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "the listener to arm in your harness: start the detached watch if none is "
             "running, then print each new tick from its log as it lands, so a tick wakes you"
+        ),
+    )
+    watch_cmd.add_argument(
+        "--pid",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=(
+            "with --stop: you checked (`ps -p PID`) that the pid run/watch.pid names, which "
+            "nothing can prove, is a heartbeat from older code; stop it and clear the file"
+        ),
+    )
+    watch_cmd.add_argument(
+        "--not-the-watch",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=(
+            "with --stop: you checked that the pid run/watch.pid names is not a heartbeat; "
+            "clear the file and signal nothing"
+        ),
+    )
+    watch_cmd.add_argument(
+        "--not-the-listener",
+        type=int,
+        default=None,
+        metavar="PID",
+        help=(
+            "with --follow: you checked that the pid run/watch-follow.pid names is not a "
+            "listener; clear the file and arm this one"
         ),
     )
     watch_cmd.set_defaults(func=_cmd_watch)

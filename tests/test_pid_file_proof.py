@@ -5,11 +5,19 @@ On 2026-12-04 an end-to-end upgrade test put an unrelated process's pid in
 process as the running heartbeat and `mm watch --stop` killed it. The proof for a
 process that holds a lock (the watch, the supervisor) is that lock; for the
 listener, which holds none, it is the start time stored beside the pid.
+
+A second review the same day found the other side of it: older code wrote the pid
+alone and ran the watch with no lock, so a live heartbeat from before the update
+was called stale and a second one could start beside it. A pid-only file naming a
+live process is therefore never removed, signalled or reported either way.
 """
 
 from __future__ import annotations
 
+import argparse
 import fcntl
+import io
+import json
 import os
 import subprocess
 import sys
@@ -58,11 +66,10 @@ def _wrong_start(name: str, pid: int) -> None:
 
 
 @pytest.mark.parametrize("name", NAMES)
-@pytest.mark.parametrize("write", [_old_style, _wrong_start])
-def test_a_pid_file_naming_a_stranger_is_stale_removed_and_never_reported(
-    run, stranger, name, write
+def test_a_pid_file_whose_start_time_differs_is_stale_removed_and_never_reported(
+    run, stranger, name
 ) -> None:
-    write(name, stranger.pid)
+    _wrong_start(name, stranger.pid)
     found = daemon.recorded(name)
     assert found.pid is None and found.stale == stranger.pid
     assert "removed a stale" in found.note() and str(stranger.pid) in found.note()
@@ -70,46 +77,152 @@ def test_a_pid_file_naming_a_stranger_is_stale_removed_and_never_reported(
     assert _alive(stranger)
 
 
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("write", [_old_style, _wrong_start])
+def test_a_pid_file_naming_a_dead_pid_is_stale_in_either_format(run, name, write) -> None:
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    write(name, gone.pid)
+    assert daemon.recorded(name).stale == gone.pid
+    assert not daemon.pid_path(name).exists()
+
+
 @pytest.mark.parametrize("name", ["watch", "supervisor"])
 def test_a_free_lock_proves_the_file_stale_even_with_a_matching_start_time(
     run, stranger, name
 ) -> None:
-    """The stranger's own start time is beside its pid, but no watch holds the lock."""
+    """The stranger's own start time is beside its pid, but the lock is there and free."""
+    (run / daemon.LOCKS[name]).touch()
     daemon.write_pid_file(name, stranger.pid)
     assert daemon.recorded(name).stale == stranger.pid
     assert not daemon.pid_path(name).exists()
     assert _alive(stranger)
 
 
-def test_watch_stop_leaves_the_stranger_alive_and_says_the_file_was_stale(
-    run, stranger, capsys
+@pytest.mark.parametrize("name", NAMES)
+@pytest.mark.parametrize("lock_file", [False, True], ids=["no-lock-file", "free-lock-file"])
+def test_an_old_format_file_naming_a_live_process_is_never_called_stale(
+    run, stranger, name, lock_file
 ) -> None:
-    _old_style("watch", stranger.pid)
-    assert cli.main(["watch", "--stop"]) == 0
-    out = capsys.readouterr().out
-    assert "no detached watch was running" in out
-    assert f"removed a stale run/watch.pid: pid {stranger.pid} is not the watch" in out
-    assert "nothing was signalled" in out
+    """Older code wrote the pid alone and ran the watch with no lock: neither a missing
+    nor a free lock says that process has stopped, so the file is kept and nothing is said
+    either way (verdict 26)."""
+    if lock_file and name in daemon.LOCKS:
+        (run / daemon.LOCKS[name]).touch()
+    _old_style(name, stranger.pid)
+    found = daemon.recorded(name)
+    assert found.pid is None and found.stale is None
+    assert found.unproven == stranger.pid and found.older
+    assert f"from older code may be running as pid {stranger.pid}" in found.note()
+    assert f"`ps -p {stranger.pid}`" in found.note()
+    assert daemon.pid_path(name).exists()
+    assert daemon.stop(name).pid is None
     time.sleep(0.2)
     assert _alive(stranger)
-    assert not daemon.pid_path("watch").exists()
 
 
-def test_status_does_not_report_the_stranger_as_the_heartbeat_and_says_why(
-    run, stranger, capsys
-) -> None:
+# --------------------------------------------------------------------------- #
+# The upgrade: a heartbeat started by older code, no watch.lock (verdict 26)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def old_heartbeat(run, stranger):
+    """What the installation looks like mid-upgrade: the old `mm watch` is live, it left
+    a pid-only run/watch.pid, and it holds no lock, so there is no watch.lock at all."""
     _old_style("watch", stranger.pid)
-    _old_style(watch.FOLLOWER, stranger.pid)
+    assert not (run / "watch.lock").exists()
+    return stranger
+
+
+def test_status_says_an_older_heartbeat_may_be_running_and_never_not_running(
+    old_heartbeat, capsys
+) -> None:
+    pid = old_heartbeat.pid
     assert cli.main(["status"]) == 0
+    line = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("heartbeat:"))
+    assert line.startswith("heartbeat: unknown")
+    assert "not running" not in line.split(" — ")[0] and "removed a stale" not in line
+    assert f"a heartbeat from older code may be running as pid {pid}" in line
+    assert f"check it with `ps -p {pid}`" in line
+    assert daemon.pid_path("watch").exists() and _alive(old_heartbeat)
+
+
+def test_health_says_an_older_heartbeat_may_be_running(old_heartbeat, capsys) -> None:
+    pid = old_heartbeat.pid
+    cli.main(["health"])
+    assert f"a heartbeat from older code may be running as pid {pid}" in capsys.readouterr().out
+    cli.main(["health", "--json"])
+    said = json.loads(capsys.readouterr().out)["heartbeat_unproven"]
+    assert len(said) == 1 and f"pid {pid}" in said[0]
+    assert daemon.pid_path("watch").exists() and _alive(old_heartbeat)
+
+
+def test_stop_signals_nothing_and_says_how_to_check(old_heartbeat, capsys) -> None:
+    pid = old_heartbeat.pid
+    assert cli.main(["watch", "--stop"]) == 1
     out = capsys.readouterr().out
-    line = next(x for x in out.splitlines() if x.startswith("heartbeat:"))
-    assert line.startswith("heartbeat: not running")
-    assert f"running (pid {stranger.pid})" not in out and "listener armed" not in out
-    assert f"removed a stale run/watch.pid: pid {stranger.pid}" in line
-    assert f"removed a stale run/{watch.FOLLOWER}.pid: pid {stranger.pid}" in line
-    assert _alive(stranger)
+    assert "no detached watch was running" not in out
+    assert f"a heartbeat from older code may be running as pid {pid}" in out
+    assert f"`mm watch --stop --pid {pid}`" in out
+    time.sleep(0.2)
+    assert _alive(old_heartbeat) and daemon.pid_path("watch").exists()
+
+
+def test_detach_follow_and_a_terminal_watch_refuse_to_start_a_second_heartbeat(
+    old_heartbeat, monkeypatch, capsys
+) -> None:
+    pid = old_heartbeat.pid
+    started: list[str] = []
+    monkeypatch.setattr(daemon, "detach", lambda *a, **k: started.append("detach"))
+    assert cli.main(["watch", "--detach"]) == 1
+    err = capsys.readouterr().err
+    assert f"watch did not start: a heartbeat from older code may be running as pid {pid}" in err
+    assert cli.main(["watch", "--follow"]) == 1
+    assert f"may be running as pid {pid}" in capsys.readouterr().err
+    assert cli.main(["watch", "--interval", "1"]) == 1
+    assert f"may be running as pid {pid}" in capsys.readouterr().err
+    assert started == [] and not (daemon.run_dir() / "watch.lock").exists()
+    assert _alive(old_heartbeat) and daemon.pid_path("watch").exists()
+
+
+def test_naming_the_checked_pid_stops_the_older_heartbeat_and_clears_the_file(
+    old_heartbeat, capsys
+) -> None:
+    pid = old_heartbeat.pid
+    assert cli.main(["watch", "--stop", "--pid", str(pid + 1)]) == 1  # not the pid named
+    assert "nothing was signalled or removed" in capsys.readouterr().err
+    assert _alive(old_heartbeat)
+
+    assert cli.main(["watch", "--stop", "--pid", str(pid)]) == 0
+    assert f"stopped pid {pid}, the heartbeat from older code" in capsys.readouterr().out
+    old_heartbeat.wait(timeout=5)
     assert not daemon.pid_path("watch").exists()
-    assert not daemon.pid_path(watch.FOLLOWER).exists()
+    assert daemon.recorded("watch") == daemon.PidRecord("watch")
+
+
+def test_not_the_watch_clears_the_file_and_signals_nothing(old_heartbeat, capsys) -> None:
+    pid = old_heartbeat.pid
+    assert cli.main(["watch", "--stop", "--not-the-watch", str(pid)]) == 0
+    assert f"cleared run/watch.pid; pid {pid} was not signalled" in capsys.readouterr().out
+    time.sleep(0.2)
+    assert _alive(old_heartbeat) and not daemon.pid_path("watch").exists()
+
+
+def test_not_the_listener_clears_an_older_listener_file_without_signalling(
+    run, stranger, monkeypatch, capsys
+) -> None:
+    _old_style(watch.FOLLOWER, stranger.pid)
+    monkeypatch.setattr(cli, "_detach_watch", lambda args, quiet=False: 0)
+    args = argparse.Namespace(interval=300.0, json=False, exit_when_idle=False)
+    out = io.StringIO()
+    assert cli._follow_watch(args, sleep=lambda s: None, out=out, polls=1) == 1
+    assert f"a listener from older code may be running as pid {stranger.pid}" in (
+        capsys.readouterr().err
+    )
+    args.not_the_listener = stranger.pid
+    assert cli._follow_watch(args, sleep=lambda s: None, out=out, polls=1) == 0
+    assert _alive(stranger)
 
 
 def test_an_old_pid_file_under_a_held_lock_that_names_another_pid_is_left_alone(
@@ -122,9 +235,8 @@ def test_an_old_pid_file_under_a_held_lock_that_names_another_pid_is_left_alone(
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.write(fd, str(os.getpid()).encode())
         _old_style("watch", stranger.pid)
-        assert cli.main(["watch", "--stop"]) == 0
-        out = capsys.readouterr().out
-        assert f"pid {stranger.pid} in run/watch.pid could not be proven to be the watch" in out
+        assert cli.main(["watch", "--stop"]) == 1
+        assert f"may be running as pid {stranger.pid}" in capsys.readouterr().out
         time.sleep(0.2)
         assert _alive(stranger)
         assert daemon.pid_path("watch").exists()  # not provably stale: kept for a person
@@ -133,16 +245,18 @@ def test_an_old_pid_file_under_a_held_lock_that_names_another_pid_is_left_alone(
 
 
 def test_an_old_pid_file_naming_the_lock_holder_is_still_proven(run, stranger) -> None:
-    """An upgrade: a watch from before start times holds the lock and wrote both files."""
-    lock = run / "watch.lock"
-    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        lock.write_text(str(stranger.pid), encoding="utf-8")
-        _old_style("watch", stranger.pid)
-        assert daemon.recorded("watch").pid == stranger.pid
-    finally:
-        os.close(fd)
+    """An upgrade where the old process held the lock (the supervisor did): it wrote its
+    pid inside the lock, and that proves the pid-only file."""
+    for name in ("watch", "supervisor"):
+        lock = run / daemon.LOCKS[name]
+        fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock.write_text(str(stranger.pid), encoding="utf-8")
+            _old_style(name, stranger.pid)
+            assert daemon.recorded(name).pid == stranger.pid
+        finally:
+            os.close(fd)
 
 
 def test_the_listener_is_proven_by_its_start_time(run, stranger) -> None:
@@ -158,12 +272,18 @@ def test_the_listener_is_proven_by_its_start_time(run, stranger) -> None:
 def test_supervisor_status_with_none_running_removes_a_stale_pid_file_and_says_so(
     run, stranger, capsys
 ) -> None:
-    _old_style("supervisor", stranger.pid)
+    _wrong_start("supervisor", stranger.pid)
     assert cli.main(["supervisor", "status"]) == 1
     err = capsys.readouterr().err
     assert f"removed a stale run/supervisor.pid: pid {stranger.pid} is not the supervisor" in err
     assert _alive(stranger)
     assert not daemon.pid_path("supervisor").exists()
+
+    _old_style("supervisor", stranger.pid)
+    assert cli.main(["supervisor", "status"]) == 1
+    err = capsys.readouterr().err
+    assert f"a supervisor from older code may be running as pid {stranger.pid}" in err
+    assert _alive(stranger) and daemon.pid_path("supervisor").exists()
 
 
 def test_supervisor_status_proves_a_live_supervisor_and_leaves_a_stranger_alone(
@@ -181,7 +301,7 @@ def test_supervisor_status_proves_a_live_supervisor_and_leaves_a_stranger_alone(
         assert cli.main(["supervisor", "status"]) == 0
         out = capsys.readouterr().out
         assert f"supervisor up (pid {os.getpid()}) at" in out and "(detached)" not in out
-        assert f"pid {stranger.pid} in run/supervisor.pid could not be proven" in out
+        assert f"a supervisor from older code may be running as pid {stranger.pid}" in out
         assert daemon.stop("supervisor").pid is None
         time.sleep(0.2)
         assert _alive(stranger)
