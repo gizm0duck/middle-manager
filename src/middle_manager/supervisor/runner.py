@@ -444,30 +444,38 @@ class RunnerGuardian:
         finally:
             refresher.stop()
 
-    def _turn_over(self, conn, task_id: int, runner_id: str) -> str | None:
+    def _turn_over(self, conn, task_id: int, runner_id: str) -> TurnOver | None:
         """Why this turn is no longer the task's, or None while it still is.
 
         The launch set the task `in_progress`; anything else since (a close, a
-        delivery, a cancel, a status set by hand) or a retired runner (a resume, a
-        steer, a stop of the task) means the task has moved on. Asked again before
-        each outward step of recording the turn, not once.
+        delivery, a cancel, a status set by hand) means the task is over for this
+        turn, and a retired runner (a resume, a steer, a stop of the task) means a
+        newer session owns it. Asked again before each outward step, not once.
         """
-        if store.is_runner_superseded(conn, runner_id):
-            return "this turn was retired"
+        row = store.get_runner(conn, runner_id)
+        if row is not None and row["superseded_at"]:
+            return TurnOver(
+                RETIRED, f"retired: {row['supersede_reason'] or 'replaced'}", found_status=None
+            )
         task = store.get_task(conn, task_id)
         status = task["status"] if task is not None else "gone"
         if status != "in_progress":
-            return f"task {status}"
+            return TurnOver(TASK_OVER, f"task {status}", found_status=status)
         return None
 
     def _record_superseded(
-        self, conn, spec: TaskSpec, runner_id: str, exit_code, session_id, result, why: str
+        self, conn, spec: TaskSpec, runner_id: str, exit_code, session_id, result, over: TurnOver
     ) -> WorkerResult:
-        """Record a turn that is no longer the task's: one event, no status, no verdict."""
+        """Record a turn that is no longer the task's: one event, no status, no verdict.
+
+        Recorded once per turn. ``reason_code`` says which: ``task_over`` (the
+        task was closed, delivered, cancelled or set by hand, so it already says
+        what happened and this is not news) or ``retired`` (a newer session).
+        """
         self.superseded = True
         retired = {}
         if not store.is_runner_superseded(conn, runner_id):
-            retired = {"superseded_at": store.now(), "supersede_reason": why}
+            retired = {"superseded_at": store.now(), "supersede_reason": over.reason}
         store.update_runner(
             conn,
             runner_id,
@@ -476,21 +484,32 @@ class RunnerGuardian:
             exit_code=exit_code if exit_code is not None else -1,
             result_recorded=1,
         )
-        store.append_event(
-            conn,
-            kind="runner_superseded",
-            payload={
-                "task_id": spec.task_id,
-                "runner": runner_id,
-                "session_id": session_id,
-                "exit_code": exit_code,
-                "worker_status": result.status,
-                "summary": result.summary,
-                "reason": why,
-            },
-            run_id=spec.run_id,
-            task_id=spec.task_id,
-        )
+        if not store.runner_superseded_recorded(conn, runner_id):
+            if over.code == TASK_OVER:
+                summary = (
+                    f"task {spec.task_id} was already {over.found_status} when this turn "
+                    "ended, so its ending is not recorded over that"
+                )
+            else:
+                summary = f"this turn's runner was {over.reason}; a newer session owns the task"
+            store.append_event(
+                conn,
+                kind="runner_superseded",
+                payload={
+                    "task_id": spec.task_id,
+                    "runner": runner_id,
+                    "session_id": session_id,
+                    "exit_code": exit_code,
+                    "worker_status": result.status,
+                    "worker_summary": result.summary,
+                    "reason_code": over.code,
+                    "found_status": over.found_status,
+                    "reason": over.reason,
+                    "summary": summary,
+                },
+                run_id=spec.run_id,
+                task_id=spec.task_id,
+            )
         self._proc = None
         return result
 
@@ -613,11 +632,14 @@ class RunnerGuardian:
                 conn,
                 spec.task_id,
                 verdict,
-                turn_over=lambda: self._turn_over(conn, spec.task_id, runner_id),
+                turn_over=lambda: _reason(self._turn_over(conn, spec.task_id, runner_id)),
             )
             if pushed is not None and pushed.over is not None:
+                over = self._turn_over(conn, spec.task_id, runner_id) or TurnOver(
+                    TASK_OVER, pushed.over, found_status=None
+                )
                 return self._record_superseded(
-                    conn, spec, runner_id, exit_code, session_id, result, pushed.over
+                    conn, spec, runner_id, exit_code, session_id, result, over
                 )
 
         # A worker that filed a `blocked` note this turn asked a question and
@@ -652,9 +674,11 @@ class RunnerGuardian:
             status=task_status,
             exit_code=exit_code if exit_code is not None else -1,
         ):
-            why = self._turn_over(conn, spec.task_id, runner_id) or "the task moved on"
+            over = self._turn_over(conn, spec.task_id, runner_id) or TurnOver(
+                TASK_OVER, "the task moved on", found_status=None
+            )
             return self._record_superseded(
-                conn, spec, runner_id, exit_code, session_id, result, why
+                conn, spec, runner_id, exit_code, session_id, result, over
             )
 
         # Emit an actionable event for the manager/human loop. Every terminal event
@@ -744,6 +768,22 @@ class RunnerGuardian:
 
         self._proc = None
         return result
+
+
+#: Why a turn's ending was kept off its task (`runner_superseded`'s ``reason_code``).
+TASK_OVER = "task_over"
+RETIRED = "retired"
+
+
+@dataclass(frozen=True)
+class TurnOver:
+    code: str
+    reason: str
+    found_status: str | None
+
+
+def _reason(over: TurnOver | None) -> str | None:
+    return over.reason if over is not None else None
 
 
 class _FinishingRefresher:

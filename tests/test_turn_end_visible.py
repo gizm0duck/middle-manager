@@ -201,7 +201,48 @@ def test_a_task_ended_while_its_turn_is_recorded_keeps_the_status_it_was_given(
     assert _events(task_id, "error") == []
     [superseded] = _events(task_id, "runner_superseded")
     assert superseded["reason"] == f"task {how}"
+    assert superseded["reason_code"] == "task_over"
+    assert superseded["found_status"] == how
+    assert "newer" not in superseded["summary"]
     assert _row(task_id)["status"] == "superseded"
+
+
+def test_a_turn_kept_off_an_ended_task_is_said_once_and_is_not_news(team, held_turn_end):
+    from middle_manager import watch
+
+    since = watch.max_event_id(init_db())
+    task_id = _finishing_task(team, held_turn_end)
+    store.set_task_status(init_db(), task_id, "closed")
+    _let_go(team, held_turn_end, task_id)
+
+    assert len(_events(task_id, "runner_superseded")) == 1
+    snapshot = watch.tick(init_db(), since_event_id=since, announce=False)
+    assert "runner_superseded" not in snapshot["new_events"]
+    assert all("newer" not in health.describe(e) for e in health.check(init_db()))
+
+
+def test_a_turn_retired_by_a_steer_says_so_with_its_own_code(team, monkeypatch):
+    from middle_manager import watch
+    from middle_manager.providers.fake import FakeProvider
+
+    monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
+    sup, added = team
+    task_id = sup.dispatch_task(
+        repo=added.name, title="live", instructions="HOLD:30", provider="fake"
+    )["task_id"]
+    _wait_for(lambda: _has_session(task_id))
+    since = watch.max_event_id(init_db())
+    sup.steer_task(task_id, "change course")
+    try:
+        _wait_for(lambda: bool(_events(task_id, "runner_superseded")), timeout=20)
+        [retired] = _events(task_id, "runner_superseded")
+        assert retired["reason_code"] == "retired"
+        assert retired["found_status"] is None
+        snapshot = watch.tick(init_db(), since_event_id=since, announce=False)
+        assert snapshot["new_events"].get("runner_superseded") == 1
+    finally:
+        _wait_for(lambda: not any(t.is_alive() for t in list(sup._side_threads)), timeout=20)
+        sup.stop_task(task_id, reason="test over")
 
 
 def test_nothing_is_auto_committed_for_a_task_closed_at_its_verdict(

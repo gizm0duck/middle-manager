@@ -551,6 +551,16 @@ def end_turn(
     return True
 
 
+def runner_superseded_recorded(conn: sqlite3.Connection, runner_id: str) -> bool:
+    """True once a `runner_superseded` event names this runner: it is said once."""
+    row = conn.execute(
+        "SELECT 1 FROM events WHERE kind = 'runner_superseded' "
+        "AND json_extract(payload, '$.runner') = ? LIMIT 1",
+        (runner_id,),
+    ).fetchone()
+    return row is not None
+
+
 def is_runner_superseded(conn: sqlite3.Connection, runner_id: str) -> bool:
     row = conn.execute("SELECT superseded_at FROM runners WHERE id = ?", (runner_id,)).fetchone()
     return bool(row is not None and row["superseded_at"])

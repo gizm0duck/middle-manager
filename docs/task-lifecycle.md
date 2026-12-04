@@ -378,7 +378,10 @@ turn commits and pushes nothing more. Its status write is a compare-and-set
 from the `in_progress` its launch set, made only while its runner is still the
 task's session, and it closes the runner row in the same write; when it changes
 nothing, the turn records one `runner_superseded` event with the reason and no
-verdict. A delivery, close or cancel that lands while the turn is recorded
+verdict. Its `reason_code` is `task_over` (with the status it found) when the
+task was ended, or `retired` when a newer session took it over (a steer, a
+resume, a stop); a `task_over` one is recorded once per turn and is not news
+for the heartbeat, because the close or delivery already was. A delivery, close or cancel that lands while the turn is recorded
 keeps its status (and a recorded merge its commit). A crash in a runner whose
 task is over is recorded the same way, not as an `error`. `mm resume` and `mm steer` refuse a
 `closed` or `cancelled` task; `mm task set-status` reopens one on purpose.

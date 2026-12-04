@@ -2286,17 +2286,27 @@ class Supervisor:
             # A task that is over says nothing actionable about a runner of a turn
             # it no longer has: that crash is recorded against the session only.
             if _is_over(conn, spec.task_id):
-                store.append_event(
-                    conn,
-                    kind="runner_superseded",
-                    payload={
-                        "task_id": spec.task_id,
-                        "runner": runner.runner_id,
-                        "reason": f"the task is over; its runner then crashed: {exc!r}",
-                    },
-                    run_id=spec.run_id,
-                    task_id=spec.task_id,
-                )
+                found = (store.get_task(conn, spec.task_id) or {"status": "gone"})["status"]
+                if runner.runner_id is None or not store.runner_superseded_recorded(
+                    conn, runner.runner_id
+                ):
+                    store.append_event(
+                        conn,
+                        kind="runner_superseded",
+                        payload={
+                            "task_id": spec.task_id,
+                            "runner": runner.runner_id,
+                            "reason_code": "task_over",
+                            "found_status": found,
+                            "reason": f"the task is over; its runner then crashed: {exc!r}",
+                            "summary": (
+                                f"task {spec.task_id} was already {found}; a runner of a turn "
+                                f"it no longer has crashed: {exc!r}"
+                            ),
+                        },
+                        run_id=spec.run_id,
+                        task_id=spec.task_id,
+                    )
             else:
                 if not store.live_runners_for_task(conn, spec.task_id):
                     store.set_task_status_unless_over(conn, spec.task_id, "failed")
