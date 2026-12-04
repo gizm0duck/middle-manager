@@ -155,21 +155,21 @@ def run_setup(
 
     path = config_path()
     if path.exists() and not reset:
+        profile = {k: v for k, v in overrides.items() if k in _PROFILE_KEYS}
         try:
-            load_config(path)
+            if profile:
+                config_models(profile)
+            if "forge" in overrides or "twg_path" in overrides:
+                config_forge(overrides.get("forge"), overrides.get("twg_path"))
+            return load_config(path)
         except ConfigError as exc:
             raise ConfigError(
-                f"{exc}. The existing config was left as it is: fix the field with "
-                "`mm config models`, `mm config authority` or `mm config forge`, or "
-                "rebuild it from defaults with `mm setup --reset` (the old file is kept "
-                "as config.toml.bak)"
+                f"{exc}. The existing config was left as it is. Fix that setting with "
+                "the `mm config` command that owns it (models, authority, forge, claude, "
+                "health or assessments; each repairs an invalid file), or rebuild the "
+                "config from defaults with `mm setup --reset`, which keeps the old file "
+                "as config.toml.bak"
             ) from exc
-        profile = {k: v for k, v in overrides.items() if k in _PROFILE_KEYS}
-        if profile:
-            config_models(profile)
-        if "forge" in overrides or "twg_path" in overrides:
-            config_forge(overrides.get("forge"), overrides.get("twg_path"))
-        return load_config(path)
     if path.exists():
         shutil.copy2(path, path.with_name(path.name + ".bak"))
 
@@ -211,7 +211,7 @@ def config_models(overrides: dict) -> MMConfig:
     # config may hold authority and custom policy that must not be replaced by a
     # newly built default config; surface the error and leave its bytes untouched.
     path = config_path()
-    current = load_config(path) if path.exists() else None
+    current = load_config(path, validate=False) if path.exists() else None
     if current is None:
         cfg = build_config(overrides)
     else:
@@ -246,7 +246,7 @@ def config_models(overrides: dict) -> MMConfig:
 
 def config_forge(kind: str | None, twg_path: str | None) -> MMConfig:
     """`mm config forge` — choose GitHub (gh) or Bitbucket (twg) for an existing install."""
-    cfg = load_config()
+    cfg = load_config(validate=False)
     cfg.forge = _forge_policy(
         kind or cfg.forge.kind, cfg.forge.twg_path if twg_path is None else twg_path
     )
@@ -256,7 +256,7 @@ def config_forge(kind: str | None, twg_path: str | None) -> MMConfig:
 
 def config_authority(overrides: dict) -> MMConfig:
     """`mm config authority` — adjust standing authority, e.g. merge policy."""
-    cfg = load_config()
+    cfg = load_config(validate=False)
     auth = cfg.authority
     for key in (
         "clone_fetch",

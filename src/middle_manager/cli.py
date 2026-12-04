@@ -75,8 +75,9 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         print(f"setup failed: {exc}", file=sys.stderr)
         return 1
     if kept:
+        changed = ", ".join(sorted(overrides)) or "nothing"
         print(
-            "kept the existing config and changed only the flags given "
+            f"kept the existing config; changed: {changed} "
             "(`mm setup --reset` rebuilds it from defaults)"
         )
     print(
@@ -164,7 +165,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         if args.config_cmd == "claude":
             from middle_manager.config import default_claude_allowed_tools, save_config
 
-            cfg = load_config()
+            cfg = load_config(validate=False)
             if args.reset:
                 cfg.claude.allowed_tools = default_claude_allowed_tools()
             if args.allowed_tools is not None:
@@ -182,7 +183,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
         if args.config_cmd == "health":
             from middle_manager.config import save_config
 
-            cfg = load_config()
+            cfg = load_config(validate=False)
             if args.quiet_minutes is not None:
                 cfg.health.quiet_minutes = args.quiet_minutes
             if args.plan_minutes is not None:
@@ -197,7 +198,7 @@ def _cmd_config(args: argparse.Namespace) -> int:
             )
             return 0
         if args.config_cmd == "assessments":
-            cfg = load_config()
+            cfg = load_config(validate=False)
             policy = cfg.assessments
             for name in (
                 "enabled",

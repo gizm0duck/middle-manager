@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 
-from middle_manager.config import ConfigError, load_config
+from middle_manager.config import ConfigError, config_warnings, load_config
 from middle_manager.paths import config_path, db_path, mm_home
 from middle_manager.providers.capability import LOCAL, record_source, recorded_version
 from middle_manager.setup.discovery import discover, usable_harnesses
@@ -125,6 +125,7 @@ def collect() -> dict:
         except ConfigError as exc:
             cfg_status["valid"] = False
             cfg_status["error"] = str(exc)
+        cfg_status["unknown_keys"] = config_warnings()
     data = {
         "mm_home": str(home),
         "config": cfg_status,
@@ -151,6 +152,13 @@ def render_text(data: dict) -> str:
         if cfg.get("valid"):
             extra = f" — manager {cfg['manager']}, worker ceiling {cfg['worker_ceiling']}"
         lines.append(f"config:    {cfg['path']} [{state}]{extra}")
+        if cfg.get("unknown_keys"):
+            lines.append(
+                "           skipped settings this version does not know: "
+                + ", ".join(cfg["unknown_keys"])
+                + " (left over from an older version, or a typo; `mm config` rewrites "
+                "the file without them)"
+            )
     else:
         lines.append(f"config:    {cfg['path']} [missing — run `mm setup`]")
     lines.append("")

@@ -24,7 +24,8 @@ hands authentication steps back to the user.
 3. If a harness is installed but unauthenticated, hand the exact login step to
    the user: `claude auth login` or `codex login`. Never authenticate on their
    behalf.
-4. When at least one harness is authenticated, run `mm setup`. Offer only the
+4. When at least one harness is authenticated, run `mm setup --non-interactive`
+   with the user's choices as flags. Offer only the
    harnesses `mm doctor` reports as usable. When Claude is usable, recommend
    Claude Opus as the manager and Claude Sonnet as the worker default under an
    Opus ceiling; with only Codex, recommend Codex. That is what `mm setup` writes
@@ -43,11 +44,16 @@ hands authentication steps back to the user.
 
 - Missing requirement: name it, explain what installs it, and ask before running
   anything that changes the system.
-- Invalid config: `mm doctor` reports the validation error. Fix the specific field
-  with `mm config models`, `mm config authority` or `mm config forge`. Re-running
-  `mm setup` keeps an existing config and changes only the flags you pass; only
-  `mm setup --reset` rebuilds it from defaults (the old file is kept as
-  `config.toml.bak`), so reach for it only when no field-level fix applies.
+- Invalid config: `mm doctor` reports the validation error. Fix that setting with
+  the `mm config` command that owns it (`models`, `authority`, `forge`, `claude`,
+  `health` or `assessments`); each one loads an invalid file, changes its field and
+  saves only a valid result. Re-running `mm setup` keeps an existing config and
+  changes only the flags you pass. `mm setup --reset` rebuilds it from defaults
+  (the old file is kept as `config.toml.bak`), so reach for it only when no
+  field-level fix applies.
+- Settings this version doesn't know (left by an older version, or a typo) are
+  skipped, not fatal: `mm doctor` names them, and the next `mm config` command
+  rewrites the file without them.
 - A harness that disappeared or lost auth: `mm doctor` shows it as unavailable.
   Guide re-authentication rather than silently switching providers.
 

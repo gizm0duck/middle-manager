@@ -5,8 +5,16 @@ from __future__ import annotations
 import pytest
 
 from middle_manager import cli
-from middle_manager.config import ConfigError, MMConfig, WorkerCeiling, load_config, save_config
-from middle_manager.setup import discovery, wizard
+from middle_manager.config import (
+    ConfigError,
+    MMConfig,
+    WorkerCeiling,
+    config_warnings,
+    load_config,
+    save_config,
+)
+from middle_manager.paths import config_path
+from middle_manager.setup import discovery, doctor, wizard
 
 
 @pytest.fixture
@@ -247,26 +255,78 @@ def test_setup_reset_rebuilds_from_defaults_and_keeps_the_old_file(mm_home, monk
     assert (mm_home / "config.toml.bak").read_bytes() == before
 
 
+def _with_bad_reasoning() -> dict:
+    """A tuned installation whose manager reasoning is a level that doesn't exist."""
+    expected = _installed_config().to_dict()
+    path = config_path()
+    path.write_text(path.read_text().replace('reasoning = "high"', 'reasoning = "galaxy-brain"', 1))
+    with pytest.raises(ConfigError):
+        load_config()
+    return expected
+
+
 def test_setup_leaves_an_invalid_config_alone_and_names_the_way_out(mm_home, monkeypatch) -> None:
     monkeypatch.setattr(wizard, "discover", lambda: _fake_report(["claude"]))
-    path = mm_home / "config.toml"
-    path.parent.mkdir(parents=True)
-    original = b'cost_posture = "lean"\n[authority]\nmerge = true\nsurprise = 1\n'
-    path.write_bytes(original)
+    _with_bad_reasoning()
+    original = config_path().read_bytes()
 
     with pytest.raises(ConfigError, match="mm setup --reset"):
         wizard.run_setup(non_interactive=True)
 
-    assert path.read_bytes() == original
+    assert config_path().read_bytes() == original
 
 
-def test_an_unknown_config_key_is_a_config_error_not_a_crash(mm_home) -> None:
-    # `mm doctor` reports ConfigError; a TypeError from the dataclass crashed it.
-    path = mm_home / "config.toml"
+@pytest.mark.parametrize(
+    "repair",
+    [
+        lambda: wizard.config_models({"manager_reasoning": "high"}),
+        lambda: wizard.run_setup(non_interactive=True, overrides={"manager_reasoning": "high"}),
+        lambda: cli.main(["config", "models", "--manager-reasoning", "high"]),
+    ],
+)
+def test_the_named_repair_fixes_one_bad_value_and_keeps_everything_else(
+    mm_home, monkeypatch, repair
+) -> None:
+    """D6 review: the error named `mm config ...` as the way out, but every one of
+    those commands refused to load an invalid config, so only --reset worked."""
+    monkeypatch.setattr(wizard, "discover", lambda: _fake_report(["claude"]))
+    expected = _with_bad_reasoning()
+
+    repair()
+
+    assert load_config().to_dict() == expected
+
+
+def test_another_config_command_repairs_an_invalid_file_it_does_not_own(mm_home) -> None:
+    expected = _with_bad_reasoning()
+    expected["manager"]["reasoning"] = "galaxy-brain"
+    expected["health"]["quiet_minutes"] = 30
+
+    # It may change its own field, but it may not save the bad one.
+    assert cli.main(["config", "health", "--quiet-minutes", "30"]) == 1
+    assert "galaxy-brain" in config_path().read_text()
+
+
+def test_an_unknown_setting_is_skipped_and_named_not_fatal(mm_home) -> None:
+    """D6: an unknown key raised TypeError, which crashed `mm doctor`. An update that
+    renames a setting leaves exactly this behind."""
+    expected = _installed_config().to_dict()
+    path = config_path()
+    path.write_text(path.read_text() + "\n[retired]\nold = 1\n")
+    path.write_text(path.read_text().replace("[authority]\n", "[authority]\nsurprise = 1\n", 1))
+
+    assert load_config().to_dict() == expected
+    assert config_warnings() == ["authority.surprise", "retired"]
+    report = doctor.render_text(doctor.collect())
+    assert "authority.surprise, retired" in report
+
+
+def test_a_table_written_as_a_value_is_a_config_error(mm_home) -> None:
+    path = config_path()
     path.parent.mkdir(parents=True)
-    path.write_bytes(b"[authority]\nsurprise = 1\n")
+    path.write_bytes(b'manager = "opus"\n')
 
-    with pytest.raises(ConfigError, match="surprise"):
+    with pytest.raises(ConfigError, match=r"\[manager\] must be a table"):
         load_config()
 
 
@@ -277,5 +337,5 @@ def test_setup_cli_says_it_kept_the_config(mm_home, monkeypatch, capsys) -> None
     assert cli.main(["setup", "--non-interactive", "--skip-tools"]) == 0
 
     out = capsys.readouterr().out
-    assert "kept the existing config" in out
+    assert "kept the existing config; changed: nothing" in out
     assert load_config().forge.kind == "bitbucket"
