@@ -215,22 +215,27 @@ class SupervisorServer:
             return self.drained
 
     def stop_on_signals(self) -> None:
-        """Make SIGTERM, and SIGINT unless it is ignored, drain like `mm supervisor stop`.
+        """Make SIGTERM, SIGINT and SIGHUP drain like `mm supervisor stop`.
 
         Main thread only (a Python rule for signal handlers). A detached supervisor
         used to take SIGTERM as "leave the loop": the socket and pid file went, the
         runner threads died with the process, and every worker was left running
         with no supervisor and a runner row nobody would close. Now the signal asks
         the serve loop to drain first, exactly as Ctrl-C and `mm supervisor stop`
-        do. A SIGINT that was ignored when the supervisor started stays ignored.
+        do. SIGHUP is what a foreground supervisor gets when its terminal closes,
+        and what `kill -HUP` sends. A SIGINT or SIGHUP that was ignored when the
+        supervisor started (`nohup` ignores SIGHUP) stays ignored. SIGKILL and
+        SIGSTOP cannot be caught by any process: SIGKILL leaves the workers running
+        and their rows open, for the next supervisor's reconcile.
 
         A second signal while the drain runs is said and otherwise ignored: the
         drain is bounded (an interrupt, 20 seconds, then a kill), and cutting it
         short is what would leave turns unrecorded.
         """
         handled = [signal.SIGTERM]
-        if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
-            handled.append(signal.SIGINT)
+        for sig in (signal.SIGINT, signal.SIGHUP):
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                handled.append(sig)
 
         def again(signum, _frame) -> None:
             # os.write, not print: a handler that prints while the main thread is

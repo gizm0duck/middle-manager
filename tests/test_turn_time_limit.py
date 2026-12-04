@@ -166,9 +166,10 @@ def test_dispatch_takes_a_limit_of_its_own_and_refuses_nonsense_creating_nothing
     _wait_for(lambda: _settled(resp["task_id"]), what="the turn to end")
 
     with pytest.raises(SystemExit) as refused:
-        cli.main(["dispatch", repo, "--title", "t", "--time-limit", "forever"])
+        cli.main(["dispatch", "--repo", repo, "--title", "t", "--time-limit", "forever"])
     assert refused.value.code == 2
-    assert "none" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "argument --time-limit" in err and "none" in err
 
 
 # --------------------------------------------------------------------------- #

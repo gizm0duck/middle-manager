@@ -3160,7 +3160,16 @@ class Supervisor:
         bounded drain; a worker still running after it is killed. An interrupted
         turn is recorded as `worker_stopped`, for `mm resume`.
 
-        Returns the tasks interrupted, killed, and still finishing when it gave up.
+        A worker is its whole process group: a leader that exited while a child in
+        its group still holds the output is still running, and is interrupted and
+        killed through the group (with proof the group is still this turn's, see
+        ``RunnerGuardian._signal_group``). Output still open after the group's kill
+        is held by a process outside the group; the runner stops waiting for it and
+        records the turn, naming the holder.
+
+        Returns the tasks interrupted, killed, whose output a process outside the
+        group held (``held_open``, with the holders' pids), and still recording their
+        turn when it gave up (``unfinished``).
         """
         self._stopping.set()
         drain_deadline = time.monotonic() + self.STOP_DRAIN_SECONDS
@@ -3192,12 +3201,29 @@ class Supervisor:
         for thread in waiting:
             if thread.is_alive():
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        return {
+        # Nothing in a killed group can still hold its output, so a process outside
+        # the group does: stop waiting for it, so the turn is recorded all the same.
+        held_open = []
+        for task_id, runner in runners.items():
+            still_open = getattr(runner, "output_still_open", None)
+            if still_open is not None and still_open():
+                runner.abandon_output()
+                held_open.append({"task_id": task_id, "holders": list(runner.output_holders)})
+        if held_open:
+            deadline = time.monotonic() + self.STOP_KILL_SECONDS
+            for entry in held_open:
+                thread = threads.get(entry["task_id"])
+                if thread is not None and thread.is_alive():
+                    thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        drained = {
             "interrupted": sorted(interrupted),
             "killed": sorted(killed),
             "unfinished": sorted(t for t, thread in threads.items() if thread.is_alive()),
             "launching": self._record_launches_cut_short(),
         }
+        if held_open:
+            drained["held_open"] = held_open
+        return drained
 
     def _interrupt_running(self, already: set[int]) -> set[int]:
         """Interrupt every running worker not interrupted yet; return all interrupted."""

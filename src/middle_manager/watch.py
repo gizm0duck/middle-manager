@@ -518,7 +518,10 @@ def tick(
         retired = memory_items.retirement_news_since(conn, since_event_id, upto=last_id)
     except Exception:  # noqa: BLE001 - memory upkeep must never take the heartbeat down
         retired = []
-    over_limit = _over_limit_news(conn, since_event_id, upto=last_id)
+    try:
+        over_limit = _over_limit_news(conn, since_event_id, upto=last_id)
+    except Exception:  # noqa: BLE001 - a news line must never take the heartbeat down
+        over_limit = []
     if announce:
         try:
             capability_news = health.drift_news_since(conn, since_event_id, upto=last_id)

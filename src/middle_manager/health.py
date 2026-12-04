@@ -382,6 +382,36 @@ def unproven_workers(conn: sqlite3.Connection | None = None) -> list[dict[str, A
     ]
 
 
+def stopped_with_uncommitted_work(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """Stopped tasks whose worktree holds uncommitted work, read from git (no hook runs).
+
+    A supervisor stop commits nothing, so this is where that work is said until
+    the task is resumed.
+    """
+    from middle_manager import turn_end
+
+    conn = conn or init_db()
+    rows = conn.execute(
+        "SELECT * FROM tasks WHERE status = ? ORDER BY id", (turn_end.WORKER_STOPPED,)
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for task in rows:
+        count = turn_end.uncommitted_count(conn, task)
+        if count:
+            out.append({"task_id": task["id"], "title": task["title"], "uncommitted_files": count})
+    return out
+
+
+def describe_stopped_work(entry: dict[str, Any]) -> str:
+    from middle_manager import turn_end
+
+    return (
+        f'task {entry["task_id"]} "{entry["title"]}": stopped; '
+        f"{turn_end.uncommitted_line(entry['uncommitted_files'])} "
+        f"(`mm resume {entry['task_id']}` picks it up)"
+    )
+
+
 def describe_unproven_worker(entry: dict[str, Any], *, supervisor_outdated: bool = False) -> str:
     """One line per unproven worker; no kill advice while the supervisor runs older code.
 

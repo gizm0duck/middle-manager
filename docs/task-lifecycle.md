@@ -222,6 +222,36 @@ already finished when the limit came (it is committing, pushing or being judged)
 is left to finish: the limit is about a worker that will not stop, not a slow
 hook.
 
+- **The result decides.** A worker that gave its result inside the limit and
+  whose process was then slow to exit (a CLI flushing, a stop hook) is ended at
+  the limit, but its turn is recorded as the result says: `worker_done`, never
+  over the limit. Its `worker_done` event adds, in `ended_at_limit`, that the
+  process was still running at the limit after its result and was ended. The
+  exit code that ending causes is not read as the worker's.
+- **Never in the middle of a merge.** When the worktree is in the middle of a
+  merge, a cherry-pick, a revert or a rebase (`MERGE_HEAD`, `CHERRY_PICK_HEAD`,
+  `REVERT_HEAD`, `rebase-merge` or `rebase-apply` exists), the auto-commit holds
+  back: a commit then would conclude the merge with its conflict markers in it.
+  Nothing is committed or pushed, the worktree is left as it is, and the
+  `worker_stopped` event names the operation (`operation_in_progress`) in its
+  reasons, which the default resume message passes to the worker with how to
+  finish or abandon it.
+- **A signal only with proof.** The limit, a stop and a steer signal a worker's
+  process group only while its leader is the supervisor's own unreaped child,
+  whose start time still reads as it did at launch: then its pid, the group's id,
+  cannot have been given to anyone else. The group is signalled even when its
+  leader has exited, since a child left in the group is still the worker. Each
+  turn's watchdog ends when that turn's reading ends, however it ends (a crash of
+  the runner thread included), so an old turn's watchdog never reaches the worker
+  of a steer or a resume that replaced it.
+- **Output held outside the group.** A process the worker started in a session of
+  its own (`setsid`, a daemonising server) is outside the group the kill reaches,
+  and may hold the worker's output open. Two seconds after the group's kill, the
+  runner stops waiting for that output, closes its end, and records the turn:
+  `worker_stopped`, over the limit, with `output_abandoned` naming the process
+  (its pid, when `lsof` can find it). That process is not ended: it is not the
+  worker's to end. The limit always ends the turn's bookkeeping.
+
 Time spent waiting on the manager does not count. A worker with a question files
 its blocked note and ends its turn, so the clock stops with that turn; `mm
 answer` or a stored decision starts the next one.
@@ -282,18 +312,32 @@ again.
   still being prepared when the drain runs out is recorded `worker_stopped` as
   well, and `mm supervisor stop` names it with `mm resume <id>`. A cut-short turn lands
   `worker_stopped` ("the supervisor was stopped and interrupted this turn"), so
-  `mm resume` picks it up. `mm supervisor stop`, and Ctrl-C on `mm supervisor
-  serve`, print the tasks interrupted, the ones killed, and any turn still being
-  recorded when the supervisor exited.
+  `mm resume` picks it up. A stop commits nothing, so its `worker_stopped`
+  event says what the cut turn left, read from git (no hook runs): the head
+  (`head_sha`), the commits no remote holds (`unpushed`, also a reason) and the
+  files with uncommitted work (`uncommitted_files`; the reason says
+  "uncommitted work in the worktree: N files"). `mm task show` and `mm health`
+  say that line for every stopped task whose worktree still holds such work,
+  read afresh. `mm supervisor stop`, and Ctrl-C on `mm supervisor serve`, print
+  the tasks interrupted, the ones killed, any whose output a process outside the
+  worker's group still held (named, with its pid: the turn is recorded without
+  it), and any turn still being recorded when the supervisor exited.
+- **The drain looks at each worker's whole process group**, not only its leader.
+  A leader that exited while a child in its group still holds the output is
+  still running: the drain interrupts and kills that group, with the same proof
+  every signal needs (see "A signal only with proof" above).
 - **Every way of stopping the supervisor runs that one drain**, once: `mm
-  supervisor stop`, Ctrl-C on `mm supervisor serve`, and SIGTERM to either a
-  `serve` in a terminal or a detached one (`mm supervisor start`, `serve
-  --detach`). A detached supervisor used to take SIGTERM as "leave the serve
+  supervisor stop`, Ctrl-C (SIGINT) on `mm supervisor serve`, and SIGTERM or
+  SIGHUP (a closed terminal, `kill -HUP`) to either a `serve` in a terminal or a
+  detached one (`mm supervisor start`, `serve --detach`). A SIGINT or SIGHUP
+  ignored when the supervisor started (`nohup` ignores SIGHUP) stays ignored.
+  SIGKILL cannot be caught by any process, so a supervisor killed with it runs
+  no drain (see below). A detached supervisor used to take SIGTERM as "leave the serve
   loop": the socket and pid file went, the runner threads died with the process,
   and each worker kept running with no supervisor and a runner row nobody closed.
   Now the signal drains before the owner lock and socket are let go, so no second
   supervisor starts beside the workers being stopped, and a detached one writes
-  the same summary to its log. A second Ctrl-C or SIGTERM while the drain runs is
+  the same summary to its log. A second signal while the drain runs is
   said ("already stopping") and changes nothing: the drain is already bounded,
   and cutting it short is what would leave turns unrecorded. Workers run in
   sessions of their own, so a terminal's Ctrl-C reaches them only through that
@@ -305,7 +349,13 @@ again.
 - **A serve loop that crashes** (an exception, not a kill) records the thread's
   death as an `error` event and then runs the same drain before it exits, so its
   workers are recorded `worker_stopped` rather than left running with no
-  supervisor. A supervisor killed outright (SIGKILL, a reboot) runs nothing, and
+  supervisor. A detached one writes the drain's summary and then the failure
+  ("supervisor stopped: its serve loop failed (...)", and the traceback) to its
+  log before it exits. Once a detached supervisor or heartbeat has reported
+  ready, nothing is ever written to the pipe it reported on: a failure after
+  that goes to the log only. (Writing it to the pipe's closed descriptor, whose
+  number the state database had been given by then, overwrote the database's
+  header.) A supervisor killed outright (SIGKILL, a reboot) runs nothing, and
   the next start does not look back: what it left (open runner rows, workers
   still running) is found by `mm health` and `mm reconcile`, as before.
 - **A worker that fails on its first instant** (a rejected model name, a launch

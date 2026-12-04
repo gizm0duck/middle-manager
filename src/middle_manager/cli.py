@@ -488,6 +488,29 @@ def _app_line(server) -> str:
     return f"Command Center not started: {server.app_error or 'unknown reason'}"
 
 
+def _serve_and_say(server) -> None:
+    """Run the serve loop, then say what its drain did, also when the loop failed.
+
+    A loop that raises drains before it re-raises (``SupervisorServer._serve_loop``);
+    the summary is printed here first, so a detached supervisor's log names the
+    tasks it interrupted even when it is going down with an error.
+    """
+    try:
+        server._serve_loop()
+    except Exception as exc:
+        if server.drained is not None:
+            print(_drained(server.drained), flush=True)
+        print(
+            f"supervisor stopped: its serve loop failed ({type(exc).__name__}: {exc}), "
+            "after stopping and recording every running turn",
+            flush=True,
+        )
+        raise
+    if server.drained is not None:
+        print(_drained(server.drained), flush=True)
+    print("supervisor stopped", flush=True)
+
+
 def _cmd_supervisor(args: argparse.Namespace) -> int:
     from middle_manager import daemon
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
@@ -516,10 +539,7 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
             print(f"supervisor listening on {server.socket_path} (detached)", flush=True)
             print(_app_line(server), flush=True)
             ready("ok")
-            server._serve_loop()
-            if server.drained is not None:
-                print(_drained(server.drained), flush=True)
-            print("supervisor stopped", flush=True)
+            _serve_and_say(server)
 
         try:
             pid, log = daemon.detach("supervisor", body)
@@ -541,10 +561,7 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         server.stop_on_signals()
         print(f"supervisor listening on {server.socket_path} (Ctrl-C to stop)", flush=True)
         print(_app_line(server), flush=True)
-        server._serve_loop()
-        if server.drained is not None:
-            print(_drained(server.drained), flush=True)
-        print("supervisor stopped", flush=True)
+        _serve_and_say(server)
         return 0
 
     from middle_manager.supervisor import version
@@ -1139,6 +1156,10 @@ def _cmd_task_show(args: argparse.Namespace) -> int:
         verdict = turn_end.latest_stop_verdict(conn, args.task_id)
         if verdict is not None:
             print(f"stopped: {verdict.summary}")
+        uncommitted = turn_end.uncommitted_count(conn, task)
+        if uncommitted:
+            print(turn_end.uncommitted_line(uncommitted))
+        if verdict is not None:
             if blocked is None and verdict.phase == "plan":
                 print(
                     f"it waits on its plan review: `mm review plan {args.task_id} ...`, then "
@@ -1286,11 +1307,21 @@ def _drained(resp: dict) -> str:
 
     if "interrupted" not in resp:
         return "supervisor shutdown requested"
-    line = (
-        f"supervisor stopped; interrupted: {tasks(resp['interrupted'])} (each recorded "
-        f"worker_stopped, for `mm resume`); killed after ignoring the interrupt: "
-        f"{tasks(resp.get('killed') or [])}"
-    )
+    if resp["interrupted"]:
+        line = (
+            f"supervisor stopped; interrupted: {tasks(resp['interrupted'])} (each recorded "
+            "worker_stopped, for `mm resume`)"
+        )
+    else:
+        line = "supervisor stopped; no worker was running"
+    line += f"; killed after ignoring the interrupt: {tasks(resp.get('killed') or [])}"
+    for held in resp.get("held_open") or []:
+        holders = ", ".join(str(pid) for pid in held.get("holders") or []) or "not found"
+        line += (
+            f"; task {held['task_id']}'s output was still held by a process outside its "
+            f"worker's process group (pid {holders}), which the stop did not end: "
+            "the turn was recorded without it"
+        )
     if resp.get("launching"):
         line += (
             f"; still preparing a launch when the drain ran out, so no worker started: "
@@ -1965,6 +1996,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     drift = health.capability_drift()
     deaths = health.supervisor_thread_deaths()
     unproven = health.unproven_workers()
+    stopped_work = health.stopped_with_uncommitted_work()
     from middle_manager import daemon, watch
 
     # A heartbeat or listener left by older code: neither proven nor provably gone.
@@ -1983,6 +2015,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "capability_drift": drift,
                     "supervisor_thread_deaths": deaths,
                     "unproven_workers": unproven,
+                    "stopped_with_uncommitted_work": stopped_work,
                     "supervisor_outdated": outdated,
                     "heartbeat_unproven": heartbeat,
                 },
@@ -2001,6 +2034,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_unproven_worker(entry, supervisor_outdated=bool(outdated)))
     for line in heartbeat:
         print(line)
+    for entry in stopped_work:
+        print(health.describe_stopped_work(entry))
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")

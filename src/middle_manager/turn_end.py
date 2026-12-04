@@ -98,6 +98,75 @@ def _unpushed_reason(count: int) -> str:
     return f"the branch has {count} commit(s) no remote holds — the work was never pushed"
 
 
+def unpushed_reason(count: int) -> str:
+    """Why a turn stopped, when its branch holds ``count`` commits no remote has."""
+    return _unpushed_reason(count)
+
+
+def uncommitted_line(count: int) -> str:
+    """How every surface says what a stopped turn left uncommitted."""
+    return f"uncommitted work in the worktree: {count} file{'' if count == 1 else 's'}"
+
+
+@dataclass(frozen=True)
+class LeftInWorktree:
+    """What a turn cut short left in its worktree, read from git (no hook runs)."""
+
+    head_sha: str | None = None
+    unpushed: int = 0
+    uncommitted: int = 0
+
+
+def uncommitted_count(conn, task) -> int | None:
+    """How many files in ``task``'s worktree hold uncommitted work; None if unreadable.
+
+    The task's evidence directory is not counted: it is mm's receipt, never work.
+    """
+    import os
+
+    from middle_manager import environment
+    from middle_manager.supervisor import autocommit
+
+    worktree = task["worktree_path"] if task is not None else None
+    if not worktree or not os.path.isdir(worktree):
+        return None
+    try:
+        evidence = environment.task_evidence_dir(conn, task["id"], checkout=worktree)
+    except Exception:  # noqa: BLE001 - the count is still worth having without it
+        evidence = None
+    left = autocommit.work_left_behind(worktree, evidence_dir=evidence)
+    return None if left is None else len(left)
+
+
+def left_in_worktree(conn, task) -> LeftInWorktree:
+    """The head, the commits no remote holds and the uncommitted files of ``task``."""
+    from middle_manager import stacks
+
+    worktree = task["worktree_path"] if task is not None else None
+    if not worktree:
+        return LeftInWorktree()
+    try:
+        head = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        head_sha = head.stdout.strip() if head.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        head_sha = None
+    try:
+        unpushed = stacks.unpushed_commits(conn, task)
+    except Exception:  # noqa: BLE001 - a stop is recorded even when git cannot say
+        unpushed = 0
+    return LeftInWorktree(
+        head_sha=head_sha or None,
+        unpushed=unpushed,
+        uncommitted=uncommitted_count(conn, task) or 0,
+    )
+
+
 def hold_push_line(branch: str | None, pull_request: str) -> str:
     """What a resumed worker is told when its branch backs an open pull request.
 

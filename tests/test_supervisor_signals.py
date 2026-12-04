@@ -375,3 +375,153 @@ def test_a_serve_loop_that_crashes_drains_its_workers_before_it_goes(
     ]
     assert any("serve-loop" in json.dumps(d) for d in deaths)
     assert not os.path.exists(server.socket_path)
+
+
+# --------------------------------------------------------------------------- #
+# A detached process that fails after it reported ready (verdict 28, M1)
+# --------------------------------------------------------------------------- #
+
+#: The real CLI's `main`, with the serve loop's health tick made to raise once a
+#: flag file exists: a serve loop that fails long after `ready("ok")`.
+_CRASHING_SUPERVISOR = (
+    "import os, sys\n"
+    "from middle_manager.supervisor.server import SupervisorServer\n"
+    "flag = os.environ['MM_TEST_CRASH_FLAG']\n"
+    "real = SupervisorServer._tick_health\n"
+    "def tick(self):\n"
+    "    if os.path.exists(flag):\n"
+    "        raise RuntimeError('the serve loop broke')\n"
+    "    return real(self)\n"
+    "SupervisorServer._tick_health = tick\n"
+    "from middle_manager.cli import main\n"
+    "sys.exit(main(sys.argv[1:]))\n"
+)
+
+#: The real CLI's `main`, with the detached watch's loop replaced by one that opens
+#: the state database (as every tick does) and then fails.
+_CRASHING_WATCH = (
+    "import sys\n"
+    "from middle_manager import watch\n"
+    "from middle_manager.state import init_db\n"
+    "def run(**_kw):\n"
+    "    held = [init_db() for _ in range(4)]\n"
+    "    for conn in held:\n"
+    "        conn.execute('SELECT COUNT(*) FROM tasks').fetchone()\n"
+    "    raise RuntimeError('the watch loop broke')\n"
+    "watch.run = run\n"
+    "from middle_manager.cli import main\n"
+    "sys.exit(main(sys.argv[1:]))\n"
+)
+
+
+def _database_intact(home: Path) -> None:
+    head = (home / "state.db").read_bytes()[:16]
+    assert head == b"SQLite format 3\x00", f"the head of state.db was overwritten: {head!r}"
+    init_db().execute("SELECT COUNT(*) FROM tasks").fetchone()
+
+
+def test_a_detached_supervisor_whose_serve_loop_fails_leaves_its_database_whole(
+    home, tmp_path
+) -> None:
+    """M1: the failure's reason went to the ready pipe's closed descriptor, the database's."""
+    flag = tmp_path / "crash.flag"
+    env = dict(_env(home), MM_TEST_CRASH_FLAG=str(flag))
+    started = subprocess.run(
+        [sys.executable, "-c", _CRASHING_SUPERVISOR, "supervisor", "serve", "--detach"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
+    pid = daemon.running_pid("supervisor")
+    assert pid is not None
+    task_id = _dispatch(home, "HOLD:60")
+    worker = _live_worker_pid(task_id)
+    flag.touch()
+    _wait_for(lambda: not _alive(pid), timeout=40, what="the supervisor to exit")
+    _database_intact(home)
+    _assert_recorded_and_closed(task_id, worker)
+    log = (home / "run" / "supervisor.log").read_text()
+    # The drain's summary and the reason are in the log, in that order, before it exits.
+    said = log.index(f"interrupted: task {task_id}")
+    failed = log.index("supervisor stopped: its serve loop failed (RuntimeError")
+    assert said < failed
+    assert "supervisor stopped: RuntimeError: the serve loop broke" in log
+    assert "refused:" not in log
+
+
+def test_a_detached_watch_whose_loop_fails_leaves_the_database_whole(home) -> None:
+    """M1 for `mm watch --detach`, which runs through the same detach."""
+    init_db().execute("SELECT 1").fetchone()  # the database exists, with its header
+    started = subprocess.run(
+        [sys.executable, "-c", _CRASHING_WATCH, "watch", "--detach"],
+        env=_env(home),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert started.returncode == 0, started.stderr
+    log = home / "run" / "watch.log"
+    _wait_for(lambda: daemon.running_pid("watch") is None, what="the watch to exit")
+    _database_intact(home)
+    assert "watch stopped: RuntimeError: the watch loop broke" in log.read_text()
+
+
+def test_the_ready_pipe_is_never_written_after_it_is_closed(tmp_path) -> None:
+    """M1's mark: once said (or closed), the descriptor's number is forgotten."""
+    read_end, write_end = os.pipe()
+    pipe = daemon._ReadyPipe(write_end)
+    assert pipe.is_open
+    pipe.say("ok")
+    assert not pipe.is_open
+    assert os.read(read_end, 100) == b"ok\n"
+    os.close(read_end)
+    # The number is reused by the next file opened, as the database's was.
+    reused = os.open(tmp_path / "db", os.O_RDWR | os.O_CREAT)
+    try:
+        pipe.say("refused: too late")
+        pipe.close()
+        assert os.read(reused, 100) == b""
+        assert (tmp_path / "db").read_bytes() == b""
+    finally:
+        os.close(reused)
+
+
+# --------------------------------------------------------------------------- #
+# SIGHUP drains too (verdict 28, M2)
+# --------------------------------------------------------------------------- #
+
+
+def test_sighup_to_a_detached_supervisor_drains_like_sigterm(home) -> None:
+    """A closed terminal or `kill -HUP` drains: the worker is interrupted and recorded."""
+    pid = _start_detached(home)
+    task_id = _dispatch(home, "HOLD:60")
+    worker = _live_worker_pid(task_id)
+    os.kill(pid, signal.SIGHUP)
+    _wait_for(lambda: not _alive(pid), timeout=40, what="the supervisor to drain and exit")
+    _assert_recorded_and_closed(task_id, worker)
+    assert f"interrupted: task {task_id}" in (home / "run" / "supervisor.log").read_text()
+
+
+def test_sighup_drains_a_foreground_serve_and_stays_ignored_under_nohup(home) -> None:
+    """Foreground: SIGHUP drains. Started with SIGHUP ignored (`nohup`), it stays ignored."""
+    from middle_manager.supervisor.server import SupervisorServer
+
+    server = SupervisorServer(socket_path=f"/tmp/mm-hup-{os.getpid()}.sock")
+    previous = {
+        sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        server.stop_on_signals()
+        assert signal.getsignal(signal.SIGHUP) not in (signal.SIG_DFL, signal.SIG_IGN)
+        signal.getsignal(signal.SIGHUP)(signal.SIGHUP, None)
+        assert server._drain_on_exit and server._stop.is_set()
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        server.stop_on_signals()
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
