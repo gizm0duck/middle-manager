@@ -104,7 +104,17 @@ def _setup_context_handoff(*, edit_statusline: bool) -> None:
     from middle_manager.setup import harness_hooks, statusline
 
     for result in harness_hooks.ensure():
-        if result.get("error"):
+        error = result.get("error")
+        if error == "refused":
+            print(f"hooks and status line: not set up: {result['detail']}.", file=sys.stderr)
+            return
+        if error == "unwritable":
+            print(
+                f"hooks: could not write {result['path']} ({result['detail']}); it was left "
+                "as it is (`mm doctor` lists what it lacks)",
+                file=sys.stderr,
+            )
+        elif error:
             print(
                 f"hooks: {result['path']} is not a settings file mm can merge into; left as "
                 "it is (`mm doctor` lists what it lacks)",

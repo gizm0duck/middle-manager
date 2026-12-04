@@ -98,9 +98,17 @@ that state is saved and `/compact` can run now. You cannot start the compaction
 yourself. If it does not come, tell those sessions and `./bin/mm context unpause
 --session <id>`.
 
-After the compaction, the session start names the pickup file and three steps: read
-it in full, send each peer the resume notice (saying whether a pause notice went
-out), and continue. Do them before anything else, then the resume steps below.
+When no status line records the figure and nothing states the window, the hook can
+only estimate it, and says so ("Context check, an estimate"): then save as above and
+keep your pickup current, but carry on with your work; that notice is never a reason
+to stop.
+
+After the compaction, the session start names this session's own pickup file and
+three steps: read it in full, send each peer the resume notice (saying whether your
+pause notice went out), and continue. Do them before anything else, then the resume
+steps below. A session with no pickup of its own (after a `/clear`, say) gets no
+steps, at most one line naming another session's pickup: read it only if you are
+continuing that work.
 
 In a framework-development session (`MM_DEV`) the notices name a pickup under
 `.mm/dev-sessions/<id>/` that you write yourself (the job, who you talk to,

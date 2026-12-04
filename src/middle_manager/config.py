@@ -249,9 +249,10 @@ class ContextPolicy:
     in-flight work finish and hands off; at ``pause_at`` it makes the pickup final
     and asks peer sessions to hold their messages. ``window_tokens`` is the window
     used when the figure has to be estimated from the session transcript (no status
-    line record yet); 0 means ``CLAUDE_CODE_AUTO_COMPACT_WINDOW`` when it is set,
-    else the last window a status line reported on this installation, else 200,000
-    tokens. See
+    line record); it overrides any other. 0 means ``CLAUDE_CODE_AUTO_COMPACT_WINDOW``
+    when it is set, else the window this session's own status line last reported,
+    else what the transcript or the model name states. With none of those, 200,000
+    tokens is assumed, and an assumed window gives only the save-early notice. See
     :mod:`middle_manager.context_window`.
     """
 

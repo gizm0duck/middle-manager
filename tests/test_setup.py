@@ -227,7 +227,9 @@ def test_config_models_preserves_every_unrequested_setting(mm_home, monkeypatch)
     assert load_config().to_dict() == expected
 
 
-def test_config_models_leaves_invalid_existing_config_bytes_untouched(mm_home) -> None:
+def test_config_models_leaves_invalid_existing_config_bytes_untouched(mm_home, monkeypatch) -> None:
+    # Discovery is faked: the real one reads the machine's own harness logins.
+    monkeypatch.setattr(wizard, "discover", lambda: _fake_report(["claude", "codex"]))
     path = mm_home / "config.toml"
     path.parent.mkdir(parents=True)
     original = b"""cost_posture = "lean"

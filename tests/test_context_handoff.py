@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from middle_manager import cli, context_window, handoff, hooks
+from middle_manager import cli, context_window, handoff, hooks, paths
 from middle_manager.config import ConfigError, ContextPolicy, MMConfig, load_config, save_config
 from middle_manager.setup import doctor, harness_hooks, statusline, wizard
 from middle_manager.state import init_db
@@ -29,6 +29,7 @@ def home(mm_home, monkeypatch):
     monkeypatch.setattr(
         handoff, "supervisor_status", lambda: {"reachable": False, "socket": "/nowhere"}
     )
+    _launcher(mm_home.parent)  # the checkout under test (MM_CHECKOUT, from conftest)
     return mm_home
 
 
@@ -213,6 +214,13 @@ def test_a_development_session_is_nudged_and_resumes_without_touching_manager_st
     # no pickup saved: PreCompact says so and writes none from manager state
     out = hooks.hook_stdout("PreCompact", json.dumps({"session_id": SID}))
     assert "no pickup file was saved" in out and not (dev / "pickup.md").exists()
+    bare = _context(
+        hooks.handle_hook_stdin(
+            "SessionStart", json.dumps({"session_id": SID, "source": "compact"})
+        )
+    )
+    assert "has no pickup file of its own" in bare
+    assert "Read" not in bare and "pickup.md" not in bare  # names no file that is not there
 
     (dev / "pickup.md").write_text("# my dev pickup\n")
     assert str(dev / "pickup.md") in hooks.hook_stdout(
@@ -223,7 +231,7 @@ def test_a_development_session_is_nudged_and_resumes_without_touching_manager_st
             "SessionStart", json.dumps({"session_id": SID, "source": "compact"})
         )
     )
-    assert f"1. Read the pickup file {dev / 'pickup.md'} in full." in resumed
+    assert f"1. Read this session's pickup file {dev / 'pickup.md'} (" in resumed
     assert not (home / "memory" / "handoff.md").exists()
     assert not (home / "sessions").exists()
 
@@ -285,10 +293,11 @@ def test_the_transcript_stands_in_when_no_status_line_recorded(home, tmp_path) -
     assert reading.source.startswith("estimated from the session transcript")
 
     response = hooks.handle_hook_stdin("PostToolUse", _tool_call(transcript_path=str(transcript)))
-    assert "about 35%" in _context(response)
-    assert "(estimated from the session transcript; no status line has recorded it)" in (
-        _context(response)
-    )
+    assert "about 35%" in _context(response) and "start no new work" in _context(response)
+    assert (
+        "(estimated from the session transcript, of a 400,000-token window stated by "
+        "[context] window_tokens; no current status line record)"
+    ) in _context(response)
     context_window.mark_paused(SID)  # the session exists now, with no figure recorded
     assert "estimated from the session transcript" in context_window.render_description(
         context_window.describe(SID)
@@ -306,18 +315,78 @@ def test_the_transcript_says_nothing_after_a_compaction(home, tmp_path) -> None:
     assert context_window.transcript_reading(None) is None
 
 
-def test_the_transcript_window_falls_back_to_what_a_status_line_reported(
+def test_the_transcript_window_is_known_only_when_something_states_it(
     home, tmp_path, monkeypatch
 ) -> None:
     transcript = _claude_transcript(tmp_path / "t.jsonl", _assistant(100_000))
-    assert context_window.transcript_reading(str(transcript)).left == pytest.approx(50.0)
+    assumed = context_window.transcript_reading(str(transcript))
+    assert assumed.left == pytest.approx(50.0) and not assumed.window_known
 
     monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1M")
-    assert context_window.transcript_reading(str(transcript)).left == pytest.approx(90.0)
+    stated = context_window.transcript_reading(str(transcript))
+    assert stated.left == pytest.approx(90.0)
+    assert stated.window_from == "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
     monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
 
-    _record(home, 80, sid="another-session")  # 20% of 80,000 tokens: a 400k window
-    assert context_window.transcript_reading(str(transcript)).left == pytest.approx(75.0)
+    # another session's window is not this one's: sessions can run different models
+    _record(home, 80, sid="another-session")
+    assert not context_window.transcript_reading(str(transcript)).window_known
+
+    # this session's own record, once stale, still gives its window to the estimate
+    _record(home, 80)  # 20% of 80,000 tokens: a 400k window
+    record = home / "sessions" / SID / "context.json"
+    data = json.loads(record.read_text())
+    data["recorded_at"] = "2026-01-01T00:00:00Z"
+    record.write_text(json.dumps(data))
+    stale = context_window.reading({"session_id": SID, "transcript_path": str(transcript)})
+    assert stale.source == context_window.ESTIMATED
+    assert stale.left == pytest.approx(75.0)
+    assert stale.window_from == "this session's status line"
+
+    # a model name that names its window states it; the config overrides it
+    named = _assistant(100_000)
+    named["message"]["model"] = "claude-opus-4-6[1m]"
+    transcript = _claude_transcript(tmp_path / "named.jsonl", named)
+    by_name = context_window.transcript_reading(str(transcript))
+    assert by_name.left == pytest.approx(90.0) and by_name.window_from == "the model name"
+    cfg = MMConfig()
+    cfg.context = ContextPolicy(window_tokens=500_000)
+    save_config(cfg)
+    configured = context_window.transcript_reading(str(transcript))
+    assert configured.left == pytest.approx(80.0)
+    assert configured.window_from == "[context] window_tokens"
+
+
+def test_an_assumed_window_only_ever_says_save_and_keep_working(home, tmp_path) -> None:
+    transcript = _claude_transcript(tmp_path / "t.jsonl", _assistant(130_000))
+    call = _tool_call(transcript_path=str(transcript))
+    notice = _context(hooks.handle_hook_stdin("PostToolUse", call))
+    assert notice.startswith("Context check, an estimate:")
+    assert "about 35% left of an assumed 200,000-token window" in notice
+    assert "carry on with your work" in notice
+    assert f"./bin/mm handoff --session {SID}" in notice
+    assert "start no new work" not in notice and "compaction is close" not in notice
+    assert (home / "sessions" / SID / "stage").read_text().strip() == "estimate"
+
+    # far below the pause line by the assumed window: still no pause notice
+    _claude_transcript(transcript, _assistant(190_000))
+    assert hooks.handle_hook_stdin("PostToolUse", call) == {}
+
+    # more than the assumed window: the assumption is wrong, so no percentage at all
+    other = "aaaabbbb-cccc-dddd-eeee-ffff00002222"
+    over = _claude_transcript(tmp_path / "over.jsonl", _assistant(250_000))
+    assert context_window.transcript_reading(str(over)).left is None
+    unknown = _context(
+        hooks.handle_hook_stdin("PostToolUse", _tool_call(sid=other, transcript_path=str(over)))
+    )
+    assert "so the window is unknown and no percentage is given" in unknown
+    assert "0%" not in unknown and "start no new work" not in unknown
+
+    # a real figure from the status line still gives the full notices afterwards
+    _record(home, 35)
+    assert "start no new work" in _context(hooks.handle_hook_stdin("PostToolUse", call))
+    _record(home, 14)
+    assert "compaction is close" in _context(hooks.handle_hook_stdin("PostToolUse", call))
 
 
 def test_a_codex_rollout_gives_its_own_window(home, tmp_path) -> None:
@@ -409,7 +478,9 @@ def test_session_start_after_a_compaction_leads_with_the_pickup(home) -> None:
     )
     context = _context(response)
     assert context.startswith("Middle Manager: this session was just compacted.")
-    assert f"1. Read the pickup file {pickup} in full." in context
+    assert (
+        f"1. Read this session's pickup file {pickup} (last saved less than a minute ago) in full."
+    ) in context
     assert f"a pause notice went out at {paused_at}" in context
     assert "3. Continue from its next steps" in context
     # the figure, stage and pause marker described the window before the compaction
@@ -433,16 +504,39 @@ def test_session_start_on_a_fresh_session_has_no_resume_steps(home) -> None:
     assert "just compacted" not in (_context(response) or "")
 
 
-def test_a_cleared_session_is_pointed_at_the_newest_pickup_and_told_to_check_it(home) -> None:
+def test_a_session_is_never_told_to_act_on_another_sessions_pickup(home) -> None:
     init_db()
     old = "11111111-2222-3333-4444-555555555555"
     pickup = context_window.write_pickup(old, "snapshot", "prompt")
+    context_window.mark_paused(old)
     context = _context(
         hooks.handle_hook_stdin("SessionStart", json.dumps({"session_id": SID, "source": "clear"}))
     )
-    assert "this session was just cleared" in context
-    assert str(pickup) in context and f"from session {old}" in context
-    assert "check it is yours" in context
+    assert context.startswith(
+        "Middle Manager: this session was just cleared and has no pickup file of its own."
+    )
+    assert (
+        f"A pickup from session {old}, last saved less than a minute ago, is at {pickup}; "
+        "read it only if you are continuing that work."
+    ) in context
+    for imperative in ("Before any other work", "Read", "resume notice", "Continue"):
+        assert imperative not in context
+    assert "pause notice" not in context  # the other session's marker is not this one's
+    assert (home / "sessions" / old / "paused").exists()
+
+    # a compaction with no pickup of its own: the same, and its own pause is reported
+    third = "99999999-8888-7777-6666-555555555555"
+    context_window.mark_paused(third)
+    paused_at = (home / "sessions" / third / "paused").read_text().strip()
+    context = _context(
+        hooks.handle_hook_stdin(
+            "SessionStart", json.dumps({"session_id": third, "source": "compact"})
+        )
+    )
+    assert "this session was just compacted and has no pickup file of its own" in context
+    assert f"this session sent a pause notice (at {paused_at})" in context
+    assert "no pause notice went out" not in context
+    assert "Before any other work" not in context and "Send" not in context
 
 
 def test_mm_context_pause_show_and_unpause(home, capsys) -> None:
@@ -582,7 +676,7 @@ def test_the_added_line_starts_no_mm_for_a_session_outside_the_installation(home
 
 def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) -> None:
     bin_dir = home.parent / "bin"
-    bin_dir.mkdir(parents=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
     slow = bin_dir / "mm"
     slow.write_text("#!/bin/sh\nsleep 5\nexit 3\n")  # a broken, slow mm
     slow.chmod(0o755)
@@ -605,8 +699,9 @@ def test_two_installations_each_add_and_recognise_their_own_line(
     first = statusline.install(edit_script=True)
     assert first.status == statusline.ADDED
 
-    other = tmp_path / "second-install" / ".mm"
-    monkeypatch.setenv("MM_HOME", str(other))
+    other = tmp_path / "second-install"
+    _launcher(other)
+    monkeypatch.setenv("MM_CHECKOUT", str(other))
     state = statusline.inspect()
     assert state.status == statusline.ADDABLE and not state.recording
     assert "[estimate only]" in doctor.render_text(doctor.collect())
@@ -615,9 +710,9 @@ def test_two_installations_each_add_and_recognise_their_own_line(
     assert second.status == statusline.ADDED
     text = script.read_text()
     assert f"# {statusline.MARKER} {home.parent}\n" in text
-    assert f"# {statusline.MARKER} {other.parent}\n" in text
+    assert f"# {statusline.MARKER} {other}\n" in text
     assert statusline.inspect().recording
-    monkeypatch.setenv("MM_HOME", str(home))
+    monkeypatch.setenv("MM_CHECKOUT", str(home.parent))
     assert statusline.inspect().recording
 
 
@@ -774,3 +869,109 @@ def test_setup_edits_a_users_status_line_only_with_statusline(
     assert statusline.record_line("input") in out
     assert statusline.record_line("input") in script.read_text()
     assert "status   [recording]" in doctor.render_text(doctor.collect())
+
+
+# --------------------------------------------------------------------------- #
+# Where setup writes: the checkout, never the home folder
+
+
+def _scratch_home(tmp_path: Path, monkeypatch) -> Path:
+    """A scratch HOME with MM_HOME directly under it, and Claude Code's default
+    config folder (``~/.claude``) in it: what an explicit ``MM_HOME=$HOME/.mm`` gives."""
+    scratch = tmp_path / "home"
+    scratch.mkdir()
+    monkeypatch.setenv("HOME", str(scratch))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("MM_HOME", str(scratch / ".mm"))
+    monkeypatch.setattr(wizard, "discover", _claude_only)
+    assert Path.home() == scratch
+    return scratch
+
+
+def test_setup_writes_into_the_checkout_never_beside_mm_home(tmp_path, monkeypatch, capsys) -> None:
+    scratch = _scratch_home(tmp_path, monkeypatch)
+    checkout = tmp_path / "checkout"
+    _launcher(checkout)
+    monkeypatch.setenv("MM_CHECKOUT", str(checkout))
+
+    assert cli.main(["setup", "--non-interactive", "--skip-tools"]) == 0
+    out = capsys.readouterr().out
+    assert not (scratch / ".claude").exists() and not (scratch / ".codex").exists()
+    for written in (
+        checkout / ".claude" / "settings.json",
+        checkout / ".codex" / "hooks.json",
+        checkout / ".claude" / "settings.local.json",
+    ):
+        assert written.exists() and str(written) in out  # each file changed is named
+    assert "hooks: added SessionStart" in out
+
+
+def test_setup_refuses_when_the_checkout_is_the_home_folder(tmp_path, monkeypatch, capsys) -> None:
+    scratch = _scratch_home(tmp_path, monkeypatch)
+    _launcher(scratch)  # a bin/mm in the home folder does not make it a checkout
+    monkeypatch.setenv("MM_CHECKOUT", str(scratch))
+
+    assert cli.main(["setup", "--non-interactive", "--skip-tools"]) == 0
+    err = capsys.readouterr().err
+    assert "hooks and status line: not set up:" in err and "home folder" in err
+    assert not (scratch / ".claude").exists() and not (scratch / ".codex").exists()
+    assert statusline.install().status == statusline.MANUAL
+    assert not (scratch / ".claude").exists()
+
+
+def test_setup_refuses_a_folder_without_bin_mm(home, tmp_path, monkeypatch) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("MM_CHECKOUT", str(plain))
+    [result] = harness_hooks.ensure()
+    assert result["error"] == "refused" and "holds no bin/mm" in result["detail"]
+    assert statusline.install().status == statusline.MANUAL
+    assert list(plain.iterdir()) == []
+
+
+def test_the_checkout_is_found_from_the_package_not_from_mm_home(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("MM_CHECKOUT")
+    monkeypatch.setenv("MM_HOME", str(tmp_path / "elsewhere" / ".mm"))
+    assert paths.checkout() == ROOT
+    assert harness_hooks.hook_files()[0].path == ROOT / ".claude" / "settings.json"
+    assert statusline.launcher() == ROOT / "bin" / "mm"
+
+
+def test_a_settings_file_setup_cannot_write_is_named_and_left_as_it_is(
+    home, monkeypatch, capsys, tmp_path
+) -> None:
+    monkeypatch.setattr(wizard, "discover", _claude_only)
+    claude = home.parent / ".claude"
+    claude.mkdir()
+    settings = claude / "settings.json"
+    local = claude / "settings.local.json"
+    for path in (settings, local):
+        path.write_text("{}")
+        path.chmod(0o444)
+    try:
+        assert cli.main(["setup", "--non-interactive", "--skip-tools"]) == 0
+        captured = capsys.readouterr()
+        assert f"hooks: could not write {settings} (Permission denied)" in captured.err
+        assert f"could not write {local} (Permission denied)" in captured.out
+        assert settings.read_text() == "{}" and local.read_text() == "{}"
+        assert (home.parent / ".codex" / "hooks.json").exists()  # the rest still set up
+    finally:
+        for path in (settings, local):
+            path.chmod(0o644)
+
+
+def test_a_status_line_script_in_a_read_only_folder_is_left_as_it_is(home, tmp_path) -> None:
+    folder = tmp_path / "scripts"
+    folder.mkdir()
+    script = folder / "status.sh"
+    script.write_text(_SCRIPT)
+    _user_settings(f"bash {script}")
+    folder.chmod(0o555)  # the backup cannot be made beside the script
+    try:
+        result = statusline.install(edit_script=True)
+        assert result.status == statusline.MANUAL and not result.recording
+        assert "could not write" in result.detail and "Permission denied" in result.detail
+        assert result.line == statusline.record_line("input")
+        assert script.read_text() == _SCRIPT
+    finally:
+        folder.chmod(0o755)

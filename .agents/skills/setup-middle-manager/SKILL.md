@@ -44,7 +44,11 @@ hands authentication steps back to the user.
    the transcript; `mm doctor` shows the one line that would record it exactly,
    under "Low-context handoff". Add it with `mm setup --statusline` (it edits the
    user's script and keeps the original as `<script>.mm-backup`) only when the user
-   agrees: that script is theirs and serves every project.
+   agrees: that script is theirs and serves every project. Without an exact figure,
+   setting the window (`mm config context --window-tokens N`) makes the estimate's
+   notices exact too. Setup writes these settings only into this checkout (where
+   `bin/mm` is), names each file it changes, and refuses when that folder is the
+   user's home folder; a file it cannot write is named and left alone.
 5. Register work with `mm repo add <url-or-path>`, then confirm with
    `mm repo list` and `mm status`.
 

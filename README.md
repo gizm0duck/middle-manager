@@ -123,9 +123,10 @@ works end to end right now:
   file for this session, which I keep current from then on. When the conversation
   is compacted, I'm handed that file and pick up where I was. If you have no
   status line, setup gives me one that records how much context is left. If you
-  have one, I leave it alone and estimate from the transcript; `mm setup
-  --statusline` adds one line to your script for an exact figure (backed up first;
-  its output doesn't change).
+  have one, I leave it alone and estimate from the transcript (an estimate only
+  ever tells me to save early and keep working, unless the window is known); `mm
+  setup --statusline` adds one line to your script for an exact figure (backed up
+  first; its output doesn't change).
 - **Cross-repo aware.** Multi-repo runs are modeled as one run of dependency-linked
   tasks, and I can compute a rollout order (`mm plan rollout`) so shared-contract
   changes ship in a sane sequence.

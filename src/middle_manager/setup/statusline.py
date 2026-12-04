@@ -25,7 +25,10 @@ one machine each add their own and neither mistakes the other's for its own.
 
 ``inspect`` reports which case holds without changing anything (``mm doctor``);
 ``install`` makes the change (``mm setup``). Nothing here overwrites a settings file
-it cannot parse.
+it cannot parse, and a file it cannot write is named and left as it was. The
+installation's checkout is the folder ``bin/mm`` is in, found from the package's
+location, and ``install`` writes nothing when that is the user's home folder (see
+``harness_hooks.setup_root``).
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from middle_manager.paths import mm_home
+from middle_manager.paths import checkout
 
 #: Starts the comment that tags an added line; the installation's path follows it.
 MARKER = "middle-manager: record the context left for"
@@ -75,8 +78,8 @@ class StatusLine:
 
 
 def project_root() -> Path:
-    """The installation's checkout: the directory holding ``.mm``."""
-    return mm_home().parent
+    """The installation's checkout: the folder ``bin/mm`` is in (never ``MM_HOME``'s)."""
+    return checkout()
 
 
 def launcher() -> Path:
@@ -273,7 +276,16 @@ def inspect() -> StatusLine:
 
 
 def install(*, edit_script: bool = False) -> StatusLine:
-    """Set mm's own status line when there is none; edit a script only on request."""
+    """Set mm's own status line when there is none; edit a script only on request.
+
+    Writes nothing outside the checkout ``setup_root`` accepts, and a file it cannot
+    write is named and left as it was.
+    """
+    from middle_manager.setup.harness_hooks import setup_root
+
+    root, why = setup_root()
+    if root is None:
+        return StatusLine(MANUAL, f"not set up: {why}")
     state = inspect()
     if state.status == MISSING:
         path = project_root() / ".claude" / "settings.local.json"
@@ -288,8 +300,18 @@ def install(*, edit_script: bool = False) -> StatusLine:
                 line=json.dumps({"statusLine": {"type": "command", "command": _own_command()}}),
             )
         data["statusLine"] = {"type": "command", "command": _own_command()}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            return StatusLine(
+                MANUAL,
+                f"could not write {path} ({exc.strerror or exc}); it was left as it is and "
+                f"{_ESTIMATE}. Set this there by hand:",
+                "local",
+                str(path),
+                line=json.dumps({"statusLine": {"type": "command", "command": _own_command()}}),
+            )
         return StatusLine(
             INSTALLED,
             f"set mm's own status line (`mm context statusline`) in {path}",
@@ -304,14 +326,25 @@ def install(*, edit_script: bool = False) -> StatusLine:
     assert read is not None  # inspect found it
     index, variable = read
     backup = script.with_name(script.name + BACKUP_SUFFIX)
-    if not backup.exists():
-        shutil.copy2(script, backup)
     if not lines[index].endswith("\n"):
         lines[index] += "\n"
     indent = re.match(r"\s*", lines[index]).group(0)
     added = record_line(variable)
     lines.insert(index + 1, f"{indent}{added}\n")
-    script.write_text("".join(lines), encoding="utf-8")
+    try:
+        if not backup.exists():
+            shutil.copy2(script, backup)
+        script.write_text("".join(lines), encoding="utf-8")
+    except OSError as exc:
+        return StatusLine(
+            MANUAL,
+            f"could not write {exc.filename or script} ({exc.strerror or exc}); {script} was "
+            f"left as it is and {_ESTIMATE}. To record it exactly, add this line after "
+            f"`{variable}=$(cat)`:",
+            state.scope,
+            str(script),
+            line=added,
+        )
     return StatusLine(
         ADDED,
         f"added one line to {script} after `{variable}=$(cat)` to record the context left "

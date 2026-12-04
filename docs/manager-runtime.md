@@ -1273,14 +1273,21 @@ installation has them; you never wire them yourself.
   `.mm/sessions/<session id>/`. A status line the user already has is theirs and
   serves every project, so setup leaves it alone: the hooks estimate the figure from
   the session transcript, and every notice and `mm doctor` say "estimated" when they
-  do. `mm doctor` prints the one line that would record it exactly, and `mm setup
+  do. An estimate needs the window, and a Claude transcript does not state it: it is
+  known from `[context] window_tokens` (`mm config context --window-tokens N`),
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, this session's own earlier status line record,
+  a Codex rollout, or a model name that names it (`...[1m]`). Otherwise 200k is
+  assumed, and an assumed window only ever gives a save-early notice that says to
+  keep working; above 200k used it gives no percentage at all ("window unknown").
+  Setup writes only into this checkout (the folder `bin/mm` is in), names each file
+  it changes, and writes nothing when that folder is your home folder. `mm doctor` prints the one line that would record it exactly, and `mm setup
   --statusline` adds that line to the user's script, keeping the original as
   `<script>.mm-backup`. The line starts `mm` only for sessions inside this
   installation, in the background, so it never fails or slows the status line; each
   installation on a machine adds its own. `mm context show` prints the figure, when
   it was recorded (compare it with the clock, not a guess), what has been said and
   where the pickup is.
-- **At 40% left** (`[context] save_at`), a hook tells you once: start no new work
+- **At 40% left** (`[context] save_at`) of a known window, a hook tells you once: start no new work
   (no dispatches, no new to-dos picked up), let in-flight work finish, and run the
   `handoff` skill now, ending with `mm handoff --session <id>`, which writes this
   session's pickup file (`.mm/sessions/<id>/pickup.md`). From then on, run it again
@@ -1292,13 +1299,17 @@ installation has them; you never wire them yourself.
 - **Before the compaction,** the summary is told to name the pickup file first,
   with how long ago it was saved. A pickup you wrote is never refreshed by the hook;
   if you never handed off, the hook writes one from durable state, so there is always
-  one.
-- **After the compaction** (or a `/clear`), the session start names the pickup file
+  one for a manager session.
+- **After the compaction**, the session start names this session's own pickup file
   and three steps, before any other work: read it in full; send the resume notice to
-  every peer it names, saying whether a pause notice went out; continue from its
-  next steps. Live state and the newest dated entry win over the file.
+  every peer it names, saying whether this session's pause notice went out; continue
+  from its next steps. Live state and the newest dated entry win over the file. A
+  session with no pickup of its own (always after a `/clear`, which starts a new
+  session id) gets no steps: at most one line naming another session's pickup and its
+  age, to read only if you are continuing that work.
 
-Each stage is said once per session, and everything is per session id, so two
+Each stage is said once per session until the figure is back above the line, and
+everything is per session id, so two
 manager sessions in one installation never overwrite each other. The lines are
 `mm config context --save-at N --pause-at N`. A subagent's tool calls get no notice,
 and workers never run any of it. A framework-development session (`MM_DEV`) gets the
@@ -1503,7 +1514,7 @@ readable at a glance by someone who just wants to know if it's done.
 | Intent | Command |
 | --- | --- |
 | Environment & drift | `mm doctor` |
-| Configure | `mm setup --non-interactive ...` (on an installation that has a config, it keeps it and changes only the flags given; `--reset` rebuilds it from defaults and keeps the old file as `config.toml.bak`), `mm config show|models|authority|assessments|health|claude` |
+| Configure | `mm setup --non-interactive ...` (on an installation that has a config, it keeps it and changes only the flags given; `--reset` rebuilds it from defaults and keeps the old file as `config.toml.bak`), `mm config show|models|authority|assessments|health|claude|context` |
 | Claude worker tools | `mm config claude --allowed-tools '...'` / `--reset`; `mm health` prints the effective profile. `mm config claude --permission-mode auto` launches workers in Claude Code's auto mode (the default is `acceptEdits`): use it when a managed `allowManagedPermissionRulesOnly` policy makes Claude Code ignore `--allowedTools`, so every command that isn't read-only would be denied. Bypass modes are refused. `MM_CLAUDE_ALLOWED_TOOLS` overrides the config for one session; an empty profile makes `mm dispatch --provider claude` refuse rather than launch a worker with no shell, and so does every other Claude launch: `mm resume`, a steer that resumes or interrupts, and the supervisor's own continuations (a refused continuation stays queued with the reason). The refusal names the list that is empty: an empty `MM_CLAUDE_ALLOWED_TOOLS` in the supervisor's environment wins over the config, so the remedy there is restarting the supervisor without it, not `--reset`. Those launches also pass the disk floor, and, when the worktree must be rebuilt, the pool's free-slot check |
 | Low context | `mm context show [--session ID] [--json]` (the figure, its source and when it was recorded, the stage said, the pause marker, the pickup); `mm handoff --session ID` writes that session's pickup file as well as the snapshot; `mm context pause\|unpause [--session ID]` records whether the pause notice went out; `mm config context [--save-at 40] [--pause-at 15] [--window-tokens N]`; `mm setup --statusline` adds the recording line to the user's own status line script (by default setup changes no status line the user has). `mm context record` and `mm context statusline` are what the status line runs. See "When the context runs low" |
 | Companion tools | `mm tools install [--force]`, `mm tools status` |
