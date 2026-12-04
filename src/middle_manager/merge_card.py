@@ -31,7 +31,7 @@ import math
 import re
 import shlex
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from middle_manager import deck, final_report
@@ -68,6 +68,20 @@ MERGE_ON_FORGE = (
     "Merging is off for the manager. You press merge on the forge; the heartbeat "
     "notices and records it.",
 )
+
+
+#: How long after "I'll merge it on the forge" an open pull request brings its card back.
+MERGE_ON_FORGE_REMINDER = timedelta(days=1)
+
+
+def _said_merge_on_forge(conn: sqlite3.Connection, key: str) -> datetime | None:
+    """When the user last answered "I'll merge it on the forge" on this card, if they did."""
+    row = conn.execute(
+        "SELECT status, answer, updated_at FROM cards WHERE key = ?", (key,)
+    ).fetchone()
+    if row is None or row["status"] != "answered" or row["answer"] != MERGE_ON_FORGE[0]:
+        return None
+    return deck._parse(row["updated_at"])
 
 
 def merge_options() -> tuple[tuple[str, str, str], ...]:
@@ -176,6 +190,14 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
         stamp = event["created_at"]
         if report is not None and report["created_at"] > stamp:
             stamp = report["created_at"]
+        title = task["title"]
+        # "I'll merge it on the forge" settles the card, and a forgotten merge would
+        # leave the pull request open with nothing on the deck. A day later, while the
+        # forge has not reported it merged or closed, the card comes back as a fresh call.
+        said = _said_merge_on_forge(conn, f"{PREFIX}{task['id']}")
+        if said is not None and datetime.now(UTC) >= said + MERGE_ON_FORGE_REMINDER:
+            stamp = max(stamp, (said + MERGE_ON_FORGE_REMINDER).isoformat())
+            title = f"Still open, and you said you would merge it: {title}"
         number = pr_number(delivered.get("pr_url"))
         if number is None and isinstance(seen.get("pr"), int):
             number = seen["pr"]
@@ -207,7 +229,7 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
             deck.Card(
                 key=f"{PREFIX}{task['id']}",
                 kind="merge",
-                title=task["title"],
+                title=title,
                 options=[
                     deck.Option(value=v, label=label, description=d, recommended=i == 0)
                     for i, (v, label, d) in enumerate(options)

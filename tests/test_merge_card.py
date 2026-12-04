@@ -154,6 +154,28 @@ def test_answering_merge_on_forge_tells_the_manager_not_to_merge(mm_home, tmp_pa
     assert "mm stack merge" not in step and "mm config authority" not in step
 
 
+def test_a_merge_the_user_promised_comes_back_a_day_later_while_still_open(
+    mm_home, tmp_path
+) -> None:
+    """C7 review: after "I'll merge it on the forge" the card is settled; if the pull
+    request is still open a day later it comes back, and stops once the forge says
+    merged or closed."""
+    conn = init_db()
+    task_id = _delivered(conn, tmp_path)
+    key = f"merge:{task_id}"
+    deck.answer(conn, key, action="answer", value="merge-on-forge")
+    assert _merge_keys(conn) == []  # settled for now
+
+    conn.execute("UPDATE cards SET updated_at = '2020-01-01T00:00:00+00:00' WHERE key = ?", (key,))
+    conn.commit()
+    assert _merge_keys(conn) == [key]
+    card = deck.find(conn, key)
+    assert card.title.startswith("Still open, and you said you would merge it")
+
+    merge_card.record_observation(conn, task_id, {"pr": 41, "state": "MERGED", "ci": "pass"})
+    assert _merge_keys(conn) == []
+
+
 def test_the_merge_off_sentence_names_one_remedy() -> None:
     """C7: one sentence everywhere; the user is never asked to run a command."""
     assert "on the forge" in MERGE_OFF and "`" not in MERGE_OFF

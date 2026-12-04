@@ -144,8 +144,43 @@ def test_merge_authority_turns_on_only_with_the_users_words(mm_home, capsys) -> 
     assert (row["answer"], row["rationale"], row["scope"]) == ("yes", words, "global")
     assert row["created_at"]
 
-    # Turning it off needs no quote.
+    # `mm decision list` shows the quote and the date.
+    capsys.readouterr()
+    assert cli.main(["decision", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert f'"{words}"' in listed and row["created_at"][:10] in listed
+
+    # The handoff says merging is on, since when and in whose words.
+    from middle_manager import handoff
+
+    entry = handoff.collect(conn)["merge_authority"]
+    assert handoff.merge_authority_line(entry) == (
+        f'- Merge authority on since {row["created_at"][:10]}: "{words}"'
+    )
+
+    # Turning it off needs no quote, and supersedes the live "yes".
     assert cli.main(["config", "authority", "--no-allow-merge"]) == 0
+    assert load_config().authority.merge is False
+    live = conn.execute(
+        "SELECT * FROM decisions WHERE superseded_by IS NULL ORDER BY id DESC"
+    ).fetchall()
+    assert [r["answer"] for r in live] == ["no"]
+    assert handoff.collect(conn)["merge_authority"] is None
+
+
+def test_the_merge_grant_is_recorded_before_the_config_is_saved(mm_home, monkeypatch) -> None:
+    """C7 review: a failure recording the decision must not leave merging on with no
+    record of who allowed it."""
+    from middle_manager import decisions
+
+    save_config(MMConfig())
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(decisions, "record_decision", broken)
+    with pytest.raises(RuntimeError):
+        cli.main(["config", "authority", "--allow-merge", "--quote", "go ahead and merge"])
     assert load_config().authority.merge is False
 
 

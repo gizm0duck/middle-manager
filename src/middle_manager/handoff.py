@@ -176,6 +176,7 @@ def collect(conn: sqlite3.Connection | None = None, *, recent_runs: int = 10) ->
         "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "open_runs": open_runs,
         "assessment": assessment,
+        "merge_authority": _merge_authority(conn),
         "next": board.next_steps(conn),
         "waiting": board.waiting(conn),
         "ended_work_todos": board.ended_work_todo_ids(conn),
@@ -255,6 +256,25 @@ def warnings_for(data: dict[str, Any]) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
+def _merge_authority(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """Standing merge authority, when it is on: since when and in the user's words."""
+    from middle_manager import decisions
+    from middle_manager.config import merge_allowed
+
+    if not merge_allowed():
+        return None
+    row = decisions.merge_authority(conn)
+    if row is None or row["answer"] != "yes":
+        return {"since": None, "quote": None}
+    return {"since": (row["created_at"] or "")[:10] or None, "quote": row["rationale"]}
+
+
+def merge_authority_line(entry: dict[str, Any]) -> str:
+    if entry.get("since") and entry.get("quote"):
+        return f'- Merge authority on since {entry["since"]}: "{entry["quote"]}"'
+    return "- Merge authority is on, with no recorded grant in the user's words."
+
+
 def _task_brief(e: dict[str, Any]) -> str:
     where = f" ({e['repo']})" if e.get("repo") else ""
     s = f'task {e["id"]} "{e["title"]}"{where} — {e["status"]}'
@@ -292,6 +312,8 @@ def _snapshot_lines(data: dict[str, Any]) -> list[str]:
     if data["assessment"]:
         a = data["assessment"]
         lines.append(f"- Assessment cycle {a['id']} is {a['status']} — handle via `mm assessment`.")
+    if data.get("merge_authority"):
+        lines.append(merge_authority_line(data["merge_authority"]))
     return lines
 
 
@@ -512,6 +534,15 @@ def session_parts(data: dict[str, Any]) -> list[ContextPart]:
                 PRIORITY_LIVE,
                 "assessment notice",
                 "mm assessment status",
+            )
+        )
+    if data.get("merge_authority"):
+        parts.append(
+            ContextPart(
+                [merge_authority_line(data["merge_authority"])],
+                PRIORITY_LIVE,
+                "merge authority",
+                "mm decision list",
             )
         )
     parts.extend(_todo_parts(data))

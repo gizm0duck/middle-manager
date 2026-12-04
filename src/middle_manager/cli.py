@@ -172,21 +172,25 @@ def _cmd_config(args: argparse.Namespace) -> int:
                 return 2
             if args.allow_merge is not None:
                 overrides["merge"] = args.allow_merge
-            cfg = config_authority(overrides)
-            if args.allow_merge is not None:
-                from middle_manager.decisions import record_decision
+                # Record before saving: a database error must never leave merging on
+                # with nothing saying who allowed it.
+                from middle_manager import decisions
                 from middle_manager.state import init_db
 
                 conn = init_db()
-                decision_id = record_decision(
+                live = decisions.merge_authority(conn)
+                decision_id = decisions.record_decision(
                     conn,
-                    question="May the manager merge pull requests itself?",
+                    question=decisions.MERGE_AUTHORITY_QUESTION,
                     answer="yes" if args.allow_merge else "no",
                     scope="global",
                     rationale=quote or None,
                 )
+                if live is not None:
+                    decisions.supersede(conn, int(live["id"]), decision_id)
                 conn.close()
                 print(f"recorded as decision #{decision_id}")
+            cfg = config_authority(overrides)
             print(f"merge authority: {'on' if cfg.authority.merge else 'off'}")
             return 0
         if args.config_cmd == "claude":
@@ -2205,7 +2209,11 @@ def _cmd_decision(args: argparse.Namespace) -> int:
             if d["invalidated"]:
                 flags.append("invalidated")
             tag = f" [{', '.join(flags)}]" if flags else ""
-            print(f"{d['id']:>3} ({d['scope']}) {d['question']!r} -> {d['answer']!r}{tag}")
+            said = f' "{d["rationale"]}"' if d.get("rationale") else ""
+            when = f" ({d['created_at'][:10]})" if d.get("created_at") else ""
+            print(
+                f"{d['id']:>3} ({d['scope']}) {d['question']!r} -> {d['answer']!r}{said}{when}{tag}"
+            )
         return 0
     if args.decision_cmd == "invalidate":
         decisions.invalidate(conn, args.id)
