@@ -141,9 +141,8 @@ works end to end right now:
   downloaded, checksum-verified, and pinned during setup.
 
 Want the milestone-by-milestone paper trail and the stuff I'm still building? It's
-in the commit history and merged pull requests, and in
-[`implementation_plans/initial-plan.md`](implementation_plans/initial-plan.md). I
-keep my own notes; occupational hazard.
+in the commit history and merged pull requests. I keep my own notes; occupational
+hazard.
 
 ## Before I can start (the stuff I can't expense)
 
