@@ -53,15 +53,29 @@ _ALL_FLAGS = (
 )
 
 
-@lru_cache(maxsize=8)
-def _load(path: str) -> dict:
-    if not os.path.exists(path):
-        return {}
+@lru_cache(maxsize=16)
+def _load_at(path: str, stamp: int) -> dict:
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh).get("providers", {})
     except (ValueError, OSError):
         return {}
+
+
+def _load(path: str) -> dict:
+    """The providers in a record file, re-read whenever the file changes.
+
+    Cached by modification time, not for the life of the process: a running
+    supervisor sees a fresh probe (`make probe`) on its next steer, with no restart.
+    """
+    try:
+        stamp = os.stat(path).st_mtime_ns
+    except OSError:
+        return {}
+    return _load_at(path, stamp)
+
+
+_load.cache_clear = _load_at.cache_clear  # type: ignore[attr-defined]
 
 
 def _resolve(provider: str, path: str | None) -> tuple[dict | None, str | None]:
@@ -151,28 +165,62 @@ def installed_version(provider: str) -> str | None:
     return match.group(0) if match else None
 
 
+def remedy(provider: str) -> str:
+    """The one command that clears drift: re-probe the installed CLI into the local record."""
+    return f'make probe ARGS="--provider {provider}"'
+
+
 def drift(provider: str) -> dict | None:
     """The recorded probe and the installed CLI, when they disagree; else ``None``.
 
-    The same comparison `mm doctor` prints. The runtime acts on it too: steering
-    falls back to checkpoint mode and `mm health` names it, because the recorded
-    interrupt and resume proofs belong to a different CLI version.
+    The same comparison `mm doctor` prints. The runtime acts on it too: interrupt
+    steering is off and `mm health`, the heartbeat and `mm steer` say so, because
+    the recorded interrupt and resume proofs belong to another CLI version. An
+    installed version that can't be read (no CLI, a timeout, output without a
+    version) counts as drift: the record is never trusted on a guess.
     """
     recorded = recorded_version(provider)
+    if recorded is None:
+        return None
     installed = installed_version(provider)
-    if recorded is None or installed is None or recorded == installed:
+    if installed == recorded:
         return None
     return {
         "provider": provider,
         "recorded": recorded,
         "installed": installed,
         "source": record_source(provider),
+        "remedy": remedy(provider),
     }
 
 
+def describe_drift(entry: dict) -> str:
+    """One line for health, the heartbeat and doctor: what drifted and the one remedy."""
+    provider = entry["provider"]
+    installed = entry.get("installed")
+    what = (
+        f"{provider} is {installed}, the recorded probe is {entry['recorded']}"
+        if installed
+        else f"{provider}'s installed version can't be read, the recorded probe is "
+        f"{entry['recorded']}"
+    )
+    if provider == "codex":
+        # Codex never interrupt-steers, so nothing falls back: the record is just stale.
+        effect = "its capability record is stale"
+    else:
+        effect = "`mm steer` queues until the turn ends instead of interrupting"
+    return f"capability drift: {what}; {effect}. Re-probe with `{entry['remedy']}`"
+
+
 def interrupt_steer_allowed(provider: str) -> bool:
-    """Interrupt steering for the CLI actually installed, never for an older probe."""
-    return allows_interrupt_steer(provider, cli_version=installed_version(provider))
+    """Interrupt steering for the CLI actually installed, never for an older probe.
+
+    Fail-closed: an installed version that can't be read is drift too.
+    """
+    installed = installed_version(provider)
+    if installed is None:
+        return False
+    return allows_interrupt_steer(provider, cli_version=installed)
 
 
 def clear_cache() -> None:

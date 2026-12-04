@@ -20,6 +20,35 @@ _FLAG_DOC = {
 }
 
 
+#: How drift is handled at runtime. Rendered here so a published matrix keeps it.
+DRIFT_PARAGRAPH = (
+    "A record applies only to the CLI version it was probed on. When a steer is asked"
+    " for, the adapter reads the installed CLI's version (`claude --version`, `codex "
+    "--version`). If it differs from the record, or can't be read, the record is "
+    "treated as unproven and the steer waits for the turn to end; `mm steer` says so "
+    "and why. `mm doctor`, `mm health` and the heartbeat name the drift with the one "
+    'remedy, a local re-probe: `make probe ARGS="--provider <name>"`. A running '
+    "supervisor reads the new record on its next steer, with no restart. To interrupt"
+    ' anyway, the manager runs `mm steer <id> --interrupt --reason "..."`, which is '
+    "recorded and works only when the record proves interrupt steering."
+)
+
+#: What is and isn't known about the Codex sandbox on resume.
+CODEX_SANDBOX_PARAGRAPH = (
+    "**Codex sandbox.** A Codex worker starts with `codex exec -C <worktree> -s "
+    "workspace-write`. `codex exec resume` accepts neither `-C` nor `-s` (checked on "
+    "codex-cli 0.167.0), so resume keeps the same sandbox through the config override"
+    ' `-c sandbox_mode="workspace-write"`, and the runner starts the resumed process '
+    "in the worktree. It is **unverified** whether that override takes effect on a "
+    "resumed session, and whether `workspace-write` lets a worker reach everything "
+    "the worker protocol touches outside the worktree: `mm progress` and `mm report` "
+    "write the state database under `.mm/`, commits land in the base clone's git "
+    "directory, and the push goes to the forge. Treat a Codex worker that can't "
+    "record progress, commit or push as this limit, not as a worker error, until "
+    "someone checks it."
+)
+
+
 def _mark(value: bool) -> str:
     return "yes" if value else "no"
 
@@ -40,6 +69,10 @@ def render_markdown(records: list[CapabilityRecord]) -> str:
         "when the matching flag is `yes`. Otherwise they must fall back to "
         "checkpoint-at-completion steering plus a fresh-session recovery packet."
     )
+    lines.append("")
+    lines.append(DRIFT_PARAGRAPH)
+    lines.append("")
+    lines.append(CODEX_SANDBOX_PARAGRAPH)
     lines.append("")
     lines.append(
         "How to read interrupt timing: `resume_after_sigint_tool` is the "

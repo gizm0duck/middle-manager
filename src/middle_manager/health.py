@@ -328,22 +328,50 @@ def check(
     return out
 
 
-def capability_drift() -> list[dict[str, Any]]:
-    """Providers whose installed CLI differs from the recorded capability probe.
+def _providers_in_use() -> list[str]:
+    """The harnesses this installation runs: its manager and its workers."""
+    from middle_manager.config import ConfigError, load_config
 
-    The same comparison `mm doctor` prints as DRIFT, here so the health check
-    the manager runs while work is in flight says it too.
+    try:
+        cfg = load_config()
+    except ConfigError:
+        return ["claude", "codex"]
+    return sorted({cfg.manager.provider, cfg.worker.provider} & {"claude", "codex"})
+
+
+def capability_drift() -> list[dict[str, Any]]:
+    """Providers in use whose installed CLI isn't the version the record was probed on.
+
+    The same comparison `mm doctor` prints as DRIFT, here so the health check the
+    manager runs while work is in flight says it too. A harness this installation
+    doesn't use is left out, so a machine without Codex isn't told about Codex.
     """
     from middle_manager.providers.capability import drift
 
-    return [d for d in (drift(p) for p in ("claude", "codex")) if d is not None]
+    return [d for d in (drift(p) for p in _providers_in_use()) if d is not None]
 
 
 def describe_drift(entry: dict[str, Any]) -> str:
-    return (
-        f"capability drift: {entry['provider']} is {entry['installed']}, the recorded probe "
-        f"is {entry['recorded']}; steering falls back to checkpoint mode until it is re-probed"
+    from middle_manager.providers.capability import describe_drift as describe
+
+    return describe(entry)
+
+
+#: The watermark that remembers which drift the heartbeat already named.
+DRIFT_WATERMARK = "capability-drift"
+
+
+def drift_news(conn: sqlite3.Connection) -> list[str]:
+    """Drift lines the heartbeat hasn't said yet: once per drift, again if it changes."""
+    entries = capability_drift()
+    signature = ";".join(
+        f"{e['provider']}:{e['recorded']}:{e.get('installed') or '?'}" for e in entries
     )
+    seen = store.get_watermark(conn, DRIFT_WATERMARK)
+    if (seen["watermark"] if seen else "") == signature:
+        return []
+    store.set_watermark(conn, DRIFT_WATERMARK, signature, note="capability drift last named")
+    return [describe_drift(e) for e in entries]
 
 
 def claude_tool_profile() -> dict[str, Any]:

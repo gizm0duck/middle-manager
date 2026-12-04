@@ -19,6 +19,7 @@ from middle_manager.providers.base import (
     WorkerResult,
 )
 from middle_manager.providers.capability import (
+    allows_interrupt_steer,
     capabilities_for,
     interrupt_steer_allowed,
 )
@@ -151,9 +152,13 @@ class ClaudeAdapter(ProviderAdapter):
         ]
         return self._common(argv, spec)
 
-    def supports_interrupt_steer(self) -> bool:
+    def supports_interrupt_steer(self, *, check_version: bool = True) -> bool:
         # Checked against the installed CLI: a record probed on another version
         # falls back to checkpoint steering, as docs/provider-capabilities.md says.
+        # ``check_version=False`` asks only what the record proves, for the
+        # manager's explicit override (`mm steer --interrupt --reason`).
+        if not check_version:
+            return allows_interrupt_steer("claude")
         return interrupt_steer_allowed("claude")
 
     def reconcile(self, spec: TaskSpec) -> dict:

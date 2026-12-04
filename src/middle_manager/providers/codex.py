@@ -17,7 +17,11 @@ from middle_manager.providers.base import (
     UsageInfo,
     WorkerResult,
 )
-from middle_manager.providers.capability import capabilities_for, interrupt_steer_allowed
+from middle_manager.providers.capability import (
+    allows_interrupt_steer,
+    capabilities_for,
+    interrupt_steer_allowed,
+)
 from middle_manager.providers.command_rules import command_rules
 
 #: The sandbox every Codex worker runs in, on start (`-s`) and on resume (`-c`).
@@ -81,10 +85,13 @@ class CodexAdapter(ProviderAdapter):
             argv += ["-c", f'model_reasoning_effort="{spec.reasoning}"']
         return argv
 
-    def supports_interrupt_steer(self) -> bool:
+    def supports_interrupt_steer(self, *, check_version: bool = True) -> bool:
         # Even if resume-after-interrupt is proven, exec cannot accept mid-run
         # input, so mid-flight steering is never offered for Codex.
-        return interrupt_steer_allowed("codex") and capabilities_for("codex")["mid_process_steer"]
+        gate = (
+            interrupt_steer_allowed("codex") if check_version else allows_interrupt_steer("codex")
+        )
+        return gate and capabilities_for("codex")["mid_process_steer"]
 
     def reconcile(self, spec: TaskSpec) -> dict:
         caps = capabilities_for("codex")

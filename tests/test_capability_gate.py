@@ -192,13 +192,61 @@ def test_steering_falls_back_to_checkpoint_when_the_installed_cli_drifted(
         "recorded": "2.1.251",
         "installed": "2.1.336",
         "source": capability.LOCAL,
+        "remedy": 'make probe ARGS="--provider claude"',
     }
 
 
-def test_an_unreadable_version_is_not_reported_as_drift(tmp_path, monkeypatch) -> None:
+def test_an_unreadable_version_is_drift_and_never_trusts_the_record(tmp_path, monkeypatch) -> None:
+    """C3 review: a missing CLI, a timeout or output with no version fails closed."""
+    from middle_manager.providers.claude import ClaudeAdapter
+
     _proven(tmp_path, monkeypatch, "2.1.251")
     monkeypatch.setattr(capability, "installed_version", lambda provider: None)
+    entry = capability.drift("claude")
+    assert entry is not None and entry["installed"] is None
+    assert ClaudeAdapter().supports_interrupt_steer() is False
+    assert ClaudeAdapter().supports_interrupt_steer(check_version=False) is True
+    assert "can't be read" in capability.describe_drift(entry)
+
+
+def test_a_reprobe_is_seen_without_a_restart(tmp_path, monkeypatch) -> None:
+    """C3 review: the record is cached by file version, so a probe written while the
+    supervisor runs is read on the next steer."""
+    import os
+
+    _proven(tmp_path, monkeypatch, "2.1.251")
+    monkeypatch.setattr(capability, "installed_version", lambda provider: "2.1.336")
+    assert capability.drift("claude") is not None
+
+    # A probe rewrites the local record; nothing clears the cache.
+    local = tmp_path / "local.json"
+    before = local.stat().st_mtime_ns
+    local.write_text(local.read_text().replace("2.1.251", "2.1.336"), encoding="utf-8")
+    os.utime(local, ns=(before + 10**9, before + 10**9))
     assert capability.drift("claude") is None
+
+
+def test_drift_lines_name_one_remedy_and_codex_is_only_stale() -> None:
+    """C3 review: one real remedy in every line; Codex never interrupt-steers, so its
+    line says the record is stale rather than that steering falls back."""
+    claude = capability.describe_drift(
+        {
+            "provider": "claude",
+            "recorded": "1.0.0",
+            "installed": "1.0.1",
+            "remedy": capability.remedy("claude"),
+        }
+    )
+    codex = capability.describe_drift(
+        {
+            "provider": "codex",
+            "recorded": "0.1.0",
+            "installed": "0.2.0",
+            "remedy": capability.remedy("codex"),
+        }
+    )
+    assert 'make probe ARGS="--provider claude"' in claude and "queues" in claude
+    assert "stale" in codex and "steer" not in codex
 
 
 def test_health_names_capability_drift(tmp_path, monkeypatch, capsys) -> None:
@@ -217,4 +265,24 @@ def test_health_names_capability_drift(tmp_path, monkeypatch, capsys) -> None:
     main(["health"])
     out = capsys.readouterr().out
     assert "capability drift: claude is 2.1.336" in out
-    assert "checkpoint mode" in out
+    assert 'make probe ARGS="--provider claude"' in out
+
+
+def test_the_heartbeat_names_drift_once(tmp_path, monkeypatch) -> None:
+    """C3 review: the manager acts on heartbeat lines, so drift is said there, once,
+    and again only when it changes."""
+    from middle_manager import health
+    from middle_manager.state import init_db
+
+    monkeypatch.setenv("MM_HOME", str(tmp_path / ".mm"))
+    _proven(tmp_path, monkeypatch, "2.1.251")
+    version = {"claude": "2.1.336"}
+    monkeypatch.setattr(capability, "installed_version", lambda provider: version.get(provider))
+    monkeypatch.setattr(health, "_providers_in_use", lambda: ["claude"])
+    conn = init_db()
+
+    first = health.drift_news(conn)
+    assert len(first) == 1 and "claude is 2.1.336" in first[0]
+    assert health.drift_news(conn) == []
+    version["claude"] = "2.1.400"
+    assert "2.1.400" in health.drift_news(conn)[0]

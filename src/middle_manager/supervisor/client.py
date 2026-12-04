@@ -74,6 +74,7 @@ class SupervisorClient:
         message: str,
         delivery: str = "append",
         force_unreviewed: str | None = None,
+        interrupt_reason: str | None = None,
     ) -> dict:
         return self._call(
             {
@@ -82,6 +83,7 @@ class SupervisorClient:
                 "message": message,
                 "delivery": delivery,
                 "force_unreviewed": force_unreviewed,
+                "interrupt_reason": interrupt_reason,
             }
         )
 

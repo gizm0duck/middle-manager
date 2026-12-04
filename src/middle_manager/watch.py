@@ -427,6 +427,12 @@ def tick(
         memory_news = memory_sweep.maybe_sweep(conn, now=now) if announce else []
     except Exception:  # noqa: BLE001 - a sweep must never take the heartbeat down
         memory_news = []
+    # Capability drift is named once on the heartbeat, which is where the manager acts.
+    capability_news: list[str] = []
+    try:
+        capability_news = health.drift_news(conn)
+    except Exception:  # noqa: BLE001 - a version probe must never take the heartbeat down
+        capability_news = []
     marks = ",".join("?" for _ in NEEDS_ME)
     needs_me = [
         dict(r)
@@ -475,6 +481,7 @@ def tick(
         "retired": retired,
         "notes_expired": expired,
         "memory": memory_news,
+        "capability": capability_news,
         "usage_advisories": health.usage_advisories(conn),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
         "browser": _browser_pending(conn),
@@ -522,6 +529,8 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
         return False
     if snapshot.get("plans") or snapshot.get("notes_expired") or snapshot.get("memory"):
+        return False
+    if snapshot.get("capability"):
         return False
     if snapshot.get("routines_due"):  # a schedule runs only when a tick says so
         return False
@@ -574,6 +583,8 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | " + "; ".join(snapshot["retired"])
     if snapshot.get("memory"):
         line += " | " + "; ".join(snapshot["memory"])
+    if snapshot.get("capability"):
+        line += " | " + "; ".join(snapshot["capability"])
     if snapshot.get("browser"):
         line += f" | browser: {snapshot['browser']} waiting (`mm app pending`)"
     if snapshot.get("routines_due"):
