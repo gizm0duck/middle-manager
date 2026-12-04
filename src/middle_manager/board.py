@@ -172,14 +172,15 @@ def ended_work_todo_ids(conn: sqlite3.Connection | None = None) -> list[int]:
     """Open to-dos tied to work that is over, so a session start can leave them out.
 
     A to-do is tied to ended work when its linked task is over, or its linked run has
-    tasks and every one of them is over. Nothing is changed: the to-dos stay open and
-    `mm todo list` still shows them.
+    tasks and every one of them is over. Only reading: the heartbeat's retirement
+    (``memory_items.retire_due``) is what closes them. A to-do blocked on someone is
+    never counted, like retirement: it waits on that answer, not on the work.
     """
     conn = conn or init_db()
     rows = conn.execute(
         f"""
         SELECT d.id FROM todos d
-        WHERE d.status = 'open' AND (
+        WHERE d.status = 'open' AND COALESCE(d.blocked_on, '') = '' AND (
           EXISTS (SELECT 1 FROM tasks t WHERE t.id = d.task_id AND {_TASK_OVER_SQL})
           OR (
             EXISTS (SELECT 1 FROM tasks t WHERE t.run_id = d.run_id)

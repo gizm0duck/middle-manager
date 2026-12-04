@@ -295,10 +295,15 @@ def test_a_todo_waiting_on_someone_stays_open_when_its_task_merges(conn) -> None
     assert [r["id"] for r in retired if r["kind"] == "todo"] == [plain]
     assert store.get_todo(conn, asks_user)["status"] == "open"
     assert store.get_todo(conn, on_review)["status"] == "open"
-    # The user's one is still on the deck.
+    # The user's one is still on the deck, and still loads at session start.
     from middle_manager import deck
 
     assert f"todo:{asks_user}" in {c.key for c in deck._todo_cards(conn)}
+    assert asks_user not in board.ended_work_todo_ids(conn)
+    context = hooks.session_start_context(conn) or ""
+    lines = context.splitlines()
+    user_at = lines.index("- Waiting on the user (todo ledger):")
+    assert "pick the rollout date" in lines[user_at + 1]
 
 
 def test_a_todo_on_a_run_closes_when_the_run_ends(conn) -> None:
