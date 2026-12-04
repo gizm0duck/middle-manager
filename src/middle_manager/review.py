@@ -29,12 +29,15 @@ class ReviewBundle:
 
 
 def _git(args: list[str], cwd: str) -> str:
-    if not os.path.isdir(cwd):
+    if not cwd or not os.path.isdir(cwd):
         raise ReviewError(
             f"the worktree {cwd} is gone (a finished task's slot can be pruned); "
             "`mm resume` rebuilds it from the task's branch"
         )
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    except OSError as exc:  # removed between the check and the call
+        raise ReviewError(f"git {' '.join(args)} failed: {cwd} is not readable ({exc})") from exc
     if proc.returncode != 0:
         raise ReviewError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()

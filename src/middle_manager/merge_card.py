@@ -520,9 +520,16 @@ def _merge_next(card: deck.Card, outcome: deck.Outcome) -> str:
             if ctx.get("stacked_on")
             else ""
         )
+        head = str(ctx.get("head_sha") or "")[:12]
+        bound = (
+            f" It merges only at the reviewed head {head}: if a commit landed after review, "
+            "it refuses and names both heads."
+            if head
+            else ""
+        )
         return (
             f"The user consented to merge {pr} (decision #{outcome.decision_id}). Merge it "
-            f"with `mm stack merge {task_id}`.{stack}{note}"
+            f"with `mm stack merge {task_id}`.{stack}{bound}{note}"
         )
     if choice == "independent-review":
         head = str(ctx.get("head_sha") or "")[:8]

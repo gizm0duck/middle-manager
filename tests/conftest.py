@@ -167,6 +167,24 @@ def mm_home(tmp_path, monkeypatch):
     return home
 
 
+def approve_pinned(conn, task_id: int, head: str) -> None:
+    """Record a pinned approval of ``head`` (`mm review approve --head`), as review does."""
+    from middle_manager.state import store
+
+    conn.execute(
+        "INSERT INTO reviews (task_id, base_sha, head_sha, verdict, findings, note, created_at)"
+        " VALUES (?, ?, ?, 'approved', '', '', '2026-12-04T00:00:00+00:00')",
+        (task_id, "1" * 40, head),
+    )
+    conn.commit()
+    store.append_event(
+        conn,
+        kind="reviewed",
+        payload={"task_id": task_id, "verdict": "approved", "head_sha": head, "pinned": True},
+        task_id=task_id,
+    )
+
+
 def make_git_repo(path) -> str:
     path.mkdir(parents=True, exist_ok=True)
 

@@ -20,6 +20,7 @@ import subprocess
 
 import pytest
 
+from conftest import approve_pinned
 from middle_manager import delivery, gh_stack, repos, stack_merge, stacks
 from middle_manager.config import MERGE_OFF, MMConfig, save_config
 from middle_manager.state import init_db, store
@@ -56,6 +57,12 @@ class FakeGh:
         #: PR numbers whose branch no longer contains the layer below (compare: behind).
         self.behind: set[int] = set()
         self.merge_refusal: str | None = None
+        #: Commit parents the forge reports (`gh api repos/../commits/<sha>`).
+        self.parents: dict[str, list[str]] = {}
+        #: Clean merges the fake forge's update-branch made (what mm's own
+        #: `git merge-tree` check would confirm; patched in by `_install`).
+        self.clean: set[str] = set()
+        self._updates = 0
 
     def _by_number(self, number: int) -> dict:
         return next(pr for pr in self.prs.values() if pr["number"] == number)
@@ -63,13 +70,26 @@ class FakeGh:
     def forge(self, argv, *, cwd=None):
         self.calls.append(argv[1:])
         verb = argv[1:3]
+        if argv[1] == "api" and "/commits/" in argv[2]:
+            sha = argv[2].rsplit("/", 1)[1]
+            if sha not in self.parents:
+                return subprocess.CompletedProcess(argv, 1, "", "Not Found")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.parents[sha]), "")
         if argv[1] == "api":
             upper_head = argv[2].rsplit("...", 1)[1]
             upper = next(pr for pr in self.prs.values() if pr["headRefOid"] == upper_head)
             behind_by = 3 if upper["number"] in self.behind else 0
             return subprocess.CompletedProcess(argv, 0, json.dumps({"behind_by": behind_by}), "")
         if verb == ["pr", "update-branch"]:
-            self.behind.discard(int(argv[3]))
+            # The forge merges the base branch's tip into the head: a new merge commit.
+            pr = self._by_number(int(argv[3]))
+            base = self.prs.get(pr["baseRefName"], {}).get("headRefOid", "0" * 40)
+            self._updates += 1
+            made = f"{self._updates:x}".rjust(40, "e")
+            self.parents[made] = [pr["headRefOid"], base]
+            self.clean.add(made)
+            pr["headRefOid"] = made
+            self.behind.discard(pr["number"])
             return subprocess.CompletedProcess(argv, 0, "", "")
         if verb == ["pr", "view"] and "statusCheckRollup" in argv:
             rows = self.rollup.get(int(argv[3]), [])
@@ -97,7 +117,14 @@ class FakeGh:
             self._by_number(int(argv[3]))["baseRefName"] = argv[5]
             return subprocess.CompletedProcess(argv, 0, "", "")
         if verb == ["pr", "merge"]:
-            self._merge(self._by_number(int(argv[3])))
+            pr = self._by_number(int(argv[3]))
+            if "--match-head-commit" in argv:
+                pinned = argv[argv.index("--match-head-commit") + 1]
+                if pinned != pr["headRefOid"]:
+                    return subprocess.CompletedProcess(
+                        argv, 1, "", "Head branch was modified. Review and try the merge again."
+                    )
+            self._merge(pr)
             return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(argv)
 
@@ -135,6 +162,16 @@ class FakeGh:
 def _install(monkeypatch, fake: FakeGh, *, with_stack: bool = True) -> None:
     monkeypatch.setattr(stacks, "_pr_tool", lambda: "gh")
     monkeypatch.setattr(stacks, "_run_forge", fake.forge)
+    # The fake forge's commits are not in any git repository, so mm's own clean-merge
+    # check is answered from what the fake made (tested for real in test_stacks).
+    monkeypatch.setattr(
+        stack_merge,
+        "_clean_merge",
+        lambda made, before, base_tip, **_kw: (
+            made in fake.clean and fake.parents.get(made) == [before, base_tip]
+        ),
+        raising=False,  # so these tests can also be run against an older stack_merge
+    )
     if with_stack:
         monkeypatch.setattr(gh_stack, "_gh", lambda: "gh")
         monkeypatch.setattr(gh_stack, "_run", fake.stack)
@@ -161,8 +198,17 @@ def _stack(source_repo, layers: int) -> tuple[list[int], list[str]]:
         if ids:
             fields.update(stacked_on=branches[-1], stacked_on_task=ids[-1])
         store.update_task_fields(conn, task_id, **fields)
-        # A layer with a pull request has been delivered; its worker is done.
+        # A layer with a pull request has been delivered; its worker is done. Its head,
+        # which FakeGh reports as the PR's head, was approved pinned and delivered.
         store.set_task_status(conn, task_id, "delivered")
+        approve_pinned(conn, task_id, f"{101 + index:040x}")
+        store.append_event(
+            conn,
+            kind="delivered",
+            payload={"task_id": task_id, "head_sha": f"{101 + index:040x}"},
+            run_id=run_id,
+            task_id=task_id,
+        )
         ids.append(task_id)
         branches.append(branch)
     return ids, branches
@@ -798,3 +844,407 @@ def test_the_forge_default_branch_is_read_from_ls_remote_symref(
     monkeypatch.setattr(repos.subprocess, "run", run)
     assert repos.forge_default_branch("/nowhere", "origin") == expected
     assert asked == [["git", "ls-remote", "--symref", "origin", "HEAD"]]
+
+
+# --------------------------------------------------------------------------- #
+# Only the reviewed head merges
+# --------------------------------------------------------------------------- #
+
+
+def test_a_commit_pushed_after_review_stops_the_merge_and_names_both_heads(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """Review item: the forge head must be the head that was reviewed and delivered.
+    A commit pushed after review is refused on both merge paths, before anything
+    merges, naming both heads."""
+    ids, branches = _stack(source_repo, 2)
+    fake = FakeGh(branches)
+    fake.prs[branches[1]]["headRefOid"] = "f" * 40  # pushed after delivery
+    _install(monkeypatch, fake)
+
+    for layer_by_layer in (False, True):
+        result = stack_merge.merge_stack(ids[1], layer_by_layer=layer_by_layer, sleep=_no_sleep)
+        if layer_by_layer:
+            # The bottom layer is still at its reviewed head, so it merges; the top stops.
+            assert [m["task_id"] for m in result.merged] == [ids[0]]
+            result = stack_merge.merge_stack(ids[1], layer_by_layer=True, sleep=_no_sleep)
+        assert "ffffffffffff" in result.stopped
+        assert f"{102:040x}"[:12] in result.stopped
+        assert "landed after review" in result.stopped
+        if not layer_by_layer:
+            assert fake.stack_calls("merge") == [] and fake.stack_calls("link") == []
+    assert fake.prs[branches[1]]["state"] == "OPEN"
+
+
+def test_the_refusal_names_the_way_to_a_fresh_review_of_the_new_head(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """Review 7, item 5: not `mm review show` of the old head: bring the forge head in
+    through the repository's own forge remote, review it, approve it pinned."""
+    ids, branches = _stack(source_repo, 1)
+    fake = FakeGh(branches)
+    fake.prs[branches[0]]["headRefOid"] = "f" * 40
+    _install(monkeypatch, fake)
+    stopped = stack_merge.merge_stack(ids[0], sleep=_no_sleep).stopped or ""
+    # Ruling 1: pull, then review, then approve the forge head once the worktree is at it.
+    # The repository's forge remote, not a hard-coded `origin`.
+    pull = stopped.index(f"pull --ff-only forge {branches[0]}")
+    show = stopped.index(f"mm review show {ids[0]}")
+    approve = stopped.index(
+        f"mm review approve {ids[0]} --head {'f' * 40}` once the worktree is at this commit"
+    )
+    assert pull < show < approve and "mm deliver" not in stopped
+
+
+def test_the_base_merge_mm_asked_for_is_accepted_by_its_exact_commit(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """`gh pr update-branch` (asked for by `mm stack merge`) moves the head to a merge of
+    the layer below into the reviewed head. mm records the exact commit it made, checked
+    by its parents, and accepts that commit and nothing else; a second update chains."""
+    ids, branches = _stack(source_repo, 2)
+    fake = FakeGh(branches)
+    fake.behind.add(102)
+    _install(monkeypatch, fake)
+    reviewed = fake.prs[branches[1]]["headRefOid"]
+
+    first = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert first.repaired
+    made = fake.prs[branches[1]]["headRefOid"]
+    (event,) = _events("pr_branch_updated", ids[1])
+    assert (event["from"], event["to"], event["base"]) == (reviewed, made, f"{101:040x}")
+
+    # The layer below moves again, so a second update is needed and is accepted too.
+    fake.behind.add(102)
+    again = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert again.repaired, again.stopped
+    assert _events("pr_branch_updated", ids[1])[-1]["from"] == made
+
+    done = stack_merge.merge_stack(ids[1], sleep=_no_sleep)
+    assert done.stopped is None, done.stopped
+    assert {m["task_id"] for m in done.merged} == set(ids)
+
+
+def test_a_forged_merge_into_the_reviewed_head_is_refused(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """Review 7, item 2 (reproduced): once mm had updated a layer, any two-parent commit
+    whose first parent was the reviewed head passed."""
+    ids, branches = _stack(source_repo, 2)
+    fake = FakeGh(branches)
+    fake.behind.add(102)
+    _install(monkeypatch, fake)
+    reviewed = fake.prs[branches[1]]["headRefOid"]
+    assert stack_merge.merge_stack(ids[0], sleep=_no_sleep).repaired
+
+    # Someone merges an arbitrary commit into the reviewed head and pushes it.
+    forged = "6" * 40
+    fake.prs[branches[1]]["headRefOid"] = forged
+    fake.parents[forged] = [reviewed, "bad0bad0" * 5]
+    refused = stack_merge.merge_stack(ids[1], sleep=_no_sleep)
+    assert "landed after review" in (refused.stopped or "")
+    assert fake.prs[branches[1]]["state"] == "OPEN"
+
+
+def test_an_update_mm_cannot_confirm_as_its_own_merge_is_not_accepted(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """The head after an update must be a merge of the layer below's tip into the head
+    that was updated; anything else (a push racing the update) needs a fresh review."""
+    ids, branches = _stack(source_repo, 2)
+    fake = FakeGh(branches)
+    fake.behind.add(102)
+    _install(monkeypatch, fake)
+    forge = fake.forge
+
+    def racing(argv, *, cwd=None):
+        answer = forge(argv, cwd=cwd)
+        if argv[1:3] == ["pr", "update-branch"]:
+            pr = fake.prs[branches[1]]
+            fake.parents[pr["headRefOid"]] = [pr["headRefOid"], "9" * 40]  # wrong parents
+        return answer
+
+    monkeypatch.setattr(stacks, "_run_forge", racing)
+    first = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert "could not confirm the commit the update made on PR #102" in (first.stopped or "")
+    assert _events("pr_branch_updated", ids[1])[-1]["to"] is None
+
+    refused = stack_merge.merge_stack(ids[1], sleep=_no_sleep)
+    assert "landed after review" in (refused.stopped or "")
+    assert fake.prs[branches[1]]["state"] == "OPEN"
+
+
+def test_a_hand_made_merge_with_the_right_parents_is_not_taken_for_the_update(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """Reviewer's attack: during the update-branch wait, someone pushes their own merge
+    of the layer below into the reviewed head (same parents, any tree). Only a commit
+    whose tree is the clean merge mm computes itself counts as mm's update."""
+    ids, branches = _stack(source_repo, 2)
+    fake = FakeGh(branches)
+    fake.behind.add(102)
+    _install(monkeypatch, fake)
+    forge = fake.forge
+
+    def hand_made(argv, *, cwd=None):
+        answer = forge(argv, cwd=cwd)
+        if argv[1:3] == ["pr", "update-branch"]:
+            fake.clean.discard(fake.prs[branches[1]]["headRefOid"])  # same parents, other tree
+        return answer
+
+    monkeypatch.setattr(stacks, "_run_forge", hand_made)
+    first = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert "could not confirm the commit the update made on PR #102" in (first.stopped or "")
+    assert _events("pr_branch_updated", ids[1])[-1]["to"] is None
+
+    monkeypatch.setattr(stacks, "_run_forge", forge)
+    refused = stack_merge.merge_stack(ids[1], sleep=_no_sleep)
+    assert "landed after review" in (refused.stopped or "")
+    assert fake.prs[branches[1]]["state"] == "OPEN"
+
+
+@pytest.mark.parametrize("with_delivery", [True, False])
+def test_a_later_changes_requested_withdraws_the_approval(
+    mm_home, source_repo, monkeypatch, with_delivery
+) -> None:
+    """Review 7, item 4 (reproduced): the newest verdict wins, with or without a
+    delivery on record."""
+    ids, branches = _stack(source_repo, 1)
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+    conn = init_db()
+    if not with_delivery:
+        conn.execute("DELETE FROM events WHERE kind = 'delivered'")
+    conn.execute(
+        "INSERT INTO reviews (task_id, base_sha, head_sha, verdict, findings, note, created_at)"
+        " VALUES (?, ?, ?, 'changes_requested', 'no', '', '2026-12-04T01:00:00+00:00')",
+        (ids[0], "1" * 40, fake.prs[branches[0]]["headRefOid"]),
+    )
+    conn.commit()
+    result = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert "newer review that requests changes" in (result.stopped or "")
+    assert fake.prs[branches[0]]["state"] == "OPEN"
+
+
+def test_an_approval_not_pinned_to_its_head_does_not_merge(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    ids, branches = _stack(source_repo, 1)
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+    head = fake.prs[branches[0]]["headRefOid"]
+    store.append_event(
+        init_db(),
+        kind="reviewed",
+        payload={"task_id": ids[0], "verdict": "approved", "head_sha": head, "pinned": False},
+        task_id=ids[0],
+    )
+    result = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert "was not pinned" in (result.stopped or "")
+    # Re-review condition 1: the exact command, with the forge's current head filled in.
+    assert f"mm review approve {ids[0]} --head {head}" in (result.stopped or "")
+    assert fake.prs[branches[0]]["state"] == "OPEN"
+
+    # With no review at all, the same command is named.
+    conn = init_db()
+    conn.execute("DELETE FROM reviews")
+    conn.commit()
+    result = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert "has no review on record" in (result.stopped or "")
+    assert f"mm review approve {ids[0]} --head {head}" in (result.stopped or "")
+
+
+def test_approving_with_head_takes_only_the_worktree_head(
+    mm_home, source_repo, monkeypatch, capsys
+) -> None:
+    """Ruling: `--head` is the worktree's HEAD, in full, the commit `mm review show`
+    displays. The forge's head is refused; approving HEAD while the forge is elsewhere
+    succeeds and says the merge will refuse until that commit is pulled and reviewed."""
+    from middle_manager.cli import main
+
+    ids, branches = _stack(source_repo, 1)
+    store.append_event(
+        init_db(),
+        kind="delivered",
+        payload={"task_id": ids[0], "head_sha": f"{101:040x}", "pr_url": "https://x/pull/101"},
+        task_id=ids[0],
+    )
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+    worktree_head = subprocess.run(
+        ["git", "-C", source_repo, "rev-parse", "HEAD"], capture_output=True, text=True
+    ).stdout.strip()
+    on_forge = fake.prs[branches[0]]["headRefOid"]
+    capsys.readouterr()
+
+    assert main(["review", "approve", str(ids[0]), "--head", on_forge]) == 1
+    err = capsys.readouterr().err
+    assert "head moved" in err and f"the worktree is at {worktree_head[:12]}" in err
+    count = init_db().execute("SELECT COUNT(*) FROM reviews WHERE task_id = ?", (ids[0],))
+    assert count.fetchone()[0] == 1  # only the fixture's approval
+
+    assert main(["review", "approve", str(ids[0]), "--head", worktree_head]) == 0
+    out = capsys.readouterr().out
+    assert stack_merge._approved_head(init_db(), ids[0])[0] == worktree_head
+    assert f"the pull request on the forge is at {on_forge[:12]}" in out
+    assert "will refuse until that commit is pulled into the worktree and reviewed" in out
+
+
+def test_with_the_worktree_gone_nothing_is_approved_or_offered_from_the_forge(
+    mm_home, source_repo, monkeypatch, capsys
+) -> None:
+    """Ruling 3: a pruned or closed worktree has no commit to review. Approve refuses
+    and says how a worktree comes back; the merge refusal never offers the forge sha."""
+    from middle_manager.cli import main
+
+    ids, branches = _stack(source_repo, 1)
+    store.update_task_fields(init_db(), ids[0], worktree_path=f"{source_repo}-pruned")
+    fake = FakeGh(branches)
+    fake.prs[branches[0]]["headRefOid"] = "f" * 40
+    _install(monkeypatch, fake)
+    capsys.readouterr()
+
+    assert main(["review", "approve", str(ids[0]), "--head", "f" * 40]) == 1
+    err = capsys.readouterr().err
+    assert "has no worktree" in err and "No mm command brings a worktree back" in err
+    assert f"`mm resume {ids[0]}` rebuilds one" in err
+    assert main(["review", "approve", str(ids[0])]) == 1
+
+    stopped = stack_merge.merge_stack(ids[0], sleep=_no_sleep).stopped or ""
+    assert "has no worktree" in stopped and "--head" not in stopped
+
+
+def test_one_pull_request_merges_only_at_the_checked_head(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """Review 7, item 3 (reproduced): a push between the check and `gh pr merge` merged.
+    The merge is pinned with `--match-head-commit`, and the head is read again first."""
+    ids, branches = _stack(source_repo, 1)
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+    forge = fake.forge
+    merges: list[list[str]] = []
+
+    def racing(argv, *, cwd=None):
+        if argv[1:3] == ["pr", "merge"]:
+            merges.append(argv)
+            fake.prs[branches[0]]["headRefOid"] = "f" * 40  # pushed at the last moment
+        return forge(argv, cwd=cwd)
+
+    monkeypatch.setattr(stacks, "_run_forge", racing)
+    result = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert merges and merges[0][merges[0].index("--match-head-commit") + 1] == f"{101:040x}"
+    assert "Head branch was modified" in (result.stopped or "")
+    assert fake.prs[branches[0]]["state"] == "OPEN"
+
+    # A push after the checks but before the merge stops it before the forge is asked.
+    fake.prs[branches[0]]["headRefOid"] = f"{101:040x}"
+    merges.clear()
+
+    def pushed_after_checks(argv, *, cwd=None):
+        if argv[1:3] == ["pr", "checks"]:
+            fake.prs[branches[0]]["headRefOid"] = "f" * 40
+        return forge(argv, cwd=cwd)
+
+    monkeypatch.setattr(stacks, "_run_forge", pushed_after_checks)
+    result = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert "moved from the checked head" in (result.stopped or "") and not merges
+
+
+def test_a_stack_merge_reads_every_head_again_and_says_loudly_if_one_moved(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """`gh stack merge` cannot be pinned: every head is read again right before it, and
+    the confirmation compares what merged with what was checked."""
+    ids, branches = _stack(source_repo, 2)
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+    forge = fake.forge
+
+    def pushed_after_checks(argv, *, cwd=None):
+        if argv[1:3] == ["pr", "checks"] and argv[3] == "102":
+            fake.prs[branches[1]]["headRefOid"] = "f" * 40
+        return forge(argv, cwd=cwd)
+
+    monkeypatch.setattr(stacks, "_run_forge", pushed_after_checks)
+    result = stack_merge.merge_stack(ids[1], sleep=_no_sleep)
+    assert "moved from the checked head" in (result.stopped or "")
+    assert fake.stack_calls("merge") == []
+
+    # A push the forge took during the stack merge itself: it merged, so say it loudly.
+    fake.prs[branches[1]]["headRefOid"] = f"{102:040x}"
+    monkeypatch.setattr(stacks, "_run_forge", forge)
+    stack = fake.stack
+
+    def racing_stack(argv, *, cwd=None, slug=None):
+        if argv[2] == "merge":
+            fake.prs[branches[1]]["headRefOid"] = "f" * 40
+        return stack(argv, cwd=cwd, slug=slug)
+
+    monkeypatch.setattr(gh_stack, "_run", racing_stack)
+    result = stack_merge.merge_stack(ids[1], sleep=_no_sleep)
+    assert "ALREADY MERGED AT AN UNCHECKED HEAD" in (result.stopped or "")
+    assert f"PR #102 merged at {'f' * 12}" in (result.stopped or "")
+
+
+def test_an_unreadable_forge_head_merges_nothing(mm_home, source_repo, monkeypatch) -> None:
+    ids, branches = _stack(source_repo, 2)
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+    forge = fake.forge
+
+    def flaky(argv, *, cwd=None):
+        # The re-read just before the stack merge (after linking) fails.
+        if fake.stack_calls("link") and argv[1:3] == ["pr", "view"] and argv[3] == branches[1]:
+            return subprocess.CompletedProcess(argv, 1, "", "HTTP 502")
+        return forge(argv, cwd=cwd)
+
+    monkeypatch.setattr(stacks, "_run_forge", flaky)
+    result = stack_merge.merge_stack(ids[1], sleep=_no_sleep)
+    assert "a head the forge did not report" in (result.stopped or "")
+    assert fake.stack_calls("merge") == []
+
+
+def test_only_full_shas_name_a_commit() -> None:
+    """Review 7 (reproduced): a 7-character prefix matched a different full commit."""
+    full = "abcdef1" + "f" * 33
+    assert stack_merge._same_commit(full, full.upper())
+    assert not stack_merge._same_commit("abcdef1" + "0" * 33, full)
+    assert not stack_merge._same_commit("abcdef1", full)
+    assert not stack_merge._same_commit(full[:12], full)
+
+
+def test_a_bitbucket_short_head_is_read_in_full_from_the_branch(monkeypatch) -> None:
+    """Bitbucket reports 12 characters. The branch tip is read with `git ls-remote` and
+    must start with them; a prefix is never matched against a commit mm already has."""
+    from middle_manager.stacks import Layer
+
+    tip = "abcdef123456" + "0" * 28
+    answers = {"forge": subprocess.CompletedProcess([], 2, "", "no such remote")}
+
+    def run(argv, **_kwargs):
+        remote = argv[4]
+        return answers.get(remote) or subprocess.CompletedProcess(
+            argv, 0, f"{tip}\trefs/heads/feature\n", ""
+        )
+
+    monkeypatch.setattr(stack_merge.subprocess, "run", run)
+
+    def layer(head: str) -> Layer:
+        return Layer(1, "t", "delivered", "feature", None, None, "approved", pr_head=head)
+
+    assert stack_merge._full_head(layer(tip[:12]), cwd="/repo") == tip
+    assert stack_merge._full_head(layer("abcdef999999"), cwd="/repo") is None
+    assert stack_merge._full_head(layer(tip.upper()), cwd="/repo") == tip
+
+
+def test_a_layer_with_no_review_on_record_is_not_merged(mm_home, source_repo, monkeypatch) -> None:
+    ids, branches = _stack(source_repo, 1)
+    conn = init_db()
+    conn.execute("DELETE FROM reviews")
+    conn.commit()
+    fake = FakeGh(branches)
+    _install(monkeypatch, fake)
+    result = stack_merge.merge_stack(ids[0], sleep=_no_sleep)
+    assert "has no review on record" in (result.stopped or "")
+    assert fake.prs[branches[0]]["state"] == "OPEN"

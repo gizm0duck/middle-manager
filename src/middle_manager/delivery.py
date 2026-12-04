@@ -323,9 +323,16 @@ def deliver(
         # the caller says otherwise; stacked PRs no longer depend on remembering.
         base = task["stacked_on"] or None
 
+    # The gate runs first on the head the worktree holds, so a delivery refused for
+    # want of a review resets nothing and records no cascade.
+    approved, reason = is_approved_at_head(task_id)
+    if not approved:
+        raise DeliveryError(f"refusing to deliver: {reason}")
+
     # A cascade may have rewritten this branch since the worker last touched it.
     # Delivering from a stale worktree force-pushes the cascade away, so move onto
-    # the remote first — or refuse, when both sides hold commits.
+    # the remote first — or refuse, when both sides hold commits. If that moves the
+    # head, the gate below asks for a review of the new one.
     from middle_manager import stacks
 
     cascaded = None
