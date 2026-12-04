@@ -329,11 +329,12 @@ A worker that learns its environment's limits by failing spends a turn per lesso
 and often reports the failure as a defect in the code. The brief states, in one
 short "Environment" list before the work:
 
-- **Which commands need the sandbox off**, by name: typically `mm` itself, build
-  and package tools that write outside the worktree (a shared cache, a toolchain
-  directory), and `git fetch` from a remote the sandbox doesn't reach. Say what the
+- **Which commands need the sandbox off**, by name: typically build and package
+  tools that write outside the worktree (a toolchain directory, a cache other than
+  uv's), and `git fetch` from a remote the sandbox doesn't reach. Say what the
   worker does when one is refused: record it under "Flagged, not done", never work
-  around it.
+  around it. `mm` and `uv` never belong on this list: every worker gets a writable
+  `MM_HOME` and `UV_CACHE_DIR`.
 - **Which checks cannot run there at all**, and who runs them instead: anything that
   needs a container runtime, integration-test secrets, or a validation that needs
   an interactive login. Name each one and say "CI runs it" or "the manager runs it
