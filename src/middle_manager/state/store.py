@@ -91,7 +91,8 @@ def get_run(conn: sqlite3.Connection, run_id: int) -> sqlite3.Row | None:
 
 
 #: Task statuses that mean a worker is on it, or about to be.
-_RUNNING = ("requested", "in_progress")
+RUNNING_STATUSES = ("requested", "in_progress")
+_RUNNING = RUNNING_STATUSES
 #: Task statuses that wait for the manager or the user to act.
 _WAITING = ("blocked", "worker_done", "worker_stopped", "needs_recovery")
 
@@ -233,14 +234,6 @@ def dependencies_of(conn: sqlite3.Connection, task_id: int) -> list[int]:
 # --------------------------------------------------------------------------- #
 
 
-def next_seq(conn: sqlite3.Connection, run_id: int | None) -> int:
-    row = conn.execute(
-        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id IS ?",
-        (run_id,),
-    ).fetchone()
-    return int(row[0]) + 1
-
-
 def append_event(
     conn: sqlite3.Connection,
     *,
@@ -249,13 +242,18 @@ def append_event(
     run_id: int | None = None,
     task_id: int | None = None,
 ) -> int:
-    seq = next_seq(conn, run_id)
+    # The next seq is read inside the INSERT itself. A write statement holds the
+    # database's write lock from its first step, so no other connection can take
+    # the same number between the read and the write. Reading it in a separate
+    # SELECT first let two writers (runner threads, the CLI) share a seq, and a
+    # `mm wait --after-seq` cursor then skipped the second event for good.
     cur = conn.execute(
         """
         INSERT INTO events (run_id, task_id, seq, kind, payload, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?
+        FROM events WHERE run_id IS ?
         """,
-        (run_id, task_id, seq, kind, json.dumps(payload), _now()),
+        (run_id, task_id, kind, json.dumps(payload), _now(), run_id),
     )
     conn.commit()
     return int(cur.lastrowid)

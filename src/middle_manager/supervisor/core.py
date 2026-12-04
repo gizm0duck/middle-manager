@@ -1779,8 +1779,9 @@ class Supervisor:
         tasks = store.list_tasks(conn, run_id)
         if not tasks:
             return False
-        terminal = {"worker_done", "blocked", "failed", "delivered", "closed", "cancelled"}
-        return all(t["status"] in terminal for t in tasks)
+        # Settled for now: no worker is on any task, so nothing more arrives until
+        # the manager acts. A stopped or recovering task waits on it too.
+        return all(t["status"] not in store.RUNNING_STATUSES for t in tasks)
 
     def wait_actionable(self, run_id: int, timeout: float = 30.0, after_seq: int = 0) -> dict:
         """Block until the run has actionable events newer than ``after_seq`` (a cursor).
@@ -1842,7 +1843,7 @@ class Supervisor:
                 # Process is gone but no result was recorded: never assume success.
                 store.update_runner(conn, row["id"], status="orphaned")
                 task = store.get_task(conn, row["task_id"])
-                if task and task["status"] in ("in_progress", "requested", "dispatched"):
+                if task and task["status"] in store.RUNNING_STATUSES:
                     store.set_task_status(conn, row["task_id"], "needs_recovery")
                     store.append_event(
                         conn,

@@ -41,7 +41,9 @@ from middle_manager.state import init_db
 DEFAULT_INTERVAL_SECONDS = 300.0
 
 # Statuses that mean "the manager owes this task an action" right now.
-NEEDS_ME = ("worker_done", "worker_stopped", "blocked", "needs_recovery")
+# A failed task is one too: its worker ended without a result, and only a resume
+# or a close moves it on. The board and the pickup context list it the same way.
+NEEDS_ME = ("worker_done", "worker_stopped", "blocked", "needs_recovery", "failed")
 
 # Statuses whose work has left the worktree, so a pull request may exist for it.
 PR_TRACKED = ("worker_done", "delivered")
