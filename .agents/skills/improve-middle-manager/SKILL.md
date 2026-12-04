@@ -144,7 +144,9 @@ make contribution-check BASE=origin/main
 ```
 
 This runs ruff lint and the format check, the test collection check, the test
-files the branch adds or changes, `mm hygiene check` over every commit and message
+files the branch adds or changes, the supervisor's signal and turn-limit tests
+again under the lowest supported Python (3.12, in its own `.venv312`) when `uv
+run` resolves a newer one, `mm hygiene check` over every commit and message
 since `BASE`, and gitleaks over the same commits. It must pass on the exact head
 you push. Paste the summary into Verification.
 

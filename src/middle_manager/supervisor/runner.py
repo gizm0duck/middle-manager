@@ -417,29 +417,45 @@ class RunnerGuardian:
         #: so no signal can reach a pid freed between the proof and the kill.
         self._reap_lock = threading.Lock()
 
-    def _leader_unreaped(self) -> bool | None:
-        """Whether the worker's leader is still this process's unreaped child.
+    def _unreaped(self) -> bool:
+        """True while the worker's leader is this process's child and not yet reaped.
 
-        True while it runs, False once it has exited but is not reaped yet (a
-        zombie), None when it is gone from this process's hands (reaped, or never
-        started). Never reaps: while the leader is unreaped its pid, and so its
-        process group's id, cannot be given to any other process.
+        Only this runner reaps it (:meth:`_reap`, and the abandon path), always
+        under ``_reap_lock``, and ``returncode`` is set by that reap. So, read under
+        the lock, an unset ``returncode`` proves the pid, and with it the process
+        group's id, has not been given to any other process: the kernel keeps an
+        unreaped child's pid, a zombie's included. Nothing here reaps, and nothing
+        needs a call missing from a supported Python (``os.waitid`` is absent on
+        macOS before 3.13).
         """
         proc = self._proc
-        if proc is None or proc.returncode is not None:
-            return None
+        return proc is not None and proc.returncode is None
+
+    def _leader_exited(self) -> bool:
+        """Whether the unreaped leader has exited (a zombie), read without reaping it."""
+        proc = self._proc
+        if proc is None:
+            return True
         try:
-            info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        except ChildProcessError:
-            return None
-        return info is None
+            done = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(proc.pid)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False  # unreadable: believed running, as procs.py believes a live pid
+        state = done.stdout.strip()
+        return not state or state.startswith("Z")
 
     def _signal_group(self, sig: int) -> bool:
         """Signal the worker's process group, only with proof it is still this turn's.
 
-        The proof: the group's leader is this process's own unreaped child, so its
-        pid (the group's id) cannot have been reused, and its start time still
-        reads as it did at launch when both can be read (the proof ``procs`` gives
+        The proof: the group's leader is this process's own child, not yet reaped
+        (:meth:`_unreaped`, checked under the lock every reap takes), so its pid,
+        the group's id, cannot have been reused; and its start time still reads as
+        it did at launch when both can be read (the proof ``procs`` gives
         everywhere else). The group is signalled even when its leader has exited:
         a child left in the group is still this turn's worker. Returns whether the
         signal was sent.
@@ -448,7 +464,7 @@ class RunnerGuardian:
         if proc is None:
             return False
         with self._reap_lock:
-            if self._leader_unreaped() is None:
+            if not self._unreaped():
                 return False
             if self._pid_started is not None:
                 now = procs.process_started(proc.pid)
@@ -461,14 +477,20 @@ class RunnerGuardian:
             return True
 
     def _reap(self) -> None:
-        """Wait for the worker's leader to exit, then reap it, never while it is signalled."""
+        """Wait for the worker's leader to exit and reap it, never while it is signalled.
+
+        Each look is a non-blocking reap under the lock every signal takes, so no
+        signal can fall between a proof and the pid being freed.
+        """
         proc = self._proc
         assert proc is not None
-        with contextlib.suppress(ChildProcessError, OSError):
-            # Wait without reaping: the reap itself happens under the lock below.
-            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
-        with self._reap_lock:
-            proc.wait()
+        pause = 0.01
+        while True:
+            with self._reap_lock:
+                if proc.poll() is not None:
+                    return
+            time.sleep(pause)
+            pause = min(pause * 2, 0.2)
 
     def interrupt(self) -> None:
         """Request a cooperative stop of the running worker."""
@@ -481,10 +503,11 @@ class RunnerGuardian:
         A leader that exited while a child in its group still holds the output
         has not ended its turn; that child is what a stop has to reach.
         """
-        state = self._leader_unreaped()
-        if state is None:
+        if not self._unreaped():
             return False
-        return state or not self._output_ended.is_set()
+        if not self._output_ended.is_set():
+            return True
+        return not self._leader_exited()
 
     def kill(self) -> None:
         """Stop the worker's whole process group now, for a worker that ignored the interrupt."""

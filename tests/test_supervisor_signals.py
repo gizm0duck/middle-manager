@@ -251,6 +251,9 @@ def test_ctrl_c_on_supervisor_serve_drains_once_and_reaches_workers_only_through
         stderr=subprocess.STDOUT,
         text=True,
         start_new_session=True,  # its own group, as a terminal's foreground job is
+        # A terminal's foreground job has SIGINT at its default, whatever this test
+        # runner inherited (a background job of a script has it ignored).
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
     )
     try:
         _wait_for(lambda: _ping_ok(), what="the supervisor to listen")
@@ -309,7 +312,13 @@ def test_a_worker_launched_with_sigint_handled_is_started_as_it_was(mm_home) -> 
     from middle_manager.supervisor.runner import interruptible_argv
 
     argv = [sys.executable, "-c", "pass"]
-    assert interruptible_argv(argv, dict(os.environ)) == argv
+    # Handled, as in a supervisor started from a terminal, whatever this test
+    # runner inherited (a background job of a script has SIGINT ignored).
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        assert interruptible_argv(argv, dict(os.environ)) == argv
+    finally:
+        signal.signal(signal.SIGINT, previous)
     previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         wrapped = interruptible_argv(argv, dict(os.environ))
