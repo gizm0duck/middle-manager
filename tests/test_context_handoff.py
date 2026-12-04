@@ -1,0 +1,606 @@
+"""The low-context handoff: the figure, the once-per-stage nudge, the compaction hooks,
+and how `mm setup` wires the hooks and the status line without replacing anyone's."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from middle_manager import cli, context_window, handoff, hooks
+from middle_manager.config import ConfigError, ContextPolicy, MMConfig, load_config, save_config
+from middle_manager.setup import doctor, harness_hooks, statusline, wizard
+from middle_manager.state import init_db
+
+ROOT = Path(__file__).resolve().parents[1]
+SID = "0f3c2a9e-1111-4222-8333-944455556666"
+
+
+@pytest.fixture
+def home(mm_home, monkeypatch):
+    monkeypatch.delenv("MM_DEV", raising=False)
+    monkeypatch.delenv("MM_WORKER", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        handoff, "supervisor_status", lambda: {"reachable": False, "socket": "/nowhere"}
+    )
+    return mm_home
+
+
+def _status_line(left: float | None, *, sid: str = SID, where: Path | None = None) -> dict:
+    window: dict = {"context_window_size": 1_000_000}
+    if left is not None:
+        used = 100 - left
+        window.update(
+            remaining_percentage=left,
+            used_percentage=used,
+            total_input_tokens=int(400_000 * used / 100),
+        )
+    return {
+        "session_id": sid,
+        "transcript_path": "/nowhere.jsonl",
+        "workspace": {"project_dir": str(where) if where else None},
+        "model": {"display_name": "Opus"},
+        "context_window": window,
+    }
+
+
+def _record(home: Path, left: float, sid: str = SID) -> None:
+    assert context_window.record_status_line(_status_line(left, sid=sid, where=home.parent))
+
+
+def _tool_call(sid: str = SID, **extra) -> str:
+    return json.dumps({"session_id": sid, "hook_event_name": "PostToolUse", **extra})
+
+
+def _context(response: dict) -> str | None:
+    return (response.get("hookSpecificOutput") or {}).get("additionalContext")
+
+
+# --------------------------------------------------------------------------- #
+# The figure
+
+
+def test_the_status_line_records_the_figure_per_session(home) -> None:
+    path = context_window.record_status_line(_status_line(62.5, where=home.parent))
+
+    assert path == home / "sessions" / SID / "context.json"
+    record = json.loads(path.read_text())
+    assert record["remaining_percentage"] == 62.5
+    assert record["source"] == "status line"
+    # used 37.5% of 150,000 tokens: the auto-compact window is 400k, not the 1M model
+    assert record["compact_window"] == 400_000
+
+
+def test_the_status_line_records_nothing_without_a_figure_or_outside_the_installation(
+    home,
+) -> None:
+    assert context_window.record_status_line(_status_line(None, where=home.parent)) is None
+    elsewhere = Path("/elsewhere/another-project")  # a session in another project
+    assert context_window.record_status_line(_status_line(50, where=elsewhere)) is None
+    assert context_window.record_status_line({"context_window": {}}) is None
+    bad = _status_line(50, sid="../../escape", where=home.parent)
+    assert context_window.record_status_line(bad) is None
+    assert not (home / "sessions").exists()
+
+
+def test_mm_context_statusline_records_and_prints_a_short_line(home, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(sys, "stdin", _Stdin(json.dumps(_status_line(71, where=home.parent))))
+    assert cli.main(["context", "statusline"]) == 0
+    assert capsys.readouterr().out.strip() == "Opus  context 71% left"
+    assert context_window.recorded(SID)["remaining_percentage"] == 71
+
+
+class _Stdin:
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def read(self) -> str:
+        return self._text
+
+    def isatty(self) -> bool:
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# The nudge: each stage said once per session
+
+
+def test_each_stage_is_said_once_per_session(home) -> None:
+    _record(home, 55)
+    assert hooks.handle_hook_stdin("PostToolUse", _tool_call()) == {}
+
+    _record(home, 39)
+    first = hooks.handle_hook_stdin("PostToolUse", _tool_call())
+    assert first["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    save = _context(first)
+    assert "about 39% of this session's context is left" in save
+    assert "start no new work" in save and "let the work already in flight" in save
+    assert f"./bin/mm handoff --session {SID}" in save
+    assert str(home / "sessions" / SID / "pickup.md") in save
+
+    _record(home, 30)
+    assert hooks.handle_hook_stdin("PostToolUse", _tool_call()) == {}
+    prompt = json.dumps({"session_id": SID, "hook_event_name": "UserPromptSubmit"})
+    assert hooks.handle_hook_stdin("UserPromptSubmit", prompt) == {}
+
+    _record(home, 14)
+    second = hooks.handle_hook_stdin("UserPromptSubmit", prompt)
+    assert second["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
+    pause = _context(second)
+    assert "compaction is close" in pause and "pause notice" in pause
+    assert f"./bin/mm context pause --session {SID}" in pause
+
+    _record(home, 9)
+    assert hooks.handle_hook_stdin("PostToolUse", _tool_call()) == {}
+
+
+def test_a_session_back_above_the_line_is_told_again_next_time(home) -> None:
+    _record(home, 35)
+    assert _context(hooks.handle_hook_stdin("PostToolUse", _tool_call()))
+    _record(home, 90)  # compacted
+    assert hooks.handle_hook_stdin("PostToolUse", _tool_call()) == {}
+    _record(home, 38)
+    assert "38%" in _context(hooks.handle_hook_stdin("PostToolUse", _tool_call()))
+
+
+def test_two_sessions_keep_their_own_stage(home) -> None:
+    other = "aaaabbbb-cccc-dddd-eeee-ffff00001111"
+    _record(home, 35)
+    _record(home, 35, sid=other)
+    assert _context(hooks.handle_hook_stdin("PostToolUse", _tool_call()))
+    assert _context(hooks.handle_hook_stdin("PostToolUse", _tool_call(sid=other)))
+
+
+def test_thresholds_come_from_the_config(home) -> None:
+    cfg = MMConfig()
+    cfg.context = ContextPolicy(save_at=60, pause_at=30)
+    save_config(cfg)
+    _record(home, 55)
+    assert "the line is 60%" in _context(hooks.handle_hook_stdin("PostToolUse", _tool_call()))
+    _record(home, 29)
+    assert "compaction is close" in _context(hooks.handle_hook_stdin("PostToolUse", _tool_call()))
+
+
+@pytest.mark.parametrize(
+    ("save_at", "pause_at"), [(40, 40), (15, 40), (100, 15), (40, 0), (-1, 15)]
+)
+def test_thresholds_must_be_ordered_percentages(save_at, pause_at) -> None:
+    cfg = MMConfig()
+    cfg.context = ContextPolicy(save_at=save_at, pause_at=pause_at)
+    with pytest.raises(ConfigError, match="context"):
+        cfg.validate()
+
+
+def test_mm_config_context_changes_the_thresholds(home, capsys) -> None:
+    save_config(MMConfig())
+    assert cli.main(["config", "context", "--save-at", "50", "--pause-at", "20"]) == 0
+    assert "hand off at 50% left, pause at 20%" in capsys.readouterr().out
+    assert load_config().context == ContextPolicy(save_at=50, pause_at=20)
+
+
+def test_no_nudge_for_a_subagent_in_development_or_without_inputs(home, monkeypatch) -> None:
+    _record(home, 20)
+    sub = _tool_call(agent_id="agent-1", agent_type="Explore")
+    assert hooks.handle_hook_stdin("PostToolUse", sub) == {}
+    assert hooks.handle_hook_stdin("PostToolUse", "{}") == {}
+    assert hooks.handle_hook_stdin("PostToolUse", "not json") == {}
+    assert hooks.handle_hook_stdin("PostToolUse", _tool_call(sid="../x")) == {}
+    monkeypatch.setenv("MM_DEV", "1")
+    assert hooks.handle_hook_stdin("PostToolUse", _tool_call()) == {}
+
+
+def test_tool_calls_and_prompts_are_not_written_to_the_event_log(home) -> None:
+    conn = init_db()
+    before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+    hooks.handle_hook_stdin("PostToolUse", _tool_call(tool_response={"stdout": "x" * 5000}))
+    hooks.handle_hook_stdin("UserPromptSubmit", json.dumps({"prompt": "private words"}))
+    assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == before
+
+
+def test_a_worker_never_runs_the_context_commands(home, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("MM_WORKER", "1")
+    monkeypatch.setattr(sys, "stdin", _Stdin(json.dumps(_status_line(20, where=home.parent))))
+    assert cli.main(["context", "record"]) == 0
+    assert cli.main(["hook", "post-tool-use"]) == 0
+    assert capsys.readouterr().out == ""
+    assert not (home / "sessions").exists()
+
+
+# --------------------------------------------------------------------------- #
+# The transcript fallback
+
+
+def _claude_transcript(path: Path, *entries: dict) -> Path:
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries))
+    return path
+
+
+def _assistant(tokens: int, *, sidechain: bool = False) -> dict:
+    return {
+        "type": "assistant",
+        "isSidechain": sidechain,
+        "message": {
+            "usage": {
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 1_000,
+                "cache_read_input_tokens": tokens - 1_010,
+                "output_tokens": 500,
+            }
+        },
+    }
+
+
+def test_the_transcript_stands_in_when_no_status_line_recorded(home, tmp_path) -> None:
+    cfg = MMConfig()
+    cfg.context = ContextPolicy(window_tokens=400_000)
+    save_config(cfg)
+    transcript = _claude_transcript(
+        tmp_path / "t.jsonl",
+        _assistant(100_000),
+        _assistant(260_000),
+        _assistant(390_000, sidechain=True),  # a subagent's usage is not the session's
+        {"type": "user", "message": {"content": "hi"}},
+    )
+    reading = context_window.transcript_reading(str(transcript))
+    assert reading is not None and reading.left == pytest.approx(35.0)
+    assert reading.source == "estimated from the transcript"
+
+    response = hooks.handle_hook_stdin("PostToolUse", _tool_call(transcript_path=str(transcript)))
+    assert "about 35%" in _context(response)
+    assert "estimated from the transcript" in _context(response)
+
+
+def test_the_transcript_says_nothing_after_a_compaction(home, tmp_path) -> None:
+    transcript = _claude_transcript(
+        tmp_path / "t.jsonl",
+        _assistant(390_000),
+        {"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"},
+    )
+    assert context_window.transcript_reading(str(transcript)) is None
+    assert context_window.transcript_reading("/no/such/file.jsonl") is None
+    assert context_window.transcript_reading(None) is None
+
+
+def test_the_transcript_window_falls_back_to_what_a_status_line_reported(
+    home, tmp_path, monkeypatch
+) -> None:
+    transcript = _claude_transcript(tmp_path / "t.jsonl", _assistant(100_000))
+    assert context_window.transcript_reading(str(transcript)).left == pytest.approx(50.0)
+
+    monkeypatch.setenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1M")
+    assert context_window.transcript_reading(str(transcript)).left == pytest.approx(90.0)
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+
+    _record(home, 80, sid="another-session")  # 20% of 80,000 tokens: a 400k window
+    assert context_window.transcript_reading(str(transcript)).left == pytest.approx(75.0)
+
+
+def test_a_codex_rollout_gives_its_own_window(home, tmp_path) -> None:
+    def token_count(total: int) -> dict:
+        return {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"total_tokens": total * 9},
+                    "last_token_usage": {"total_tokens": total},
+                    "model_context_window": 200_000,
+                },
+            },
+        }
+
+    rollout = _claude_transcript(
+        tmp_path / "rollout.jsonl", token_count(50_000), token_count(150_000)
+    )
+    reading = context_window.transcript_reading(str(rollout))
+    assert reading is not None and reading.left == pytest.approx(25.0)
+
+    compacted = _claude_transcript(
+        tmp_path / "rollout2.jsonl", token_count(150_000), {"type": "compacted", "payload": {}}
+    )
+    assert context_window.transcript_reading(str(compacted)) is None
+
+
+# --------------------------------------------------------------------------- #
+# Before and after the compaction
+
+
+def test_mm_handoff_session_writes_this_sessions_pickup(home, capsys) -> None:
+    init_db()
+    assert cli.main(["handoff", "--session", "../../etc"]) == 2
+    assert not (home / "memory" / "handoff.md").exists()  # refused before writing anything
+
+    assert cli.main(["handoff", "--session", SID]) == 0
+    pickup = home / "sessions" / SID / "pickup.md"
+    text = pickup.read_text()
+    assert text.startswith(f"# Pickup for manager session {SID}")
+    assert "Last saved: 20" in text and "Newest update wins" in text
+    assert "## How to resume" in text and "Pick up where we left off" in text
+    assert "## Snapshot" in text
+    assert str(pickup) in capsys.readouterr().err
+
+
+def test_pre_compact_tells_the_summary_to_name_the_pickup_first(home) -> None:
+    init_db()
+    context_window.write_pickup(SID, "snapshot", "prompt")
+    out = hooks.hook_stdout("PreCompact", json.dumps({"session_id": SID, "trigger": "auto"}))
+
+    assert not out.startswith("{")  # plain text: PreCompact stdout is summary guidance
+    pickup = home / "sessions" / SID / "pickup.md"
+    assert f"the first line of the summary must name this session's pickup file, {pickup}" in out
+    assert "whether a pause notice went out" in out
+
+
+def test_pre_compact_writes_a_pickup_when_no_handoff_ran(home) -> None:
+    init_db()
+    out = hooks.hook_stdout("PreCompact", json.dumps({"session_id": SID, "trigger": "manual"}))
+    pickup = home / "sessions" / SID / "pickup.md"
+    assert pickup.exists()
+    assert "Written by the pre-compaction hook" in pickup.read_text()
+    assert str(pickup) in out
+
+    assert "no pickup file was saved" in hooks.hook_stdout("PreCompact", "{}")
+
+
+def test_session_start_after_a_compaction_leads_with_the_pickup(home) -> None:
+    init_db()
+    pickup = context_window.write_pickup(SID, "snapshot", "prompt")
+    _record(home, 12)
+    hooks.handle_hook_stdin("PostToolUse", _tool_call())
+    context_window.mark_paused(SID)
+    paused_at = (home / "sessions" / SID / "paused").read_text().strip()
+
+    response = hooks.handle_hook_stdin(
+        "SessionStart", json.dumps({"session_id": SID, "source": "compact"})
+    )
+    context = _context(response)
+    assert context.startswith("Middle Manager: this session was just compacted.")
+    assert f"1. Read the pickup file {pickup} in full." in context
+    assert f"a pause notice went out at {paused_at}" in context
+    assert "3. Continue from its next steps" in context
+    # the figure, stage and pause marker described the window before the compaction
+    for name in ("context.json", "stage", "paused"):
+        assert not (home / "sessions" / SID / name).exists()
+
+    again = _context(
+        hooks.handle_hook_stdin(
+            "SessionStart", json.dumps({"session_id": SID, "source": "compact"})
+        )
+    )
+    assert "no pause notice went out before this compaction" in again
+
+
+def test_session_start_on_a_fresh_session_has_no_resume_steps(home) -> None:
+    init_db()
+    context_window.write_pickup(SID, "snapshot", "prompt")
+    response = hooks.handle_hook_stdin(
+        "SessionStart", json.dumps({"session_id": SID, "source": "startup"})
+    )
+    assert "just compacted" not in (_context(response) or "")
+
+
+def test_a_cleared_session_is_pointed_at_the_newest_pickup_and_told_to_check_it(home) -> None:
+    init_db()
+    old = "11111111-2222-3333-4444-555555555555"
+    pickup = context_window.write_pickup(old, "snapshot", "prompt")
+    context = _context(
+        hooks.handle_hook_stdin("SessionStart", json.dumps({"session_id": SID, "source": "clear"}))
+    )
+    assert "this session was just cleared" in context
+    assert str(pickup) in context and f"from session {old}" in context
+    assert "check it is yours" in context
+
+
+def test_mm_context_pause_show_and_unpause(home, capsys) -> None:
+    _record(home, 14)
+    assert cli.main(["context", "pause"]) == 0  # the most recently recorded session
+    assert f"pause marker set for session {SID}" in capsys.readouterr().out
+    assert cli.main(["context", "show", "--session", SID]) == 0
+    shown = capsys.readouterr().out
+    assert "14% left (status line" in shown and "pause notice: went out at" in shown
+    assert cli.main(["context", "unpause", "--session", SID]) == 0
+    assert "cleared" in capsys.readouterr().out
+    assert not (home / "sessions" / SID / "paused").exists()
+
+
+# --------------------------------------------------------------------------- #
+# The status line: one line added, never replaced
+
+
+def _launcher(root: Path) -> None:
+    """A bin/mm for the installation under test that runs this checkout's mm."""
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    launcher = bin_dir / "mm"
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m middle_manager "$@"\n')
+    launcher.chmod(0o755)
+
+
+def _user_settings(command: str) -> Path:
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"theme": "dark", "statusLine": {"type": "command", "command": command}})
+    )
+    return path
+
+
+def test_setup_adds_one_line_to_the_users_status_line_and_its_output_passes_through(
+    home, tmp_path
+) -> None:
+    _launcher(home.parent)
+    script = tmp_path / "status.sh"
+    original = (
+        "#!/usr/bin/env bash\n"
+        "# the user's own status line\n"
+        "input=$(cat)\n"
+        "model=$(printf '%s' \"$input\" | python3 -c "
+        '\'import json,sys; print(json.load(sys.stdin)["model"]["display_name"])\')\n'
+        'echo "[$model] all mine"\n'
+    )
+    script.write_text(original)
+    settings = _user_settings(f"bash {script}")
+    payload = json.dumps(_status_line(33, where=home.parent))
+    env = {**os.environ, "MM_HOME": str(home), "PYTHONPATH": str(ROOT / "src")}
+
+    def run() -> str:
+        done = subprocess.run(
+            ["bash", str(script)],
+            input=payload,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        return done.stdout
+
+    before = run()
+    assert statusline.inspect().status == statusline.ADDABLE
+
+    result = statusline.install()
+    assert result.status == statusline.ADDED
+    assert Path(result.backup).read_text() == original
+    lines = script.read_text().splitlines()
+    assert lines[2] == "input=$(cat)"
+    assert statusline.MARKER in lines[3] and "context record" in lines[3]
+    assert json.loads(settings.read_text())["statusLine"]["command"] == f"bash {script}"
+
+    assert run() == before == "[Opus] all mine\n"
+    assert context_window.recorded(SID)["remaining_percentage"] == 33
+
+    again = statusline.install()
+    assert again.status == statusline.RECORDING
+    assert script.read_text().count(statusline.MARKER) == 1
+
+
+def test_a_status_line_mm_cannot_edit_is_left_alone_with_the_line_to_add(home, tmp_path) -> None:
+    settings = _user_settings("jq -r '.model.display_name'")
+    before = settings.read_text()
+    result = statusline.install()
+    assert result.status == statusline.MANUAL
+    assert "context record" in result.line
+    assert settings.read_text() == before
+
+    script = tmp_path / "reads-differently.sh"
+    script.write_text("#!/bin/sh\nread -r line\necho hi\n")
+    _user_settings(f"sh {script}")
+    assert statusline.install().status == statusline.MANUAL
+    assert script.read_text() == "#!/bin/sh\nread -r line\necho hi\n"
+
+
+def test_with_no_status_line_setup_sets_mms_own_and_keeps_local_settings(home) -> None:
+    local = home.parent / ".claude" / "settings.local.json"
+    local.parent.mkdir(parents=True)
+    local.write_text(json.dumps({"permissions": {"allow": ["Bash(ls:*)"]}}))
+
+    result = statusline.install()
+    assert result.status == statusline.INSTALLED
+    data = json.loads(local.read_text())
+    assert data["permissions"] == {"allow": ["Bash(ls:*)"]}
+    assert data["statusLine"]["command"].endswith("bin/mm context statusline")
+    assert statusline.inspect().status == statusline.RECORDING
+
+    local.write_text("{ not json")
+    other = home.parent / ".claude" / "settings.json"
+    other.write_text("{}")
+    assert statusline.install().status == statusline.MANUAL
+    assert local.read_text() == "{ not json"
+
+
+# --------------------------------------------------------------------------- #
+# Install wiring
+
+
+def _claude_only() -> dict:
+    harness = {
+        "name": "claude",
+        "kind": "harness",
+        "path": "/usr/bin/claude",
+        "version": "1.0.0",
+        "authenticated": True,
+        "available": True,
+        "detail": "",
+    }
+    return {"harnesses": [harness], "requirements": [], "companions": []}
+
+
+def test_the_repository_wires_every_hook_for_both_harnesses() -> None:
+    claude = json.loads((ROOT / ".claude" / "settings.json").read_text())["hooks"]
+    for event, argument in harness_hooks.CLAUDE_EVENTS.items():
+        commands = [h["command"] for e in claude[event] for h in e["hooks"]]
+        assert f"./bin/mm hook {argument}" in commands, event
+    assert "statusLine" not in json.loads((ROOT / ".claude" / "settings.json").read_text())
+    codex = json.loads((ROOT / ".codex" / "hooks.json").read_text())["hooks"]
+    for event, argument in harness_hooks.CODEX_EVENTS.items():
+        commands = [h["command"] for e in codex[event] for h in e["hooks"]]
+        assert any(c.endswith(f'bin/mm" hook {argument}') for c in commands), event
+
+
+def test_setup_merges_missing_hooks_and_keeps_the_users_own(home) -> None:
+    settings = home.parent / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    own = {"type": "command", "command": "./scripts/lint-on-save.sh"}
+    settings.write_text(
+        json.dumps(
+            {
+                "model": "opus",
+                "hooks": {
+                    "PostToolUse": [{"matcher": "Write", "hooks": [own]}],
+                    "SessionStart": [
+                        {"hooks": [{"type": "command", "command": "./bin/mm hook session-start"}]}
+                    ],
+                },
+            }
+        )
+    )
+    results = {r["harness"]: r for r in harness_hooks.ensure()}
+    assert set(results["claude"]["added"]) == {
+        "Stop",
+        "SessionEnd",
+        "PostToolUse",
+        "UserPromptSubmit",
+        "PreCompact",
+    }
+    data = json.loads(settings.read_text())
+    assert data["model"] == "opus"
+    assert data["hooks"]["PostToolUse"][0] == {"matcher": "Write", "hooks": [own]}
+    assert len(data["hooks"]["SessionStart"]) == 1
+    assert all(r.get("added") == [] for r in harness_hooks.ensure())
+
+    settings.write_text("{ broken")
+    assert {r["harness"]: r for r in harness_hooks.ensure()}["claude"]["error"] == "unreadable"
+    assert settings.read_text() == "{ broken"
+
+
+def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
+    home, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(wizard, "discover", _claude_only)
+    assert cli.main(["setup", "--non-interactive", "--skip-tools"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "hooks: added SessionStart, Stop, SessionEnd, PostToolUse, UserPromptSubmit, PreCompact"
+        in out
+    )
+    assert "status line: set mm's own status line" in out
+
+    report = doctor.render_text(doctor.collect())
+    assert "Low-context handoff:" in report
+    assert "hand off at 40% of context left, pause at 15%" in report
+    assert "claude   [ok] hooks: SessionStart, Stop, SessionEnd, PostToolUse" in report
+    assert "status   [ok] mm's own status line" in report
+
+
+def test_setup_can_leave_the_status_line_alone(home, monkeypatch, capsys, tmp_path) -> None:
+    monkeypatch.setattr(wizard, "discover", _claude_only)
+    script = tmp_path / "status.sh"
+    script.write_text("#!/bin/bash\ninput=$(cat)\necho hi\n")
+    _user_settings(f"bash {script}")
+    assert cli.main(["setup", "--non-interactive", "--skip-tools", "--skip-statusline"]) == 0
+    assert "status line: left as it is" in capsys.readouterr().out
+    assert script.read_text() == "#!/bin/bash\ninput=$(cat)\necho hi\n"

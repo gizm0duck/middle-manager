@@ -44,3 +44,6 @@ Thumbs.db
 # Review surfaces and their feedback/pid sidecars are local working files, not a
 # tracker to commit (see AGENTS.md "No trackers in the repo").
 .lavish/
+
+# Claude Code settings for this machine only; `mm setup` may set the status line here.
+.claude/settings.local.json

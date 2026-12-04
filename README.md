@@ -118,6 +118,13 @@ works end to end right now:
   so I can review the approach *early*, catch a wrong turn while it's still cheap to fix,
   and nudge them back on course — all without breaking their concentration or bugging you
   for a status update. (Machine-local and gitignored — your business stays yours.)
+- **A compaction doesn't make me forget.** When my own context drops to 40%, a hook
+  tells me: I take on nothing new, let what's running finish, and write a pickup
+  file for this session, which I keep current from then on. When the conversation
+  is compacted, I'm handed that file and pick up where I was. Setup adds one line
+  to your status line script so it records how much context is left (your script
+  is backed up first, and its output doesn't change); `--skip-statusline` opts
+  out.
 - **Cross-repo aware.** Multi-repo runs are modeled as one run of dependency-linked
   tasks, and I can compute a rollout order (`mm plan rollout`) so shared-contract
   changes ship in a sane sequence.
@@ -199,6 +206,7 @@ hidden. Peek behind the curtain anytime:
 
 ```bash
 mm doctor                              # harnesses, capability-matrix drift, schema
+mm context show                        # how much of my context is left, and my pickup file
 mm setup --non-interactive --manager-provider claude --worker-provider codex
 mm config assessments --completed-runs 5 --max-days 14 --cooldown-days 7
 mm config claude --reset                # restore the documented worker tool profile

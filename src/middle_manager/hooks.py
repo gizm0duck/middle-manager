@@ -24,7 +24,15 @@ LIFECYCLE_EVENTS = (
     "notification",
     "pre_tool",
     "post_tool",
+    "post_tool_use",
+    "user_prompt_submit",
+    "pre_compact",
 )
+
+#: Events that fire on every tool call or prompt. They only check the context left
+#: (``context_window.nudge``) and record nothing: their payloads carry tool output and
+#: the user's prompt, and one database row per tool call is noise.
+CONTEXT_EVENTS = {"post_tool_use": "PostToolUse", "user_prompt_submit": "UserPromptSubmit"}
 
 
 def _normalize(event: str) -> str:
@@ -35,6 +43,20 @@ def _normalize(event: str) -> str:
 def handle_hook(event: str, payload: dict[str, Any]) -> dict:
     """Record a lifecycle hook and return provider-compatible steering."""
     normalized = _normalize(event)
+    if normalized in CONTEXT_EVENTS:
+        notice = None
+        with contextlib.suppress(Exception):  # a hook must never break the harness
+            from middle_manager import context_window
+
+            notice = context_window.nudge(payload)
+        if not notice:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": CONTEXT_EVENTS[normalized],
+                "additionalContext": notice,
+            }
+        }
     conn = init_db()
     task_id = payload.get("task_id")
     run_id = payload.get("run_id")
@@ -58,7 +80,7 @@ def handle_hook(event: str, payload: dict[str, Any]) -> dict:
     # blocking continuation at Stop. The stop-active guard is supplied by the
     # harness and prevents the continuation from recursively triggering itself.
     if normalized == "session_start":
-        context = session_start_context(conn)
+        context = session_start_context(conn, payload)
         if context:
             result["hookSpecificOutput"] = {
                 "hookEventName": "SessionStart",
@@ -71,11 +93,14 @@ def handle_hook(event: str, payload: dict[str, Any]) -> dict:
     return result
 
 
-def session_start_context(conn) -> str | None:
+def session_start_context(conn, payload: dict[str, Any] | None = None) -> str | None:
     """What a (re)starting manager needs to know before its first reply.
 
     Fires on a fresh session *and* after a compaction, so it carries the durable
     pickup context: open todos, live work, team health — plus any due assessment.
+    After a compaction or a ``/clear`` (``payload["source"]``) it leads with this
+    session's pickup file and the three steps to resume from it
+    (``context_window.resume_context``).
 
     The whole context stays within ``handoff.SESSION_CONTEXT_BUDGET`` characters. Live
     state (open runs, a due assessment, what the user asked for in the Command Center)
@@ -85,6 +110,20 @@ def session_start_context(conn) -> str | None:
     from middle_manager import assessments, handoff
 
     parts: list[handoff.ContextPart] = []
+    with contextlib.suppress(Exception):  # a hook must never break the harness
+        from middle_manager import context_window
+
+        resume = context_window.resume_context(payload or {})
+        if resume:
+            parts.append(
+                handoff.ContextPart(
+                    resume.splitlines(),
+                    handoff.PRIORITY_LIVE,
+                    "resume steps",
+                    "mm context show",
+                    block="resume",
+                )
+            )
     with contextlib.suppress(Exception):  # a hook must never break the harness
         parts.extend(handoff.session_parts(handoff.collect(conn)))
     assessment = assessments.hook_context(conn, evidence_limit=handoff.SESSION_EVIDENCE_CHARS)
@@ -198,11 +237,42 @@ def stop_block_reason(conn, payload: dict[str, Any] | None = None) -> str | None
     return "\n\n".join(reasons) or None
 
 
-def handle_hook_stdin(event: str, raw: str) -> dict:
+def _payload(raw: str) -> dict[str, Any]:
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError:
         payload = {"_raw": raw[:2000]}
     if not isinstance(payload, dict):
         payload = {"_raw": raw[:2000]}
-    return handle_hook(event, payload)
+    return payload
+
+
+def handle_hook_stdin(event: str, raw: str) -> dict:
+    return handle_hook(event, _payload(raw))
+
+
+def hook_stdout(event: str, raw: str) -> str:
+    """What ``mm hook <event>`` prints.
+
+    JSON for every event but ``PreCompact``, whose plain stdout becomes instructions
+    for the compaction summary (JSON there would be read as instructions too).
+    """
+    if _normalize(event) != "pre_compact":
+        return json.dumps(handle_hook_stdin(event, raw))
+    payload = _payload(raw)
+    with contextlib.suppress(Exception):  # a hook must never break the harness
+        store.append_event(
+            init_db(),
+            kind="hook_pre_compact",
+            payload={
+                "event": "pre_compact",
+                "session_id": payload.get("session_id"),
+                "trigger": payload.get("trigger"),
+            },
+        )
+    text = ""
+    with contextlib.suppress(Exception):  # a hook must never break the harness
+        from middle_manager import context_window
+
+        text = context_window.pre_compact_text(payload)
+    return text

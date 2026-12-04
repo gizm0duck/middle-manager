@@ -74,6 +74,34 @@ exceptions, no "nothing to hand off" — an empty ledger still gets a prompt.
    Don't summarize it, don't narrate what you wrote, don't read the ledger back — the
    prompt *is* the deliverable.
 
+## When the context runs low
+
+A hook tells you once when this session is at 40% of its context or less, and
+names the session id. That is this skill's cue, and it changes three things:
+
+- **Start no new work.** No new dispatches, no new to-dos picked up, no new threads
+  opened. Work already in flight keeps going; let it finish and handle what it
+  brings back.
+- **Hand off to this session's pickup:** step 1 as above, then `./bin/mm handoff
+  --session <id>` in place of step 2. It writes the snapshot and this session's
+  pickup file (`.mm/sessions/<id>/pickup.md`), the one the compaction hooks resume
+  from. Return the prompt (step 3) once, so the user has it if they start afresh.
+- **Keep it current.** After each unit of work (a verdict sent, a message answered,
+  a decision made), record it and run `./bin/mm handoff --session <id>` again. The
+  newest pickup wins, and its time is the clock's.
+
+At 15% a second notice says compaction is close: run the handoff one last time. If
+other sessions send you messages, send each a pause notice that asks only that they
+hold messages to you until your resume notice and keep doing their own work, then
+`./bin/mm context pause --session <id>`. If the user is here, tell them in one line
+that state is saved and `/compact` can run now. You cannot start the compaction
+yourself. If it does not come, tell those sessions and `./bin/mm context unpause
+--session <id>`.
+
+After the compaction, the session start names the pickup file and three steps: read
+it in full, send each peer the resume notice (saying whether a pause notice went
+out), and continue. Do them before anything else, then the resume steps below.
+
 ## On resume (the other side)
 
 When a session starts with a pickup prompt, do what it says *before speaking*:

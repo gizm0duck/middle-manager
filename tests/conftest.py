@@ -204,6 +204,16 @@ def _isolated_treehouse_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_claude_config(tmp_path, monkeypatch):
+    """Keep `mm setup` and `mm doctor` off the developer's own Claude Code settings.
+
+    Both read the user's status line from ``CLAUDE_CONFIG_DIR`` (``~/.claude`` when
+    unset), and setup adds a line to the script it names.
+    """
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+
+
+@pytest.fixture(autouse=True)
 def _isolated_capability_record(tmp_path, monkeypatch):
     """Keep the capability gate off the developer's machine-local probe record.
 
