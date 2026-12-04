@@ -166,6 +166,19 @@ def forget(conn: sqlite3.Connection, decision_id: int) -> None:
     conn.commit()
 
 
+#: The question every `mm config authority --allow-merge/--no-allow-merge` records.
+MERGE_AUTHORITY_QUESTION = "May the manager merge pull requests itself?"
+
+
+def merge_authority(conn: sqlite3.Connection) -> sqlite3.Row | None:
+    """The live decision behind standing merge authority, if one was recorded."""
+    return conn.execute(
+        "SELECT * FROM decisions WHERE question = ? AND superseded_by IS NULL "
+        "AND invalidated_at IS NULL ORDER BY id DESC LIMIT 1",
+        (MERGE_AUTHORITY_QUESTION,),
+    ).fetchone()
+
+
 def list_decisions(conn: sqlite3.Connection, *, include_inactive: bool = False) -> list[dict]:
     where = "" if include_inactive else "WHERE superseded_by IS NULL AND invalidated_at IS NULL"
     rows = conn.execute(f"SELECT * FROM decisions {where} ORDER BY id").fetchall()
@@ -182,6 +195,8 @@ def list_decisions(conn: sqlite3.Connection, *, include_inactive: bool = False) 
                 "task_id": r["task_id"],
                 "superseded_by": r["superseded_by"],
                 "invalidated": bool(r["invalidated_at"]) if "invalidated_at" in keys else False,
+                "rationale": r["rationale"],
+                "created_at": r["created_at"],
             }
         )
     return out

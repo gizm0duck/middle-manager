@@ -15,7 +15,9 @@ from state.
 
 Answering "merge" records the user's consent as a decision, and the next step names
 the command the manager runs (``mm stack merge``, which keeps its own merge-authority
-check). The deck never merges by itself.
+check). While merge authority is off, which is the default, the first option is the
+user merging on the forge instead, and the heartbeat records that merge. The deck
+never merges by itself.
 
 Everything taken from the report is untrusted and escaped.
 """
@@ -29,7 +31,7 @@ import math
 import re
 import shlex
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from middle_manager import deck, final_report
@@ -56,6 +58,51 @@ MERGE_OPTIONS = (
         "Hold the merge; say what to change in the note.",
     ),
 )
+
+#: The first option while merge authority is off (the default). The manager cannot
+#: merge, so the card never offers "Merge it" as if it would: the user merges on the
+#: forge, and the heartbeat records the merge when the forge reports it.
+MERGE_ON_FORGE = (
+    "merge-on-forge",
+    "I'll merge it on the forge",
+    "Merging is off for the manager. You press merge on the forge; the heartbeat "
+    "notices and records it.",
+)
+
+
+#: How long after "I'll merge it on the forge" an open pull request brings its card back.
+MERGE_ON_FORGE_REMINDER = timedelta(days=1)
+
+
+def _said_merge_on_forge(conn: sqlite3.Connection, key: str) -> datetime | None:
+    """When the user last answered "I'll merge it on the forge" on this card, if they did."""
+    row = conn.execute(
+        "SELECT status, answer, updated_at FROM cards WHERE key = ?", (key,)
+    ).fetchone()
+    if row is None or row["status"] != "answered" or row["answer"] != MERGE_ON_FORGE[0]:
+        return None
+    return deck._parse(row["updated_at"])
+
+
+def _promise_words(said: datetime, checked_at: Any) -> str:
+    """How a returned card says the promised merge has not happened.
+
+    "Still open" is only true when the forge was asked after the promise; an older
+    observation could miss a merge the user already made.
+    """
+    checked = deck._parse(checked_at) if isinstance(checked_at, str) else None
+    if checked is not None and checked > said:
+        return "Still open, and you said you would merge it"
+    return "You said you would merge it, and I have not seen it merge"
+
+
+def merge_options() -> tuple[tuple[str, str, str], ...]:
+    """The card's options under the current merge authority."""
+    from middle_manager.config import merge_allowed
+
+    if merge_allowed():
+        return MERGE_OPTIONS
+    return (MERGE_ON_FORGE, *MERGE_OPTIONS[1:])
 
 
 def pr_number(url: str | None) -> int | None:
@@ -134,6 +181,7 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
         "AND (merged_sha IS NULL OR merged_sha = '') ORDER BY id"
     ).fetchall()
     cards = []
+    options = merge_options() if rows else ()
     for task in rows:
         event = _last_delivery(conn, int(task["id"]))
         if event is None:
@@ -154,6 +202,14 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
         stamp = event["created_at"]
         if report is not None and report["created_at"] > stamp:
             stamp = report["created_at"]
+        title = task["title"]
+        # "I'll merge it on the forge" settles the card, and a forgotten merge would
+        # leave the pull request open with nothing on the deck. A day later, while the
+        # forge has not reported it merged or closed, the card comes back as a fresh call.
+        said = _said_merge_on_forge(conn, f"{PREFIX}{task['id']}")
+        if said is not None and datetime.now(UTC) >= said + MERGE_ON_FORGE_REMINDER:
+            stamp = max(stamp, (said + MERGE_ON_FORGE_REMINDER).isoformat())
+            title = f"{_promise_words(said, seen.get('checked_at'))}: {title}"
         number = pr_number(delivered.get("pr_url"))
         if number is None and isinstance(seen.get("pr"), int):
             number = seen["pr"]
@@ -185,10 +241,10 @@ def _merge_cards(conn: sqlite3.Connection) -> list[deck.Card]:
             deck.Card(
                 key=f"{PREFIX}{task['id']}",
                 kind="merge",
-                title=task["title"],
+                title=title,
                 options=[
-                    deck.Option(value=v, label=label, description=d, recommended=v == "merge")
-                    for v, label, d in MERGE_OPTIONS
+                    deck.Option(value=v, label=label, description=d, recommended=i == 0)
+                    for i, (v, label, d) in enumerate(options)
                 ],
                 repo=repos.get(task["repo_id"]),
                 run_id=task["run_id"],
@@ -452,6 +508,12 @@ def _merge_next(card: deck.Card, outcome: deck.Outcome) -> str:
             f"it; ask what they want done with task {task_id}.{note}"
         )
     choice = outcome.answer if outcome.action == "answer" else None
+    if choice == "merge-on-forge":
+        return (
+            f"The user will merge {pr} on the forge themselves (decision "
+            f"#{outcome.decision_id}). Do not merge it: the heartbeat records the merge when "
+            f"the forge reports it.{note}"
+        )
     if choice == "merge":
         stack = (
             " It is stacked, so this merges the unmerged layers below it too, in order."
@@ -460,9 +522,7 @@ def _merge_next(card: deck.Card, outcome: deck.Outcome) -> str:
         )
         return (
             f"The user consented to merge {pr} (decision #{outcome.decision_id}). Merge it "
-            f"with `mm stack merge {task_id}`.{stack} That command keeps its own merge-"
-            "authority check: if merging is off for you, tell the user to press merge on the "
-            f"forge, then record it with `mm deliver {task_id} --merged <sha>`.{note}"
+            f"with `mm stack merge {task_id}`.{stack}{note}"
         )
     if choice == "independent-review":
         head = str(ctx.get("head_sha") or "")[:8]

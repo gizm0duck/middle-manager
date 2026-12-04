@@ -159,10 +159,37 @@ def _cmd_config(args: argparse.Namespace) -> int:
             return 0
         if args.config_cmd == "authority":
             overrides: dict = {}
+            quote = (args.quote or "").strip()
+            if args.allow_merge and not quote:
+                # Standing merge authority comes only from the user's own words, never
+                # from the manager's judgment or a card answer, and it stays traceable.
+                print(
+                    "refused: turning merge authority on needs the user's own words that "
+                    'you may merge, as `--quote "..."`; it is never your call or a card '
+                    "answer",
+                    file=sys.stderr,
+                )
+                return 2
+            if args.allow_merge:
+                # Turning it on: record first, so a database error never leaves merging
+                # on with nothing saying who allowed it.
+                print(f"recorded as decision #{_record_merge_authority(True, quote)}")
             if args.allow_merge is not None:
                 overrides["merge"] = args.allow_merge
             cfg = config_authority(overrides)
             print(f"merge authority: {'on' if cfg.authority.merge else 'off'}")
+            if args.allow_merge is False:
+                # Turning it off: save first, so a database error never leaves merging
+                # on; a failed record is said, not fatal.
+                try:
+                    print(f"recorded as decision #{_record_merge_authority(False, quote)}")
+                except Exception as exc:  # noqa: BLE001 - merging is already off
+                    print(
+                        f"merging is off, but recording that decision failed ({exc}); "
+                        "the handoff may still show the old grant until it is recorded "
+                        "with `mm config authority --no-allow-merge`",
+                        file=sys.stderr,
+                    )
             return 0
         if args.config_cmd == "claude":
             from middle_manager.config import default_claude_allowed_tools, save_config
@@ -2180,7 +2207,11 @@ def _cmd_decision(args: argparse.Namespace) -> int:
             if d["invalidated"]:
                 flags.append("invalidated")
             tag = f" [{', '.join(flags)}]" if flags else ""
-            print(f"{d['id']:>3} ({d['scope']}) {d['question']!r} -> {d['answer']!r}{tag}")
+            said = f' "{d["rationale"]}"' if d.get("rationale") else ""
+            when = f" ({d['created_at'][:10]})" if d.get("created_at") else ""
+            print(
+                f"{d['id']:>3} ({d['scope']}) {d['question']!r} -> {d['answer']!r}{said}{when}{tag}"
+            )
         return 0
     if args.decision_cmd == "invalidate":
         decisions.invalidate(conn, args.id)
@@ -2532,6 +2563,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="grant standing merge authority (off by default)",
     )
     authority.add_argument("--no-allow-merge", dest="allow_merge", action="store_false")
+    authority.add_argument(
+        "--quote",
+        help="the user's own words granting merge authority (required with --allow-merge; "
+        "recorded as a decision with today's date)",
+    )
     assessments_cfg = csub.add_parser("assessments", help="change review cadence")
     assessments_cfg.add_argument("--enabled", dest="enabled", action="store_true", default=None)
     assessments_cfg.add_argument("--disabled", dest="enabled", action="store_false")
@@ -3602,6 +3638,28 @@ def _normalize_argv(argv: list[str]) -> list[str]:
     if len(argv) >= 2 and argv[0] == "plan" and argv[1].isdigit():
         return [argv[0], "rollout", *argv[1:]]
     return argv
+
+
+def _record_merge_authority(allow: bool, quote: str) -> int:
+    """Record the user's merge-authority decision, superseding the live one."""
+    from middle_manager import decisions
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    try:
+        live = decisions.merge_authority(conn)
+        decision_id = decisions.record_decision(
+            conn,
+            question=decisions.MERGE_AUTHORITY_QUESTION,
+            answer="yes" if allow else "no",
+            scope="global",
+            rationale=quote or None,
+        )
+        if live is not None:
+            decisions.supersede(conn, int(live["id"]), decision_id)
+        return decision_id
+    finally:
+        conn.close()
 
 
 def main(argv: list[str] | None = None) -> int:

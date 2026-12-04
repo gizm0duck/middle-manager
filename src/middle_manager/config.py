@@ -75,6 +75,15 @@ class Authority:
     merge: bool = False  # merge stays off by default
 
 
+#: The one thing every surface says when merge authority is off, which is the default:
+#: the merge card, its next step, and `mm stack merge`'s refusal. Three different
+#: remedies used to appear, one of them a command for the user to run.
+MERGE_OFF = (
+    "Merging is off: the user merges on the forge and the heartbeat records it, or "
+    "tells the manager in their own words that it may merge from now on."
+)
+
+
 @dataclass
 class ToolsPolicy:
     location: str = ".mm/tools"
@@ -451,6 +460,14 @@ def config_warnings(path: Path | None = None) -> list[str]:
             return unknown_keys(tomllib.load(fh))
     except (OSError, tomllib.TOMLDecodeError):
         return []
+
+
+def merge_allowed() -> bool:
+    """Is standing merge authority on? A missing or invalid config means no."""
+    try:
+        return load_config().authority.merge
+    except ConfigError:
+        return False
 
 
 def default_worker_provider() -> str:

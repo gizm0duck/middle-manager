@@ -45,17 +45,14 @@ class StackMergeResult:
 
 
 def _require_merge_authority() -> None:
-    from middle_manager.config import ConfigError, load_config
+    from middle_manager.config import MERGE_OFF, ConfigError, load_config
 
     try:
         allowed = load_config().authority.merge
     except ConfigError as exc:
         raise StackError(f"cannot merge without a valid config: {exc}") from exc
     if not allowed:
-        raise StackError(
-            "merge authority is off; a human must enable it with "
-            "`mm config authority --allow-merge` before running `mm stack merge`"
-        )
+        raise StackError(MERGE_OFF)
 
 
 def _refuse_live_workers(identifier: int) -> None:

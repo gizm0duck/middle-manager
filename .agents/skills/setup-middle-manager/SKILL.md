@@ -62,5 +62,8 @@ hands authentication steps back to the user.
 - Deterministic probes and state changes belong to `mm`, not to shell commands
   you type by hand.
 - Do not enable dangerous permission-bypass modes.
-- Merge authority stays off unless the user explicitly grants it via
-  `mm config authority --allow-merge`.
+- Merge authority stays off unless the user grants it in their own words; then
+  record those words with `mm config authority --allow-merge --quote "..."`
+  (refused without the quote). Never turn it on from your own judgment or a card
+  answer. While it is off, the user merges on the forge and the heartbeat
+  records the merge.
