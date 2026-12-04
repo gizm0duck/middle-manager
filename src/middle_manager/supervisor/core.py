@@ -1199,8 +1199,14 @@ class Supervisor:
         *,
         delivery: str = "append",
         force_unreviewed: str | None = None,
+        interrupt_reason: str | None = None,
     ) -> dict:
         """Steer a task.
+
+        ``interrupt_reason`` is the manager's explicit override for capability drift:
+        when the record proves interrupt steering but the installed CLI is not the
+        probed version, the steer interrupts anyway and the reason is recorded. It
+        never turns on interrupt steering the record does not prove.
 
         Interrupt steering is offered only when the provider/version proves it
         (capability-gated). Otherwise steering is checkpoint-at-completion: the
@@ -1226,6 +1232,22 @@ class Supervisor:
             self._resolve_and_enforce(provider, task["model"], task["reasoning"])
         adapter = _adapter_for(provider)
         can_interrupt = getattr(adapter, "supports_interrupt_steer", lambda: False)()
+        drifted = None
+        if not can_interrupt:
+            from middle_manager.providers import capability
+
+            drifted = capability.drift(provider)
+        reason = (interrupt_reason or "").strip()
+        if interrupt_reason is not None and not reason:
+            raise SupervisorError("--interrupt needs a --reason saying why the risk is worth it")
+        if reason and not can_interrupt:
+            # Only drift may be overridden: the record must prove interrupt steering.
+            proven = drifted is not None and adapter.supports_interrupt_steer(check_version=False)
+            if not proven:
+                raise SupervisorError(
+                    f"{provider} has no recorded proof that a turn can be interrupted and "
+                    "resumed, so --interrupt cannot override it; the steer was not sent"
+                )
 
         # A steer only reaches a worker that is actually mid-turn. A finished,
         # delivered, blocked, or failed task — or one whose runner process has
@@ -1241,6 +1263,21 @@ class Supervisor:
             }
 
         if can_interrupt:
+            return self._interrupt_steer(conn, task, message)
+        if reason:
+            store.append_event(
+                conn,
+                kind="steer_override",
+                payload={
+                    "task_id": task_id,
+                    "reason": reason,
+                    "provider": provider,
+                    "recorded": drifted["recorded"] if drifted else None,
+                    "installed": drifted.get("installed") if drifted else None,
+                },
+                run_id=task["run_id"],
+                task_id=task_id,
+            )
             return self._interrupt_steer(conn, task, message)
 
         # Checkpoint steering: queue the message; the checkpoint delivers the queue.
@@ -1288,7 +1325,7 @@ class Supervisor:
             "delivery": delivery,
             "queue": queue,
             "note": (
-                f"provider does not support mid-flight steer; {what}. If capacity or the "
+                f"{_why_checkpoint(provider, drifted, task_id)}; {what}. If capacity or the "
                 "ceiling refuses that resume, the queue stays and is retried when a slot "
                 "frees or on reconcile"
             ),
@@ -2105,6 +2142,23 @@ def _require_plan_reviewed(conn, task_id: int, force_reason: str | None, *, via:
 def _preview(message: object, width: int = 72) -> str:
     text = " ".join(str(message or "").split())
     return text if len(text) <= width else text[: width - 1] + "…"
+
+
+def _why_checkpoint(provider: str, drifted: dict | None, task_id: int) -> str:
+    """Why a steer waits for the turn to end, said where it bites."""
+    if drifted is None or provider == "codex":  # Codex never interrupt-steers
+        return "provider does not support mid-flight steer"
+    installed = drifted.get("installed")
+    seen = (
+        f"installed {provider} {installed}"
+        if installed
+        else f"{provider}'s version can't be read and"
+    )
+    return (
+        f"queued until the turn ends because {seen} differs from the probed "
+        f"{drifted['recorded']}; re-probe with `{drifted['remedy']}`, or interrupt anyway "
+        f'with `mm steer {task_id} --interrupt --reason "..."`'
+    )
 
 
 def _split_replaced(pending: list[tuple[int, dict]]) -> tuple[list, list]:

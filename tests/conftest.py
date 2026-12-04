@@ -83,6 +83,22 @@ def _forge_default_branch_stays_offline(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _installed_cli_matches_its_record(monkeypatch):
+    """The developer's installed Claude/Codex CLI must not decide steering in tests.
+
+    Steering and the heartbeat compare the installed CLI's version with the capability
+    record, and a real CLI that has updated itself would make every hermetic steer
+    checkpoint-only and every heartbeat name drift. Here the installed version is the
+    recorded one, and each test starts with an empty version cache; drift tests patch
+    ``capability.installed_version`` themselves.
+    """
+    from middle_manager.providers import capability
+
+    monkeypatch.setattr(capability, "_read_installed_version", capability.recorded_version)
+    monkeypatch.setattr(capability, "_version_cache", {})
+
+
+@pytest.fixture(autouse=True)
 def _no_real_gh_stack(monkeypatch):
     """The developer's installed ``gh stack`` must never run from the hermetic suite.
 

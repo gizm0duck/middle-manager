@@ -8,6 +8,7 @@ import re
 from middle_manager.config import ConfigError, config_warnings, load_config
 from middle_manager.paths import config_path, db_path, mm_home
 from middle_manager.providers.capability import LOCAL, record_source, recorded_version
+from middle_manager.providers.capability import remedy as capability_remedy
 from middle_manager.setup.discovery import discover, usable_harnesses
 
 _SEMVER = re.compile(r"\d+\.\d+\.\d+")
@@ -203,7 +204,8 @@ def render_text(data: dict) -> str:
             if d["drift"]:
                 lines.append(
                     f"  {d['provider']:<8} DRIFT — {origin} says {d['recorded']}, "
-                    f"installed {installed}; re-probe before trusting steering"
+                    f"installed {installed}; re-probe with "
+                    f"`{capability_remedy(d['provider'])}`"
                 )
             else:
                 lines.append(f"  {d['provider']:<8} ok — {origin}, probed at {d['recorded']}")

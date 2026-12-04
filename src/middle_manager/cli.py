@@ -1183,6 +1183,9 @@ def _cmd_resume(args: argparse.Namespace) -> int:
 def _cmd_steer(args: argparse.Namespace) -> int:
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
 
+    if args.interrupt and not (args.reason or "").strip():
+        print('steer refused: --interrupt needs --reason "..."', file=sys.stderr)
+        return 2
     client = SupervisorClient()
     try:
         resp = client.steer_task(
@@ -1190,6 +1193,7 @@ def _cmd_steer(args: argparse.Namespace) -> int:
             args.message,
             delivery="replace" if args.replace else "append",
             force_unreviewed=args.force_unreviewed,
+            interrupt_reason=args.reason if args.interrupt else None,
         )
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
@@ -1695,6 +1699,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     stacks = compose.prunable_stacks()
     dispatch = health.dispatch_snapshot()
     plans = plan_review.all_awaiting()
+    drift = health.capability_drift()
     if args.json:
         print(
             json.dumps(
@@ -1704,12 +1709,15 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "prunable_compose_stacks": stacks,
                     "dispatch": dispatch,
                     "plans_awaiting_review": plans,
+                    "capability_drift": drift,
                 },
                 indent=2,
             )
         )
         return 0
     print(health.describe_claude_tools(tools))
+    for entry in drift:
+        print(health.describe_drift(entry))
     for plan in plans:
         print(f"plan awaiting review: {plan_review.describe_awaiting(plan)}")
     pool = dispatch["pool"]
@@ -3176,6 +3184,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="REASON",
         help=_FORCE_UNREVIEWED_HELP,
     )
+    steer.add_argument(
+        "--interrupt",
+        action="store_true",
+        help=(
+            "interrupt the live turn even though the installed CLI isn't the version "
+            "its capability record was probed on (needs --reason; recorded)"
+        ),
+    )
+    steer.add_argument("--reason", default=None, help="why interrupting is worth the risk")
     steer.set_defaults(func=_cmd_steer)
 
     answer = sub.add_parser("answer", help="answer a blocked task and record a durable decision")

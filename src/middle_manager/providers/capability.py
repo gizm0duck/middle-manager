@@ -23,6 +23,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
+import subprocess
+import time
 from functools import lru_cache
 
 import middle_manager
@@ -50,15 +54,29 @@ _ALL_FLAGS = (
 )
 
 
-@lru_cache(maxsize=8)
-def _load(path: str) -> dict:
-    if not os.path.exists(path):
-        return {}
+@lru_cache(maxsize=16)
+def _load_at(path: str, stamp: int) -> dict:
     try:
         with open(path, encoding="utf-8") as fh:
             return json.load(fh).get("providers", {})
     except (ValueError, OSError):
         return {}
+
+
+def _load(path: str) -> dict:
+    """The providers in a record file, re-read whenever the file changes.
+
+    Cached by modification time, not for the life of the process: a running
+    supervisor sees a fresh probe (`make probe`) on its next steer, with no restart.
+    """
+    try:
+        stamp = os.stat(path).st_mtime_ns
+    except OSError:
+        return {}
+    return _load_at(path, stamp)
+
+
+_load.cache_clear = _load_at.cache_clear  # type: ignore[attr-defined]
 
 
 def _resolve(provider: str, path: str | None) -> tuple[dict | None, str | None]:
@@ -129,6 +147,104 @@ def record_source(provider: str, path: str | None = None) -> str | None:
     """
     _, source = _resolve(provider, path)
     return source
+
+
+_SEMVER = re.compile(r"\d+\.\d+\.\d+")
+
+
+#: How long one process trusts an installed CLI's ``--version`` answer. Every heartbeat
+#: tick and every steer asks, and each ask can take up to the 10 s timeout.
+VERSION_CACHE_SECONDS = 300.0
+
+_version_cache: dict[tuple[str, str | None], tuple[float, str | None]] = {}
+
+
+def installed_version(provider: str) -> str | None:
+    """The installed CLI's ``x.y.z`` version, or ``None`` when it can't be read.
+
+    Cached per process for ``VERSION_CACHE_SECONDS``, and per recorded version: a
+    probe that writes a new record asks the CLI again at once, so a re-probe after
+    an update is never reported as drift from a stale answer.
+    """
+    key = (provider, recorded_version(provider))
+    now = time.monotonic()
+    hit = _version_cache.get(key)
+    if hit is not None and now - hit[0] < VERSION_CACHE_SECONDS:
+        return hit[1]
+    version = _read_installed_version(provider)
+    _version_cache[key] = (now, version)
+    return version
+
+
+def _read_installed_version(provider: str) -> str | None:
+    if provider not in ("claude", "codex") or shutil.which(provider) is None:
+        return None
+    try:
+        out = subprocess.run(
+            [provider, "--version"], capture_output=True, text=True, timeout=10, check=False
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = _SEMVER.search(out or "")
+    return match.group(0) if match else None
+
+
+def remedy(provider: str) -> str:
+    """The one command that clears drift: re-probe the installed CLI into the local record."""
+    return f'make probe ARGS="--provider {provider}"'
+
+
+def drift(provider: str) -> dict | None:
+    """The recorded probe and the installed CLI, when they disagree; else ``None``.
+
+    The same comparison `mm doctor` prints. The runtime acts on it too: interrupt
+    steering is off and `mm health`, the heartbeat and `mm steer` say so, because
+    the recorded interrupt and resume proofs belong to another CLI version. An
+    installed version that can't be read (no CLI, a timeout, output without a
+    version) counts as drift: the record is never trusted on a guess.
+    """
+    recorded = recorded_version(provider)
+    if recorded is None:
+        return None
+    installed = installed_version(provider)
+    if installed == recorded:
+        return None
+    return {
+        "provider": provider,
+        "recorded": recorded,
+        "installed": installed,
+        "source": record_source(provider),
+        "remedy": remedy(provider),
+    }
+
+
+def describe_drift(entry: dict) -> str:
+    """One line for health, the heartbeat and doctor: what drifted and the one remedy."""
+    provider = entry["provider"]
+    installed = entry.get("installed")
+    what = (
+        f"{provider} is {installed}, the recorded probe is {entry['recorded']}"
+        if installed
+        else f"{provider}'s installed version can't be read, the recorded probe is "
+        f"{entry['recorded']}"
+    )
+    if provider == "codex":
+        # Codex never interrupt-steers, so nothing falls back: the record is just stale.
+        effect = "its capability record is stale"
+    else:
+        effect = "`mm steer` queues until the turn ends instead of interrupting"
+    return f"capability drift: {what}; {effect}. Re-probe with `{entry['remedy']}`"
+
+
+def interrupt_steer_allowed(provider: str) -> bool:
+    """Interrupt steering for the CLI actually installed, never for an older probe.
+
+    Fail-closed: an installed version that can't be read is drift too.
+    """
+    installed = installed_version(provider)
+    if installed is None:
+        return False
+    return allows_interrupt_steer(provider, cli_version=installed)
 
 
 def clear_cache() -> None:

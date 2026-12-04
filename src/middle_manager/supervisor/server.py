@@ -362,6 +362,7 @@ class SupervisorServer:
                         request["message"],
                         delivery=request.get("delivery") or "append",
                         force_unreviewed=request.get("force_unreviewed"),
+                        interrupt_reason=request.get("interrupt_reason"),
                     ),
                 }
             if cmd == "answer_question":

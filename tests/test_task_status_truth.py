@@ -176,3 +176,82 @@ def test_resume_flips_status_to_in_progress_before_the_worker_speaks(
     resp = client.resume_task(task_id, "pick it back up")
     assert resp["status"] == "in_progress"
     assert client.task_status(task_id)["task"]["status"] == "in_progress"
+
+
+# --------------------------------------------------------------------------- #
+# (d) Under capability drift a steer says why it waits, and the manager may override
+# --------------------------------------------------------------------------- #
+
+
+def _drifted(monkeypatch) -> None:
+    """The record proves interrupt steering, but the installed CLI is another version."""
+    from middle_manager.providers import capability
+
+    monkeypatch.setattr(
+        FakeProvider,
+        "supports_interrupt_steer",
+        lambda self, check_version=True: not check_version,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        capability,
+        "drift",
+        lambda provider: {
+            "provider": provider,
+            "recorded": "2.1.251",
+            "installed": "2.1.336",
+            "source": "tracked",
+            "remedy": capability.remedy("claude"),
+        },
+    )
+
+
+def test_a_steer_under_drift_is_queued_and_says_why(server, source_repo, monkeypatch):
+    """C3 review: under drift `mm steer` names both versions and the remedy."""
+    _drifted(monkeypatch)
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = client.dispatch_task(repo=added.name, title="hold", instructions="HOLD:5")["task_id"]
+    _wait_live_runner(task_id)
+
+    resp = client.steer_task(task_id, "pivot")
+    assert resp["mode"] == "checkpoint_pending"
+    assert "differs from the probed 2.1.251" in resp["note"]
+    assert "2.1.336" in resp["note"]
+    assert 'make probe ARGS="--provider claude"' in resp["note"]
+    assert f"mm steer {task_id} --interrupt" in resp["note"]
+    _wait_status(client, task_id, {"worker_done"})
+
+
+def test_the_manager_can_interrupt_under_drift_with_a_reason(server, source_repo, monkeypatch):
+    """C3 review: `mm steer --interrupt --reason` takes the interrupt path under drift
+    and records the override."""
+    _drifted(monkeypatch)
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = client.dispatch_task(repo=added.name, title="hold", instructions="HOLD:30")["task_id"]
+    _wait_live_runner(task_id)
+
+    resp = client.steer_task(
+        task_id, "stop, wrong file", interrupt_reason="burning on the wrong path"
+    )
+    assert resp["mode"] == "interrupt_resume"
+    override = _events(task_id, "steer_override")
+    assert override and override[0]["reason"] == "burning on the wrong path"
+    assert override[0]["installed"] == "2.1.336"
+    _wait_status(client, task_id, {"worker_done"})
+
+
+def test_the_override_never_enables_an_unproven_interrupt(server, source_repo, monkeypatch):
+    """The override covers drift only: a provider whose record doesn't prove interrupt
+    steering is refused, and the steer is not sent."""
+    srv, client = server
+    added = repos.add_repo(source_repo)
+    task_id = client.dispatch_task(repo=added.name, title="hold", instructions="HOLD:5")["task_id"]
+    _wait_live_runner(task_id)
+
+    resp = client.steer_task(task_id, "pivot", interrupt_reason="please")
+    assert not resp.get("ok")
+    assert "no recorded proof" in resp.get("error", "")
+    assert not _events(task_id, "steer")
+    _wait_status(client, task_id, {"worker_done"})
