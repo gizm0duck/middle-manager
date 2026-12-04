@@ -3406,18 +3406,31 @@ def _normalize_argv(argv: list[str]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+    from middle_manager import worker_process
+
     argv = _normalize_argv(list(argv if argv is not None else sys.argv[1:]))
+    if worker_process.is_worker() and argv and argv[0] in worker_process.SILENT_COMMANDS:
+        return 0
+    refused = worker_process.command_refusal(argv)
+    if refused:
+        print(refused, file=sys.stderr)
+        return 2
+    parser = build_parser()
     args = parser.parse_args(argv)
+    refused = worker_process.task_refusal(getattr(args, "task_id", None))
+    if refused and argv[0] in worker_process.WORKER_COMMANDS:
+        print(refused, file=sys.stderr)
+        return 2
     _check_in(argv)
     return args.func(args)
 
 
 def _check_in(argv: list[str]) -> None:
     """A manager-side command is the manager checking in; the Command Center shows when."""
+    from middle_manager import worker_process
     from middle_manager.command_center import wake
 
-    if not wake.is_checkin(argv):
+    if worker_process.is_worker() or not wake.is_checkin(argv):
         return
     with contextlib.suppress(Exception):  # bookkeeping must never stop the command itself
         wake.touch_manager()

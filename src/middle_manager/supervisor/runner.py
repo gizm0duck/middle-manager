@@ -72,7 +72,10 @@ _TERMINAL_STATUS = {"completed": "worker_done", "blocked": "blocked", "failed": 
 
 
 def worker_env(
-    base: dict[str, str] | None = None, *, task_values: dict[str, str] | None = None
+    base: dict[str, str] | None = None,
+    *,
+    task_values: dict[str, str] | None = None,
+    task_id: int | None = None,
 ) -> dict[str, str]:
     """Environment for a worker process: it can call ``mm``, and it can install things.
 
@@ -105,8 +108,12 @@ def worker_env(
     env["MM_HOME"] = str(home)
     env["UV_CACHE_DIR"] = str(cache)
     env.update(task_values or {})
-    # Last, so no task value can clear it: a worker never acts as the user.
+    # Last, so no task value can clear it: a worker never acts as the user, and runs
+    # only its own task's commands (see worker_process).
     env[worker_process.ENV] = "1"
+    env.pop(worker_process.TASK_ENV, None)
+    if task_id is not None:
+        env[worker_process.TASK_ENV] = str(task_id)
     for cache_key in ("UV_CACHE_DIR", "RUFF_CACHE_DIR", "MYPY_CACHE_DIR"):
         configured = env.get(cache_key)
         if configured:
@@ -207,6 +214,7 @@ class RunnerGuardian:
         env = worker_env(
             self.adapter.child_env() if hasattr(self.adapter, "child_env") else None,
             task_values=spec.process_env,
+            task_id=spec.task_id,
         )
 
         # `mm task close` may land while the launch is still leasing or starting:

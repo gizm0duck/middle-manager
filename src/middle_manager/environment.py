@@ -518,7 +518,7 @@ def render(
         "from git. Receipts are `.txt` files. Create it with your own commands and write "
         "every receipt there (gate "
         "output, screenshots, dumps), then name the paths in your final progress report; "
-        "`mm review show` lists that directory for the reviewer. Never write receipts "
+        "your manager's review lists that directory for the reviewer. Never write receipts "
         "under `/private/tmp`: that path is not reachable from your shell, and tests "
         "never write receipts at all (they use `tmp_path`)."
     )
@@ -609,8 +609,7 @@ def render(
         delivery = (
             f"The manager reviews and delivers from {target}."
             if ends_at == "review"
-            else f"The harness then pushes {target} on your behalf and records it; "
-            f"`mm task push {task_id}` is the same push by hand."
+            else f"The harness then pushes {target} on your behalf and records it."
         )
         lines.append(
             "- **Push hook: this repository's pre-push hook runs the full suite, so do not "

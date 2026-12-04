@@ -235,8 +235,9 @@ def test_a_worker_can_not_sign_in_or_answer_for_the_user(app, conn, monkeypatch,
         ["app", "serve"],
         ["deck", "answer", "limit", "--answer", "fifty"],
     ):
-        assert cli.main(argv) == 1, argv
-        assert "never acts as the user" in capsys.readouterr().err
+        # Refused at dispatch now, before the command's own guard runs (finding C1).
+        assert cli.main(argv) == 2, argv
+        assert "is not a worker command" in capsys.readouterr().err
     assert deck.find(conn, "limit") is not None
     assert not (signin._folder()).exists()
 

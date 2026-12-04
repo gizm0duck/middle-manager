@@ -139,7 +139,7 @@ def test_the_block_for_a_repo_without_a_compose_stack_names_evidence_and_the_gat
     assert text.startswith(f"## {environment.HEADING}")
     assert "`/wt/12/.mm-evidence/`" in text
     assert "Never write receipts under `/private/tmp`" in text
-    assert "`mm review show` lists that directory" in text
+    assert "your manager's review lists that directory" in text
     assert "The repo's usual local check, if your plan uses it: `make test-backend`" in text
     assert "The full suite belongs to CI" in text
     assert "tool timeout" in text
@@ -304,7 +304,8 @@ def test_the_push_hook_line_routes_the_push_through_the_harness() -> None:
     assert '`mm progress 12 --phase done --note "..."`' in text
     assert "`git rev-parse HEAD`" in text
     assert "pushes `mm/task-12-abc` on your behalf" in text
-    assert "`mm task push 12`" in text
+    # The manual push is the manager's command; a worker runs only its own (C1).
+    assert "mm task push" not in text
 
 
 # --------------------------------------------------------------------------- #
