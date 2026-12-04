@@ -464,15 +464,63 @@ def _chain_for_task(conn, task_id: int) -> list:
     chain = [bottom]
     walked = {int(bottom["id"])}
     while True:
-        child = conn.execute(
-            "SELECT * FROM tasks WHERE stacked_on_task = ? ORDER BY id LIMIT 1",
-            (int(chain[-1]["id"]),),
-        ).fetchone()
+        child = _next_layer(conn, int(chain[-1]["id"]), climbed)
         if child is None or int(child["id"]) in walked:
             break
         walked.add(int(child["id"]))
         chain.append(child)
     return chain
+
+
+# A layer abandoned in one of these is not part of the stack any more; a retry
+# dispatched on the same parent takes its place.
+_ABANDONED = ("closed", "cancelled")
+
+
+def _next_layer(conn, parent_id: int, path: set[int]):
+    """The layer stacked on ``parent_id`` that belongs in this stack, or None.
+
+    The layer the walk climbed through comes first, so naming any task keeps that
+    task in its own stack. Otherwise the oldest child that was not abandoned: a
+    layer closed and dispatched again on the same parent left two children, and
+    following the closed one hid the retry from `mm stack` and `mm stack merge`.
+    """
+    children = conn.execute(
+        "SELECT * FROM tasks WHERE stacked_on_task = ? ORDER BY id", (parent_id,)
+    ).fetchall()
+    for child in children:
+        if int(child["id"]) in path:
+            return child
+    for child in children:
+        if child["status"] not in _ABANDONED:
+            return child
+    return None
+
+
+def run_layers(conn, run_id: int) -> list:
+    """A run's tasks as a stack: every task in it but the ones closed or cancelled."""
+    marks = ",".join("?" for _ in _ABANDONED)
+    return list(
+        conn.execute(
+            f"SELECT * FROM tasks WHERE run_id = ? AND status NOT IN ({marks}) ORDER BY id",
+            (run_id, *_ABANDONED),
+        ).fetchall()
+    )
+
+
+def left_out_siblings(conn, task_id: int, chain_ids: set[int]) -> list[int]:
+    """Live tasks stacked on ``task_id`` that this view of the stack does not follow.
+
+    A stack is one chain, so when two live layers sit on the same parent (a fork)
+    the walk follows one. The other is named rather than silently dropped.
+    """
+    marks = ",".join("?" for _ in _ABANDONED)
+    rows = conn.execute(
+        f"SELECT id FROM tasks WHERE stacked_on_task = ? AND status NOT IN ({marks}) "
+        "AND (merged_sha IS NULL OR merged_sha = '') ORDER BY id",
+        (task_id, *_ABANDONED),
+    ).fetchall()
+    return [int(row["id"]) for row in rows if int(row["id"]) not in chain_ids]
 
 
 def stack_layers(identifier: int) -> list[Layer]:
@@ -486,11 +534,7 @@ def stack_layers(identifier: int) -> list[Layer]:
     if store.get_task(conn, identifier) is not None:
         chain = _chain_for_task(conn, identifier)
     elif store.get_run(conn, identifier) is not None:
-        chain = list(
-            conn.execute(
-                "SELECT * FROM tasks WHERE run_id = ? ORDER BY id", (identifier,)
-            ).fetchall()
-        )
+        chain = run_layers(conn, identifier)
         if not chain:
             raise StackError(f"run {identifier} has no tasks")
     else:
@@ -499,6 +543,7 @@ def stack_layers(identifier: int) -> list[Layer]:
     from middle_manager import repos
 
     layers: list[Layer] = []
+    chain_ids = {int(task["id"]) for task in chain}
     for index, task in enumerate(chain):
         slug = None
         repo_row = None
@@ -533,6 +578,11 @@ def stack_layers(identifier: int) -> list[Layer]:
             if task["branch"]
             else None
         )
+        for sibling in left_out_siblings(conn, int(task["id"]), chain_ids):
+            layer.notes.append(
+                f"task {sibling} is also stacked on this layer and is not in this view; "
+                f"`mm stack {sibling}` shows its stack"
+            )
         if pr is None:
             layer.notes.append("no pull request found (or no gh on this machine)")
         else:

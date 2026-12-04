@@ -508,6 +508,7 @@ def record_merged(
     *,
     note: str | None = None,
     refuse_live_worker: bool = False,
+    keep_closed: bool = False,
 ) -> DeliveryResult:
     """Record delivery against a commit that is already merged upstream. Pushes nothing.
 
@@ -523,6 +524,9 @@ def record_merged(
     A task whose worker is still running is refused when ``refuse_live_worker`` is
     set (`mm deliver --merged`, typed by hand). Callers that saw the merge on the
     forge record it anyway and leave the worker's compose stack up.
+
+    ``keep_closed`` records the merge on a closed or cancelled task without
+    reopening it: only a person reopens a closed task, and a forge read is not one.
     """
     if not _SHA_RE.match((merged_sha or "").strip()):
         raise DeliveryError(
@@ -570,7 +574,8 @@ def record_merged(
     store.update_task_fields(
         conn, task_id, merged_sha=merged_sha, merged_at=datetime.now(UTC).isoformat()
     )
-    store.set_task_status(conn, task_id, "delivered")
+    if not (keep_closed and task["status"] in ("closed", "cancelled")):
+        store.set_task_status(conn, task_id, "delivered")
     store.append_event(
         conn,
         kind="delivered",

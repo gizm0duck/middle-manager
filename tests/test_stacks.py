@@ -12,12 +12,14 @@ import json
 import subprocess
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
-from middle_manager import delivery, repos, stack_merge, stacks
+from middle_manager import delivery, gh_stack, repos, stack_merge, stacks
 from middle_manager.config import MMConfig, save_config
 from middle_manager.review import record_review
+from middle_manager.stacks import StackError
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
@@ -682,3 +684,285 @@ def test_review_and_deliver_name_a_missing_worktree_instead_of_crashing(mm_home)
         review.head_sha(gone)
     with pytest.raises(delivery.DeliveryError, match=f"mm resume {top}"):
         delivery.deliver(top)
+
+
+# The stack walk follows the layers that are still part of the stack
+# --------------------------------------------------------------------------- #
+
+
+def test_a_retried_layer_replaces_the_closed_one_in_its_stack(mm_home, monkeypatch) -> None:
+    conn = init_db()
+    run_id, bottom, closed = _two_layer_stack(conn)
+    store.set_task_status(conn, closed, "closed")
+    retry = store.add_task(conn, run_id=run_id, title="top layer, again")
+    store.update_task_fields(
+        conn, retry, branch="mm/task-3-ccc", stacked_on="mm/task-1-aaa", stacked_on_task=bottom
+    )
+    monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
+
+    assert [layer.task_id for layer in stacks.stack_layers(retry)] == [bottom, retry]
+    assert [layer.task_id for layer in stacks.stack_layers(bottom)] == [bottom, retry]
+    # Naming the closed layer still shows the stack it was part of.
+    assert [layer.task_id for layer in stacks.stack_layers(closed)] == [bottom, closed]
+
+
+def _merged_parent_stack(source_repo, monkeypatch, *, closed_first: bool = False):
+    """A parent merged on the forge by hand, and the layer above still targeting it.
+
+    With ``closed_first`` the first layer on the parent was closed (its worktree is
+    gone) and the live one is its retry.
+    """
+    cfg = MMConfig()
+    cfg.authority.merge = True
+    save_config(cfg)
+    added = repos.add_repo(source_repo)
+    conn = init_db()
+    repo = store.get_repo(conn, added.name)
+    # Runs and tasks are numbered separately. Keep this run's id clear of every
+    # task's, so naming the run takes the run path and not a task's.
+    for n in range(9):
+        store.create_run(conn, f"earlier run {n}")
+    run_id = store.create_run(conn, "two layers")
+    bottom = store.add_task(conn, run_id=run_id, title="bottom", repo_id=repo["id"])
+    store.update_task_fields(
+        conn,
+        bottom,
+        branch="stack/bottom",
+        worktree_path=source_repo,
+        merged_sha="b" * 40,
+        merged_at="2026-12-01T00:00:00+00:00",
+    )
+    store.set_task_status(conn, bottom, "delivered")
+    prs = {
+        "stack/bottom": {"number": 11, "baseRefName": "main", "state": "MERGED"},
+        "stack/top": {"number": 12, "baseRefName": "stack/bottom", "state": "OPEN"},
+    }
+    if closed_first:
+        closed = store.add_task(conn, run_id=run_id, title="top, closed", repo_id=repo["id"])
+        store.update_task_fields(
+            conn,
+            closed,
+            branch="stack/top-closed",
+            worktree_path=str(source_repo) + "-removed-slot",
+            stacked_on="stack/bottom",
+            stacked_on_task=bottom,
+        )
+        store.set_task_status(conn, closed, "closed")
+        prs["stack/top-closed"] = {"number": 10, "baseRefName": "stack/bottom", "state": "OPEN"}
+    top = store.add_task(conn, run_id=run_id, title="top", repo_id=repo["id"])
+    store.update_task_fields(
+        conn,
+        top,
+        branch="stack/top",
+        worktree_path=source_repo,
+        stacked_on="stack/bottom",
+        stacked_on_task=bottom,
+    )
+    store.set_task_status(conn, top, "delivered")
+    by_number = {pr["number"]: branch for branch, pr in prs.items()}
+    calls: list[list[str]] = []
+
+    def fake_forge(argv, *, cwd=None):
+        calls.append(argv)
+        assert cwd is None or Path(cwd).is_dir(), f"gh ran in a missing directory: {cwd}"
+        if argv[1:3] == ["pr", "view"]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(prs[argv[3]]), "")
+        if argv[1:3] == ["pr", "edit"]:
+            prs[by_number[int(argv[3])]]["baseRefName"] = argv[5]
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1:3] == ["pr", "checks"]:
+            checks = [{"name": "Unit", "bucket": "pass"}]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(checks), "")
+        if argv[1:3] == ["pr", "merge"]:
+            prs[by_number[int(argv[3])]].update(
+                state="MERGED", mergedAt="2026-12-02T00:00:00Z", mergeCommit={"oid": "c" * 40}
+            )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(stacks, "_pr_tool", lambda: "gh")
+    monkeypatch.setattr(stacks, "_run_forge", fake_forge)
+    return conn, top, prs, calls
+
+
+def test_layer_merge_retargets_instead_of_merging_into_a_parent_merged_on_the_forge(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    conn, top, prs, calls = _merged_parent_stack(source_repo, monkeypatch)
+
+    result = stack_merge.merge_stack(
+        top, all_layers=True, layer_by_layer=True, sleep=lambda _seconds: None
+    )
+
+    assert result.merged == []
+    assert not any(argv[1:3] == ["pr", "merge"] for argv in calls)
+    assert prs["stack/top"]["baseRefName"] == "main"
+    assert "now targets main" in result.stopped
+    assert store.get_task(conn, top)["merged_sha"] is None
+
+    # Run again once its checks have run against main: now it merges.
+    result = stack_merge.merge_stack(
+        top, all_layers=True, layer_by_layer=True, sleep=lambda _seconds: None
+    )
+    assert [item["task_id"] for item in result.merged] == [top], result.stopped
+    assert store.get_task(conn, top)["merged_sha"] == "c" * 40
+
+
+def test_retargeting_skips_a_closed_layer_whose_worktree_is_gone(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    """The headline case: a closed layer, its retry, and a parent merged on the forge."""
+    conn, top, prs, calls = _merged_parent_stack(source_repo, monkeypatch, closed_first=True)
+
+    result = stack_merge.merge_stack(
+        top, all_layers=True, layer_by_layer=True, sleep=lambda _seconds: None
+    )
+
+    assert [item["task_id"] for item in result.retargeted] == [top]
+    assert prs["stack/top"]["baseRefName"] == "main"
+    assert prs["stack/top-closed"]["baseRefName"] == "stack/bottom", "not ours to move"
+    assert "now targets main" in result.stopped
+
+
+def test_the_stop_line_says_so_when_nothing_could_be_retargeted(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    conn, top, prs, calls = _merged_parent_stack(source_repo, monkeypatch)
+    monkeypatch.setattr(stack_merge, "_retarget_children", lambda conn, task, *, new_base: [])
+
+    result = stack_merge.merge_stack(
+        top, all_layers=True, layer_by_layer=True, sleep=lambda _seconds: None
+    )
+
+    assert "did not let `mm` move it" in result.stopped
+    assert "now targets" not in result.stopped
+
+
+@pytest.mark.parametrize("status", ["closed", "cancelled"])
+@pytest.mark.parametrize("by_run", [False, True])
+@pytest.mark.parametrize("layer_by_layer", [True, False])
+def test_nothing_merges_through_a_closed_layer(
+    mm_home, source_repo, monkeypatch, layer_by_layer, by_run, status
+) -> None:
+    """Merging it would also flip the closed task to `delivered`, named by task or run."""
+    conn, top, prs, calls = _merged_parent_stack(source_repo, monkeypatch)
+    run_id = store.get_task(conn, top)["run_id"]
+    assert store.get_task(conn, run_id) is None, "the run id must not also be a task id"
+    bottom = store.get_task(conn, top)["stacked_on_task"]
+    store.update_task_fields(conn, bottom, merged_sha=None, merged_at=None)
+    store.set_task_status(conn, bottom, status)
+    prs["stack/bottom"]["state"] = "OPEN"
+    monkeypatch.setattr(gh_stack, "available", lambda: True)
+
+    with pytest.raises(StackError, match=f"layer task {bottom} is {status}") as refused:
+        stack_merge.merge_stack(
+            run_id if by_run else top,
+            all_layers=True,
+            layer_by_layer=layer_by_layer,
+            sleep=lambda _seconds: None,
+        )
+
+    assert f"mm deliver {bottom} --merged" in str(refused.value)
+    assert not any(argv[1:3] in (["pr", "merge"], ["pr", "edit"]) for argv in calls)
+    assert store.get_task(conn, bottom)["status"] == status
+    assert store.get_task(conn, top)["merged_sha"] is None
+
+
+@pytest.mark.parametrize("by_run", [False, True])
+def test_a_closed_layer_the_forge_cannot_answer_about_refuses(
+    mm_home, source_repo, monkeypatch, by_run
+) -> None:
+    """Merged on the forge, but the forge does not answer now: nothing is recorded or merged."""
+    conn, top, prs, calls = _merged_parent_stack(source_repo, monkeypatch)
+    run_id = store.get_task(conn, top)["run_id"]
+    bottom = store.get_task(conn, top)["stacked_on_task"]
+    store.update_task_fields(conn, bottom, merged_sha=None, merged_at=None)
+    store.set_task_status(conn, bottom, "closed")
+    prs["stack/bottom"].update(
+        state="MERGED", mergedAt="2026-12-01T00:00:00Z", mergeCommit={"oid": "d" * 40}
+    )
+
+    def silent(argv, *, cwd=None):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "HTTP 401: Bad credentials")
+
+    monkeypatch.setattr(stacks, "_run_forge", silent)
+    with pytest.raises(StackError, match=f"layer task {bottom} is closed"):
+        stack_merge.merge_stack(
+            run_id if by_run else top,
+            all_layers=True,
+            layer_by_layer=True,
+            sleep=lambda _seconds: None,
+        )
+    assert store.get_task(conn, bottom)["merged_sha"] is None
+    assert store.get_task(conn, bottom)["status"] == "closed"
+    assert not any(argv[1:3] == ["pr", "merge"] for argv in calls)
+
+
+@pytest.mark.parametrize("by_run", [False, True], ids=["by-task", "by-run"])
+@pytest.mark.parametrize("layer_by_layer", [True, False], ids=["layer-by-layer", "atomic"])
+def test_a_closed_layer_that_merged_on_the_forge_is_recorded_and_the_stack_goes_on(
+    mm_home, source_repo, monkeypatch, by_run, layer_by_layer
+) -> None:
+    conn, top, prs, calls = _merged_parent_stack(source_repo, monkeypatch)
+    run_id = store.get_task(conn, top)["run_id"]
+    bottom = store.get_task(conn, top)["stacked_on_task"]
+    store.update_task_fields(conn, bottom, merged_sha=None, merged_at=None)
+    store.set_task_status(conn, bottom, "closed")
+    prs["stack/bottom"].update(
+        state="MERGED", mergedAt="2026-12-01T00:00:00Z", mergeCommit={"oid": "d" * 40}
+    )
+    monkeypatch.setattr(gh_stack, "available", lambda: True)
+    identifier = run_id if by_run else top
+
+    result = stack_merge.merge_stack(
+        identifier, all_layers=True, layer_by_layer=layer_by_layer, sleep=lambda _seconds: None
+    )
+
+    row = store.get_task(conn, bottom)
+    assert row["merged_sha"] == "d" * 40 and row["merged_at"]
+    # A forge read records the merge but does not reopen a closed task.
+    assert row["status"] == "closed"
+    event = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = 'delivered' "
+        "ORDER BY id DESC LIMIT 1",
+        (bottom,),
+    ).fetchone()
+    assert json.loads(event["payload"])["merged_outside_mm"] is True
+    # Recorded, so the layer above is now the one to move: retargeted, not refused.
+    assert "now targets main" in result.stopped
+    assert prs["stack/top"]["baseRefName"] == "main"
+
+    stack_merge.merge_stack(
+        identifier, all_layers=True, layer_by_layer=layer_by_layer, sleep=lambda _seconds: None
+    )
+    assert store.get_task(conn, top)["merged_sha"] == "c" * 40
+    assert store.get_task(conn, bottom)["status"] == "closed"
+
+
+def test_a_fork_names_the_live_sibling_the_view_left_out(mm_home, monkeypatch) -> None:
+    conn = init_db()
+    run_id, bottom, top = _two_layer_stack(conn)
+    sibling = store.add_task(conn, run_id=run_id, title="another layer on the bottom")
+    store.update_task_fields(
+        conn, sibling, branch="mm/task-3-ccc", stacked_on="mm/task-1-aaa", stacked_on_task=bottom
+    )
+    monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
+
+    layers = stacks.stack_layers(top)
+
+    assert [layer.task_id for layer in layers] == [bottom, top]
+    assert any(f"task {sibling} is also stacked on this layer" in n for n in layers[0].notes)
+    assert [layer.task_id for layer in stacks.stack_layers(sibling)] == [bottom, sibling]
+
+
+def test_a_run_shown_as_a_stack_leaves_closed_tasks_out(mm_home, monkeypatch) -> None:
+    conn = init_db()
+    for n in range(9):  # keep the run's id clear of the task ids
+        store.create_run(conn, f"earlier run {n}")
+    run_id, bottom, top = _two_layer_stack(conn)
+    assert store.get_task(conn, run_id) is None
+    store.set_task_status(conn, top, "closed")
+    monkeypatch.setattr(stacks, "pull_request_for", lambda branch, **kw: None)
+
+    assert [layer.task_id for layer in stacks.stack_layers(run_id)] == [bottom]
