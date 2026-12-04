@@ -321,6 +321,23 @@ def test_todos_suggested_as_learnings_or_notes_are_recorded_when_applied(mm_home
     assert again.learnings == []
     assert len(memory_items.list_items(conn, "learning")) == 2
 
+    # Nor bring it back once the manager has replaced or retired it on purpose.
+    from_todo = learnings["ask me before any release"]["id"]
+    memory_items.add_learning(
+        conn,
+        "Ask the user before any release or deploy",
+        scope="installation",
+        source="correction",
+        why="narrowed after review",
+        quote="ask me before any release",
+        replaces=from_todo,
+    )
+    assert memory_items.get(conn, from_todo)["status"] == "superseded"
+    assert memory_triage.apply(conn, today=TODAY).learnings == []
+    every = memory_items.list_items(conn, "learning", include_all=True)
+    cited = [i for i in every if f"todo:{asks} line" in json.dumps(i["evidence"])]
+    assert len(cited) == 1
+
 
 def test_a_triaged_learning_keeps_the_date_its_entry_gives(mm_home) -> None:
     """Review finding: learnings were dated the triage day, so the sweep misjudged "newer"."""

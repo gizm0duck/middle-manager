@@ -818,15 +818,16 @@ def _apply_file(
 
 
 def _learning_recorded_from(conn: sqlite3.Connection, s: Suggestion) -> bool:
-    """Is there an active learning made from this entry already? Its evidence says so.
+    """Was a learning ever made from this entry? Its evidence says so.
 
     A to-do that waits on someone stays open after its learning is recorded, so a
-    second apply would record the same learning again without this check.
+    second apply would record the same learning again without this check. Any status
+    counts: a learning the manager later superseded or retired was a deliberate change,
+    and recording it again would bring a retired rule back.
     """
     cite = f"recorded in {s.label} line "
     rows = conn.execute(
-        "SELECT evidence FROM memory_items WHERE kind = 'learning' AND status = 'active' "
-        "AND evidence LIKE ?",
+        "SELECT evidence FROM memory_items WHERE kind = 'learning' AND evidence LIKE ?",
         (f"%{cite}%",),
     ).fetchall()
     for row in rows:
