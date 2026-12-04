@@ -4,7 +4,9 @@ description: >-
   How to review a worker's plan and its finished work so nothing is approved in
   slices and nothing is sent back — or relayed to the user — on a wrong premise:
   fact-check every load-bearing claim in the plan and record it with `mm review
-  plan`, read the full progress log before
+  plan`, check the worker's own verification plan and the plan itself against
+  the repo's rules (a conflict with the request goes to the user), read the full
+  progress log before
   judging the report, review the exact head, run one consolidated rubric before
   approving anything, verify a spec claim before requesting a change, and know
   when a failing gate is a decision for the user rather than another round. Use at
@@ -25,6 +27,10 @@ A worker's plan note is reviewed before the worker proceeds and before the user 
 asked anything about it. `mm resume` and `mm steer` refuse while the newest note is
 an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
 
+- **Start from the latest remote and the repo's rules.** Unless the brief names a
+  ref, `mm repo sync <name>` first and note the commit you checked against. Then
+  `mm repo rules <name>`: read any rule file that is new or changed since the
+  brief was written, and mark it read (`--read PATH ...`).
 - **Never trust a worker's statement.** A plan is a set of claims about the code —
   "this path skips the gate", "only X calls this", "the test already covers it". Each
   load-bearing claim is checked against the source before you approve the plan,
@@ -37,6 +43,18 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
   draft-then-confirm consent gate"; it was relayed to the user for a ruling, and the
   gate only applies to hosted-agent writes. The question should never have reached
   the user.
+- **Check the worker's verification plan; don't prescribe one.** The plan note
+  says how the worker will verify the work, citing the repo rule or command it
+  relies on. Hold that against the repo's rules: does it run what they and CI
+  require (pinned inventories, generated files, migrations from a fresh start, a
+  collection-only run when test modules are added), or only a focused subset? Ask
+  for the missing check by the rule that requires it. If the plan names no way to
+  verify, request changes.
+- **Check the plan against the rules that apply.** The brief names them, and the
+  environment block lists the repo's rule files as `path@shortblob`. A plan that
+  works around a rule is steered now, not reviewed after the code. When the
+  user's request and a repo rule disagree, that goes to the user as a decision;
+  neither you nor the worker settles it by assumption.
 - **Record what you checked** with `mm review plan <id>`: one `--checked "<claim> =>
   <evidence>"` per claim, where the evidence is what you ran or read, then exactly one
   of `--approve [--message ...]` or `--request-changes --findings <file>`. The command
@@ -76,7 +94,8 @@ an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
 
 One independent review round per delivery, at review-ready, consolidated, with the
 reviewer at high reasoning (never xhigh). If a second round is needed, the brief was
-missing a matrix row: name it, add it to the brief template, then request the change.
+missing an acceptance row under Goals: name it, add it to the next brief for that
+kind of work, then request the change.
 A task past 12M input tokens gets no further independent round without the user's
 word. (Assessment cycle 5: 29 of 89 reviews requested changes, each round costing a
 worker stop, a resume and a full gate; 36M input tokens per delivered task.)
@@ -107,10 +126,11 @@ and re-runs all gates each round.
 - **Contract / data**: wire shapes exactly as frozen; no invented fields; no
   client-side recomputation of server-owned values.
 - **The target repository's own review rules**: before approving, read what the
-  repository publishes about review: its `AGENTS.md` and `CONTRIBUTING`, any
-  review checklists (an `.agents/review/` directory, critical-pattern lists), and
-  the docs for the subsystem the change touches. Hold the diff to each rule that
-  applies and name them in the review note. Tests and CI pass on code that breaks
+  repository publishes about review: the rules the brief named, any rule file
+  `mm repo rules <name>` shows as changed since the brief, review checklists (an
+  `.agents/review/` directory, critical-pattern lists), and the docs for the
+  subsystem the change touches. Hold the diff to each rule that applies and name
+  them in the review note. Tests and CI pass on code that breaks
   a repository's documented rule. On 2026-11-19 an approved change tagged a string
   value on an observability path the repository's own review rules listed as
   critical, because the aggregator panics on non-numeric values. It passed every
@@ -134,10 +154,13 @@ and re-runs all gates each round.
   internal vocabulary never on screen.
 - **Determinism**: time-sensitive tests under `TZ=UTC`; collection-only run when
   test modules were added; generated artifacts regenerated, frozen fixtures intact.
+  Tests write only under their own temp directory: a test that writes into the
+  evidence directory passes locally and fails on CI, where that path doesn't exist.
+  Receipts come from the worker's own commands.
 - **Semantics**: the truth table (concurrency, retry, undo) satisfied cell by cell;
   isolation and permission tests present where the brief listed them.
-- **Evidence**: every verification command the brief required, each with its own
-  result line, at the exact head; screenshots committed where UI changed, with the
+- **Evidence**: every check the approved plan named, each with its own result
+  line, at the exact head; screenshots committed where UI changed, with the
   capture directory named. A done note that says "all gates pass" without per-command
   numbers is not evidence — ask for the numbers, or run the commands yourself at head,
   before approving (2026-08-31, task 36).
@@ -196,6 +219,10 @@ or `--base`),
 or against `main` for a bottom layer; pass `--base` only to override. Then tell the
 user in plain terms what landed, what was flagged and not done, and what needs them,
 naming the stack and the layer rather than each PR as separate work.
+
+Work that sat while main moved may now conflict with it. The forge runs no checks
+on a conflicting pull request, so it shows "no checks" rather than failing. Have
+the worker bring main in before you deliver.
 
 After any conflict resolution that overwrote a file with the base's copy and spliced
 the branch's change back in, diff `merge-base..branch` for that file — not just the last

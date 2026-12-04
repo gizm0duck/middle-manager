@@ -258,9 +258,13 @@ def worker_context(name: str, *, task_id: int | None = None, ends_at: str = "don
 
     finish = finish_instruction(tid, ends_at)
     return (
+        "The brief says what to deliver and why. How you work comes from this repository's "
+        "own rules and this protocol. Before you plan, read the repo's rule files (the "
+        "environment block lists them) and follow them.\n"
         "Report progress with `mm progress` (structured, visible to your manager):\n"
         f"- BEFORE you start implementing: `mm progress {tid} --phase plan --note "
-        '"<your intended approach in one or two sentences>"`. End the note with a '
+        '"<your intended approach in one or two sentences>"`. Say how you will verify the '
+        "work, citing the repo rule or command you rely on. End the note with a "
         '"Claims:" list of every load-bearing fact the plan rests on, each with its source '
         "(path:line, or the command you ran and what it showed); your manager fact-checks "
         "each one before approving. A question asking the manager to rule states the "
@@ -269,6 +273,13 @@ def worker_context(name: str, *, task_id: int | None = None, ends_at: str = "don
         f"- As you go: `mm progress {tid} --phase implement|test|review --note "
         '"<what you did / what\'s next>"`; if you are stuck: `--phase blocked --note '
         '"<why>"`. Keep notes short. If a course-correction arrives, adjust and report it.\n'
+        "- Stop and flag instead of working around it. If the brief turns out wrong, or the "
+        "work needs something Out of scope excludes, stop: post `--phase blocked` and put "
+        'the conflict, its effect on the Goals and the smallest fix under "Flagged, not '
+        'done" in your report. Never widen scope silently. A file you had to touch outside '
+        'In scope goes under "Outside scope, required to build". If the same gate fails '
+        "twice with a fix in between, stop and flag it the same way: it is the user's call. "
+        "Never loosen or skip a gate.\n"
         f"- BEFORE your final report, reflect: `mm reflect {tid} --self "
         '"<what you learned; what went well or badly; what would have made this easier>" '
         '--manager "<how the brief, scope, steering, and review served you; what the '
