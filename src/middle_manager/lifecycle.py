@@ -126,7 +126,14 @@ def _save_uncommitted(worktree_path: str, task_id: int, reason: str) -> list[str
         )
 
     status = git("status", "--porcelain")
-    if status.returncode != 0 or not status.stdout.strip():
+    if status.returncode != 0:
+        # Not knowing whether anything is uncommitted is not "nothing is".
+        raise LifecycleError(
+            f"could not tell whether worktree {worktree_path} holds uncommitted work "
+            f"(git status: {(status.stderr or status.stdout).strip()}). The lease is kept; "
+            "release it with --remove-branch to discard the worktree and its branch"
+        )
+    if not status.stdout.strip():
         return []
     paths = [line[3:] for line in status.stdout.splitlines() if line.strip()]
     added = git("add", "-A")
@@ -234,12 +241,12 @@ def _stop_live_worker(conn: sqlite3.Connection, task_id: int, reason: str) -> di
     if not live:
         return None
     from middle_manager.supervisor.client import SupervisorClient, SupervisorUnavailable
-    from middle_manager.supervisor.core import _pid_alive
+    from middle_manager.supervisor.core import _worker_group_alive
 
     try:
         resp = SupervisorClient().stop_task(task_id, reason)
     except SupervisorUnavailable:
-        alive = [row["pid"] for row in live if _pid_alive(row["pid"])]
+        alive = [row["pid"] for row in live if _worker_group_alive(row["pid"])]
         if alive:
             raise LifecycleError(
                 f"task {task_id}'s worker (pid {', '.join(str(p) for p in alive)}) is still "
@@ -308,7 +315,7 @@ def set_task_status(task_id: int, status: str, note: str | None = None) -> dict:
     conn = init_db()
     task = _task(conn, task_id)
     previous = task["status"]
-    store.set_task_status(conn, task_id, status)
+    store.set_task_status(conn, task_id, status, reopen=True)
     store.append_event(
         conn,
         kind="status_set",

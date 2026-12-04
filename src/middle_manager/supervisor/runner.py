@@ -149,6 +149,46 @@ class RunnerGuardian:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
 
+    @staticmethod
+    def _ended(conn, task_id: int, runner_id: str) -> str | None:
+        """Why this launch must not run: the task's terminal status, or a stop."""
+        from middle_manager.lifecycle import TERMINAL_STATUSES
+
+        task = store.get_task(conn, task_id)
+        if task is not None and task["status"] in TERMINAL_STATUSES:
+            return f"task {task['status']}"
+        if store.is_runner_superseded(conn, runner_id):
+            return "stopped before it started"
+        return None
+
+    def _not_started(self, conn, spec: TaskSpec, runner_id: str, why: str) -> WorkerResult:
+        """Retire a launch that never started its worker, and give back its slot."""
+        from middle_manager import lifecycle
+
+        self.superseded = True
+        store.update_runner(conn, runner_id, status="superseded", exit_code=-1, result_recorded=1)
+        released = None
+        task = store.get_task(conn, spec.task_id)
+        if task is not None and task["status"] in store.ENDED_STATUSES:
+            with contextlib.suppress(lifecycle.LifecycleError):
+                released = lifecycle.release_task_lease(
+                    spec.task_id, reason=f"{why} before its worker started"
+                )
+        store.append_event(
+            conn,
+            kind="runner_superseded",
+            payload={
+                "task_id": spec.task_id,
+                "runner": runner_id,
+                "started": False,
+                "reason": why,
+                "lease_released": bool(released and released.get("released")),
+            },
+            run_id=spec.run_id,
+            task_id=spec.task_id,
+        )
+        return WorkerResult(status="failed", summary=f"not started: {why}")
+
     def run(
         self,
         spec: TaskSpec,
@@ -169,6 +209,12 @@ class RunnerGuardian:
             task_values=spec.process_env,
         )
 
+        # `mm task close` may land while the launch is still leasing or starting:
+        # a task that is already over is never started.
+        ended = self._ended(conn, spec.task_id, runner_id)
+        if ended is not None:
+            return self._not_started(conn, spec, runner_id, ended)
+
         self._proc = subprocess.Popen(
             argv,
             cwd=spec.worktree_path,
@@ -180,6 +226,10 @@ class RunnerGuardian:
             start_new_session=True,
         )
         store.update_runner(conn, runner_id, pid=self._proc.pid, status="running")
+        # The close may also land between that check and the process starting.
+        # Then the worker is stopped at once, and its turn is retired at the end.
+        if self._ended(conn, spec.task_id, runner_id) is not None:
+            self.kill()
         store.set_task_status(conn, spec.task_id, "in_progress")
 
         events = []
