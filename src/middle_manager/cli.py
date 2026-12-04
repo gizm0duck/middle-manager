@@ -1903,15 +1903,31 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     if args.stop:
         if checked is not None or not_it is not None:
             pid = checked if checked is not None else not_it
-            if not daemon.settle_checked("watch", pid, stop_it=checked is not None):
+            outcome, command = daemon.settle_checked("watch", pid, stop_it=checked is not None)
+            clear = f"`mm watch --stop --not-the-watch {pid}` clears the file"
+            refused = {
+                "not_named": (
+                    f"run/watch.pid does not name a live pid {pid} that could not be proven"
+                ),
+                "not_a_watch": (
+                    f"pid {pid} is running: {command}; that is not a Middle Manager watch, so "
+                    f"it was not signalled; if it is not the heartbeat, {clear}"
+                ),
+                "unreadable": (
+                    f"pid {pid}'s command line could not be read, so nothing proves it is a "
+                    f"Middle Manager watch and it was not signalled; check it with `ps -p {pid}`; "
+                    f"if it is not the heartbeat, {clear}"
+                ),
+            }
+            if outcome != "done":
                 print(
-                    f"run/watch.pid does not name a live pid {pid} that could not be proven; "
-                    "nothing was signalled or removed",
+                    f"{refused[outcome]}; nothing was signalled and run/watch.pid is kept",
                     file=sys.stderr,
                 )
                 return 1
             print(
-                f"stopped pid {pid}, the heartbeat from older code, and cleared run/watch.pid"
+                f"stopped pid {pid} ({command}), the heartbeat from older code, and cleared "
+                "run/watch.pid"
                 if checked is not None
                 else f"cleared run/watch.pid; pid {pid} was not signalled"
             )
@@ -2024,7 +2040,10 @@ def _follow_watch(args: argparse.Namespace, *, sleep=time.sleep, out=None, polls
 
     out = out or sys.stdout
     not_it = getattr(args, "not_the_listener", None)
-    if not_it is not None and not daemon.settle_checked(watch.FOLLOWER, not_it, stop_it=False):
+    if (
+        not_it is not None
+        and daemon.settle_checked(watch.FOLLOWER, not_it, stop_it=False)[0] != "done"
+    ):
         print(
             f"run/{watch.FOLLOWER}.pid does not name a live pid {not_it} that could not be "
             "proven; nothing was changed",
@@ -3830,8 +3849,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PID",
         help=(
-            "with --stop: you checked (`ps -p PID`) that the pid run/watch.pid names, which "
-            "nothing can prove, is a heartbeat from older code; stop it and clear the file"
+            "with --stop: stop the heartbeat from older code that run/watch.pid names and "
+            "clear the file, only if `ps` shows its command line is a Middle Manager watch; "
+            "anything else is not signalled and the file is kept"
         ),
     )
     watch_cmd.add_argument(

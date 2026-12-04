@@ -219,6 +219,8 @@ class PidRecord:
     unproven: int | None = None
     started: str | None = None
     older: bool = False
+    #: The command line ``ps`` read for an ``unproven`` pid, None when it could not.
+    command: str | None = None
 
     @property
     def label(self) -> str:
@@ -235,30 +237,88 @@ class PidRecord:
         if self.unproven is None:
             return None
         pid = self.unproven
+        # What runs on the pid, so the reader can decide without running `ps`.
+        seen = (
+            f"pid {pid} is running: {self.command}"
+            if self.command
+            else f"its command line could not be read; check it with `ps -p {pid}`"
+        )
+        ours = is_watch_command(self.command)
         if self.older and self.name == "watch":
+            if ours:
+                advice = (
+                    f"it looks like `mm watch`: `mm watch --stop --pid {pid}` stops it, "
+                    "then start the new one"
+                )
+            else:
+                advice = (
+                    f"if it is not `mm watch`, `mm watch --stop --not-the-watch {pid}` "
+                    "clears the file"
+                    if not self.command
+                    else f"that is not a Middle Manager watch: "
+                    f"`mm watch --stop --not-the-watch {pid}` clears the file"
+                )
             return (
-                f"a heartbeat from older code may be running as pid {pid}; check it with "
-                f"`ps -p {pid}`: if it is `mm watch`, stop it with `mm watch --stop --pid {pid}`, "
-                f"then start the new one; if it is not, `mm watch --stop --not-the-watch {pid}` "
-                "clears the file. Nothing was signalled or removed"
+                f"a heartbeat from older code may be running as pid {pid} ({seen}); {advice}. "
+                "Nothing was signalled or removed"
             )
         if self.older and self.name == "watch-follow":
+            if ours:
+                advice = (
+                    "it looks like `mm watch --follow`: end it (its harness task) and arm "
+                    "the new one"
+                )
+            else:
+                advice = (
+                    f"if it is not a listener, `mm watch --follow --not-the-listener {pid}` "
+                    "arms the new one"
+                )
             return (
-                f"a listener from older code may be running as pid {pid}; check it with "
-                f"`ps -p {pid}`: if it is `mm watch --follow`, end it (its harness task, or "
-                f"`kill {pid}`) and arm the new one; if it is not, "
-                f"`mm watch --follow --not-the-listener {pid}` arms the new one. "
+                f"a listener from older code may be running as pid {pid} ({seen}); {advice}. "
                 "Nothing was signalled or removed"
             )
         if self.older:
             return (
-                f"a {self.label} from older code may be running as pid {pid}; check it with "
-                f"`ps -p {pid}`. Nothing was signalled or removed"
+                f"a {self.label} from older code may be running as pid {pid} ({seen}). "
+                "Nothing was signalled or removed"
             )
         return (
-            f"pid {pid} in {where} could not be proven to be the {self.label}, "
-            f"so nothing was signalled; check it with `ps -p {pid}`"
+            f"pid {pid} in {where} could not be proven to be the {self.label} ({seen}), "
+            "so nothing was signalled"
         )
+
+
+def command_of(pid: int) -> str | None:
+    """The command line of process ``pid`` as ``ps`` prints it; None when it cannot be read."""
+    import subprocess
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    command = " ".join(proc.stdout.split())
+    return command or None
+
+
+def is_watch_command(command: str | None) -> bool:
+    """Is this command line a Middle Manager watch (`mm watch`, `python -m middle_manager watch`)?
+
+    A pid file's word is not enough to signal the pid it names, and neither is the
+    caller's: the caller is often a manager session following printed advice. The
+    process itself has to say it is a watch.
+    """
+    if not command:
+        return False
+    tokens = command.split()
+    launcher = "middle_manager" in command or any(os.path.basename(t) == "mm" for t in tokens)
+    return launcher and "watch" in tokens
 
 
 def _alive(pid: int) -> bool:
@@ -356,34 +416,47 @@ def recorded(name: str) -> PidRecord:
     if started is None:
         if lock is not None and lock_held(lock) and _lock_owner(lock) == pid:
             return PidRecord(name, pid=pid)
-        return PidRecord(name, unproven=pid, older=True)
+        return PidRecord(name, unproven=pid, older=True, command=command_of(pid))
     if lock is not None and _if_lock_free(
         lock, lambda: _remove_if_names(name, pid), missing_is_free=False
     ):
         return PidRecord(name, stale=pid)
     current = procs.process_started(pid)
     if current is None:
-        return PidRecord(name, unproven=pid)
+        return PidRecord(name, unproven=pid, command=command_of(pid))
     if current != started:
         _remove_if_names(name, pid)
         return PidRecord(name, stale=pid)
     return PidRecord(name, pid=pid, started=started)
 
 
-def settle_checked(name: str, pid: int, *, stop_it: bool, grace: float = 5.0) -> bool:
-    """Act on a pid a person checked by hand, when the file names it and nothing proves it.
+def settle_checked(
+    name: str, pid: int, *, stop_it: bool, grace: float = 5.0
+) -> tuple[str, str | None]:
+    """Act on a pid the caller says it checked, when the file names it and nothing proves it.
 
-    ``stop_it``: the person found it is the process the file says (an older
-    heartbeat), so it is asked to stop (SIGKILL after ``grace``, only while it is
-    still the same process) and the file is removed. Otherwise the person found it
-    is not, so only the file is removed. False, with nothing done, unless the file
-    still names ``pid`` as live and unproven.
+    Returns ``(outcome, command)``: ``done``; ``not_named`` (the file does not name
+    ``pid`` as live and unproven); ``not_a_watch`` or ``unreadable`` (``stop_it``
+    only). Nothing is done for any outcome but ``done``.
+
+    ``stop_it``: the caller says it is the process the file says (an older
+    heartbeat). The caller's word is not enough to signal it: the caller is often a
+    manager session following printed advice. So the process's own command line
+    must show it is a Middle Manager watch (:func:`is_watch_command`); only then is
+    it asked to stop (SIGKILL after ``grace``, only while it is still the same
+    process) and the file removed. Without ``stop_it`` the caller says it is not,
+    so only the file is removed and nothing is signalled.
     """
     from middle_manager.supervisor import procs
 
     if recorded(name).unproven != pid:
-        return False
+        return "not_named", None
+    command = command_of(pid)
     if stop_it:
+        if command is None:
+            return "unreadable", None
+        if not is_watch_command(command):
+            return "not_a_watch", command
         started = procs.process_started(pid)
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(pid, signal.SIGTERM)
@@ -394,7 +467,7 @@ def settle_checked(name: str, pid: int, *, stop_it: bool, grace: float = 5.0) ->
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
     _remove_if_names(name, pid)
-    return True
+    return "done", command
 
 
 def running_pid(name: str) -> int | None:

@@ -67,7 +67,8 @@ All three keep running the code they started with, and a heartbeat or listener
 from older code holds no lock, so the new code cannot prove it is still running.
 If one was missed, the new `mm status` says "a heartbeat (or listener) from older
 code may be running as pid N" and `mm watch --detach` refuses to start a second
-one: check it with `ps -p N`, then `mm watch --stop --pid N` if it is `mm watch`.
+one: the advice prints what pid N is running; `mm watch --stop --pid N` stops it
+only when that command line is a Middle Manager watch, and refuses anything else.
 
 `mm supervisor stop` interrupts every worker still
 running a turn, which is why step 1 lets live turns finish first. It waits up to

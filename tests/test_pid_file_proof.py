@@ -114,7 +114,8 @@ def test_an_old_format_file_naming_a_live_process_is_never_called_stale(
     assert found.pid is None and found.stale is None
     assert found.unproven == stranger.pid and found.older
     assert f"from older code may be running as pid {stranger.pid}" in found.note()
-    assert f"`ps -p {stranger.pid}`" in found.note()
+    assert f"pid {stranger.pid} is running: sleep 60" in found.note()
+    assert "--stop --pid" not in found.note()  # a `sleep` is never offered as a watch to stop
     assert daemon.pid_path(name).exists()
     assert daemon.stop(name).pid is None
     time.sleep(0.2)
@@ -127,12 +128,32 @@ def test_an_old_format_file_naming_a_live_process_is_never_called_stale(
 
 
 @pytest.fixture
-def old_heartbeat(run, stranger):
+def old_heartbeat(run):
     """What the installation looks like mid-upgrade: the old `mm watch` is live, it left
-    a pid-only run/watch.pid, and it holds no lock, so there is no watch.lock at all."""
-    _old_style("watch", stranger.pid)
+    a pid-only run/watch.pid, and it holds no lock, so there is no watch.lock at all.
+
+    A process whose command line reads as `python -m middle_manager watch --detach`
+    stands in for it; it only sleeps.
+    """
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            "-m",
+            "middle_manager",
+            "watch",
+            "--detach",
+        ],
+        start_new_session=True,
+    )
+    threading.Thread(target=proc.wait, daemon=True).start()
+    time.sleep(0.2)
+    _old_style("watch", proc.pid)
     assert not (run / "watch.lock").exists()
-    return stranger
+    yield proc
+    if proc.poll() is None:
+        proc.kill()
 
 
 def test_status_says_an_older_heartbeat_may_be_running_and_never_not_running(
@@ -144,7 +165,7 @@ def test_status_says_an_older_heartbeat_may_be_running_and_never_not_running(
     assert line.startswith("heartbeat: unknown")
     assert "not running" not in line.split(" — ")[0] and "removed a stale" not in line
     assert f"a heartbeat from older code may be running as pid {pid}" in line
-    assert f"check it with `ps -p {pid}`" in line
+    assert f"pid {pid} is running: " in line and "middle_manager watch --detach" in line
     assert daemon.pid_path("watch").exists() and _alive(old_heartbeat)
 
 
@@ -191,14 +212,64 @@ def test_naming_the_checked_pid_stops_the_older_heartbeat_and_clears_the_file(
 ) -> None:
     pid = old_heartbeat.pid
     assert cli.main(["watch", "--stop", "--pid", str(pid + 1)]) == 1  # not the pid named
-    assert "nothing was signalled or removed" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "does not name a live pid" in err and "nothing was signalled" in err
     assert _alive(old_heartbeat)
 
     assert cli.main(["watch", "--stop", "--pid", str(pid)]) == 0
-    assert f"stopped pid {pid}, the heartbeat from older code" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"stopped pid {pid} (" in out and "the heartbeat from older code" in out
     old_heartbeat.wait(timeout=5)
     assert not daemon.pid_path("watch").exists()
     assert daemon.recorded("watch") == daemon.PidRecord("watch")
+
+
+def test_naming_the_pid_never_signals_a_process_that_is_not_a_watch(run, stranger, capsys) -> None:
+    """The caller's word is not enough (verdict 27): a manager session following the
+    advice would otherwise kill whatever the file names."""
+    _old_style("watch", stranger.pid)
+    assert cli.main(["watch", "--stop"]) == 1
+    advice = capsys.readouterr().out
+    assert f"pid {stranger.pid} is running: sleep 60" in advice
+    assert "--stop --pid" not in advice
+    assert f"`mm watch --stop --not-the-watch {stranger.pid}`" in advice
+
+    assert cli.main(["watch", "--stop", "--pid", str(stranger.pid)]) == 1
+    err = capsys.readouterr().err
+    assert f"pid {stranger.pid} is running: sleep 60; that is not a Middle Manager watch" in err
+    assert f"`mm watch --stop --not-the-watch {stranger.pid}`" in err
+    assert "nothing was signalled and run/watch.pid is kept" in err
+    time.sleep(0.2)
+    assert _alive(stranger) and daemon.pid_path("watch").exists()
+
+
+def test_naming_the_pid_signals_nothing_when_its_command_line_cannot_be_read(
+    old_heartbeat, monkeypatch, capsys
+) -> None:
+    pid = old_heartbeat.pid
+    monkeypatch.setattr(daemon, "command_of", lambda _pid: None)
+    assert cli.main(["watch", "--stop", "--pid", str(pid)]) == 1
+    err = capsys.readouterr().err
+    assert f"pid {pid}'s command line could not be read" in err
+    assert f"`mm watch --stop --not-the-watch {pid}`" in err
+    time.sleep(0.2)
+    assert _alive(old_heartbeat) and daemon.pid_path("watch").exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "is_watch"),
+    [
+        ("/usr/bin/python3 -m middle_manager watch --detach", True),
+        ("/opt/checkout/bin/mm watch --follow", True),
+        ("mm watch", True),
+        ("sleep 600", False),
+        ("/usr/bin/python3 -m middle_manager status", False),
+        ("vim watch", False),
+        (None, False),
+    ],
+)
+def test_what_counts_as_a_middle_manager_watch(command, is_watch) -> None:
+    assert daemon.is_watch_command(command) is is_watch
 
 
 def test_not_the_watch_clears_the_file_and_signals_nothing(old_heartbeat, capsys) -> None:
