@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from middle_manager import decisions, lifecycle
+from middle_manager import decisions, git_door, lifecycle
 from middle_manager.config import ConfigError, load_config
 from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.claude import ClaudeAdapter, effective_allowed_tools
@@ -145,9 +145,7 @@ def _start_from_branch(
     from pathlib import Path
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["git", "-C", worktree_path, *args], capture_output=True, text=True, check=False
-        )
+        return git_door.run([*args], cwd=worktree_path)
 
     from middle_manager.repos import fetch_branch
 
@@ -1452,12 +1450,7 @@ class Supervisor:
             ) from exc
 
         def git(*args: str) -> subprocess.CompletedProcess:
-            return subprocess.run(
-                ["git", "-C", lease.worktree_path, *args],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            return git_door.run([*args], cwd=lease.worktree_path)
 
         started_from = None
         if kept_locally:

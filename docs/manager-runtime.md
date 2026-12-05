@@ -1472,7 +1472,24 @@ not (see `mm doctor`):
   supplies pre-warmed, reusable isolated worktrees. When installed, the runtime
   leases task worktrees from its pool automatically — you do nothing special; if
   it is absent the runtime falls back to plain `git worktree`. Force a backend
-  with `MM_LEASE_BACKEND=git|treehouse` only when diagnosing.
+  with `MM_LEASE_BACKEND=git|treehouse` only when diagnosing. Either way a slot
+  is leased only when it is a linked worktree of the repository's base clone: a
+  slot that lost its `.git` (one holding only leftovers, such as a `docker/`
+  folder) is skipped with a `lease_slot_skipped` event and another is taken.
+  Nothing repairs or deletes it by itself: `mm doctor` and `mm health` name it,
+  say what it holds, and give the command that rebuilds it. Ask the user before
+  you run that command.
+
+Every git command the runtime runs goes through one door: it runs with a git
+ceiling at the parent of its folder, so a folder with no `.git` of its own is
+"not a git repository" rather than the repository above it, and every write is
+proved first (the folder is its repository's top level, not the Middle Manager
+checkout, and not a base clone, unless the write is one a base clone takes:
+fetch, worktree add/remove/prune and its own settings). A refused write runs
+nothing and names the folder and what it found: a lease release keeps the lease
+and records `git_write_refused`, a turn ends `worker_stopped` with nothing
+committed and the reason, and `mm deliver` refuses. Workers get the Middle
+Manager checkout as a git ceiling too, so a worker's git never walks up into it.
 - **lavish-axi** ([kunchenguid/lavish-axi](https://github.com/kunchenguid/lavish-axi))
   is the optional fallback review surface for an installation where the Command
   Center can't run.

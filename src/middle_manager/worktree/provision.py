@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.state import init_db, store
 
 #: How long a provision hook may run. A real dependency install is minutes, not
@@ -84,12 +85,7 @@ def _run(command: str, cwd: str, env: dict[str, str] | None) -> subprocess.Compl
 
 
 def _git_path(worktree: str, relative: str) -> Path | None:
-    proc = subprocess.run(
-        ["git", "-C", worktree, "rev-parse", "--git-path", relative],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["rev-parse", "--git-path", relative], cwd=worktree)
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
     path = Path(proc.stdout.strip())

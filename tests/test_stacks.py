@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import approve_pinned, make_git_repo
+from conftest import approve_pinned, fake_delivery_push, make_git_repo
 from middle_manager import delivery, file_gate, gh_stack, repos, stack_merge, stacks
 from middle_manager.config import MMConfig, save_config
 from middle_manager.review import record_review
@@ -584,6 +584,7 @@ def test_deliver_targets_main_when_the_layer_below_has_already_merged(mm_home, m
             or SimpleNamespace(returncode=0, stdout="https://example/pr/12\n", stderr="")
         ),
     )
+    fake_delivery_push(monkeypatch, calls, stand_in=True)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
@@ -637,6 +638,7 @@ def _deliverable(monkeypatch, calls: list[list[str]]) -> None:
             or SimpleNamespace(returncode=0, stdout="https://example/pr/12\n", stderr="")
         ),
     )
+    fake_delivery_push(monkeypatch, calls, stand_in=True)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
     # The worktree is a stand-in, not a git repository, so the secret-file gate has

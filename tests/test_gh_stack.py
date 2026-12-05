@@ -20,8 +20,8 @@ import subprocess
 
 import pytest
 
-from conftest import approve_pinned
-from middle_manager import delivery, file_gate, gh_stack, repos, stack_merge, stacks
+from conftest import approve_pinned, fake_delivery_push
+from middle_manager import delivery, file_gate, gh_stack, git_door, repos, stack_merge, stacks
 from middle_manager.config import MERGE_OFF, MMConfig, save_config
 from middle_manager.state import init_db, store
 
@@ -654,6 +654,7 @@ def _deliverable(monkeypatch, fake: FakeGh, *, create_fails_as_existing: bool = 
         return subprocess.CompletedProcess(argv, 0, "https://github.com/acme/widgets/pull/1\n", "")
 
     monkeypatch.setattr(delivery, "_run", run)
+    fake_delivery_push(monkeypatch, calls)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     # The real head: the secret-file gate checks, and the push sends, exactly this commit.
     monkeypatch.setattr(delivery, "head_sha", lambda wt: _git(wt, "rev-parse", "HEAD"))
@@ -1241,12 +1242,12 @@ def test_a_bitbucket_short_head_is_read_in_full_from_the_branch(monkeypatch) -> 
     answers = {"forge": subprocess.CompletedProcess([], 2, "", "no such remote")}
 
     def run(argv, **_kwargs):
-        remote = argv[4]
+        remote = argv[2]  # git ls-remote <remote> <ref>, run in cwd through git_door
         return answers.get(remote) or subprocess.CompletedProcess(
             argv, 0, f"{tip}\trefs/heads/feature\n", ""
         )
 
-    monkeypatch.setattr(stack_merge.subprocess, "run", run)
+    monkeypatch.setattr(git_door.subprocess, "run", run)
 
     def layer(head: str) -> Layer:
         return Layer(1, "t", "delivered", "feature", None, None, "approved", pr_head=head)

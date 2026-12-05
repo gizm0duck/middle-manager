@@ -189,12 +189,23 @@ def collect() -> dict:
         "repos": _repo_forges(),
         "supervisor_outdated": _supervisor_outdated(),
         "context_handoff": _context_handoff(),
+        "unusable_slots": _unusable_slots(),
     }
     if cfg_status.get("forge") == "bitbucket":
         from middle_manager import forge
 
         data["bitbucket"] = forge.doctor_status()
     return data
+
+
+def _unusable_slots() -> list[dict]:
+    """Worktree slots no lease will hand out (see ``health.unusable_slots``)."""
+    try:
+        from middle_manager import health
+
+        return health.unusable_slots()
+    except Exception:  # noqa: BLE001 - doctor reports; it never fails on this check
+        return []
 
 
 def _supervisor_outdated() -> str | None:
@@ -305,6 +316,14 @@ def render_text(data: dict) -> str:
                     f"  {r['name']:<24} {remote}/HEAD names {head}, not the default branch "
                     f"on record; run `mm repo sync {r['name']}`"
                 )
+    slots = data.get("unusable_slots") or []
+    if slots:
+        from middle_manager import health
+
+        lines.append("")
+        lines.append("Worktree slots that are never leased:")
+        for entry in slots:
+            lines.append(f"  {health.describe_unusable_slot(entry)}")
     lines.extend(_render_context_handoff(data.get("context_handoff") or {}))
     db = data["state_db"]
     if db.get("present") and db.get("version") is not None:

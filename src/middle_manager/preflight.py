@@ -21,6 +21,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.paths import mm_home
 
 MIN_FREE_GB_ENV = "MM_MIN_FREE_GB"
@@ -255,9 +256,7 @@ class LeaseRefusal:
 
 
 def _git(cwd: str | Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False
-    )
+    return git_door.run([*args], cwd=str(cwd))
 
 
 def _commit(cwd: str | Path, ref: str) -> str | None:

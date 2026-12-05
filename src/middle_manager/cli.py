@@ -1997,6 +1997,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     deaths = health.supervisor_thread_deaths()
     unproven = health.unproven_workers()
     stopped_work = health.stopped_with_uncommitted_work()
+    slots = health.unusable_slots()
     from middle_manager import daemon, watch
 
     # A heartbeat or listener left by older code: neither proven nor provably gone.
@@ -2016,6 +2017,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "supervisor_thread_deaths": deaths,
                     "unproven_workers": unproven,
                     "stopped_with_uncommitted_work": stopped_work,
+                    "unusable_slots": slots,
                     "supervisor_outdated": outdated,
                     "heartbeat_unproven": heartbeat,
                 },
@@ -2036,6 +2038,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(line)
     for entry in stopped_work:
         print(health.describe_stopped_work(entry))
+    for entry in slots:
+        print(health.describe_unusable_slot(entry))
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")

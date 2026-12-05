@@ -39,6 +39,8 @@ import subprocess
 import tempfile
 from collections.abc import Iterable
 
+from middle_manager import git_door
+
 EXCLUDE_ENV = "MM_AUTOCOMMIT_EXCLUDE"
 
 # The same value as environment.DEFAULT_EVIDENCE_DIR (a test holds them equal).
@@ -76,12 +78,9 @@ def _held_by_rules(worktree: str, paths: list[str], rules: list[str]) -> set[str
     except OSError as exc:
         raise RulesError(f"could not write the exclusion rules for git: {exc}") from exc
     try:
-        proc = subprocess.run(
+        proc = git_door.run(
             [
-                "git",
                 "--literal-pathspecs",
-                "-C",
-                worktree,
                 "ls-files",
                 "-z",
                 "--ignored",
@@ -91,9 +90,7 @@ def _held_by_rules(worktree: str, paths: list[str], rules: list[str]) -> set[str
                 "--",
                 *paths,
             ],
-            capture_output=True,
-            text=True,
-            check=False,
+            cwd=worktree,
             timeout=RULES_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -204,11 +201,9 @@ def _status(worktree: str) -> list[tuple[str, str]] | None:
     ``-z`` avoids git's quoting so a path with a space or a newline survives intact.
     """
     try:
-        proc = subprocess.run(
-            ["git", "-C", worktree, "status", "--porcelain", "-z", "--untracked-files=all"],
-            capture_output=True,
-            text=True,
-            check=False,
+        proc = git_door.run(
+            ["status", "--porcelain", "-z", "--untracked-files=all"],
+            cwd=worktree,
             timeout=GIT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
@@ -268,12 +263,8 @@ class StageError(RuntimeError):
 
 def _tracked(worktree: str, paths: list[str]) -> set[str]:
     try:
-        proc = subprocess.run(
-            ["git", "-C", worktree, "ls-files", "-z", "--", *paths],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
+        proc = git_door.run(
+            ["ls-files", "-z", "--", *paths], cwd=worktree, timeout=GIT_TIMEOUT_SECONDS
         )
     except subprocess.TimeoutExpired:
         return set()
@@ -297,20 +288,8 @@ def new_files(worktree: str) -> list[str]:
     Rename detection is off, so ``git mv .env.example .env`` reads as a new
     ``.env`` (and a deleted template), not as a rename of a tracked file.
     """
-    proc = subprocess.run(
-        [
-            "git",
-            "-C",
-            worktree,
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = git_door.run(
+        ["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"], cwd=worktree
     )
     if proc.returncode != 0:
         return []
@@ -371,12 +350,8 @@ def stage(
     ]
     if in_index:
         try:
-            proc = subprocess.run(
-                ["git", "-C", worktree, "restore", "--staged", "--", *in_index],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=GIT_TIMEOUT_SECONDS,
+            proc = git_door.run(
+                ["restore", "--staged", "--", *in_index], cwd=worktree, timeout=GIT_TIMEOUT_SECONDS
             )
         except subprocess.TimeoutExpired:
             proc = subprocess.CompletedProcess(
@@ -398,12 +373,8 @@ def stage(
         to_add = [p for p in staged if os.path.lexists(os.path.join(worktree, p)) or p in tracked]
         if to_add:
             try:
-                proc = subprocess.run(
-                    ["git", "-C", worktree, "add", "--", *to_add],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=GIT_TIMEOUT_SECONDS,
+                proc = git_door.run(
+                    ["add", "--", *to_add], cwd=worktree, timeout=GIT_TIMEOUT_SECONDS
                 )
             except subprocess.TimeoutExpired as exc:
                 raise StageError(

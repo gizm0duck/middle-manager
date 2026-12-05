@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from middle_manager import compose, forge, repos
+from middle_manager import compose, forge, git_door, repos
 from middle_manager.companions import pr_tool
 from middle_manager.review import ReviewError, head_sha, is_approved_at_head
 from middle_manager.state import init_db, store
@@ -88,8 +88,28 @@ def _run(argv: list[str], cwd: str | None = None) -> subprocess.CompletedProcess
     return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
 
 
+def _prove_worktree(task_id: int, worktree: str) -> None:
+    """Refuse a delivery whose worktree is not a repository of its own.
+
+    Delivery resets onto the remote and pushes from this folder. A folder that
+    lost its ``.git`` would have both land in whatever repository is above it.
+    """
+    try:
+        git_door.prove(worktree, ["push"])
+    except git_door.GitWriteRefused as exc:
+        raise DeliveryError(
+            f"refusing to deliver task {task_id}: its worktree {exc.path} is not a "
+            f"repository of its own ({exc.found})"
+        ) from None
+
+
+def _push(worktree: str, remote: str, refspec: str) -> subprocess.CompletedProcess:
+    """Push ``refspec`` to ``remote`` from the task's worktree, through the door."""
+    return git_door.run(["push", remote, refspec], cwd=worktree)
+
+
 def _git_lines(worktree: str, *args: str) -> list[str]:
-    proc = _run(["git", "-C", worktree, *args])
+    proc = git_door.run(list(args), cwd=worktree)
     if proc.returncode != 0:
         return []
     return [line for line in proc.stdout.splitlines() if line.strip()]
@@ -109,16 +129,10 @@ def _patch_ids(worktree: str, commits: set[str]) -> dict[str, str]:
     """Stable patch-id -> commit for ``commits``; merges and empty commits have none."""
     if not commits:
         return {}
-    shown = _run(["git", "-C", worktree, "log", "-p", "--no-color", "--no-walk", *sorted(commits)])
+    shown = git_door.run(["log", "-p", "--no-color", "--no-walk", *sorted(commits)], cwd=worktree)
     if shown.returncode != 0 or not shown.stdout:
         return {}
-    ids = subprocess.run(
-        ["git", "-C", worktree, "patch-id", "--stable"],
-        input=shown.stdout,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    ids = git_door.run(["patch-id", "--stable"], cwd=worktree, input=shown.stdout)
     if ids.returncode != 0:
         return {}
     pairs = (line.split() for line in ids.stdout.splitlines())
@@ -326,6 +340,8 @@ def deliver(
             f"task {task_id}'s worktree {worktree} is gone (a finished task's slot can be "
             f"pruned); `mm resume {task_id}` rebuilds it from the task's branch"
         )
+    # Every git write below (the cascade reset, the push) lands in this folder.
+    _prove_worktree(task_id, worktree)
     explicit_base = base is not None
     if base is None and "stacked_on" in task.keys():  # noqa: SIM118 - sqlite3.Row: `in` scans values
         # A task dispatched with --base opens its PR against that branch unless
@@ -447,7 +463,7 @@ def deliver(
         repos.prepare_shallow_push(
             worktree, remote, [base or repos.recorded_default_branch(conn, task["repo_id"]), branch]
         )
-        proc = _run(["git", "push", remote, f"{head}:refs/heads/{branch}"], cwd=worktree)
+        proc = _push(worktree, remote, f"{head}:refs/heads/{branch}")
         if proc.returncode != 0:
             raise DeliveryError(f"git push failed: {proc.stderr.strip()}")
         pushed = True

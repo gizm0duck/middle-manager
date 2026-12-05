@@ -39,7 +39,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from middle_manager import compose
+from middle_manager import compose, git_door
 from middle_manager.paths import cache_dir, uv_cache_dir
 from middle_manager.state import store
 
@@ -167,12 +167,7 @@ def parse_evidence_dir(value: str | None, *, repo_path: str | None = None) -> st
     elif normal != candidate:
         problem = f"write it in normal form ({normal!r})"
     if not problem and repo_path:
-        proc = subprocess.run(
-            ["git", "-C", repo_path, "ls-files", "-z", "--", normal],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = git_door.run(["ls-files", "-z", "--", normal], cwd=repo_path)
         if proc.returncode == 0 and proc.stdout.strip("\0"):
             problem = "the repository tracks files there, and those are work, not receipts"
     if problem:
@@ -495,12 +490,7 @@ def ensure_excluded(worktree: str | Path, evidence_dir: str) -> bool:
     """
     pattern = f"/{evidence_dir.strip('/')}/"
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = git_door.run(["rev-parse", "--git-path", "info/exclude"], cwd=str(worktree))
         if proc.returncode != 0 or not proc.stdout.strip():
             return False
         target = Path(proc.stdout.strip())

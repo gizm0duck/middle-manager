@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import fake_delivery_push
 from middle_manager import delivery, file_gate, repos
 from middle_manager.state import init_db, store
 from middle_manager.state.db import _column_names
@@ -173,6 +174,7 @@ def test_deliver_defaults_the_pr_base_to_the_recorded_stack(mm_home, monkeypatch
         return SimpleNamespace(returncode=0, stdout="https://example/pr/1\n", stderr="")
 
     monkeypatch.setattr(delivery, "_run", fake_run)
+    fake_delivery_push(monkeypatch, calls, stand_in=True)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")

@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from middle_manager import worker_process
+from middle_manager import git_door, worker_process
 from middle_manager.providers.base import ProviderAdapter, TaskSpec, WorkerResult
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import autocommit, procs
@@ -35,14 +35,7 @@ from middle_manager.supervisor.threads import guarded_thread
 
 def _git(args: list[str], cwd: str) -> str:
     try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
-        )
+        proc = git_door.run([*args], cwd=cwd, timeout=GIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
@@ -62,6 +55,9 @@ class Finalized:
     #: New files held back because they look like secrets or are over the size
     #: cap, each with the reason. Also in ``excluded``; never a refusal.
     held: dict[str, str] = field(default_factory=dict)
+    #: Set when the worktree is not a repository of its own (``git_door.prove``):
+    #: nothing was staged or committed, and this says where and what was found.
+    refusal: str = ""
 
     def held_sentence(self) -> str:
         """The end-of-turn line's one sentence about them; empty when there are none."""
@@ -87,6 +83,12 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
     """
     if not spec.worktree_path:
         return Finalized()
+    # A worktree that lost its .git would stage and commit into the repository
+    # above it. Nothing runs; the turn records that nothing was committed, and why.
+    try:
+        git_door.prove(spec.worktree_path, ["commit"])
+    except git_door.GitWriteRefused as exc:
+        return Finalized(error=str(exc), refusal=str(exc))
     from middle_manager import file_gate
 
     try:
@@ -119,9 +121,8 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
     error = ""
     if committed:
         try:
-            proc = subprocess.run(
+            proc = git_door.run(
                 [
-                    "git",
                     "-c",
                     "user.name=Middle Manager",
                     "-c",
@@ -131,9 +132,6 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
                     f"task {spec.task_id}: {summary or spec.title}",
                 ],
                 cwd=spec.worktree_path,
-                capture_output=True,
-                text=True,
-                check=False,
                 timeout=GIT_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
@@ -211,7 +209,24 @@ def worker_env(
                 Path(configured).mkdir(parents=True, exist_ok=True)
     bin_dir = os.path.join(repo_root(), "bin")
     env["PATH"] = os.pathsep.join([bin_dir, env.get("PATH", "")])
+    # A worker's git never walks up into the manager's checkout. Its worktree (a
+    # git-backend slot under <checkout>/.mm/worktree-pools included) has a .git of
+    # its own, found before the walk reaches the checkout; a folder without one,
+    # or a temp folder inside the checkout, is "not a git repository" instead of
+    # the checkout itself. Appended last, so no task value can drop it.
+    env["GIT_CEILING_DIRECTORIES"] = worker_git_ceiling(env.get("GIT_CEILING_DIRECTORIES"))
     return env
+
+
+def worker_git_ceiling(existing: str | None) -> str:
+    """``existing`` ceiling directories with the manager's checkout appended."""
+    from middle_manager.paths import checkout
+
+    manager = os.path.realpath(checkout())
+    entries = [e for e in (existing or "").split(os.pathsep) if e]
+    if manager not in entries:
+        entries.append(manager)
+    return os.pathsep.join(entries)
 
 
 #: The statuses of a task whose launch is under way (dispatch, then resume).
@@ -1000,14 +1015,17 @@ class RunnerGuardian:
                     "excluded": finalized.excluded,
                     "refused": finalized.refused,
                     "error": finalized.error,
+                    "proof_refused": finalized.refusal or None,
                     "held_files": [
                         {"path": path, "reason": reason}
                         for path, reason in sorted(finalized.held.items())
                     ],
                     "summary": (
                         (
-                            f"the auto-commit of {len(finalized.refused)} path(s) was refused, "
-                            f"so they are not committed: {finalized.error}"
+                            f"nothing was auto-committed: {finalized.refusal}"
+                            if finalized.refusal
+                            else f"the auto-commit of {len(finalized.refused)} path(s) was "
+                            f"refused, so they are not committed: {finalized.error}"
                             if finalized.refused
                             else f"auto-committed {len(finalized.committed)} path(s)"
                         )
@@ -1029,6 +1047,11 @@ class RunnerGuardian:
         # pushed, because it holds only part of the work.
         if held_operation is not None:
             pass  # nothing is pushed from the middle of a merge or a rebase
+        elif finalized is not None and finalized.refusal:
+            # Not a repository of its own: nothing was committed, and nothing is
+            # pushed from it. The turn is recorded as stopped, once, with why.
+            verdict.stopped = True
+            verdict.reasons.append(f"nothing was committed or pushed: {finalized.refusal}")
         elif finalized is not None and finalized.refused:
             verdict.stopped = True
             verdict.reasons.append(
@@ -1127,6 +1150,11 @@ class RunnerGuardian:
                     "operation_in_progress": in_operation[0] if in_operation else None,
                     "output_abandoned": self.output_abandoned,
                     "uncommitted_files": uncommitted_files,
+                    # False when the worktree's proof refused the auto-commit.
+                    "committed": False if finalized is not None and finalized.refusal else None,
+                    "commit_refused": (finalized.refusal or None)
+                    if finalized is not None
+                    else None,
                     "resume_message": verdict.resume_message(
                         pull_request=turn_end.open_pull_request(
                             conn, store.get_task(conn, spec.task_id)

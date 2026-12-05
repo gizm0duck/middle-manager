@@ -35,11 +35,12 @@ from __future__ import annotations
 import ast
 import os
 import re
-import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
+
+from middle_manager import git_door
 
 #: A task in one of these may still put a migration on the graph: a worker is
 #: writing it, or it is written and waiting for review or delivery. ``failed``
@@ -90,9 +91,7 @@ class AddedMigration:
 
 
 def _git(worktree: str, *args: str) -> tuple[int, str]:
-    proc = subprocess.run(
-        ["git", "-C", worktree, *args], capture_output=True, text=True, check=False
-    )
+    proc = git_door.run([*args], cwd=worktree)
     return proc.returncode, proc.stdout
 
 

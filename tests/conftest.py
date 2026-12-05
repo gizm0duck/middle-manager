@@ -2,11 +2,182 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from middle_manager.providers import capability
+
+# --------------------------------------------------------------------------- #
+# Git safety: no test writes to a repository outside its own temp folders.
+#
+# On 2026-12-04 a run whose basetemp sat inside the Middle Manager checkout
+# released a lease whose worktree had lost its .git; git walked up into the
+# checkout and committed the user's uncommitted edit onto its main. Three guards
+# keep that from happening again: a git ceiling at the session's basetemp, a
+# check of the checkouts the suite runs in before and after the run, and a check
+# that every git write the runtime starts goes through ``git_door``.
+# --------------------------------------------------------------------------- #
+
+_SRC = Path(__file__).resolve().parents[1] / "src" / "middle_manager"
+
+#: Runtime modules allowed to start git without the door, and why. reclaim.py is
+#: the prune of worktree slots, changed separately (its writes run in a registered
+#: base clone, where git refuses a path that is not one of its worktrees).
+GIT_DOOR_EXEMPT = {
+    _SRC / "worktree" / "reclaim.py": "worktree prune; its own change",
+}
+
+
+def _ceiling_with(path: str, existing: str | None) -> str:
+    entries = [path, *(e for e in (existing or "").split(os.pathsep) if e and e != path)]
+    return os.pathsep.join(entries)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _git_ceiling_at_basetemp(tmp_path_factory):
+    """Every git command a test runs stops at the session's basetemp.
+
+    A temp folder with no ``.git`` is then "not a git repository", wherever the
+    basetemp sits (inside a checkout included), instead of the checkout above it.
+    """
+    basetemp = os.path.realpath(tmp_path_factory.getbasetemp())
+    before = os.environ.get("GIT_CEILING_DIRECTORIES")
+    os.environ["GIT_CEILING_DIRECTORIES"] = _ceiling_with(basetemp, before)
+    yield basetemp
+    if before is None:
+        os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+    else:
+        os.environ["GIT_CEILING_DIRECTORIES"] = before
+
+
+@pytest.fixture(autouse=True)
+def _git_ceiling(_git_ceiling_at_basetemp, monkeypatch):
+    """The session ceiling, put back for each test in case an earlier one cleared it."""
+    monkeypatch.setenv(
+        "GIT_CEILING_DIRECTORIES",
+        _ceiling_with(_git_ceiling_at_basetemp, os.environ.get("GIT_CEILING_DIRECTORIES")),
+    )
+
+
+def _guard_git(path: str, *args: str) -> str | None:
+    """A read of a checkout outside the suite's temp folders: no ceiling, no index refresh."""
+    env = {k: v for k, v in os.environ.items() if k != "GIT_CEILING_DIRECTORIES"}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    proc = subprocess.run(
+        ["git", *args], cwd=path, capture_output=True, text=True, check=False, env=env
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def guarded_checkouts(root: str) -> list[str]:
+    """The work tree the suite runs in and the primary checkout that owns it."""
+    top = _guard_git(root, "rev-parse", "--show-toplevel")
+    if not top:
+        return []
+    found = [os.path.realpath(top)]
+    common = _guard_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common and Path(common).name == ".git":
+        primary = os.path.realpath(Path(common).parent)
+        if primary not in found:
+            found.append(primary)
+    return found
+
+
+def checkout_state(path: str) -> dict[str, str | None]:
+    """HEAD, branch and ``git status --porcelain`` of one checkout."""
+    return {
+        "HEAD": _guard_git(path, "rev-parse", "HEAD"),
+        "branch": _guard_git(path, "symbolic-ref", "-q", "--short", "HEAD") or "(detached)",
+        "status": _guard_git(path, "status", "--porcelain"),
+    }
+
+
+def pytest_sessionstart(session):
+    root = str(session.config.rootpath)
+    session.config._mm_checkouts = {p: checkout_state(p) for p in guarded_checkouts(root)}
+
+
+def pytest_sessionfinish(session, exitstatus):
+    before = getattr(session.config, "_mm_checkouts", None) or {}
+    changed = []
+    for path, was in before.items():
+        now = checkout_state(path)
+        for key in ("HEAD", "branch", "status"):
+            if now[key] != was[key]:
+                changed.append(f"{path}: {key} was {was[key]!r}, is now {now[key]!r}")
+    if changed:
+        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+        lines = [
+            "THE TEST RUN CHANGED A CHECKOUT OUTSIDE ITS TEMP FOLDERS:",
+            *changed,
+        ]
+        for line in lines:
+            if reporter is not None:
+                reporter.write_line(line, red=True, bold=True)
+            else:
+                print(line, file=sys.stderr)
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+_REAL_POPEN_INIT = subprocess.Popen.__init__
+_DOOR_VIOLATIONS: list[str] = []
+
+
+def git_write_outside_door(argv, frame) -> str | None:
+    """Where a git write was started outside ``git_door``, or None when it was not one.
+
+    A git process whose command writes (``git_door.write_kind``), started from
+    runtime code under ``src/middle_manager`` without passing through
+    ``git_door``, is the bypass a new write site would make. Tests and the git
+    the tests themselves run to build fixtures are not runtime code.
+    """
+    from middle_manager import git_door
+
+    if isinstance(argv, (str, bytes)) or not argv:
+        return None
+    argv = [os.fspath(a) if not isinstance(a, str) else a for a in argv]
+    if os.path.basename(argv[0]) != "git":
+        return None
+    kind = git_door.write_kind(argv[1:])
+    if kind is None:
+        return None
+    # The code that asked for the process is the first frame outside the standard
+    # library: the door, runtime code, or a test (a test's own fake included).
+    stdlib = os.path.dirname(os.path.realpath(subprocess.__file__))
+    while frame is not None:
+        name = os.path.realpath(frame.f_code.co_filename)
+        if os.path.dirname(name) != stdlib:
+            break
+        frame = frame.f_back
+    if frame is None or name == os.path.realpath(git_door.__file__):
+        return None
+    if not name.startswith(str(_SRC) + os.sep) or Path(name) in GIT_DOOR_EXEMPT:
+        return None
+    return f"git {kind} started at {name}:{frame.f_lineno} without git_door"
+
+
+def _popen_through_the_door(self, args, *a, **kw):
+    where = git_write_outside_door(args, sys._getframe(1))
+    if where is not None:
+        _DOOR_VIOLATIONS.append(where)
+        self._child_created = False  # nothing was started; keeps Popen.__del__ quiet
+        raise AssertionError(where)
+    _REAL_POPEN_INIT(self, args, *a, **kw)
+
+
+@pytest.fixture(autouse=True)
+def _git_writes_go_through_the_door(monkeypatch):
+    """Fail any test in which runtime code starts a git write without ``git_door``."""
+    del _DOOR_VIOLATIONS[:]
+    monkeypatch.setattr(subprocess.Popen, "__init__", _popen_through_the_door)
+    yield
+    found = list(_DOOR_VIOLATIONS)
+    del _DOOR_VIOLATIONS[:]
+    assert not found, "git writes outside git_door:\n" + "\n".join(found)
 
 
 @pytest.fixture(autouse=True)
@@ -324,3 +495,23 @@ def _plenty_of_disk(monkeypatch):
 
     usage = namedtuple("usage", "total used free")
     monkeypatch.setattr(shutil, "disk_usage", lambda _path: usage(1000e9, 500e9, 500e9))
+
+
+def fake_delivery_push(monkeypatch, calls: list, *, stand_in: bool = False) -> None:
+    """Record ``mm deliver``'s push in ``calls`` as ``["git", "push", remote, refspec]``.
+
+    For delivery tests whose forge is faked. ``stand_in`` is for a worktree that is
+    a stand-in folder, not a repository of its own: the proof that refuses such a
+    folder is covered by tests/test_git_refusals_end_cleanly.py.
+    """
+    from types import SimpleNamespace
+
+    from middle_manager import delivery
+
+    def push(worktree, remote, refspec):
+        calls.append(["git", "push", remote, refspec])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(delivery, "_push", push)
+    if stand_in:
+        monkeypatch.setattr(delivery, "_prove_worktree", lambda task_id, worktree: None)

@@ -20,11 +20,10 @@ from __future__ import annotations
 
 import re
 import sqlite3
-import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 
-from middle_manager import repos
+from middle_manager import git_door, repos
 from middle_manager.state import init_db, store
 
 # --------------------------------------------------------------------------- #
@@ -90,11 +89,7 @@ def rule_files_at(local_path: str, commit: str) -> dict[str, tuple[str, str]]:
     One ``git ls-tree`` call. It lists the tree with each file's blob id and reads
     no file contents, so it costs the same on a sparse, shallow or partial clone.
     """
-    proc = subprocess.run(
-        ["git", "-C", local_path, "ls-tree", "-r", "-z", "--full-tree", commit],
-        capture_output=True,
-        check=False,
-    )
+    proc = git_door.run(["ls-tree", "-r", "-z", "--full-tree", commit], cwd=local_path, text=False)
     if proc.returncode != 0:
         why = proc.stderr.decode(errors="replace").strip() or "git ls-tree failed"
         raise repos.RepoError(f"could not list the tree at {commit[:8]}: {why}")
@@ -269,12 +264,8 @@ def blob_diff(local_path: str, old: str, new: str) -> tuple[str | None, int, int
     The diff drops git's header lines (they name blob ids, not the file) and keeps
     at most :data:`DIFF_LINE_CAP` lines; the counts cover the whole diff.
     """
-    proc = subprocess.run(
-        ["git", "-C", local_path, "diff", "--no-color", "--no-ext-diff", "-U3", old, new],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=False,
+    proc = git_door.run(
+        ["diff", "--no-color", "--no-ext-diff", "-U3", old, new], cwd=local_path, errors="replace"
     )
     if proc.returncode not in (0, 1):
         return None, 0, 0, proc.stderr.strip() or "git diff failed"

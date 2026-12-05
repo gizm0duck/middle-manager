@@ -41,10 +41,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 import uuid
+
+from middle_manager import git_door
 
 
 def _emit(obj: dict) -> None:
@@ -53,7 +54,7 @@ def _emit(obj: dict) -> None:
 
 
 def _git(args: list[str], cwd: str) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    proc = git_door.run([*args], cwd=cwd)
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()

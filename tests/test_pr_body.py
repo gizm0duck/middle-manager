@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import fake_delivery_push
 from middle_manager import delivery, file_gate, pr_body, preflight, progress, review
 from middle_manager.state import init_db, store
 
@@ -242,6 +243,7 @@ def _fake_gh(monkeypatch, calls: list[list[str]]) -> None:
         return SimpleNamespace(returncode=0, stdout="https://example/pr/1\n", stderr="")
 
     monkeypatch.setattr(delivery, "_run", fake_run)
+    fake_delivery_push(monkeypatch, calls, stand_in=True)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: "f" * 40)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")

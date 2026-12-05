@@ -207,7 +207,7 @@ You don't type these — I do — but the control plane is an honest CLI, so not
 hidden. Peek behind the curtain anytime:
 
 ```bash
-mm doctor                              # harnesses, capability-matrix drift, schema
+mm doctor                              # harnesses, capability-matrix drift, schema, unusable worktree slots
 mm context show                        # how much of my context is left, and my pickup file
 mm setup --non-interactive --manager-provider claude --worker-provider codex
 mm config assessments --completed-runs 5 --max-days 14 --cooldown-days 7

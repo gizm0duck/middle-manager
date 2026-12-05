@@ -24,11 +24,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import time
 from dataclasses import dataclass, field
 
-from middle_manager import gh_stack, stacks
+from middle_manager import gh_stack, git_door, stacks
 from middle_manager.stacks import StackError
 from middle_manager.state import init_db, store
 
@@ -331,12 +330,7 @@ def _full_head(layer, *, cwd) -> str | None:
     from middle_manager.repos import FORGE_REMOTE
 
     for remote in (FORGE_REMOTE, "origin"):
-        proc = subprocess.run(
-            ["git", "-C", cwd, "ls-remote", remote, f"refs/heads/{layer.branch}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = git_door.run(["ls-remote", remote, f"refs/heads/{layer.branch}"], cwd=cwd)
         tip = _full((proc.stdout or "").split("\t", 1)[0]) if proc.returncode == 0 else None
         if tip and tip.startswith(raw):
             return tip
@@ -360,9 +354,7 @@ def forge_head(conn, task) -> str | None:
 def _worktree_head(worktree: str | None) -> str | None:
     if not worktree:
         return None
-    proc = subprocess.run(
-        ["git", "-C", worktree, "rev-parse", "HEAD"], capture_output=True, text=True, check=False
-    )
+    proc = git_door.run(["rev-parse", "HEAD"], cwd=worktree)
     return _full(proc.stdout) if proc.returncode == 0 else None
 
 
@@ -384,18 +376,8 @@ def _fast_forward(
     ``None`` when it can't be told (the forge commit can't be fetched).
     """
     if branch:
-        subprocess.run(
-            ["git", "-C", worktree, "fetch", "--quiet", remote_name, branch],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    proc = subprocess.run(
-        ["git", "-C", worktree, "merge-base", "--is-ancestor", local, remote],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+        git_door.run(["fetch", "--quiet", remote_name, branch], cwd=worktree)
+    proc = git_door.run(["merge-base", "--is-ancestor", local, remote], cwd=worktree)
     return {0: True, 1: False}.get(proc.returncode)
 
 
@@ -491,12 +473,7 @@ def _contains(cwd: str | None, ancestor: str | None, head: str | None) -> bool |
     """Is ``ancestor`` in ``head``'s history? ``None`` when git can't tell."""
     if not cwd or not ancestor or not head:
         return None
-    proc = subprocess.run(
-        ["git", "-C", cwd, "merge-base", "--is-ancestor", ancestor, head],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["merge-base", "--is-ancestor", ancestor, head], cwd=cwd)
     return {0: True, 1: False}.get(proc.returncode)
 
 
@@ -508,20 +485,10 @@ def _default_tip(cwd: str | None, remote: str, branch: str) -> str | None:
     """
     if not cwd:
         return None
-    proc = subprocess.run(
-        ["git", "-C", cwd, "ls-remote", remote, f"refs/heads/{branch}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["ls-remote", remote, f"refs/heads/{branch}"], cwd=cwd)
     tip = _full((proc.stdout or "").split("\t", 1)[0]) if proc.returncode == 0 else None
     if tip:
-        subprocess.run(
-            ["git", "-C", cwd, "fetch", "--quiet", remote, branch],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        git_door.run(["fetch", "--quiet", remote, branch], cwd=cwd)
     return tip
 
 
@@ -696,7 +663,7 @@ def _first_out_of_order(pending: list, *, cwd: str | None, slug: str | None) -> 
 
 
 def _git_out(cwd: str, *args: str) -> str | None:
-    proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=False)
+    proc = git_door.run([*args], cwd=cwd)
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
@@ -713,12 +680,7 @@ def _clean_merge(
     """
     if not cwd:
         return False
-    subprocess.run(
-        ["git", "-C", cwd, "fetch", "--quiet", remote, *[b for b in branches if b]],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    git_door.run(["fetch", "--quiet", remote, *[b for b in branches if b]], cwd=cwd)
     parents = _git_out(cwd, "rev-list", "--parents", "-n", "1", made)
     if parents is None or parents.split()[1:] != [before, base_tip]:
         return False

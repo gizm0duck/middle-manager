@@ -37,13 +37,13 @@ import json
 import re
 import shutil
 import sqlite3
-import subprocess
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from middle_manager import git_door
 from middle_manager.state import store
 
 #: How often the heartbeat sweeps memory, at most.
@@ -742,11 +742,7 @@ def _work_state(conn: sqlite3.Connection, kind: str, ref: str) -> tuple[str, str
 
 
 def _git_has(local_path: str, path: str) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", local_path, "cat-file", "-e", f"HEAD:{path.strip('/')}"],
-        capture_output=True,
-        check=False,
-    )
+    proc = git_door.run(["cat-file", "-e", f"HEAD:{path.strip('/')}"], cwd=local_path, text=False)
     return proc.returncode == 0
 
 
@@ -852,12 +848,8 @@ def repo_rules_text(conn: sqlite3.Connection, names: Iterable[str]) -> dict[str,
                 parts.append(str(row["note"]))
             if row["kind"] != "instructions" or git is None:
                 continue
-            proc = subprocess.run(
-                [git, "-C", str(repo["local_path"]), "cat-file", "-p", str(row["blob"])],
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=False,
+            proc = git_door.run(
+                ["cat-file", "-p", str(row["blob"])], cwd=str(repo["local_path"]), errors="replace"
             )
             if proc.returncode == 0:
                 parts.append(proc.stdout)

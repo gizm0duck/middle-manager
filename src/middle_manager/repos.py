@@ -27,6 +27,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.memory import seed_repo_memory
 from middle_manager.paths import ensure_layout, repos_dir
 from middle_manager.state import init_db, store
@@ -152,7 +153,7 @@ class SyncResult:
 
 
 def _git(args: list[str], cwd: str | None = None) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    proc = git_door.run([*args], cwd=cwd)
     if proc.returncode != 0:
         raise RepoError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()
@@ -162,9 +163,7 @@ def _git_ok(
     args: list[str], cwd: str | None = None, *, timeout: float | None = None
 ) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout
-        )
+        proc = git_door.run([*args], cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 124, "", f"git {' '.join(args)} did not finish in {timeout} s"
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
@@ -228,12 +227,9 @@ def forge_default_branch(local_path: str, remote: str) -> str | None:
     it still named ``feat/repo-picker`` when GitHub's default was ``main``. None
     when the remote cannot be reached or names no HEAD.
     """
-    proc = subprocess.run(
-        ["git", "ls-remote", "--symref", remote, "HEAD"],
+    proc = git_door.run(
+        ["ls-remote", "--symref", remote, "HEAD"],
         cwd=local_path,
-        capture_output=True,
-        text=True,
-        check=False,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
     if proc.returncode != 0:
@@ -393,12 +389,7 @@ def apply_sparse(path: str, paths: list[str]) -> str | None:
     result is read back: a checkout that is not sparse on these paths afterwards is
     a failure, never a silent full checkout.
     """
-    proc = subprocess.run(
-        ["git", "-C", path, "sparse-checkout", "set", "--cone", "--", *paths],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["sparse-checkout", "set", "--cone", "--", *paths], cwd=path)
     if proc.returncode != 0:
         return f"git sparse-checkout set failed: {(proc.stderr or proc.stdout).strip()[:240]}"
     return verify_sparse(path, paths)
@@ -406,20 +397,10 @@ def apply_sparse(path: str, paths: list[str]) -> str | None:
 
 def verify_sparse(path: str, paths: list[str]) -> str | None:
     """Why ``path`` is not sparse on exactly ``paths``, or None when it is."""
-    enabled = subprocess.run(
-        ["git", "-C", path, "config", "--get", "core.sparseCheckout"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    enabled = git_door.run(["config", "--get", "core.sparseCheckout"], cwd=path).stdout.strip()
     if enabled != "true":
         return "sparse checkout is not enabled; the whole repository is checked out"
-    listed = subprocess.run(
-        ["git", "-C", path, "sparse-checkout", "list"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    listed = git_door.run(["sparse-checkout", "list"], cwd=path)
     have = sorted(line.strip() for line in listed.stdout.splitlines() if line.strip())
     if listed.returncode != 0 or have != sorted(paths):
         return f"sparse directories are {have or 'root files only'}, expected {sorted(paths)}"
@@ -428,12 +409,7 @@ def verify_sparse(path: str, paths: list[str]) -> str | None:
 
 def disable_sparse(path: str) -> str | None:
     """Turn a checkout back into a full one. Returns why it failed, or None."""
-    proc = subprocess.run(
-        ["git", "-C", path, "sparse-checkout", "disable"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["sparse-checkout", "disable"], cwd=path)
     if proc.returncode != 0:
         return f"git sparse-checkout disable failed: {(proc.stderr or proc.stdout).strip()[:240]}"
     return None
@@ -490,11 +466,7 @@ def _describe_depth(depth: int) -> str:
 
 def is_shallow(path: str) -> bool:
     """Whether ``path`` is a shallow clone, or a worktree of one (they share its shallow file)."""
-    proc = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--is-shallow-repository"],
-        capture_output=True,
-        text=True,
-    )
+    proc = git_door.run(["rev-parse", "--is-shallow-repository"], cwd=str(path))
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
@@ -648,10 +620,9 @@ def shallow_roots(path: str) -> set[str]:
 
 def _has_commit_locally(path: str, sha: str) -> bool:
     """Whether ``sha`` is in the local object store, without asking the promisor remote."""
-    proc = subprocess.run(
-        ["git", "-C", str(path), "cat-file", "-e", f"{sha}^{{commit}}"],
-        capture_output=True,
-        text=True,
+    proc = git_door.run(
+        ["cat-file", "-e", f"{sha}^{{commit}}"],
+        cwd=str(path),
         env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
     )
     return proc.returncode == 0
@@ -1051,12 +1022,7 @@ def dirty_paths(local_path: str) -> list[str]:
     one exception is ``.mm/``, which is machine state accidentally created inside
     the clone (see ``STRAY_MM_CAUSE``) and is reported separately.
     """
-    proc = subprocess.run(
-        ["git", "-C", local_path, "status", "--porcelain", "--untracked-files=all"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["status", "--porcelain", "--untracked-files=all"], cwd=local_path)
     if proc.returncode != 0:
         raise RepoError(f"{local_path} is not a readable git clone: {proc.stderr.strip()}")
     paths: list[str] = []
@@ -1163,7 +1129,12 @@ def _move_shallow(
             "so it is not moved"
         )
     if current_branch == branch:
-        _git(["reset", "--quiet", "--hard", target, "--"], cwd=local_path)
+        # A base clone takes no reset (``git_door``). A two-tree read-tree moves the
+        # index and the files from the old tip's tree to the new one, the way a
+        # fast-forward checkout does, and refuses where a file was changed by hand
+        # rather than overwriting it; then the branch follows, only from ``before``.
+        _git(["read-tree", "-m", "-u", before, target], cwd=local_path)
+        _git(["update-ref", f"refs/heads/{branch}", target, before], cwd=local_path)
     else:
         _git(["update-ref", f"refs/heads/{branch}", target, before], cwd=local_path)
     after = _git(["rev-parse", branch], cwd=local_path)

@@ -8,10 +8,10 @@ change can never be silently shipped.
 from __future__ import annotations
 
 import os
-import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from middle_manager import git_door
 from middle_manager.state import init_db, store
 
 
@@ -35,7 +35,7 @@ def _git(args: list[str], cwd: str) -> str:
             "`mm resume` rebuilds it from the task's branch"
         )
     try:
-        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+        proc = git_door.run([*args], cwd=cwd)
     except OSError as exc:  # removed between the check and the call
         raise ReviewError(f"git {' '.join(args)} failed: {cwd} is not readable ({exc})") from exc
     if proc.returncode != 0:

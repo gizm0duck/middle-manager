@@ -18,7 +18,7 @@ import sqlite3
 import subprocess
 from pathlib import Path
 
-from middle_manager import compose
+from middle_manager import compose, git_door
 from middle_manager.state import init_db, store
 from middle_manager.worktree import Lease, LeaseError, LeaseManager
 
@@ -109,21 +109,48 @@ def _lease_row(conn: sqlite3.Connection, task: sqlite3.Row) -> sqlite3.Row | Non
     ).fetchone()
 
 
-def _save_uncommitted(worktree_path: str, task_id: int, reason: str) -> list[str]:
+def _save_uncommitted(
+    worktree_path: str, task_id: int, reason: str, *, conn=None, run_id=None
+) -> list[str]:
     """Commit a worktree's uncommitted changes onto its own branch; the paths saved.
 
     Releasing a slot removes the worktree by force, so edits nobody committed (a
     failed or stopped worker's, usually) would go with it. They are committed to
     the lease branch, which the release keeps. A commit the repository's hooks
     refuse stops the release instead: nothing is removed that was not saved.
+
+    The folder must be its own repository's top level first (``git_door.prove``):
+    a slot that lost its ``.git`` once had its "uncommitted work" committed onto
+    the repository above it. That refusal keeps the lease and is recorded as a
+    ``git_write_refused`` event.
     """
     if not worktree_path or not Path(worktree_path).is_dir():
         return []
+    try:
+        git_door.prove(worktree_path, ["add", "-A"])
+    except git_door.GitWriteRefused as exc:
+        if conn is not None:
+            store.append_event(
+                conn,
+                kind=git_door.REFUSED_EVENT,
+                payload={
+                    "task_id": task_id,
+                    "path": exc.path,
+                    "found": exc.found,
+                    "command": exc.command,
+                    "summary": f"lease kept: {exc}",
+                },
+                run_id=run_id,
+                task_id=task_id,
+            )
+        raise LifecycleError(
+            f"could not save task {task_id}'s uncommitted work before releasing its slot: "
+            f"{exc}. The lease is kept; release it with --remove-branch to discard the "
+            "worktree and its branch"
+        ) from None
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["git", *args], cwd=worktree_path, capture_output=True, text=True, check=False
-        )
+        return git_door.run(list(args), cwd=worktree_path)
 
     status = git("status", "--porcelain")
     if status.returncode != 0:
@@ -195,7 +222,13 @@ def release_task_lease(
     )
     repo = conn.execute("SELECT * FROM repos WHERE id = ?", (row["repo_id"],)).fetchone()
     repo_path = repo["local_path"] if repo else ""
-    saved = [] if remove_branch else _save_uncommitted(lease.worktree_path, task_id, reason)
+    saved = (
+        []
+        if remove_branch
+        else _save_uncommitted(
+            lease.worktree_path, task_id, reason, conn=conn, run_id=task["run_id"]
+        )
+    )
     try:
         LeaseManager(lease.backend).release(lease, repo_path=repo_path, remove_branch=remove_branch)
     except LeaseError as exc:

@@ -27,7 +27,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from middle_manager import compose
+from middle_manager import compose, git_door
 from middle_manager.companions import companion_bin
 from middle_manager.state import init_db, store
 
@@ -88,12 +88,8 @@ def _treehouse_max_trees(cwd: str | None) -> int | None:
     """
     if not cwd:
         return None
-    root = subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    # Finding the top level from wherever ``cwd`` is, as treehouse itself does.
+    root = git_door.run(["rev-parse", "--show-toplevel"], cwd=cwd, ceiling=False)
     if root.returncode != 0 or not root.stdout.strip():
         return None
     repo_config = Path(root.stdout.strip()) / "treehouse.toml"
@@ -400,6 +396,73 @@ def stopped_with_uncommitted_work(conn: sqlite3.Connection | None = None) -> lis
         if count:
             out.append({"task_id": task["id"], "title": task["title"], "uncommitted_files": count})
     return out
+
+
+def unusable_slots(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """Pool slots that are not a repository of their own, so no lease will hand them out.
+
+    A slot like this (one that lost its ``.git`` and kept only leftovers such as a
+    ``docker/`` folder) is skipped at lease time with an event, and would make any
+    git command run in it reach the repository above. It is reported here with
+    what it holds and the command that rebuilds it; nothing removes it unasked.
+    Read only.
+    """
+    from middle_manager.paths import worktree_pools_dir
+    from middle_manager.worktree import reclaim
+
+    conn = conn or init_db()
+    git_pool = Path(worktree_pools_dir()).resolve()
+    found: list[dict[str, Any]] = []
+    for root in reclaim.pool_roots(conn):
+        backend = "git" if root.resolve() == git_pool else "treehouse"
+        try:
+            slots = sorted(p for p in root.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for slot in slots:
+            folder = slot
+            if backend == "treehouse":
+                try:
+                    children = sorted(p for p in slot.iterdir() if p.is_dir())
+                except OSError:
+                    continue
+                inner = [c for c in children if (c / ".git").exists()]
+                folder = inner[0] if inner else (children[0] if len(children) == 1 else slot)
+            top, why = git_door.toplevel(folder)
+            if top is not None and Path(top).resolve() == folder.resolve():
+                continue
+            what = git_door.describe_folder(folder)
+            if top is not None:
+                what += f"; git's top level for it is {top}"
+            found.append(
+                {
+                    "slot": slot.name,
+                    "pool": str(root),
+                    "path": str(folder),
+                    "backend": backend,
+                    "found": what,
+                    "rebuild": (
+                        f"rm -rf {slot}"
+                        if backend == "git"
+                        else f"treehouse destroy {folder} (a dry run; add --yes to remove it)"
+                    ),
+                }
+            )
+    return found
+
+
+def describe_unusable_slot(entry: dict[str, Any]) -> str:
+    """One line per unusable slot: which, what it holds, and how to rebuild it once agreed."""
+    fresh = (
+        "mm builds a fresh slot for every lease"
+        if entry["backend"] == "git"
+        else "treehouse builds a fresh slot when the pool needs one"
+    )
+    return (
+        f"worktree slot {entry['slot']} in {entry['pool']}: {entry['found']}. It is never "
+        f"leased and nothing removes it unasked; once you agree, rebuild it with "
+        f"`{entry['rebuild']}` ({fresh})"
+    )
 
 
 def describe_stopped_work(entry: dict[str, Any]) -> str:
