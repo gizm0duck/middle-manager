@@ -151,8 +151,10 @@ short (except after a plan note: a worker that stopped to wait for its plan revi
 hears only that review) — the unfinished gate, the unpushed commits, and the instruction to run the
 suite in the foreground, commit, and file the done note. Workers do not push: mm
 pushes the branch when the turn ends (below) and at delivery, through the
-secret-file gate. Claude workers are told the same thing up front in the injected
-command rules.
+secret-file gate, and a worker's git refuses a push (its launch gets a git
+configuration that sends every push to a refusing helper). A push that goes around
+that is a `worker_pushed` event at the end of the turn, gated at once. Claude
+workers are told the same thing up front in the injected command rules.
 
 For repeatable proof, `mm receipt <task> -- <command>` runs in that task's clean,
 resolved process environment, writes combined output to the task evidence directory

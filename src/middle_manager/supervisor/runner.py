@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from middle_manager import git_door, worker_process
+from middle_manager import git_door, worker_process, worker_push
 from middle_manager.providers.base import ProviderAdapter, TaskSpec, WorkerResult
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import autocommit, procs
@@ -164,6 +164,7 @@ def worker_env(
     *,
     task_values: dict[str, str] | None = None,
     task_id: int | None = None,
+    worktree: str | None = None,
 ) -> dict[str, str]:
     """Environment for a worker process: it can call ``mm``, and it can install things.
 
@@ -178,6 +179,11 @@ def worker_env(
     sandbox's writable root, and it is shared rather than per-task on purpose —
     the cost being paid was re-downloading the same wheels for every dispatch, so
     a cold cache per task would give back nothing.
+
+    Its git reads a configuration of its own that refuses every push
+    (:mod:`middle_manager.worker_push`); ``worktree`` names the slot whose remotes
+    that configuration covers by URL. Raises ``OSError`` when it cannot be written:
+    a worker is never launched without it.
     """
     from middle_manager.manager.launch import repo_root
     from middle_manager.paths import mm_home, uv_cache_dir
@@ -215,6 +221,10 @@ def worker_env(
     # or a temp folder inside the checkout, is "not a git repository" instead of
     # the checkout itself. Appended last, so no task value can drop it.
     env["GIT_CEILING_DIRECTORIES"] = worker_git_ceiling(env.get("GIT_CEILING_DIRECTORIES"))
+    # A worker does not push: its git reads a configuration that sends every push
+    # URL to a helper that refuses it, and includes the user's own global files.
+    # Set last, so no task value can point it elsewhere.
+    env["GIT_CONFIG_GLOBAL"] = str(worker_push.write_config(env, task_id, worktree))
     # git's own repository variables (GIT_DIR, GIT_INDEX_FILE, ...; a supervisor
     # started from a git hook has them) would send a worker's git to the
     # repository they name, past its worktree and the ceiling. None reach it.
@@ -675,6 +685,7 @@ class RunnerGuardian:
             self.adapter.child_env() if hasattr(self.adapter, "child_env") else None,
             task_values=spec.process_env,
             task_id=spec.task_id,
+            worktree=spec.worktree_path,
         )
 
         # `mm task close` may land while the launch is still leasing or starting:
@@ -1041,6 +1052,30 @@ class RunnerGuardian:
                 task_id=spec.task_id,
             )
 
+        # Every turn, however it ended: did the worker push its branch itself? Its
+        # git refuses a push, so one that got through went around that on purpose
+        # or by accident. Read before the harness's own push moves the tip, and
+        # gated now: a secret it carried is already on the forge, and the turn
+        # stops saying so instead of waiting for delivery to find it.
+        try:
+            noticed = worker_push.notice(conn, spec.task_id)
+        except Exception as exc:  # noqa: BLE001 - the turn is still recorded
+            noticed = None
+            store.append_event(
+                conn,
+                kind="worker_push_check_failed",
+                payload={
+                    "task_id": spec.task_id,
+                    "error": str(exc),
+                    "summary": f"could not check whether the worker pushed its branch: {exc}",
+                },
+                run_id=spec.run_id,
+                task_id=spec.task_id,
+            )
+        if noticed is not None and noticed.stops_turn:
+            verdict.stopped = True
+            verdict.reasons.append(noticed.line)
+
         # A worker that filed its done note and left commits behind is missing one
         # thing only its own lease branch can be given, so the harness pushes it —
         # after the auto-commit, so the safety commit goes up with the rest — and
@@ -1067,6 +1102,7 @@ class RunnerGuardian:
                 spec.task_id,
                 verdict,
                 turn_over=lambda: _reason(self._turn_over(conn, spec.task_id, runner_id)),
+                gated=noticed is not None,
             )
             if pushed is not None and pushed.over is not None:
                 over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(
@@ -1082,6 +1118,12 @@ class RunnerGuardian:
         # A turn that failed or stopped after its blocked note keeps that status,
         # which is how it ended, but its question is still recorded and quoted, so
         # `mm answer` can answer it and a bare resume is not sent back with nothing.
+        # A worker's own push that carried a refused file stops the turn, and still
+        # does after a push of the harness's that judged the turn afresh.
+        if noticed is not None and noticed.stops_turn:
+            verdict.stopped = True
+            if noticed.line not in verdict.reasons:
+                verdict.reasons.append(noticed.line)
         # Over its limit, the turn is a stop whatever else it says; first among the
         # reasons, and again after a push that judged the turn afresh.
         if over_limit:

@@ -32,10 +32,12 @@ never caught):
 The names and the cap live in the ``[files]`` table of the config; a repository
 adds names, or exempts one with ``!name``, through ``mm repo set --secret-names``.
 
-Two limits, stated where the refusal is: a worker that runs ``git push`` itself is
-not stopped at push time (``mm deliver`` still refuses, so a person hears before
-any merge), and a file that is already on the forge has leaked — the refusal says
-so and says to rotate the secret.
+Two limits, stated where the refusal is: a worker's git refuses a push
+(:mod:`middle_manager.worker_push`), but one that works around that on purpose
+is not stopped at push time; the end of its turn reads the forge, runs this gate
+over what it pushed and stops the turn, and ``mm deliver`` still refuses. And a
+file that is already on the forge has leaked — the refusal says so and says to
+rotate the secret.
 """
 
 from __future__ import annotations

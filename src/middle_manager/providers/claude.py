@@ -64,9 +64,10 @@ def worker_permission_mode() -> str:
 #: Added to the command rules for an auto-mode worker. Auto mode is the answer to a
 #: managed policy that ignores the allowlist, and such a policy can also keep Claude
 #: Code's sandbox on whatever mm asks. The sandbox then blocks what a worker's job
-#: needs (the SSH agent for a push, writes to the base clone's shared git objects
+#: needs (the SSH agent for a fetch, writes to the base clone's shared git objects
 #: and to MM_HOME). A command it blocked is rerun once outside it, and the auto-mode
-#: reviewer approves or refuses that run like any other.
+#: reviewer approves or refuses that run like any other. A worker never pushes: its
+#: git refuses a push inside the sandbox or out of it (``worker_push``).
 AUTO_MODE_RULES = """\
 ## Sandbox and approvals (auto mode)
 

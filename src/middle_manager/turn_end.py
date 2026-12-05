@@ -686,7 +686,7 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
             "remote": remote,
             "head_sha": sha,
             "summary": (
-                f"the worker left {(sha or '')[:8]} on {branch} without pushing it; the harness "
+                f"the worker left {(sha or '')[:8]} on {branch}, committed; the harness "
                 f"pushed that branch to {remote} itself"
             ),
         },
@@ -697,7 +697,7 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
 
 
 def rescue_unpushed(
-    conn, task_id: int, verdict: StopVerdict, *, turn_over=None
+    conn, task_id: int, verdict: StopVerdict, *, turn_over=None, gated: bool = False
 ) -> tuple[StopVerdict, PushResult | None]:
     """Push for a worker that said it finished, and judge the turn again.
 
@@ -717,6 +717,12 @@ def rescue_unpushed(
     A push held back because the branch backs an open pull request is not a stop:
     the commits are meant to wait for review, so the unpushed reason is taken back
     and the turn stands or falls on whatever else is wrong with it.
+
+    With nothing left to push, the forge already holds the branch, whoever put it
+    there, and the secret and size gate still reads it: a refused file stops the
+    turn, in the gate's own words (it is on the forge; rotate it). ``gated`` says
+    the end of the turn already gated the forge's tip
+    (:func:`middle_manager.worker_push.notice`), so it is not read twice.
     """
     from middle_manager import stacks
 
@@ -725,6 +731,10 @@ def rescue_unpushed(
     task = store.get_task(conn, task_id)
     unpushed = stacks.unpushed_commits(conn, task) if task is not None else 0
     if unpushed <= 0:
+        refused = None if gated or task is None else _gate_published(conn, task)
+        if refused:
+            verdict.stopped = True
+            verdict.reasons.append(refused)
         return verdict, None
     pushed = push_lease_branch(conn, task_id, turn_over=turn_over)
     if pushed.over is not None:
@@ -745,6 +755,27 @@ def rescue_unpushed(
         f"{'did not finish' if pushed.timed_out else 'was refused too'}:\n{pushed.stderr}"
     )
     return verdict, pushed
+
+
+def _gate_published(conn, task) -> str | None:
+    """The gate's refusal for a branch with nothing left to push, or None.
+
+    Only a refusal over a caught file counts: a range that cannot be read here is
+    read again by delivery, which refuses then.
+    """
+    from middle_manager import file_gate, stacks
+
+    worktree = task["worktree_path"]
+    if not worktree or not task["branch"] or not Path(worktree).is_dir():
+        return None
+    remote = stacks.push_remote(conn, task)
+    check = file_gate.check_task_push(conn, task, worktree=worktree, remote=remote)
+    if check.refusal and check.caught:
+        return (
+            f"nothing was left to push, and the branch as the forge holds it carries what "
+            f"the secret and size gate refuses:\n{check.refusal}"
+        )
+    return None
 
 
 def latest_stop_verdict(conn, task_id: int) -> StopVerdict | None:

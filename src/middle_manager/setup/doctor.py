@@ -190,12 +190,28 @@ def collect() -> dict:
         **_supervisor_checks(),
         "context_handoff": _context_handoff(),
         "unusable_slots": _unusable_slots(),
+        "worker_push_guard": _worker_push_guard(),
     }
     if cfg_status.get("forge") == "bitbucket":
         from middle_manager import forge
 
         data["bitbucket"] = forge.doctor_status()
     return data
+
+
+def _worker_push_guard() -> dict:
+    """Does a worker's git refuse a push? (see ``worker_push.guard_status``)"""
+    try:
+        from middle_manager import worker_push
+
+        return worker_push.guard_status()
+    except Exception as exc:  # noqa: BLE001 - doctor reports; it never fails on this check
+        return {
+            "in_force": False,
+            "helper_found": False,
+            "config_dir": "",
+            "problem": f"the check itself failed: {exc}",
+        }
 
 
 def _unusable_slots() -> list[dict]:
@@ -337,6 +353,12 @@ def render_text(data: dict) -> str:
                     f"  {r['name']:<24} {remote}/HEAD names {head}, not the default branch "
                     f"on record; run `mm repo sync {r['name']}`"
                 )
+    guard = data.get("worker_push_guard")
+    if guard:
+        from middle_manager import worker_push
+
+        lines.append("")
+        lines.append(worker_push.describe_guard(guard))
     slots = data.get("unusable_slots") or []
     if slots:
         from middle_manager import health
