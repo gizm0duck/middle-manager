@@ -461,6 +461,13 @@ def deliver(
 
     pushed = False
     if push:
+        from middle_manager import worker_push
+
+        # A forge read that failed at a turn's end is made before this push moves
+        # the branch over whatever is there now.
+        early = worker_push.before_push(conn, task)
+        if early is not None and early.stops_turn:
+            raise DeliveryError(early.line)
         repos.prepare_shallow_push(
             worktree, remote, [base or repos.recorded_default_branch(conn, task["repo_id"]), branch]
         )
@@ -468,6 +475,9 @@ def deliver(
         if proc.returncode != 0:
             raise DeliveryError(f"git push failed: {proc.stderr.strip()}")
         pushed = True
+        # Recorded the moment the forge took it, not at the delivered event: a pull
+        # request that then fails to open must not leave mm's own push unrecorded.
+        worker_push.record_tip(conn, task, head, by="mm deliver", remote=remote)
 
     pr_url: str | None = None
     pr_exists = False
@@ -702,6 +712,11 @@ def record_merged(
     # The task is over, so the database it brought up for itself is over too. This
     # is the last moment anything knows the stack belongs to this task.
     torn_down = compose.teardown_for_task(task_id, trigger="deliver --merged", conn=conn)
+    # And the git configuration written for its worker, which no worker runs under.
+    from middle_manager import worker_push
+
+    with contextlib.suppress(Exception):
+        worker_push.forget(conn, task_id)
     return DeliveryResult(
         task_id=task_id,
         branch=branch,

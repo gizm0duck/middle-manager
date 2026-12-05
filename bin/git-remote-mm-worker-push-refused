@@ -1,0 +1,9 @@
+#!/bin/sh
+# git runs this for every push a Middle Manager worker starts: the worker's git
+# configuration (written by mm at launch, see src/middle_manager/worker_push.py)
+# rewrites each push URL to this helper. It refuses, and says what to do instead.
+# The supervisor's own pushes run without that configuration and never come here.
+echo "mm: a worker does not push (git push to \"$1\" refused)." >&2
+echo "mm: commit your work on your task branch and file your report; mm checks the" >&2
+echo "mm: branch for secrets and oversized files and pushes it when your turn ends." >&2
+exit 1

@@ -279,6 +279,14 @@ def _sync_worktree(conn, task) -> dict:
     if not state.rewritten_upstream:
         return {"task_id": task_id, "action": "none", "note": "worktree matches the remote branch"}
 
+    # The move below is recorded as a cascade, which makes the forge's tip one mm
+    # knows. A tip mm never recorded (a push the worker made, then reset away) is
+    # checked first, against the worktree as the worker left it.
+    from middle_manager import worker_push
+
+    if state.remote_sha and state.remote_sha not in worker_push.known_tips(conn, task_id):
+        worker_push.check(conn, task_id)
+
     # The move is a hard reset, which throws away uncommitted edits to tracked
     # files (work a refused auto-commit left behind on purpose, or a stopped
     # worker's edits) and overwrites an untracked file whose path the remote

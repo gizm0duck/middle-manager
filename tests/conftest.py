@@ -229,11 +229,34 @@ def _not_a_worker_process(monkeypatch):
     ``mm`` refuses every manager command. A worker running this suite (or a test that
     shells out to ``mm``) would inherit both, so manager commands would fail with
     exit 2. Tests that exercise the worker path set them explicitly.
-    """
-    from middle_manager import worker_process
 
-    monkeypatch.delenv(worker_process.ENV, raising=False)
-    monkeypatch.delenv(worker_process.TASK_ENV, raising=False)
+    Every variable ``worker_env`` sets that makes a process a worker goes
+    (:data:`middle_manager.supervisor.runner.WORKER_ENV_KEYS`), ``GIT_CONFIG_GLOBAL``
+    among them: under a worker's file every push the suite's own supervisor and
+    fixtures make to a local forge is refused. ``MM_HOME`` is set again per test
+    below. What else ``worker_env`` sets stays: ``bin/`` first on ``PATH``, a
+    writable ``UV_CACHE_DIR``, and a git ceiling, none of which acts as a worker.
+    """
+    from middle_manager.supervisor.runner import WORKER_ENV_KEYS
+
+    for key in WORKER_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_network_from_git(monkeypatch):
+    """No test opens a network connection through git, even with a guard under test broken.
+
+    git refuses every transport but a local path and the worker push helper's,
+    and ssh is ``false``: a push the worker guard should have refused fails on
+    its own instead of looking up a host. Tests that need another transport set
+    their own.
+    """
+    from middle_manager import worker_push
+
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", f"file:{worker_push.HELPER}")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
 
 
 class Gates:

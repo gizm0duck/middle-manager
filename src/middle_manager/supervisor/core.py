@@ -2615,10 +2615,18 @@ class Supervisor:
             row_status="failed",
             sole=True,
         ):
+            from middle_manager import worker_push
+
+            # A launch refused for a reason of its own says that reason, plainly.
+            said = (
+                str(exc)
+                if isinstance(exc, worker_push.GuardNotWritten)
+                else f"runner crashed: {exc!r}"
+            )
             store.append_event(
                 conn,
                 kind="error",
-                payload={"task_id": spec.task_id, "summary": f"runner crashed: {exc!r}"},
+                payload={"task_id": spec.task_id, "summary": said},
                 run_id=spec.run_id,
                 task_id=spec.task_id,
             )
