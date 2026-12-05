@@ -383,6 +383,8 @@ def existing_dir(*paths: str | None) -> str | None:
 #: A forge CLI that has not answered in this long is treated as a failed call, so
 #: a hung `gh` (no network, an auth prompt) cannot hang prune, a stack view or a merge.
 FORGE_TIMEOUT_SECONDS = 120
+#: The exit code `_run_forge` gives a forge call that did not answer in time.
+FORGE_TIMEOUT_CODE = 124
 
 
 def _run_forge(argv: list[str], *, cwd: str | None = None) -> subprocess.CompletedProcess:
@@ -397,7 +399,10 @@ def _run_forge(argv: list[str], *, cwd: str | None = None) -> subprocess.Complet
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
-            argv, 124, "", f"{argv[0]} did not answer within {FORGE_TIMEOUT_SECONDS}s"
+            argv,
+            FORGE_TIMEOUT_CODE,
+            "",
+            f"{argv[0]} did not answer within {FORGE_TIMEOUT_SECONDS}s",
         )
 
 

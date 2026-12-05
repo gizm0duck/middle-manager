@@ -56,6 +56,11 @@ exceptions, no "nothing to hand off" — an empty ledger still gets a prompt.
        someone; say what decision is needed.
    `mm board` shows you the result; `.mm/memory/tasks.md` is generated from it,
    so don't edit that.
+   - **Then the workstreams**, so the user's *Workstreams* page matches the ledger:
+     update each one's summary and links, file anything `mm workstream list` shows
+     as unsorted, and push the whole set with `mm workstream sync --file ws.json`
+     (the runtime contract's "Workstreams" section has the format). Never ask the
+     user to define one.
 2. **Check on the team and build the prompt.** Run `./bin/mm handoff`. It reads state
    and the ledger, pings the supervisor, runs the worker health check, writes the
    snapshot to `.mm/memory/handoff.md` — the ledger, every open run and task, and a

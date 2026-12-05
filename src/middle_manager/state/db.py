@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 34
+SCHEMA_VERSION = 35
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -672,6 +672,36 @@ CREATE TABLE IF NOT EXISTS inbox_items (
     first_seen_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- A workstream (command_center/workstreams.py): one piece of work the manager and
+-- the user are coordinating on, grouping its tasks, runs, to-dos, write-ups and
+-- outside links. The manager defines them with `mm workstream sync`; the user
+-- never does. Whether one is active is worked out from what it links to, never
+-- stored. ``retired_at`` is set when the manager says the work is over.
+CREATE TABLE IF NOT EXISTS workstreams (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    retired_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- What a workstream links to, in the order the manager gave: an in-app record
+-- (``kind`` task, run, todo, doc, map, routine, card, inbox or note, and its id or
+-- key in ``ref``) or an outside page (``kind`` 'url', with ``url`` and ``label``).
+CREATE TABLE IF NOT EXISTS workstream_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workstream_id INTEGER NOT NULL REFERENCES workstreams(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT,
+    url TEXT,
+    label TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_workstream_links_ref ON workstream_links(kind, ref);
+CREATE INDEX IF NOT EXISTS idx_workstream_links_owner ON workstream_links(workstream_id, position);
 
 -- What the Command Center's changes feed (command_center/changes.py) reads every
 -- 15 seconds per open tab: the latest stamp of each kind, and the rows since one.

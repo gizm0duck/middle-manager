@@ -326,6 +326,10 @@ class SupervisorServer:
             health.flag_missing_plans(
                 conn, grace=health.plan_grace(), already_flagged=self._plan_flagged
             )
+            # A worker no thread here watches (an earlier supervisor started it, or a
+            # `finishing` row's recorder is gone) is noticed when it dies: its task is
+            # marked needs_recovery and said, never relaunched (Supervisor.mark_orphans).
+            self.supervisor.mark_orphans()
             # A continuation a refusal left pending has no other trigger after a
             # restart than this tick; between restarts it is a cheap retry.
             self.supervisor.retry_deferred_continuations()
@@ -403,6 +407,10 @@ class SupervisorServer:
                     "pid": os.getpid(),
                     "code_version": self.code_version,
                     "schema_version": version.schema_version(),
+                    # Where the Command Center answers, or why it does not: status
+                    # prints a URL only when something listens there.
+                    "app_url": self.app_url,
+                    "app_error": self.app_error,
                 }
             if cmd == "dispatch_task":
                 return {

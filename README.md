@@ -136,7 +136,10 @@ works end to end right now:
   block that works on its own. I start the next one once the one below passes review,
   and I ask you again if the outline changes.
 - **A Command Center for you.** One local web page (`mm app` prints the address,
-  `http://127.0.0.1:7717/`) with everything I need from you: the calls waiting on
+  `http://127.0.0.1:7717/`) with everything I need from you: every piece of work
+  we're on as a workstream, active ones first, each with its tasks, a summary, every
+  link I found, and a box to message me without the terminal (I group the work
+  myself; you never set them up); the calls waiting on
   you, one card at a time; Slack mentions waiting on your reply, with a draft I
   write when you ask and send only when you click Send; maps of how many pieces
   connect, to explore and comment on piece by piece; routines, the things you ask
@@ -238,6 +241,9 @@ mm app link                            # a one-time sign-in link, when no browse
 mm app serve                           # or run it in the foreground
 mm app pending                         # what you did in the browser that I still owe you
 mm app ack <id> --note "…"             # done with one of those, and what I did
+mm app reply <id> --text "…"           # my answer to a message you sent from the app
+mm workstream sync --file ws.json      # how I keep the Workstreams page current
+mm workstream list                     # every workstream, active first, and unfiled work
 mm app demo --serve                    # a throwaway home full of sample state, to look around
 mm card add --key K --title "Cap saved searches?" --option "a|A" --option "b|B" --recommend a
 mm deck list                           # every call waiting on you, one card each (merges too)

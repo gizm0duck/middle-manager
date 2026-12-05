@@ -524,6 +524,8 @@ def lookup(branch: str, cwd: str | None) -> dict:
         "failing": [],
         "merged": pr["merged"] is True,
         "merge_commit": pr.get("merge_commit"),
+        # The head the pull request is at, or merged at: 12 characters on Bitbucket.
+        "head": pr.get("headRefOid"),
     }
     if pr["state"] == "OPEN":
         from middle_manager.watch import _ci_verdict

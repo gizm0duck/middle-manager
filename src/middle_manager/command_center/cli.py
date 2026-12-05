@@ -1,4 +1,6 @@
-"""``mm app``, ``doc``, ``map``, ``routine`` and ``inbox``: the Command Center's commands."""
+"""The Command Center's commands: ``mm app``, ``doc``, ``map``, ``routine``, ``workstream``
+and ``inbox``.
+"""
 
 from __future__ import annotations
 
@@ -28,6 +30,11 @@ def add_parsers(sub) -> None:
         "--note",
         default=None,
         help="what you did, in plain words; the user reads it beside their answer",
+    )
+    reply = asub.add_parser("reply", help="answer a message the user sent from the Command Center")
+    reply.add_argument("id", type=int)
+    reply.add_argument(
+        "--text", required=True, help="your reply; the user reads it under their message"
     )
     demo = asub.add_parser("demo", help="seed a throwaway home with sample state to look at")
     demo.add_argument("--home", type=Path, default=None, help="default: a new temp directory")
@@ -164,6 +171,22 @@ def add_parsers(sub) -> None:
         rp.add_argument("name")
     rt.set_defaults(func=_cmd_routine)
 
+    ws = sub.add_parser(
+        "workstream",
+        help="the pieces of work you coordinate with the user, as the Workstreams page shows",
+    )
+    wsub = ws.add_subparsers(dest="workstream_cmd", required=True)
+    wsync = wsub.add_parser(
+        "sync", help="upsert the whole set from a JSON file (keys, titles, summaries, links)"
+    )
+    wsync.add_argument("--file", type=Path, required=True)
+    wlist = wsub.add_parser("list", help="every workstream, active first, and unsorted work")
+    wlist.add_argument("--json", action="store_true")
+    wshow = wsub.add_parser("show", help="one workstream: its tasks, items, links and messages")
+    wshow.add_argument("key")
+    wshow.add_argument("--json", action="store_true")
+    ws.set_defaults(func=_cmd_workstream)
+
     ibx = sub.add_parser("inbox", help="Slack mentions waiting on the user's reply")
     isub = ibx.add_subparsers(dest="inbox_cmd", required=True)
     isync = isub.add_parser("sync", help="push the open mentions in from a JSON file")
@@ -223,6 +246,15 @@ def _cmd_app(args: argparse.Namespace) -> int:
         for row in rows:
             print(wake.describe(row))
         return 0
+    if args.app_cmd == "reply":
+        try:
+            row = wake.reply(conn, args.id, args.text)
+        except (LookupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(f"replied to #{row['id']}: {row['subject']}")
+        print("the user reads your reply under their message")
+        return 0
     if args.app_cmd == "ack":
         request = conn.execute("SELECT * FROM app_requests WHERE id = ?", (args.id,)).fetchone()
         if (
@@ -232,8 +264,9 @@ def _cmd_app(args: argparse.Namespace) -> int:
         ):
             # Acking would hide the request from you while the user's comment still says
             # "Waiting on the manager"; the reply is what closes both.
+            what = "a message" if request["kind"] == wake.APP_MESSAGE else "a comment"
             print(
-                f"#{args.id} is a comment: it closes when you reply to it, so the user sees "
+                f"#{args.id} is {what}: it closes when you reply to it, so the user sees "
                 f"the reply. Run: {request['ack']}",
                 file=sys.stderr,
             )
@@ -894,6 +927,73 @@ def _cmd_routine(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- mm inbox
+
+
+def _cmd_workstream(args: argparse.Namespace) -> int:
+    from middle_manager.command_center import workstreams
+    from middle_manager.state import init_db
+
+    conn = init_db()
+    try:
+        if args.workstream_cmd == "sync":
+            try:
+                data = json.loads(args.file.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise workstreams.WorkstreamError(f"{args.file} is not valid JSON: {exc}") from exc
+            specs, retire_missing = workstreams.parse_sync(data)
+            counts = workstreams.sync(conn, specs, retire_missing=retire_missing)
+            print(
+                f"synced: {counts['added']} new, {counts['updated']} updated, "
+                f"{counts['unchanged']} unchanged, {counts['retired']} retired"
+            )
+            for ref in counts["missing"]:
+                print(f"warning: {ref} is not in state (kept; it shows as not found)")
+            ctx = workstreams.Context(conn)
+            left = workstreams.unsorted(ctx)
+            if left:
+                n = len(left.tasks) + len(left.items)
+                print(f"{n} open item(s) are in no workstream yet: `mm workstream list`")
+            return 0
+        ctx = workstreams.Context(conn)
+        if args.workstream_cmd == "list":
+            every = workstreams.all_workstreams(ctx)
+            every.sort(key=lambda w: (w.retired, not w.active))
+            left = workstreams.unsorted(ctx)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "workstreams": [w.to_dict() for w in every],
+                            "unsorted": left.to_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+                return 0
+            if not every:
+                print("no workstreams yet: `mm workstream sync --file ws.json`")
+            for w in every:
+                print(workstreams.describe(w))
+            if left:
+                print("unsorted (open, in no workstream):")
+                for t in left.tasks:
+                    print(f"  task {t.id} [{t.status}] {t.title}")
+                for i in left.items:
+                    print(f"  {i.kind} {i.ref} [{i.state}] {i.label}")
+            return 0
+        if args.workstream_cmd == "show":
+            ws = workstreams.get(ctx, args.key)
+            if ws is None:
+                print(f"no workstream {args.key!r} (see `mm workstream list`)", file=sys.stderr)
+                return 1
+            print(json.dumps(ws.to_dict(), indent=2) if args.json else workstreams.show(ws))
+            return 0
+    except workstreams.WorkstreamError as exc:
+        print(f"workstream: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        conn.close()
+    return 2
 
 
 def _cmd_inbox(args: argparse.Namespace) -> int:

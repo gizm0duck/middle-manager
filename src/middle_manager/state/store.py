@@ -350,6 +350,10 @@ ACTIONABLE_KINDS = (
     "worker_quiet",
     "plan_missing",
     "continuation_deferred",
+    # A pull request merged at a head nobody reviewed; the merge was not recorded.
+    "merged_unchecked_head",
+    # A task's worktree was removed under it (said once by the heartbeat).
+    "worktree_missing",
     # The user acted in the Command Center (see command_center/wake.py).
     "app_card_answered",
     "app_doc_comment",
@@ -357,6 +361,7 @@ ACTIONABLE_KINDS = (
     "app_routine_run",
     "inbox_draft_requested",
     "inbox_send_requested",
+    "app_message",
 )
 
 

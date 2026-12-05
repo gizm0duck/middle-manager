@@ -40,6 +40,15 @@ class SupervisorError(Exception):
     pass
 
 
+#: Statuses no automatic launch (a deferred continuation, a queued steer, a stored
+#: answer, any tick) ever starts from: only a person's resume does.
+NO_AUTOMATIC_LAUNCH = ("needs_recovery",)
+
+#: Refusal codes that write no deferral: retrying them every minute could never
+#: succeed by itself (the task waits on a person), or would start what must not start.
+NOT_RETRIED = ("needs_recovery", "worktree")
+
+
 class LaunchRefused(SupervisorError):
     """A launch refused before anything changed; ``code`` says which check.
 
@@ -94,6 +103,57 @@ def _pid_alive(pid: int | None) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _clear_stale_registration(base_clone: str | None, path: str | None) -> bool:
+    """Clear git's record of ``path`` as a worktree when its folder is gone; True if it was.
+
+    `git worktree prune` removes only registrations whose folder is absent, so a
+    worktree that is still on disk is never touched.
+    """
+    import subprocess
+    from pathlib import Path
+
+    if not base_clone or not path or Path(path).exists():
+        return False
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return git_door.run([*args], cwd=base_clone, timeout=60)
+
+    try:
+        listed = git("worktree", "list", "--porcelain")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    target = os.path.realpath(path)
+    registered = any(
+        line.startswith("worktree ")
+        and os.path.realpath(line[len("worktree ") :].strip()) == target
+        for line in listed.stdout.splitlines()
+    )
+    if not registered:
+        return False
+    try:
+        return git("worktree", "prune").returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _provably_gone(row) -> bool:
+    """True when the worker a runner row names is gone, as the per-minute mark sees it.
+
+    No process on the pid at all (what `mm reconcile` checks), or a live process
+    whose start time reads and differs from the one the row recorded (the pid was
+    reused). A live process the row cannot be compared with (an older row with no
+    start time, or `ps` unreadable) is not proven gone, so nothing is marked.
+    """
+    pid = row["pid"]
+    if not _pid_alive(pid):
+        return True
+    recorded = row["pid_started"] if "pid_started" in row.keys() else None  # noqa: SIM118
+    if not recorded:
+        return False
+    current = procs.process_started(pid)
+    return current is not None and current != recorded
 
 
 def _worker_group_alive(pid: int | None) -> bool:
@@ -1111,6 +1171,15 @@ class Supervisor:
         task = store.get_task(conn, task_id)
         if task is None:
             raise SupervisorError(f"task {task_id} not found")
+        if continuation is not None and task["status"] in NO_AUTOMATIC_LAUNCH:
+            # The supervisor's own continuations (a queued steer, a stored answer)
+            # never start a task whose worker vanished: a person looks first, and
+            # their `mm resume` carries what was queued.
+            raise LaunchRefused(
+                f"task {task_id} is {task['status']}: nothing starts it but a person "
+                f"(`mm resume {task_id}`, which carries what is queued for it)",
+                code="needs_recovery",
+            )
         # A closed or cancelled task is over: resuming it (or steering it, which
         # resumes) would lease a worktree again for work the manager ended.
         if task["status"] in ("closed", "cancelled"):
@@ -1269,6 +1338,24 @@ class Supervisor:
                 message = recorded.resume_message(pull_request=pull_request)
         # Review feedback the worker has not heard yet rides this resume: a bare
         # resume after request-changes used to send nothing at all (issue #102).
+        # A person's resume carries what was queued for the task and never sent (a
+        # steer whose turn ended under another supervisor, or whose delivery was
+        # refused): the worker hears it now, not after this whole turn.
+        if continuation is None:
+            pending = self._pending_checkpoint_steers(conn, task_id)
+            if pending:
+                included, dropped = _split_replaced(pending)
+                queued = _compose_checkpoint(included)
+                message = (
+                    f"{message}\n\nAlso queued for you and not yet delivered:\n{queued}"
+                    if message
+                    else queued
+                )
+                continuation = {
+                    "steer_events": [event_id for event_id, _ in included],
+                    "superseded_steer_events": [event_id for event_id, _ in dropped],
+                    "steers_carried_by": "resume",
+                }
         from middle_manager import plan_review
 
         message, feedback = plan_review.compose_message(conn, task_id, message)
@@ -1421,9 +1508,10 @@ class Supervisor:
             return None
         repo_row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
         if repo_row is None:
-            raise SupervisorError(
+            raise LaunchRefused(
                 f"task {task_id}: its worktree {path or '(none)'} is gone and the task has no "
-                "registered repository to rebuild one from"
+                "registered repository to rebuild one from",
+                code="worktree",
             )
         import subprocess
 
@@ -1436,6 +1524,10 @@ class Supervisor:
         # branch when the clone lacks it, and a branch we just made is no evidence
         # of where the task's commits are.
         kept_locally = bool(branch) and _branch_exists(local, branch)
+        # A folder removed outside mm (`rm -rf`) stays registered with git, and git
+        # then refuses the branch a new worktree ("already used by worktree at ...").
+        # Only a registration whose folder is absent is cleared, and it is said.
+        cleared = _clear_stale_registration(local, path)
         try:
             lease = LeaseManager().acquire(
                 repo_path=local,
@@ -1445,8 +1537,9 @@ class Supervisor:
                 sparse_paths=_sparse_paths(repo_row),
             )
         except LeaseError as exc:
-            raise SupervisorError(
-                f"task {task_id}: its worktree is gone and no new one could be leased: {exc}"
+            raise LaunchRefused(
+                f"task {task_id}: its worktree is gone and no new one could be leased: {exc}",
+                code="worktree",
             ) from exc
 
         def git(*args: str) -> subprocess.CompletedProcess:
@@ -1518,7 +1611,14 @@ class Supervisor:
             "summary": (
                 f"worktree {path or '(none)'} was gone; leased {lease.worktree_path} and "
                 f"started it from {started_from}"
+                + (
+                    "; git still listed the removed folder as a worktree, so that stale "
+                    "registration was cleared (`git worktree prune`)"
+                    if cleared
+                    else ""
+                )
             ),
+            "stale_registration_cleared": cleared,
         }
         store.append_event(
             conn, kind="worktree_rebuilt", payload=payload, run_id=task["run_id"], task_id=task_id
@@ -1734,6 +1834,22 @@ class Supervisor:
                     f"it was refused ({sent_now.get('reason')}); it stays queued and is "
                     "retried when a slot frees, on reconcile, and every minute"
                 ),
+            }
+        if not self._turn_watched_here(conn, task_id):
+            # No runner thread here watches this worker (an earlier supervisor started
+            # it): its turn's end delivers nothing. Say what is true.
+            what = (
+                "queued; no runner of this supervisor watches this worker, so its turn "
+                "ending delivers nothing: it travels when the task is next resumed "
+                f"(`mm resume {task_id}`)"
+            )
+            return {
+                "mode": "checkpoint_pending",
+                "task_id": task_id,
+                "steer_event": event_id,
+                "delivery": delivery,
+                "queue": queue,
+                "note": f"{why}; {what}",
             }
         if delivery == "replace":
             what = (
@@ -2160,6 +2276,24 @@ class Supervisor:
         ).fetchone()
         return bool(runner) and runner["status"] in ("starting", "running")
 
+    def _turn_watched_here(self, conn, task_id: int) -> bool:
+        """Will a runner thread of this supervisor see the task's current turn end?
+
+        True when no worker is live for it at all (the steer is then sent by the
+        next resume, which this supervisor makes), or when a thread or a launch here
+        holds it. False for a worker only a runner row knows about.
+        """
+        rows = store.live_runners_for_task(conn, task_id)
+        if not rows:
+            return True
+        with self._lock:
+            thread = self._threads.get(task_id)
+            if thread is not None and thread.is_alive():
+                return True
+            if any(e.task_id == task_id for e in self._executions.values()):
+                return True
+            return any(self._finishing_for_locked(row) is not None for row in rows)
+
     def _pending_checkpoint_steers(self, conn, task_id: int) -> list[tuple[int, dict]]:
         """Queued checkpoint steers not yet carried by a launch, oldest first.
 
@@ -2279,6 +2413,11 @@ class Supervisor:
         payload = {"task_id": task_id, "kind": kind, "reason": reason, **details}
         if code:
             payload["reason_code"] = code
+        if code in NOT_RETRIED:
+            # Nothing a retry could fix: it stays queued for the person's resume, which
+            # carries it, and no tick tries it again.
+            payload["not_retried"] = True
+            return payload
         if (
             last is not None
             and last.get("kind") == kind
@@ -2313,6 +2452,8 @@ class Supervisor:
             task = store.get_task(conn, task_id)
             if task is None or task["status"] in ("delivered", "closed", "cancelled"):
                 continue
+            if task["status"] in NO_AUTOMATIC_LAUNCH:
+                continue  # a person resumes it, and that resume carries the queue
             kind = deferred.get("kind")
             outcome: dict | None = None
             if kind == "steer":
@@ -2721,7 +2862,30 @@ class Supervisor:
             return False
         # Settled for now: no worker is on any task, so nothing more arrives until
         # the manager acts. A stopped or recovering task waits on it too.
-        return all(t["status"] not in store.RUNNING_STATUSES for t in tasks)
+        if any(t["status"] in store.RUNNING_STATUSES for t in tasks):
+            return False
+        # Not settled while a task is about to start again by itself: a queued steer
+        # its runner thread here is about to deliver (the turn just ended, the resume
+        # is next), or a continuation a refusal deferred, retried every minute. A
+        # manager told "all terminal" reviews a head that is about to move.
+        return not any(self._restarts_by_itself(conn, t) for t in tasks)
+
+    def _restarts_by_itself(self, conn, task) -> bool:
+        if task["status"] in lifecycle.TERMINAL_STATUSES:
+            return False
+        task_id = int(task["id"])
+        with self._lock:
+            thread = self._threads.get(task_id)
+            here = (thread is not None and thread.is_alive()) or any(
+                e.task_id == task_id for e in self._executions.values()
+            )
+        if here:
+            # Its turn has ended and its thread here is still at work: it may resume the
+            # task itself (a queued steer, a stored answer to the question it ended on).
+            return True
+        if task["status"] in NO_AUTOMATIC_LAUNCH:
+            return False  # nothing restarts it but a person
+        return any(pending == task_id for pending, _ in _pending_deferred(conn))
 
     def wait_actionable(self, run_id: int, timeout: float = 30.0, after_seq: int = 0) -> dict:
         """Block until the run has actionable events newer than ``after_seq`` (a cursor).
@@ -2732,6 +2896,11 @@ class Supervisor:
         """
         from middle_manager.command_center import wake
 
+        if store.get_run(init_db(), run_id) is None:
+            # Nothing would ever arrive for it: refuse at once, never wait it out.
+            raise SupervisorError(
+                f"run {run_id} not found; `mm board` lists the runs and their tasks"
+            )
         deadline = time.monotonic() + timeout
         while True:
             conn = init_db()
@@ -2773,6 +2942,99 @@ class Supervisor:
     # ------------------------------------------------------------------ #
     # Reconcile
     # ------------------------------------------------------------------ #
+    def mark_orphans(self) -> list[dict]:
+        """The marking half of reconcile, for the supervisor's per-minute tick.
+
+        A runner row no thread of this supervisor holds belongs to a worker nobody
+        watches: one an earlier supervisor started, or a `finishing` row whose
+        recording supervisor is gone. When that worker is provably gone (no process
+        runs on the pid, or one with another start time than the row recorded
+        does: see `_provably_gone`) its turn can never be recorded, so the task is marked
+        `needs_recovery` and an `error` event says so: the event wakes `mm wait`,
+        and the heartbeat names the task under "needs me". A live process that
+        cannot be proven either way is left alone (`mm health` names it).
+
+        It never relaunches anything: no continuation is retried and no queued steer
+        is sent; the task moves only when a person resumes or closes it. A stopping
+        supervisor marks nothing (its drain records every turn it interrupts), and
+        two marks at once write one status and one event: the status is the same
+        compare-and-set a turn's end uses.
+        """
+        if self._stopping.is_set():
+            return []
+        conn = init_db()
+        marked: list[dict] = []
+        for row in store.live_runners(conn):
+            task_id = int(row["task_id"])
+            with self._lock:
+                thread = self._threads.get(task_id)
+                held = (
+                    self._finishing_for_locked(row) is not None
+                    or (thread is not None and thread.is_alive())
+                    or any(e.task_id == task_id for e in self._executions.values())
+                )
+            if held or self._stopping.is_set():
+                continue
+            if not _provably_gone(row):
+                continue
+            finishing = row["phase"] == store.FINISHING
+            if any(
+                other["id"] != row["id"] and not _provably_gone(other)
+                for other in store.live_runners_for_task(conn, task_id)
+            ):
+                # Another row of the task names a process that is not proven gone: the
+                # task is not without a worker. Close this row only; say nothing.
+                conn.execute(
+                    "UPDATE runners SET status = 'orphaned' WHERE id = ? "
+                    "AND status IN ('starting', 'running')",
+                    (row["id"],),
+                )
+                conn.commit()
+                continue
+            recovered = store.end_turn(
+                conn,
+                task_id=task_id,
+                runner_id=row["id"],
+                status="needs_recovery",
+                exit_code=-1,
+                over=store.RUNNING_STATUSES,
+                row_status="orphaned",
+            )
+            if not recovered:
+                # The task moved on (closed, delivered, resumed) or another mark won:
+                # close the row, write nothing.
+                conn.execute(
+                    "UPDATE runners SET status = 'orphaned' WHERE id = ? "
+                    "AND status IN ('starting', 'running')",
+                    (row["id"],),
+                )
+                conn.commit()
+                continue
+            task = store.get_task(conn, task_id)
+            what = (
+                "its turn was being recorded by a supervisor that is gone"
+                if finishing
+                else "its worker process is gone and no supervisor recorded its turn"
+            )
+            store.append_event(
+                conn,
+                kind="error",
+                payload={
+                    "task_id": task_id,
+                    "runner": row["id"],
+                    "reason_code": "orphan_gone",
+                    "summary": (
+                        f"task {task_id}: {what}; marked needs_recovery. Nothing restarts "
+                        f"it by itself: `mm resume {task_id}` carries on (with any steer "
+                        f"queued for it), or `mm task close {task_id}` lets it go"
+                    ),
+                },
+                run_id=task["run_id"] if task else None,
+                task_id=task_id,
+            )
+            marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
+        return marked
+
     def reconcile(self) -> dict:
         """Find half-alive runners and mark them for recovery (fail-closed)."""
         conn = init_db()

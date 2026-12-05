@@ -58,10 +58,12 @@ def _cmd_hygiene_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    from middle_manager.setup.doctor import run_doctor
+    from middle_manager.setup.doctor import report
 
-    print(run_doctor(as_json=args.json))
-    return 0
+    text, failed = report(as_json=args.json)
+    print(text)
+    # A failed check (no supervisor running) is the exit code too, so a script sees it.
+    return 1 if failed else 0
 
 
 def _cmd_setup(args: argparse.Namespace) -> int:
@@ -972,6 +974,9 @@ def _cmd_wait(args: argparse.Namespace) -> int:
     except SupervisorUnavailable as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    if not resp.get("ok", True):
+        print(f"wait failed: {resp.get('error', 'refused')}", file=sys.stderr)
+        return 1
     if resp.get("timed_out"):
         print(f"run {args.run_id}: no actionable state within {args.timeout}s")
         return 0
@@ -1010,7 +1015,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         marks = ", ".join(f"{e['kind']}(seq {e['seq']})" for e in actionable)
         print(f"actionable: {marks}")
         # An event that names a reason is worth more than its kind: a worker whose
-        # turn ended mid-gate has to say so here, or it reads as finished work.
+        # turn ended mid-gate has to say so here, or it reads as finished work. Only
+        # while it is still true: a stop that a later turn finished is history, and
+        # saying it under a finished task read as if the task had stopped again.
+        status = {int(t["id"]): t.get("status") for t in snap.get("tasks", [])}
+        stops: dict[int, tuple[int, str]] = {}
         for event in actionable:
             payload = event.get("payload")
             if isinstance(payload, str):
@@ -1018,9 +1027,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     payload = json.loads(payload)
                 except ValueError:
                     payload = {}
-            summary = (payload or {}).get("summary") if isinstance(payload, dict) else None
-            if event["kind"] == "worker_stopped" and summary:
-                print(f"  task {(payload or {}).get('task_id')}: {summary}")
+            if not isinstance(payload, dict) or payload.get("task_id") is None:
+                continue
+            task_id = int(payload["task_id"])
+            if event["kind"] in ("worker_done", "worker_stopped", "blocked", "question"):
+                stops.pop(task_id, None)  # a newer turn ending replaces an older stop
+            if event["kind"] == "worker_stopped" and payload.get("summary"):
+                stops[task_id] = (int(event["seq"]), str(payload["summary"]))
+        for task_id, (_seq, summary) in sorted(stops.items(), key=lambda kv: kv[1][0]):
+            if status.get(task_id) == "worker_stopped":
+                print(f"  task {task_id}: {summary}")
     else:
         print("actionable: none")
     usage = snap.get("usage") or {}
@@ -1595,6 +1611,16 @@ def _cmd_review(args: argparse.Namespace) -> int:
                 pinned=bool(expected),
             )
             print(f"approved task {args.task_id} at {res['head_sha'][:8]}")
+            from middle_manager import turn_end
+
+            dirty = turn_end.uncommitted_count(conn, task)
+            if dirty:
+                # True of the commit, and safe: uncommitted files cannot ship without a
+                # new commit, which needs a new review. Said so nobody thinks they were seen.
+                print(
+                    f"note: the worktree has {dirty} file(s) with uncommitted changes that "
+                    "this approval does not cover"
+                )
             elsewhere = _forge_elsewhere(conn, task, res["head_sha"])
             if elsewhere:
                 print(elsewhere)
@@ -1983,11 +2009,12 @@ def _cmd_health(args: argparse.Namespace) -> int:
     from middle_manager.supervisor import version
 
     try:
-        outdated = version.running_mismatch()
+        ping, down = version.probe()
+        outdated = version.mismatch(ping) if ping is not None else None
     except Exception:  # noqa: BLE001 - health must report even when the check fails
-        outdated = None
-    if outdated and not args.json:
-        print(outdated)
+        down, outdated = None, None
+    if (down or outdated) and not args.json:
+        print(down or outdated)
     entries = health.check(quiet_after=quiet_after)
     tools = health.claude_tool_profile()
     stacks = compose.prunable_stacks()
@@ -2004,6 +2031,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
     heartbeat = [
         r.note() for r in (daemon.recorded("watch"), daemon.recorded(watch.FOLLOWER)) if r.unproven
     ]
+    from middle_manager.state import init_db as _init_db
+
+    unrecorded = watch.standing_unchecked_merges(_init_db())
     if args.json:
         print(
             json.dumps(
@@ -2019,12 +2049,16 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "stopped_with_uncommitted_work": stopped_work,
                     "unusable_slots": slots,
                     "supervisor_outdated": outdated,
+                    "supervisor_not_running": down,
                     "heartbeat_unproven": heartbeat,
+                    "merges_not_recorded": unrecorded,
                 },
                 indent=2,
             )
         )
         return 0
+    for said in unrecorded:
+        print(f"merge: {said}")
     print(health.describe_claude_tools(tools))
     for entry in drift:
         print(health.describe_drift(entry))
@@ -2103,7 +2137,20 @@ def _cmd_watch(args: argparse.Namespace) -> int:
             print("no detached watch was running")
         if found.note():
             print(found.note())
-        return 1 if found.unproven is not None else 0
+        # The listener follows the heartbeat; left behind, it says HEARTBEAT STOPPED and
+        # refuses the `--follow` that re-arms both. So the stop ends it too, only when
+        # its pid is proven to be the listener, and says what it did.
+        listener = daemon.recorded(watch.FOLLOWER)
+        if listener.pid != os.getpid():  # never this process, whatever its file says
+            listener = daemon.stop(watch.FOLLOWER)
+        if listener.pid and listener.pid != os.getpid():
+            print(f"listener stopped (pid {listener.pid}); `mm watch --follow` re-arms both")
+        if listener.note():
+            print(
+                f"{listener.note()}; it was left running: end it (its harness task) before "
+                "`mm watch --follow`"
+            )
+        return 1 if found.unproven is not None or listener.unproven is not None else 0
     if args.follow:
         return _follow_watch(args)
     if args.detach:
@@ -2712,21 +2759,41 @@ def _cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
-def _say_if_supervisor_outdated() -> str | None:
-    """Print, as the first line, that the supervisor runs other code than this `mm`.
+def _say_supervisor_first() -> dict | None:
+    """Print, as the first line, a supervisor that is not running or runs other code.
 
-    Between an update and the restart, the new CLI talks to the old supervisor; every
-    status surface says so before anything else. Never fails the command.
+    With no supervisor nothing launches, resumes or records a turn, so every status
+    surface says that before anything else, with the one command that fixes it.
+    Between an update and the restart, the new CLI talks to the old supervisor; that
+    is said first too. Returns the supervisor's ping, None when it did not answer.
+    Never fails the command.
     """
     try:
         from middle_manager.supervisor import version
 
-        outdated = version.running_mismatch()
+        ping, down = version.probe()
+        first = down or (version.mismatch(ping) if ping is not None else None)
     except Exception:  # noqa: BLE001 - a status surface must never crash on this check
         return None
-    if outdated:
-        print(outdated)
-    return outdated
+    if first:
+        print(first)
+    return ping
+
+
+def _status_app_line(ping: dict | None) -> str:
+    """Where the Command Center answers, only when something answers there."""
+    from middle_manager.config import app_off_reason, app_policy
+
+    policy = app_policy()
+    if not policy.enabled:
+        return f"app:     off ({app_off_reason()})"
+    if ping is None:
+        return "app:     not running (it runs inside the supervisor: `mm supervisor start`)"
+    if "app_url" not in ping:  # a supervisor too old to say: what the config asks for
+        return f"app:     http://127.0.0.1:{policy.port}/"
+    if ping.get("app_url"):
+        return f"app:     {ping['app_url']}"
+    return f"app:     not running ({ping.get('app_error') or 'it did not start'})"
 
 
 def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
@@ -2752,6 +2819,13 @@ def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
     why = f" ({'; '.join(duties)})" if duties and not busy else ""
     fix = "arm `mm watch --follow` in your harness so its ticks wake you"
     if beat is None:
+        if listener.pid is not None:
+            # A listener with no heartbeat refuses a second `--follow`; it is already
+            # armed, and only the heartbeat it follows needs starting.
+            return (
+                f"heartbeat: not running{why} — `mm watch --detach` starts it; the listener "
+                f"(pid {listener.pid}) is already armed and wakes you on its ticks{notes}"
+            )
         return "heartbeat: not running" + (f"{why} — {fix}" if owed else "") + notes
     if listener.pid is not None:
         return f"heartbeat: running (pid {beat}), listener armed{notes}"
@@ -2767,7 +2841,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
     from middle_manager.paths import config_path, mm_home
     from middle_manager.repos import list_repos
 
-    _say_if_supervisor_outdated()
+    ping = _say_supervisor_first()
     print(f"mm home: {mm_home()}")
     print(f"config:  {'present' if config_path().exists() else 'missing (run mm setup)'}")
     try:
@@ -2793,15 +2867,16 @@ def _cmd_status(args: argparse.Namespace) -> int:
         from middle_manager import watch as _watch
 
         print(_heartbeat_line(busy=bool(running or waiting), duties=_watch.duties(conn)))
+        for said in _watch.standing_unchecked_merges(conn):
+            print(f"merge:   {said}")
         nxt = board.next_steps(conn)
         blocked = board.waiting(conn)
         print(f"todos:   {len(nxt)} next, {len(blocked)} waiting")
         from middle_manager.command_center import wake
-        from middle_manager.config import app_policy
 
         asks = wake.pending(conn)
         print(
-            f"app:     http://127.0.0.1:{app_policy().port}/"
+            _status_app_line(ping)
             + (f" ({len(asks)} browser request(s) waiting: `mm app pending`)" if asks else "")
         )
         for t in nxt[:3]:

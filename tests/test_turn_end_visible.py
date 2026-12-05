@@ -514,9 +514,7 @@ def _dead_pid() -> int:
 
 @pytest.mark.parametrize("status", ["requested", "in_progress"])
 @pytest.mark.parametrize("gone_row", [False, True])
-def test_deliver_is_not_refused_on_a_status_with_no_live_worker(
-    team, status, gone_row, tmp_path
-):
+def test_deliver_is_not_refused_on_a_status_with_no_live_worker(team, status, gone_row, tmp_path):
     _sup, added = team
     conn = init_db()
     run_id = store.create_run(conn, "deliver")
