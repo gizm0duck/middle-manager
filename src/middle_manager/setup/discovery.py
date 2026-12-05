@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from functools import partial
 
 from middle_manager.paths import tools_bin_dir
 
@@ -40,8 +43,13 @@ def _which(name: str) -> str | None:
     return shutil.which(name)
 
 
+#: How long one ``--version`` probe may take. Each probe has its own, and they run
+#: side by side, so one slow tool costs this much once, not once per tool after it.
+VERSION_TIMEOUT_SECONDS = 10.0
+
+
 def _version(argv: list[str]) -> str | None:
-    code, out = _run(argv)
+    code, out = _run(argv, timeout=VERSION_TIMEOUT_SECONDS)
     if code != 0 or not out.strip():
         return None
     return out.strip().splitlines()[0].strip()
@@ -133,19 +141,38 @@ def _forge_requirement() -> Tool:
 
 
 def discover() -> dict[str, list[dict]]:
-    harnesses = [detect_claude(), detect_codex()]
-    requirements = [
-        detect_requirement("git", ["git", "--version"], "install Git"),
-        detect_requirement("python3", ["python3", "--version"], "install Python 3.12+"),
-        detect_requirement("node", ["node", "--version"], "install Node 22+"),
-        _forge_requirement(),
-        detect_requirement("uv", ["uv", "--version"], "install uv"),
-    ]
-    companions = [
-        detect_companion("treehouse"),
-        detect_companion("gh-axi"),
-        detect_companion("lavish-axi"),
-    ]
+    """Every harness, requirement and companion, probed side by side.
+
+    The probes are independent processes, so they run at once, each under its own
+    timeout: `mm doctor` takes about as long as its slowest probe rather than the
+    sum of all of them. The report keeps its order.
+    """
+    probes: dict[str, list[Callable[[], Tool]]] = {
+        "harnesses": [detect_claude, detect_codex],
+        "requirements": [
+            partial(detect_requirement, "git", ["git", "--version"], "install Git"),
+            partial(
+                detect_requirement, "python3", ["python3", "--version"], "install Python 3.12+"
+            ),
+            partial(detect_requirement, "node", ["node", "--version"], "install Node 22+"),
+            _forge_requirement,
+            partial(detect_requirement, "uv", ["uv", "--version"], "install uv"),
+        ],
+        "companions": [
+            partial(detect_companion, "treehouse"),
+            partial(detect_companion, "gh-axi"),
+            partial(detect_companion, "lavish-axi"),
+        ],
+    }
+    count = sum(len(group) for group in probes.values())
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        futures = {kind: [pool.submit(probe) for probe in group] for kind, group in probes.items()}
+        found = {kind: [f.result() for f in group] for kind, group in futures.items()}
+    harnesses, requirements, companions = (
+        found["harnesses"],
+        found["requirements"],
+        found["companions"],
+    )
     return {
         "harnesses": [t.to_dict() for t in harnesses],
         "requirements": [t.to_dict() for t in requirements],
