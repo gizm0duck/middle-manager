@@ -967,6 +967,15 @@ _HISTORY_CSS = shell.rooms("""
 .cc-facts { display: grid; grid-template-columns: 140px 1fr; gap: 8px 24px; margin: 20px 0 0; }
 .cc-facts dt { color: var(--ads-color-text-subtle); }
 .cc-facts dd { margin: 0; overflow-wrap: anywhere; }
+.cc-kind { display: inline-block; padding: 0 6px; border-radius: var(--ads-radius-small);
+  font-size: 12px; line-height: 18px; font-weight: 600; color: var(--cc-kind);
+  background: color-mix(in srgb, var(--cc-kind) var(--mm-kind-tint), var(--ads-surface)); }
+.cc-kind--worker { --cc-kind: var(--mm-kind-worker); }
+.cc-kind--manager { --cc-kind: var(--mm-kind-manager); }
+.cc-kind--system { --cc-kind: var(--mm-kind-system); }
+.cc-kind--landed { --cc-kind: var(--mm-kind-landed); }
+.cc-kind--attention { --cc-kind: var(--mm-kind-attention); }
+.cc-kind--trouble { --cc-kind: var(--mm-kind-trouble); }
 @media (max-width: room(1100)) {
   .cc-result { grid-template-columns: minmax(0, 1fr) auto; }
   .cc-result__when, .cc-result__project { grid-column: 1 / -1; }
@@ -1065,7 +1074,7 @@ def _task_page(req: Request) -> Response:
     entries = history.timeline(req.conn, task_id)
     if entries:
         items = "".join(
-            f'<li><div class="cc-timeline__when"><strong>{esc(e.label)}</strong> · '
+            f'<li><div class="cc-timeline__when">{history.label_html(e.label, e.family)} · '
             f"{time_tag(e.at, req.now)}</div>"
             f'<div class="cc-timeline__body">{e.body}</div></li>'
             for e in entries
