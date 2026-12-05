@@ -12,7 +12,9 @@ fails every turn nor loads the manager's context into a worker.
 It is a guardrail, not a wall: a program running as the same system user can read and
 change anything under ``MM_HOME``, whatever its environment says. A worker's
 environment keeps the user's credentials (a fetch may need them); what it lacks is a
-forge CLI, and its command rules tell it not to push: mm pushes its lease branch.
+forge CLI, its command rules tell it not to push, and its git refuses a push
+(``worker_push``): mm pushes its lease branch, and the end of every turn reports a
+push that went around that refusal.
 """
 
 from __future__ import annotations

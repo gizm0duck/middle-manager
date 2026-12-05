@@ -475,7 +475,7 @@ def test_deliver_merged_records_delivery_without_pushing(server, source_repo):
             check=True,
         ).stdout.strip()
 
-    before = _remote_tip()  # the worker pushed its own branch, as a finished worker does
+    before = _remote_tip()  # mm pushed the branch when the worker's turn ended
 
     assert main(["deliver", str(task_id), "--merged", sha]) == 0
 

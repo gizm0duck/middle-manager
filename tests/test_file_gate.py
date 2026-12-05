@@ -488,11 +488,23 @@ def test_deliver_refuses_and_the_override_is_recorded(server, source_repo, monke
 def test_deliver_refuses_a_branch_the_worker_already_pushed_and_says_to_rotate(
     server, source_repo, monkeypatch
 ):
-    """A worker's own `git push` is not stopped; delivery still is, before any merge."""
+    """A worker that pushes around its git's refusal is caught when its turn ends.
+
+    The gate runs over what it pushed then and there, and the turn stops saying the
+    file is on the forge; delivery still refuses it, before any merge.
+    """
+    from middle_manager import worker_push
+
     srv, client = server
-    task_id = _run_task(client, source_repo, "SECRETFILE", {"worker_done", turn_end.WORKER_STOPPED})
+    task_id = _run_task(
+        client, source_repo, "SECRETFILE BYPASSPUSH", {"worker_done", turn_end.WORKER_STOPPED}
+    )
     task = store.get_task(init_db(), task_id)
     assert _remote_has(source_repo, task["branch"], ".env"), "the worker pushed it itself"
+    assert task["status"] == turn_end.WORKER_STOPPED, "the end of the turn caught it"
+    [pushed] = _events(task_id, worker_push.WORKER_PUSHED)
+    assert pushed["gate"] == "refused" and pushed["todo_id"]
+    assert "already on the forge" in _events(task_id, turn_end.WORKER_STOPPED)[-1]["summary"]
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
 
     with pytest.raises(delivery.DeliveryError) as refused:

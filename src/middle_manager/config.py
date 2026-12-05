@@ -115,10 +115,11 @@ def default_claude_allowed_tools() -> list[str]:
     (2026-09-02).
 
     This is the profile the Claude Code permission classifier accepted on
-    2026-09-02, proved end to end by smoke task 77: progress reporting, uv, a
-    commit, and a push. A broader list including ``rm``, ``gh`` and ``export`` was
-    classifier-blocked, so it is deliberately absent — and workers never open PRs
-    or hold forge credentials anyway.
+    2026-09-02, proved end to end by smoke task 77: progress reporting, uv and a
+    commit (that smoke task also pushed, which a worker no longer can: its git
+    refuses, see ``worker_push``). A broader list including ``rm``, ``gh`` and
+    ``export`` was classifier-blocked, so it is deliberately absent — and workers
+    never open PRs or push anyway.
     """
     from middle_manager.manager.launch import repo_root
 
