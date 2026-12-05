@@ -273,6 +273,10 @@ class ForgePolicy:
     pr_recheck_minutes: int = 5
 
 
+#: The longest the heartbeat may let an unchanged pull request's last look stand.
+MAX_PR_RECHECK_MINUTES = 60
+
+
 #: The Command Center's default port on 127.0.0.1.
 DEFAULT_APP_PORT = 7717
 
@@ -458,9 +462,13 @@ class MMConfig:
         if (
             isinstance(self.forge.pr_recheck_minutes, bool)
             or not isinstance(self.forge.pr_recheck_minutes, int)
-            or self.forge.pr_recheck_minutes < 1
+            or not 1 <= self.forge.pr_recheck_minutes <= MAX_PR_RECHECK_MINUTES
         ):
-            raise ConfigError("forge.pr_recheck_minutes must be a positive number of minutes")
+            raise ConfigError(
+                f"forge.pr_recheck_minutes must be a whole number of minutes from 1 to "
+                f"{MAX_PR_RECHECK_MINUTES}; got {self.forge.pr_recheck_minutes!r} (a longer "
+                "wait would leave a merge unrecorded that long)"
+            )
         if (
             isinstance(self.app.port, bool)
             or not isinstance(self.app.port, int)

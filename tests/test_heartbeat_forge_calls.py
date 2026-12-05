@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from conftest import graphql_prs, pr_query_branches
+from conftest import approve_pinned, graphql_prs, pr_query_branches
 from middle_manager import merge_card, watch
 from middle_manager.config import MMConfig, save_config
 from middle_manager.paths import db_path
@@ -146,42 +146,254 @@ def test_a_branch_name_is_a_query_variable_never_part_of_the_query(home, tmp_pat
     assert odd not in query
 
 
-def test_checks_are_read_from_the_rollup_as_gh_pr_checks_would(home, tmp_path, monkeypatch):
-    conn = home
-    _delivered(conn, tmp_path, "feature/r-1", _repo(conn, tmp_path, "widgets"))
-    contexts = [
-        {
-            "__typename": "CheckRun",
-            "name": "unit",
-            "status": "COMPLETED",
-            "conclusion": "FAILURE",
-            "startedAt": "2026-12-04T10:00:00Z",
-        },
-        # A later run of the same check supersedes the failed one.
-        {
-            "__typename": "CheckRun",
-            "name": "unit",
-            "status": "COMPLETED",
-            "conclusion": "SUCCESS",
-            "startedAt": "2026-12-04T11:00:00Z",
-        },
-        {"__typename": "StatusContext", "context": "ci/legacy", "state": "ERROR"},
-        {"__typename": "CheckRun", "name": "lint", "status": "QUEUED", "conclusion": None},
-    ]
+def _run(name, conclusion="SUCCESS", *, started, workflow=None, event=None, status="COMPLETED"):
+    """A check run as the rollup reports it, with its workflow and event when given."""
+    run = {
+        "__typename": "CheckRun",
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "startedAt": started,
+    }
+    if workflow:
+        run["checkSuite"] = {"workflowRun": {"event": event, "workflow": {"name": workflow}}}
+    return run
 
-    def answer(args):
-        node = {
+
+def _rollup_answer(contexts, *, more=False, number=1):
+    node = {
+        **OPEN,
+        "number": number,
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "statusCheckRollup": {
+                            "contexts": {"pageInfo": {"hasNextPage": more}, "nodes": contexts}
+                        }
+                    }
+                }
+            ]
+        },
+    }
+    return json.dumps({"data": {"repository": {"b0": {"nodes": [node]}}}})
+
+
+def _ci(monkeypatch, contexts, **kw) -> tuple[str, list[str]]:
+    monkeypatch.setattr(
+        watch, "_run_gh", lambda args, cwd=None: (0, _rollup_answer(contexts, **kw))
+    )
+    entry = watch._lookup_prs(["feature/x"], "/tmp")["entries"]["feature/x"]
+    return entry["ci"], entry["failing"]
+
+
+def test_checks_are_read_from_the_rollup_as_gh_pr_checks_would(monkeypatch):
+    contexts = [
+        _run("unit", "FAILURE", started="2026-12-04T10:00:00Z", workflow="CI", event="push"),
+        # A later run of the same check (same name, workflow and event) replaces it.
+        _run("unit", "SUCCESS", started="2026-12-04T11:00:00Z", workflow="CI", event="push"),
+        {"__typename": "StatusContext", "context": "ci/legacy", "state": "ERROR"},
+        _run("lint", None, started="", status="QUEUED"),
+    ]
+    assert _ci(monkeypatch, contexts) == ("fail", ["ci/legacy"])
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (("CI", "pull_request"), ("Lint", "pull_request")),  # two workflows, one job name
+        (("CI", "push"), ("CI", "pull_request")),  # one workflow on two events
+        ((None, None), (None, None)),  # the forge did not say: never taken for one check
+    ],
+)
+def test_a_failed_check_is_not_hidden_by_a_passing_one_of_the_same_name(monkeypatch, first, second):
+    contexts = [
+        _run("test", "FAILURE", started="2026-12-04T10:00:00Z", workflow=first[0], event=first[1]),
+        _run(
+            "test", "SUCCESS", started="2026-12-04T10:05:00Z", workflow=second[0], event=second[1]
+        ),
+    ]
+    assert _ci(monkeypatch, contexts) == ("fail", ["test"])
+
+
+def test_a_rollup_longer_than_one_page_is_unknown_never_pass(monkeypatch):
+    assert "pageInfo { hasNextPage }" in watch._prs_query(["feature/x"])[-1]
+    green = [_run(f"job-{n}", started="2026-12-04T10:00:00Z") for n in range(100)]
+    assert _ci(monkeypatch, green, more=True) == ("unknown", [])
+    assert _ci(monkeypatch, green, more=False) == ("pass", [])
+
+
+def test_an_error_on_one_pull_requests_checks_does_not_stop_the_others_being_read(
+    home, tmp_path, monkeypatch
+):
+    """GitHub answers with data and an `errors` list when one field fails, and `gh api
+    graphql` then exits 1. The error is scoped to what it names: the pull request
+    whose rollup could not be read has CI unknown; the merge beside it is recorded."""
+    conn = home
+    widgets = _repo(conn, tmp_path, "widgets")
+    merged = _delivered(conn, tmp_path, "feature/w-1", widgets)
+    opened = _delivered(conn, tmp_path, "feature/w-2", widgets)
+    approve_pinned(conn, merged, OPEN["headRefOid"])
+    rows = {
+        "feature/w-1": {
             **OPEN,
             "number": 1,
-            "commits": {
-                "nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": contexts}}}}]
-            },
+            "state": "MERGED",
+            "mergedAt": "2026-12-04T18:00:00Z",
+            "mergeCommit": {"oid": "a" * 40},
+        },
+        "feature/w-2": {**OPEN, "number": 2, "commits": {"nodes": [{"commit": None}]}},
+    }
+    errors = [
+        {
+            "type": "FORBIDDEN",
+            "path": ["repository", "b1", "nodes", 0, "commits", "nodes", 0, "commit"],
+            "message": "Resource not accessible by personal access token",
         }
-        return (0, json.dumps({"data": {"repository": {"b0": {"nodes": [node]}}}}))
+    ]
 
-    _forge(monkeypatch, answer=answer)
-    [entry] = watch.tick(conn, announce=False)["prs"]
-    assert (entry["ci"], entry["failing"]) == ("fail", ["ci/legacy"])
+    def run_gh(args, cwd=None):
+        body = json.loads(graphql_prs(args, lambda b: [rows[b]]))
+        body["errors"] = errors
+        return (1, json.dumps(body))
+
+    monkeypatch.setattr(watch, "_run_gh", run_gh)
+    looks = watch.ForgeLooks(recheck=300, tick_interval=300, clock=Clock())
+    snap = watch.tick(conn, looks=looks)
+    assert store.get_task(conn, merged)["merged_sha"] == "a" * 40
+    by_task = {e["task_id"]: e for e in snap["prs"]}
+    assert (by_task[opened]["state"], by_task[opened]["ci"]) == ("OPEN", "unknown")
+    assert snap["forge"] == [], "a scoped error is not a failed lookup"
+
+
+def test_an_error_on_one_pull_request_holds_only_that_one(home, tmp_path, monkeypatch):
+    conn = home
+    widgets = _repo(conn, tmp_path, "widgets")
+    first = _delivered(conn, tmp_path, "feature/w-1", widgets)
+    second = _delivered(conn, tmp_path, "feature/w-2", widgets)
+
+    def run_gh(args, cwd=None):
+        body = json.loads(graphql_prs(args, _numbered))
+        body["data"]["repository"]["b1"] = None
+        body["errors"] = [{"type": "INTERNAL", "path": ["repository", "b1"], "message": "x"}]
+        return (1, json.dumps(body))
+
+    monkeypatch.setattr(watch, "_run_gh", run_gh)
+    snap = watch.tick(conn, looks=watch.ForgeLooks(recheck=300, tick_interval=300, clock=Clock()))
+    by_task = {e["task_id"]: e for e in snap["prs"]}
+    assert by_task[first]["pr"] == 1
+    assert by_task[second]["known"] is False, "nothing is invented for the one held"
+    assert merge_card.observed(conn, second) == {}
+
+
+def test_an_answer_with_no_usable_data_is_a_failed_lookup(home, tmp_path, monkeypatch):
+    conn = home
+    _delivered(conn, tmp_path, "feature/w-1", _repo(conn, tmp_path, "widgets"))
+    body = {"data": None, "errors": [{"message": "Something went wrong"}]}
+    monkeypatch.setattr(watch, "_run_gh", lambda args, cwd=None: (1, json.dumps(body)))
+    snap = watch.tick(conn, looks=watch.ForgeLooks(recheck=300, tick_interval=300, clock=Clock()))
+    assert len(snap["forge"]) == 1 and "did not answer for widgets" in snap["forge"][0]
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda node: node.update(commits={"nodes": ["not a commit"]}),
+        lambda node: node.update(commits=["not an object"]),
+        lambda node: node["commits"]["nodes"][0]["commit"].update(statusCheckRollup=[1]),
+    ],
+)
+def test_an_answer_of_the_wrong_shape_is_a_failed_lookup_and_the_tick_goes_on(
+    home, tmp_path, monkeypatch, spoil
+):
+    conn = home
+    task_id = _delivered(conn, tmp_path, "feature/w-1", _repo(conn, tmp_path, "widgets"))
+    waiting = _delivered(conn, tmp_path, "feature/w-2", None)
+    store.set_task_status(conn, waiting, "blocked")
+
+    def run_gh(args, cwd=None):
+        body = json.loads(graphql_prs(args, _numbered, [{"name": "u", "bucket": "pass"}]))
+        for alias in body["data"]["repository"].values():
+            for node in alias["nodes"]:
+                spoil(node)
+        return (0, json.dumps(body))
+
+    monkeypatch.setattr(watch, "_run_gh", run_gh)
+    snap = watch.tick(conn, looks=watch.ForgeLooks(recheck=300, tick_interval=300, clock=Clock()))
+    entry = next(e for e in snap["prs"] if e["task_id"] == task_id)
+    assert entry["known"] is False and entry["ci"] == "unknown"
+    assert any("could not be read" in line for line in snap["forge"])
+    assert waiting in [r["id"] for r in snap["needs_me"]], "the rest of the tick ran"
+
+
+def test_the_same_branch_name_in_two_repositories_is_two_questions(home, tmp_path, monkeypatch):
+    conn = home
+    first = _delivered(conn, tmp_path, "mm/fix-typo", _repo(conn, tmp_path, "widgets"))
+    second = _delivered(conn, tmp_path, "mm/fix-typo-2", _repo(conn, tmp_path, "gadgets"))
+    # Same branch name, two repositories (the folder names differ, the branch does not).
+    conn.execute("UPDATE tasks SET branch = 'mm/fix-typo' WHERE id = ?", (second,))
+    conn.commit()
+    numbers = {"widgets": 101, "gadgets": 202}
+    calls: list[str] = []
+
+    def run_gh(args, cwd=None):
+        calls.append(os.path.basename(cwd))
+        return (0, graphql_prs(args, [{**OPEN, "number": numbers[os.path.basename(cwd)]}]))
+
+    monkeypatch.setattr(watch, "_run_gh", run_gh)
+    clock = Clock()
+    looks = watch.ForgeLooks(recheck=300, tick_interval=60, clock=clock)
+    snap = watch.tick(conn, looks=looks)
+    assert sorted(calls) == ["gadgets", "widgets"]
+    assert {e["task_id"]: e["pr"] for e in snap["prs"]} == {first: 101, second: 202}
+    # The looks are kept apart too: served from the right repository's last look.
+    clock.now += 60
+    calls.clear()
+    snap = watch.tick(conn, looks=looks)
+    assert calls == []
+    assert {e["task_id"]: e["pr"] for e in snap["prs"]} == {first: 101, second: 202}
+    # A merge settled in one repository is not served to the other's task.
+    [mine] = [{**e, "cached": False} for e in snap["prs"] if e["task_id"] == first]
+    settled = watch.settled_index(
+        {}, [{**mine, "state": "MERGED", "merged": True, "merge_commit": "a" * 40}]
+    )
+    assert "mm/fix-typo" in settled
+    calls.clear()
+    snap = watch.tick(conn, settled_prs=settled, announce=False)
+    assert calls == ["gadgets"], "only the other repository's pull request is asked about"
+    assert {e["task_id"]: e["pr"] for e in snap["prs"]} == {first: 101, second: 202}
+
+
+def test_a_half_reported_merge_is_read_again_on_the_next_tick_of_a_fast_heartbeat(
+    home, tmp_path, monkeypatch
+):
+    """Only a complete answer is kept: a merge reported without its merge commit is
+    no look, starts no re-check clock, and is asked about again on the next tick
+    of a heartbeat that ticks faster than the re-check."""
+    conn = home
+    task_id = _delivered(conn, tmp_path, "feature/w-1", _repo(conn, tmp_path, "widgets"))
+    approve_pinned(conn, task_id, OPEN["headRefOid"])
+    half = {
+        **OPEN,
+        "number": 1,
+        "state": "MERGED",
+        "mergedAt": "2026-12-04T18:00:00Z",
+        "mergeCommit": None,
+    }
+    forge = {"row": half}
+    calls = _forge(monkeypatch, answer=lambda args: (0, graphql_prs(args, [forge["row"]])))
+    clock = Clock()
+    looks = watch.ForgeLooks(recheck=300, tick_interval=60, clock=clock)
+    settled: dict = {}
+    snap = watch.tick(conn, looks=looks, settled_prs=settled)
+    settled = watch.settled_index(settled, snap["prs"])
+    assert not store.get_task(conn, task_id)["merged_sha"] and settled == {}
+    forge["row"] = {**half, "mergeCommit": {"oid": "a" * 40}}
+    clock.now += 60  # one fast tick later, well inside the re-check
+    calls.clear()
+    watch.tick(conn, looks=looks, settled_prs=settled)
+    assert len(calls) == 1, "the half answer was kept as a look"
+    assert store.get_task(conn, task_id)["merged_sha"] == "a" * 40
 
 
 # --------------------------------------------------------------------------- #
@@ -400,6 +612,36 @@ def test_a_look_says_a_forge_failure_without_backing_off(home, tmp_path, monkeyp
     assert snap["forge"] == [
         "the forge did not answer for widgets: pull request state unknown on this look"
     ]
+
+
+def test_a_look_during_a_rate_limit_asks_once_and_says_it_once(home, tmp_path, monkeypatch):
+    """The limit is the account's: the first repository's answer stands for the rest."""
+    conn = home
+    for name in ("widgets", "gadgets", "gizmos"):
+        _delivered(conn, tmp_path, f"feature/{name}-1", _repo(conn, tmp_path, name))
+    calls = _forge(monkeypatch, answer=lambda args: (1, RATE_LIMITED))
+    snap = watch.tick(conn, announce=False)  # a look: no ForgeLooks
+    assert len(calls) == 1
+    assert len(snap["forge"]) == 1 and "rate limit is spent" in snap["forge"][0]
+    assert {e["known"] for e in snap["prs"]} == {False}
+
+
+@pytest.mark.parametrize("minutes, ok", [(1, True), (60, True), (61, False), (0, False)])
+def test_the_re_check_is_at_most_an_hour(tmp_path, monkeypatch, minutes, ok):
+    from middle_manager.config import ConfigError, load_config
+
+    monkeypatch.setenv("MM_HOME", str(tmp_path / ".mm"))
+    cfg = MMConfig()
+    cfg.forge.pr_recheck_minutes = 7
+    path = save_config(cfg)
+    # As a person would edit it by hand: the load refuses it and says why.
+    text = path.read_text().replace("pr_recheck_minutes = 7", f"pr_recheck_minutes = {minutes}")
+    path.write_text(text)
+    if ok:
+        assert load_config().forge.pr_recheck_minutes == minutes
+    else:
+        with pytest.raises(ConfigError, match="from 1 to 60"):
+            load_config()
 
 
 def test_a_rate_limit_running_low_stops_the_asking_until_it_resets(home, tmp_path, monkeypatch):

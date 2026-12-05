@@ -243,15 +243,24 @@ def _pr_entry(row: object) -> dict[str, Any] | None:
 PRS_PER_QUERY = 100
 
 #: Everything the heartbeat reads about one pull request, CI included, in one node.
+#: A check run carries its workflow and event, so two runs of one name are told
+#: apart as ``gh pr checks`` tells them apart; ``pageInfo`` says whether the first
+#: hundred contexts were all of them.
 _PR_FRAGMENT = """
 fragment pr on PullRequest {
   number state mergeable mergeStateStatus baseRefName mergedAt headRefOid
   mergeCommit { oid }
-  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
-    __typename
-    ... on CheckRun { name status conclusion startedAt }
-    ... on StatusContext { context state createdAt }
-  } } } } } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) {
+    pageInfo { hasNextPage }
+    nodes {
+      __typename
+      ... on CheckRun {
+        name status conclusion startedAt
+        checkSuite { workflowRun { event workflow { name } } }
+      }
+      ... on StatusContext { context state createdAt }
+    }
+  } } } } }
 }
 """
 
@@ -300,21 +309,79 @@ def _check_bucket(node: dict[str, Any]) -> str:
     return "pending"
 
 
-def _rollup_checks(node: dict[str, Any]) -> list[dict[str, Any]]:
-    """The head commit's checks as ``gh pr checks`` rows: the newest run per name."""
-    commits = (node.get("commits") or {}).get("nodes") or []
-    commit = (commits[-1] or {}).get("commit") if commits else None
-    rollup = (commit or {}).get("statusCheckRollup") or {}
-    contexts = (rollup.get("contexts") or {}).get("nodes") or []
-    newest: dict[str, tuple[str, dict[str, Any]]] = {}
-    for context in contexts:
+class _Unreadable(Exception):
+    """A forge answer that does not have the shape the query asks for."""
+
+
+def _dict_or_none(value: object) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise _Unreadable(f"expected an object, got {type(value).__name__}")
+    return value
+
+
+def _list_or_empty(value: object) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise _Unreadable(f"expected a list, got {type(value).__name__}")
+    return value
+
+
+def _same_check(context: dict[str, Any]) -> tuple | None:
+    """What makes two rollup contexts the same check, or None when it cannot be told.
+
+    A check run is the same check as another only with the same name, workflow and
+    event, as ``gh pr checks`` counts them; a run whose workflow or event is not
+    reported is never taken for another. A commit status is one per context.
+    """
+    if context.get("__typename") == "StatusContext" or "context" in context:
+        return ("status", str(context.get("context") or ""))
+    suite = _dict_or_none(context.get("checkSuite")) or {}
+    run = _dict_or_none(suite.get("workflowRun")) or {}
+    workflow = (_dict_or_none(run.get("workflow")) or {}).get("name")
+    event = run.get("event")
+    if not workflow or not event:
+        return None
+    return ("run", str(context.get("name") or ""), str(workflow), str(event))
+
+
+def _rollup_checks(node: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """The head commit's checks as ``gh pr checks`` rows, or None when they are not all here.
+
+    A newer run replaces an older one only when it is the same check (see
+    :func:`_same_check`); every other run counts on its own, so a failure is never
+    hidden behind a pass of the same bare name. A rollup with more contexts than
+    were read is None (unknown), never a pass from part of the list. An answer of
+    the wrong shape raises :class:`_Unreadable`.
+    """
+    commits = _list_or_empty((_dict_or_none(node.get("commits")) or {}).get("nodes"))
+    if not commits:
+        return []
+    commit = _dict_or_none((_dict_or_none(commits[-1]) or {}).get("commit")) or {}
+    rollup = _dict_or_none(commit.get("statusCheckRollup")) or {}
+    contexts = _dict_or_none(rollup.get("contexts")) or {}
+    if (_dict_or_none(contexts.get("pageInfo")) or {}).get("hasNextPage"):
+        return None
+    rows: list[dict[str, Any]] = []
+    newest: dict[tuple, tuple[str, int]] = {}
+    for context in _list_or_empty(contexts.get("nodes")):
         if not isinstance(context, dict):
-            continue
+            raise _Unreadable("a check that is not an object")
         name = str(context.get("name") or context.get("context") or "a check")
         when = str(context.get("startedAt") or context.get("createdAt") or "")
-        if name not in newest or when >= newest[name][0]:
-            newest[name] = (when, {"name": name, "bucket": _check_bucket(context)})
-    return [row for _when, row in newest.values()]
+        row = {"name": name, "bucket": _check_bucket(context)}
+        key = _same_check(context)
+        if key is None:
+            rows.append(row)
+        elif key not in newest:
+            newest[key] = (when, len(rows))
+            rows.append(row)
+        elif when >= newest[key][0]:
+            rows[newest[key][1]] = row
+            newest[key] = (when, newest[key][1])
+    return rows
 
 
 def _rate_limited(payload: object) -> bool:
@@ -331,48 +398,122 @@ def _rate_limited(payload: object) -> bool:
     return any("rate limit" in text.lower() for text in said)
 
 
+def _error_scopes(errors: list[Any]) -> tuple[set[str], set[str], bool]:
+    """Which aliases an answer's errors name: whole pull requests, check rollups only, or
+    none in particular (then every rollup in the answer is in doubt)."""
+    nodes: set[str] = set()
+    rollups: set[str] = set()
+    anywhere = False
+    for error in errors:
+        path = error.get("path") if isinstance(error, dict) else None
+        if not isinstance(path, list) or len(path) < 2 or path[0] != "repository":
+            anywhere = True
+            continue
+        alias = str(path[1])
+        if "commits" in path[2:]:
+            rollups.add(alias)
+        else:
+            nodes.add(alias)
+    return nodes, rollups, anywhere
+
+
+def _usable(entry: dict[str, Any]) -> bool:
+    """Did the forge report this pull request's own number and state?"""
+    pr = entry.get("pr")
+    return (
+        isinstance(pr, int)
+        and not isinstance(pr, bool)
+        and entry.get("state") in ("OPEN", "MERGED", "CLOSED")
+    )
+
+
+def _read_part(
+    part: list[str], repository: dict[str, Any], errors: list[Any]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Each branch's entry from one answer, and the branches it gave nothing usable for.
+
+    An error is scoped to what it names: a pull request the error names is held, a
+    check rollup it names makes only that pull request's CI unknown, and every other
+    pull request is read as answered.
+    """
+    bad_nodes, bad_rollups, anywhere = _error_scopes(errors)
+    entries: dict[str, dict[str, Any]] = {}
+    held: list[str] = []
+    for i, branch in enumerate(part):
+        alias = f"b{i}"
+        found = _dict_or_none(repository.get(alias))
+        if found is None or alias in bad_nodes:
+            held.append(branch)
+            continue
+        nodes = _list_or_empty(found.get("nodes"))
+        if not nodes:
+            entries[branch] = {"known": True, "pr": None, "ci": "none", "failing": []}
+            continue
+        node = _dict_or_none(nodes[0])
+        entry = _pr_entry(node) if node is not None else None
+        if entry is None or not _usable(entry):
+            held.append(branch)
+            continue
+        if entry["state"] == "OPEN":
+            checks = None if alias in bad_rollups or anywhere else _rollup_checks(node)
+            if checks is not None:
+                entry["ci"], entry["failing"] = _ci_verdict(checks)
+        entries[branch] = entry
+    return entries, held
+
+
 def _lookup_prs(branches: list[str], cwd: str | None) -> dict[str, Any]:
     """The forge's view of every branch of one repository, in one call.
 
-    Returns ``{"entries": {branch: entry}, "trouble": None | "rate_limited" |
-    "unreachable", "rate": {...}}``. A failed call returns no entries at all: the
-    caller holds what it last saw rather than reading anything into a failure. A
-    machine with no ``gh`` is not trouble; its branches are simply unknown.
+    Returns ``{"entries": {branch: entry}, "held": [branch], "trouble": None |
+    "rate_limited" | "unreachable" | "unreadable", "rate": {...}}``. A branch the
+    answer gave nothing usable for is ``held``: the caller keeps what it last saw.
+    Only an answer with no usable data at all (a failed call, a rate limit, an answer
+    of the wrong shape) is trouble, and then nothing is returned: nothing is read
+    into a failure. A machine with no ``gh`` is not trouble; its branches are
+    simply unknown.
     """
     unknown = {"known": False, "pr": None, "ci": "unknown", "failing": []}
+    all_unknown = {
+        "entries": {b: dict(unknown) for b in branches},
+        "held": [],
+        "trouble": None,
+        "rate": {},
+    }
     if cwd is None:
-        return {"entries": {b: dict(unknown) for b in branches}, "trouble": None, "rate": {}}
+        return all_unknown
     entries: dict[str, dict[str, Any]] = {}
+    held: list[str] = []
     rate: dict[str, Any] = {}
+
+    def failed(kind: str) -> dict[str, Any]:
+        return {"entries": {}, "held": list(branches), "trouble": kind, "rate": {}}
+
     for start in range(0, len(branches), PRS_PER_QUERY):
         part = branches[start : start + PRS_PER_QUERY]
         code, out = _run_gh(_prs_query(part), cwd=cwd)
         if code == NO_TOOL:
-            return {"entries": {b: dict(unknown) for b in branches}, "trouble": None, "rate": {}}
+            return all_unknown
         payload = _load_json(out)
         if _rate_limited(payload):
-            return {"entries": {}, "trouble": "rate_limited", "rate": {}}
+            return failed("rate_limited")
         data = payload.get("data") if isinstance(payload, dict) else None
-        repository = data.get("repository") if isinstance(data, dict) else None
-        if code != 0 or not isinstance(repository, dict) or payload.get("errors"):
-            return {"entries": {}, "trouble": "unreachable", "rate": {}}
+        if not isinstance(data, dict) or data.get("repository") is None:
+            return failed("unreachable")
+        try:
+            repository = _dict_or_none(data["repository"]) or {}
+            errors = _list_or_empty(payload.get("errors"))
+            part_entries, part_held = _read_part(part, repository, errors)
+        except _Unreadable:
+            return failed("unreadable")
+        if not part_entries:
+            # Nothing usable in this part: a failed lookup for the repository.
+            return failed("unreachable" if code != 0 or errors else "unreadable")
+        entries.update(part_entries)
+        held += part_held
         if isinstance(data.get("rateLimit"), dict):
             rate = data["rateLimit"]
-        for i, branch in enumerate(part):
-            nodes = (repository.get(f"b{i}") or {}).get("nodes")
-            if not isinstance(nodes, list):
-                return {"entries": {}, "trouble": "unreachable", "rate": {}}
-            if not nodes:
-                entries[branch] = {"known": True, "pr": None, "ci": "none", "failing": []}
-                continue
-            found = _pr_entry(nodes[0])
-            if found is None:
-                entries[branch] = dict(unknown)
-                continue
-            if found["state"] == "OPEN":
-                found["ci"], found["failing"] = _ci_verdict(_rollup_checks(nodes[0]))
-            entries[branch] = found
-    return {"entries": entries, "trouble": None, "rate": rate}
+    return {"entries": entries, "held": held, "trouble": None, "rate": rate}
 
 
 def _first_existing(*paths: str | None) -> str | None:
@@ -433,6 +574,18 @@ RATE_LIMIT_FLOOR = 250
 _ACCOUNT = "*"
 
 
+#: What a look is kept under: the repository's key (``repo:<id>``, or ``dir:<folder>``
+#: for a task with no registered repository) and the branch.
+LookId = tuple[str, str]
+
+
+def _complete(entry: dict[str, Any]) -> bool:
+    """Is this a whole answer? A merge needs its merge commit and its head."""
+    if entry.get("state") == "MERGED":
+        return is_settled(entry)
+    return True
+
+
 class ForgeLooks:
     """What the long-running heartbeat last saw on the forge, and when to ask again.
 
@@ -447,9 +600,13 @@ class ForgeLooks:
       heartbeat that ticks no faster than that asks on every tick;
     - a forge that is rate-limited or does not answer is said once, backed off
       (doubling, capped), and nothing is read into it: each branch keeps its last
-      look, marked ``cached`` and ``held`` so nothing is recorded or settled from it.
+      look, marked ``cached`` and ``held`` so nothing is recorded or settled from it;
+    - only a complete answer is kept as a look: a merge reported without its merge
+      commit or its head is asked about again on the next tick.
 
-    A look (``mm watch --once``) has none of this: it asks about every branch.
+    Every look is keyed by repository and branch (a :data:`LookId`), so the same
+    branch name in two repositories is two questions. A look (``mm watch --once``)
+    has none of this: it asks about every branch.
     """
 
     def __init__(
@@ -462,7 +619,7 @@ class ForgeLooks:
         self.recheck = float(recheck)
         self.tick_interval = float(tick_interval)
         self._clock = clock
-        self.seen: dict[str, dict[str, Any]] = {}
+        self.seen: dict[LookId, dict[str, Any]] = {}
         self.hold: dict[str, float] = {}
         self.backoff: dict[str, float] = {}
         self.trouble: dict[str, str] = {}
@@ -470,8 +627,8 @@ class ForgeLooks:
     def now(self) -> float:
         return self._clock() if self._clock else time.monotonic()
 
-    def due(self, branch: str, clock: float, *, fresh: bool) -> bool:
-        last = self.seen.get(branch)
+    def due(self, look: LookId, clock: float, *, fresh: bool) -> bool:
+        last = self.seen.get(look)
         if last is None:
             return True
         needed = self.recheck
@@ -479,20 +636,25 @@ class ForgeLooks:
             needed = min(needed, FRESH_PR_RECHECK_SECONDS)
         return self.tick_interval >= needed or clock - float(last["at"]) >= needed
 
-    def last(self, branch: str) -> dict[str, Any] | None:
-        found = self.seen.get(branch)
+    def last(self, look: LookId) -> dict[str, Any] | None:
+        found = self.seen.get(look)
         return dict(found["entry"]) if found else None
 
-    def saw(self, branch: str, entry: dict[str, Any], clock: float) -> None:
+    def saw(self, look: LookId, entry: dict[str, Any], clock: float) -> None:
         if not entry.get("known"):
             return  # nothing learned: ask again next tick
-        before = self.seen.get(branch)
+        if not _complete(entry):
+            # A half answer is no look: it neither stands as the last one nor starts
+            # the re-check clock, so the next tick asks again.
+            self.seen.pop(look, None)
+            return
+        before = self.seen.get(look)
         moving = before is not None and _look_key(before["entry"]) != _look_key(entry)
-        self.seen[branch] = {"entry": dict(entry), "at": clock, "moving": moving}
+        self.seen[look] = {"entry": dict(entry), "at": clock, "moving": moving}
 
-    def forget_all_but(self, branches: set[str]) -> None:
-        for branch in [b for b in self.seen if b not in branches]:
-            del self.seen[branch]
+    def forget_all_but(self, looks: set[LookId]) -> None:
+        for look in [found for found in self.seen if found not in looks]:
+            del self.seen[look]
 
     def holding(self, key: str, clock: float) -> bool:
         return clock < max(self.hold.get(key, 0.0), self.hold.get(_ACCOUNT, 0.0))
@@ -573,6 +735,8 @@ def describe_forge_trouble(kind: str, label: str, *, wait: float | None) -> str:
     )
     if kind == "rate_limited":
         return f"GitHub's rate limit is spent: {held}"
+    if kind == "unreadable":
+        return f"the forge's answer for {label} could not be read: {held}"
     return f"the forge did not answer for {label}: {held}"
 
 
@@ -626,7 +790,9 @@ def _pr_states(
     """:func:`pr_states`, with what this tick has to say about the forge itself.
 
     No transaction is open and no lock is held while the forge is asked: every
-    query runs before the tick writes anything.
+    query runs before the tick writes anything. Every question, look and held mark
+    is keyed by repository and branch, so one branch name in two repositories is two
+    questions with two answers.
     """
     rows = conn.execute(
         "SELECT t.id AS task_id, t.status, t.branch, t.worktree_path, t.repo_id, "
@@ -638,23 +804,38 @@ def _pr_states(
     settled = settled or {}
     clock = looks.now() if looks is not None else 0.0
     wall = now or datetime.now(UTC)
+
+    def where(row: sqlite3.Row) -> tuple[str, str | None]:
+        """The repository's key, and the folder its one query runs from."""
+        if row["repo_id"] is not None:
+            return f"repo:{row['repo_id']}", _first_existing(
+                row["local_path"], row["worktree_path"]
+            )
+        cwd = _first_existing(row["worktree_path"], row["local_path"])
+        return f"dir:{cwd}", cwd
+
+    keyed = [(row, *where(row)) for row in rows]
+    repo_of = {int(row["task_id"]): key for row, key, _cwd in keyed}
+
+    def settled_for(key: str, branch: str) -> dict[str, Any] | None:
+        """The settled look for this branch, only if it was taken in this repository."""
+        found = settled.get(branch)
+        if found is None or "task_id" not in found:
+            return found
+        if repo_of.get(int(found["task_id"])) != key:
+            return None  # another repository's pull request, or one no longer tracked
+        return found
+
     groups: dict[str, dict[str, Any]] = {}
-    asked: set[str] = set()
-    for row in rows:
+    asked: set[LookId] = set()
+    for row, key, cwd in keyed:
         branch = str(row["branch"])
-        if branch in settled or branch in asked:
+        if settled_for(key, branch) is not None or (key, branch) in asked:
             continue
         fresh = _recently_delivered(row["delivered_at"], wall)
-        if looks is not None and not looks.due(branch, clock, fresh=fresh):
+        if looks is not None and not looks.due((key, branch), clock, fresh=fresh):
             continue
-        asked.add(branch)
-        # One query per repository, run from its clone (or any of its worktrees).
-        if row["repo_id"] is not None:
-            key = f"repo:{row['repo_id']}"
-            cwd = _first_existing(row["local_path"], row["worktree_path"])
-        else:
-            cwd = _first_existing(row["worktree_path"], row["local_path"])
-            key = f"dir:{cwd}"
+        asked.add((key, branch))
         label = row["repo_name"] or os.path.basename(cwd or "") or "a repository"
         group = groups.setdefault(key, {"cwd": cwd, "label": label, "branches": []})
         group["cwd"] = group["cwd"] or cwd
@@ -662,57 +843,60 @@ def _pr_states(
     from middle_manager import forge
 
     bitbucket = forge.is_bitbucket()
-    fetched: dict[str, dict[str, Any]] = {}
-    held: set[str] = set()
+    fetched: dict[LookId, dict[str, Any]] = {}
+    held: set[LookId] = set()
     news: list[str] = []
+    limited = False  # a look stops at the first rate limit: the limit is the account's
     for key, group in groups.items():
         if bitbucket:
             # Bitbucket has no query that reads many branches at once: each due
             # branch is still one lookup, but only when its re-check comes due.
             for branch in group["branches"]:
-                fetched[branch] = forge.lookup(branch, group["cwd"])
+                fetched[(key, branch)] = forge.lookup(branch, group["cwd"])
             continue
-        if looks is not None and looks.holding(key, clock):
-            held.update(group["branches"])
+        if limited or (looks is not None and looks.holding(key, clock)):
+            held.update((key, branch) for branch in group["branches"])
             continue
         answer = _lookup_prs(group["branches"], group["cwd"])
+        held.update((key, branch) for branch in answer.get("held", ()))
         if answer["trouble"]:
-            held.update(group["branches"])
             if looks is not None:
                 news += looks.failed(key, group["label"], answer["trouble"], clock)
             else:
                 news.append(describe_forge_trouble(answer["trouble"], group["label"], wait=None))
+                limited = answer["trouble"] == "rate_limited"
             continue
         if looks is not None:
             news += looks.answered(key, group["label"], answer["rate"], clock, wall)
-        fetched.update(answer["entries"])
+        fetched.update(((key, branch), entry) for branch, entry in answer["entries"].items())
     if looks is not None:
-        for branch, entry in fetched.items():
-            looks.saw(branch, entry, clock)
+        for look, entry in fetched.items():
+            looks.saw(look, entry, clock)
     unknown = {"known": False, "pr": None, "ci": "unknown", "failing": []}
     states: list[dict[str, Any]] = []
-    for row in rows:
+    for row, key, _cwd in keyed:
         branch = str(row["branch"])
-        if branch in settled:
-            entry = {**settled[branch], "cached": True}
-        elif branch in fetched:
-            entry = dict(fetched[branch])
+        found = settled_for(key, branch)
+        if found is not None:
+            entry = {**found, "cached": True}
+        elif (key, branch) in fetched:
+            entry = dict(fetched[(key, branch)])
         else:
-            last = looks.last(branch) if looks is not None else None
+            last = looks.last((key, branch)) if looks is not None else None
             if last is None:
                 entry = dict(unknown)
             else:
                 # Not asked this tick: inside its re-check interval, or held while the
                 # forge backs off. Either way it is not a new look.
                 entry = {**last, "cached": True}
-                if branch in held:
+                if (key, branch) in held:
                     entry["held"] = True
         entry["task_id"] = int(row["task_id"])
         entry["branch"] = branch
         entry["status"] = str(row["status"])
         states.append(entry)
     if looks is not None:
-        looks.forget_all_but({str(row["branch"]) for row in rows})
+        looks.forget_all_but({(key, str(row["branch"])) for row, key, _cwd in keyed})
     return states, news
 
 
@@ -1731,15 +1915,22 @@ def _idle_words(snapshot: dict[str, Any]) -> str:
     The pacing keeps the heartbeat quiet between reminders, but a quiet line (or an
     exit) that says plain "idle" would claim nothing is owed while one stands.
     """
+    owed: list[str] = []
     standing = sum(1 for item in snapshot.get("unrecorded_standing") or [] if item.get("unchecked"))
-    if not standing:
-        return "idle"
-    merges = (
-        "1 merge stands not recorded"
-        if standing == 1
-        else (f"{standing} merges stand not recorded")
-    )
-    return f"idle; {merges}, see `mm status`"
+    if standing:
+        merges = (
+            "1 merge stands not recorded"
+            if standing == 1
+            else (f"{standing} merges stand not recorded")
+        )
+        owed.append(f"{merges}, see `mm status`")
+    # Tasks that still need a decision let the heartbeat go quiet once their daily
+    # line is said, but the quiet (or exit) line still says they wait.
+    waiting = len(snapshot.get("needs_me") or [])
+    if waiting:
+        tasks = "1 task still needs" if waiting == 1 else f"{waiting} tasks still need"
+        owed.append(f"{tasks} a decision, see `{NEEDS_ME_COMMAND}`")
+    return "; ".join(["idle", *owed])
 
 
 def _stood(since: object) -> str | None:

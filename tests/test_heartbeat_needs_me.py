@@ -83,7 +83,31 @@ def test_the_heartbeat_says_the_older_count_once_a_day_and_then_goes_quiet(home)
     assert sum("1 older task needs a decision" in line for line in lines) == 1
     assert "needs me: none new" in lines[1]
     assert lines[-1].endswith("watch exiting (--exit-when-idle)")
+    # Going quiet is not saying nothing waits: the exit line carries the count.
+    assert "idle; 1 task still needs a decision, see `mm status --needs-me`" in lines[-1]
     assert len(naps) == 2, "an old task held the watch open"
+
+
+def test_the_quiet_line_says_how_many_tasks_still_wait(home) -> None:
+    conn = home
+    for n in range(2):
+        _needs_me(conn, f"old question {n}", days_ago=3)
+    out = io.StringIO()
+    naps: list[float] = []
+
+    class Stop(Exception):
+        pass
+
+    def sleep(seconds: float) -> None:
+        naps.append(seconds)
+        if len(naps) > 3:
+            raise Stop
+
+    with pytest.raises(Stop):
+        watch.run(interval=300, out=out, sleep=sleep)
+    quiet = [line for line in out.getvalue().splitlines() if "watch quiet" in line]
+    assert quiet, out.getvalue()
+    assert "2 tasks still need a decision, see `mm status --needs-me`" in quiet[0]
 
 
 def test_the_older_count_comes_back_after_a_day(home) -> None:
