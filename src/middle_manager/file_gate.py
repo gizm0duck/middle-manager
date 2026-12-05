@@ -49,6 +49,8 @@ import subprocess
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
+from middle_manager import git_door
+
 #: Base-name patterns of files that usually hold a secret. Last match wins; a
 #: leading ``!`` exempts (the ``.env`` templates people do commit).
 DEFAULT_SECRET_NAMES: tuple[str, ...] = (
@@ -237,14 +239,14 @@ class Added:
 
 def _git(worktree: str, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(
-            ["git", "--literal-pathspecs", "-C", worktree, *args],
+        return git_door.run(
+            ["--literal-pathspecs", *args],
+            cwd=worktree,
             input=stdin,
-            capture_output=True,
-            check=False,
             timeout=GIT_TIMEOUT_SECONDS,
             # A credential prompt would wait out the timeout inside the supervisor.
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            text=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise GateError(f"git could not list the files this push adds: {exc}") from exc

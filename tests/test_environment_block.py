@@ -26,7 +26,7 @@ from middle_manager.state import init_db, store
 from middle_manager.state.db import _column_names
 from middle_manager.supervisor import autocommit
 from middle_manager.supervisor.client import SupervisorClient
-from middle_manager.supervisor.runner import worker_env
+from middle_manager.supervisor.runner import worker_env, worker_git_ceiling
 from middle_manager.supervisor.server import SupervisorServer
 
 # --------------------------------------------------------------------------- #
@@ -660,6 +660,10 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
         "UV_CACHE_DIR": str(environment.uv_cache_dir()),
         "RUFF_CACHE_DIR": str(environment.task_cache_dir(task_id) / "ruff"),
         "MYPY_CACHE_DIR": str(environment.task_cache_dir(task_id) / "mypy"),
+        # A worker's git never walks up into the manager's checkout.
+        "GIT_CEILING_DIRECTORIES": worker_git_ceiling(None),
+        # git's repository variables are dropped; replace refs stay off.
+        "GIT_NO_REPLACE_OBJECTS": "1",
     }
     assert child == expected
 

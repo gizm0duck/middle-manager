@@ -29,6 +29,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.companions import companion_bin, has_companion
 from middle_manager.paths import worktree_pools_dir
 from middle_manager.state import init_db, store
@@ -59,14 +60,7 @@ GIT_TIMEOUT_SECONDS = 300
 
 def _git(args: list[str], cwd: str) -> str:
     try:
-        proc = subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
-        )
+        proc = git_door.run([*args], cwd=cwd, timeout=GIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         raise LeaseError(
             f"git {' '.join(args)} did not finish in {GIT_TIMEOUT_SECONDS} s"
@@ -175,12 +169,42 @@ class LeaseManager:
         branch: str | None,
         sparse_paths: list[str] | None = None,
     ) -> Lease:
-        lease_id = uuid.uuid4().hex[:12]
-        pool = worktree_pools_dir()
-        pool.mkdir(parents=True, exist_ok=True)
-        worktree_path = str(pool / lease_id)
+        problem = None
+        for _attempt in range(2):
+            lease_id = uuid.uuid4().hex[:12]
+            pool = worktree_pools_dir()
+            pool.mkdir(parents=True, exist_ok=True)
+            worktree_path = str(pool / lease_id)
+            base_sha = _git(["rev-parse", "HEAD"], cwd=repo_path)
+            made_branch, warning = self._add_git_worktree(
+                repo_path, worktree_path, branch, branch_prefix, task_id, lease_id, sparse_paths
+            )
+            # The same proof a pooled slot passes: a slot that is not a linked
+            # worktree of this base clone is never leased.
+            problem = git_door.slot_problem(worktree_path, repo_path)
+            if problem is None:
+                lease = self._record(
+                    lease_id, repo_id, task_id, made_branch, worktree_path, base_sha
+                )
+                lease.sparse_warning = warning
+                return lease
+            _record_skipped_slot(worktree_path, problem, backend="git", task_id=task_id)
+        raise LeaseError(
+            f"no usable worktree: two freshly built slots were not linked worktrees of "
+            f"{repo_path} ({problem})"
+        )
 
-        base_sha = _git(["rev-parse", "HEAD"], cwd=repo_path)
+    def _add_git_worktree(
+        self,
+        repo_path: str,
+        worktree_path: str,
+        branch: str | None,
+        branch_prefix: str,
+        task_id: int | None,
+        lease_id: str,
+        sparse_paths: list[str] | None,
+    ) -> tuple[str, str | None]:
+        """Add the git backend's slot; returns its branch and any sparse warning."""
         # A sparse repository's worktree is created empty, made sparse, and only
         # then checked out, so a large repository is never materialized in full.
         no_checkout = ["--no-checkout"] if sparse_paths is not None else []
@@ -197,9 +221,7 @@ class LeaseManager:
             warning = _make_sparse(worktree_path, sparse_paths)
             # The empty worktree's index and files come from HEAD, inside the cone.
             _git(["read-tree", "-mu", "HEAD"], cwd=worktree_path)
-        lease = self._record(lease_id, repo_id, task_id, branch, worktree_path, base_sha)
-        lease.sparse_warning = warning
-        return lease
+        return branch, warning
 
     def _acquire_treehouse(
         self,
@@ -210,11 +232,7 @@ class LeaseManager:
         branch: str | None,
         sparse_paths: list[str] | None = None,
     ) -> Lease:
-        holder = f"mm-task-{task_id or 'adhoc'}"
-        out = _run_treehouse(_th_acquire_argv(holder), cwd=repo_path)
-        data = _parse_lease_json(out)
-        worktree_path = data["path"]
-        lease_id = data["lease_id"]
+        worktree_path, lease_id = self._treehouse_slot(repo_path, task_id)
         base_sha = _git(["rev-parse", "HEAD"], cwd=worktree_path)
         # Treehouse hands out a pooled checkout; give the task its own branch so
         # delivery can push its head to <branch> exactly as with the git backend.
@@ -231,6 +249,37 @@ class LeaseManager:
         lease = self._record(lease_id, repo_id, task_id, branch, worktree_path, base_sha)
         lease.sparse_warning = warning
         return lease
+
+    def _treehouse_slot(self, repo_path: str, task_id: int | None) -> tuple[str, str]:
+        """A pooled slot that is a linked worktree of ``repo_path``: its path and lease id.
+
+        A slot that is not (one that lost its ``.git`` and holds only leftovers,
+        say) is never leased to a task: it is skipped with one event and held
+        while the next is asked for, so treehouse hands out another or builds a
+        fresh one, then returned untouched. Nothing here repairs or deletes it;
+        ``mm doctor`` names it and how to rebuild it.
+        """
+        holder = f"mm-task-{task_id or 'adhoc'}"
+        skipped: list[tuple[str, str]] = []
+        try:
+            for _attempt in range(MAX_SLOT_ATTEMPTS):
+                data = _parse_lease_json(_run_treehouse(_th_acquire_argv(holder), cwd=repo_path))
+                problem = git_door.slot_problem(data["path"], repo_path)
+                if problem is None:
+                    return data["path"], data["lease_id"]
+                # Noted for handing back first: if the event cannot be written (a
+                # locked database), the slot still goes back to the pool.
+                skipped.append((data["path"], data["lease_id"]))
+                _record_skipped_slot(data["path"], problem, backend="treehouse", task_id=task_id)
+            raise LeaseError(
+                f"no usable worktree after {MAX_SLOT_ATTEMPTS} slots: none was a linked "
+                f"worktree of {repo_path} ({', '.join(path for path, _ in skipped)}); "
+                "`mm doctor` names each and how to rebuild it"
+            )
+        finally:
+            for path, held in skipped:
+                with contextlib.suppress(LeaseError):
+                    _run_treehouse(_th_return_argv(path, held), cwd=repo_path)
 
     def _record(
         self,
@@ -287,6 +336,29 @@ class LeaseManager:
         return bool(out.strip())
 
 
+#: How many pooled slots one lease asks for before it gives up on finding a usable one.
+MAX_SLOT_ATTEMPTS = 8
+
+#: The event a slot that was never leased is recorded as.
+SLOT_SKIPPED_EVENT = "lease_slot_skipped"
+
+
+def _record_skipped_slot(path: str, problem: str, *, backend: str, task_id: int | None) -> None:
+    conn = init_db()
+    store.append_event(
+        conn,
+        kind=SLOT_SKIPPED_EVENT,
+        payload={
+            "task_id": task_id,
+            "path": path,
+            "backend": backend,
+            "found": problem,
+            "summary": f"skipped worktree slot {path}, not leased: {problem}",
+        },
+        task_id=task_id,
+    )
+
+
 def _make_sparse(worktree_path: str, sparse_paths: list[str]) -> str | None:
     """Make a worktree sparse; the reason it is not, as a dispatch warning, or None."""
     from middle_manager.repos import apply_sparse
@@ -304,11 +376,8 @@ def _treehouse_sparse(worktree_path: str, sparse_paths: list[str] | None) -> str
     """Bring a pooled worktree in line with its repository's sparse setting."""
     if sparse_paths is not None:
         return _make_sparse(worktree_path, sparse_paths)
-    enabled = subprocess.run(
-        ["git", "-C", worktree_path, "config", "--get", "core.sparseCheckout"],
-        capture_output=True,
-        text=True,
-        check=False,
+    enabled = git_door.run(
+        ["config", "--get", "core.sparseCheckout"], cwd=worktree_path
     ).stdout.strip()
     if enabled != "true":
         return None
@@ -324,13 +393,7 @@ def _treehouse_sparse(worktree_path: str, sparse_paths: list[str] | None) -> str
 
 
 def _branch_exists(repo_path: str, branch: str) -> bool:
-    proc = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
-        cwd=repo_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo_path)
     return proc.returncode == 0
 
 

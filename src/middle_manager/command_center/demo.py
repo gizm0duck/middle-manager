@@ -10,13 +10,13 @@ directory first.
 from __future__ import annotations
 
 import json
-import subprocess
 import time
 from pathlib import Path
 
 from middle_manager import (
     deck,
     final_report,
+    git_door,
     plan_parts,
     plan_review,
     preflight,
@@ -337,9 +337,7 @@ def launch_map() -> dict:
 
 
 def _git(path: Path, *args: str) -> str:
-    return subprocess.run(
-        ["git", "-C", str(path), *args], check=True, capture_output=True, text=True
-    ).stdout.strip()
+    return git_door.run([*args], cwd=str(path), check=True).stdout.strip()
 
 
 def _repo(root: Path) -> tuple[Path, str]:

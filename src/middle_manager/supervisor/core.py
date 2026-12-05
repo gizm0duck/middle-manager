@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from middle_manager import decisions, lifecycle
+from middle_manager import decisions, git_door, lifecycle
 from middle_manager.config import ConfigError, load_config
 from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.claude import ClaudeAdapter, effective_allowed_tools
@@ -118,13 +118,7 @@ def _clear_stale_registration(base_clone: str | None, path: str | None) -> bool:
         return False
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["git", "-C", base_clone, *args],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
+        return git_door.run([*args], cwd=base_clone, timeout=60)
 
     try:
         listed = git("worktree", "list", "--porcelain")
@@ -211,9 +205,7 @@ def _start_from_branch(
     from pathlib import Path
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["git", "-C", worktree_path, *args], capture_output=True, text=True, check=False
-        )
+        return git_door.run([*args], cwd=worktree_path)
 
     from middle_manager.repos import fetch_branch
 
@@ -373,6 +365,39 @@ def _needs_new_worktree(task) -> bool:
 
     path = task["worktree_path"]
     return not (path and Path(path).is_dir())
+
+
+def _prove_slot_for_resume(conn, task) -> None:
+    """Refuse a resume into a worktree that is not a repository of its own.
+
+    Writes one ``git_write_refused`` event naming the folder and what it holds,
+    keeps the lease (the folder may hold the task's only copy of its work) and
+    starts nothing.
+    """
+    worktree = task["worktree_path"]
+    task_id = int(task["id"])
+    try:
+        git_door.prove(worktree, ["commit"])
+    except git_door.GitWriteRefused as exc:
+        summary = (
+            f"task {task_id} was not resumed: its worktree {exc.path} is not a repository "
+            f"of its own ({exc.found}); the lease is kept and nothing was started"
+        )
+        payload = {
+            "task_id": task_id,
+            "path": exc.path,
+            "found": exc.found,
+            "command": "resume",
+            "summary": summary,
+        }
+        last = conn.execute(
+            "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+            (task_id, git_door.REFUSED_EVENT),
+        ).fetchone()
+        # Said once: a deferred continuation retries the resume on every tick.
+        if last is None or json.loads(last["payload"]) != payload:
+            store.append_event(conn, kind=git_door.REFUSED_EVENT, payload=payload, task_id=task_id)
+        raise LaunchRefused(summary, code="worktree") from None
 
 
 def _repo_name(conn, task) -> str | None:
@@ -1380,6 +1405,11 @@ class Supervisor:
         if rebuilt is not None:
             task = store.get_task(conn, task_id)
         lifecycle.require_live_lease(conn, task_id, error_type=SupervisorError)
+        # A live lease whose slot has lost its .git since it was granted is no
+        # worktree: a worker started there would commit into whatever repository
+        # is above it. Proved before anything starts; refused, it keeps the lease
+        # and says why once.
+        _prove_slot_for_resume(conn, task)
         # A cascade may have rewritten this task's branch while it was stopped.
         # Resuming a worker into a worktree that is behind its own remote ends in
         # a force-push over the cascade, so the worktree is moved onto the remote
@@ -1551,12 +1581,7 @@ class Supervisor:
             ) from exc
 
         def git(*args: str) -> subprocess.CompletedProcess:
-            return subprocess.run(
-                ["git", "-C", lease.worktree_path, *args],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            return git_door.run([*args], cwd=lease.worktree_path)
 
         started_from = None
         if kept_locally:

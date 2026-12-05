@@ -33,10 +33,10 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.paths import db_path, mm_home
 
 #: Hosts anyone can see. A repository's owner on one of these is still private;
@@ -133,9 +133,10 @@ def _url_parts(url: str | None) -> tuple[str, str, str] | None:
 
 
 def _git_config(key: str, cwd: str | None) -> str:
-    proc = subprocess.run(
-        ["git", "config", "--get", key], cwd=cwd, capture_output=True, text=True, check=False
-    )
+    # A hygiene check runs from wherever it is invoked, below the top level too,
+    # and from a commit hook, whose staged changes are in the index git names
+    # there (GIT_INDEX_FILE): these reads keep git's own variables.
+    proc = git_door.run(["config", "--get", key], cwd=cwd, ceiling=False, keep_git_env=True)
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
@@ -262,23 +263,22 @@ def added_lines(diff: str) -> list[tuple[str, int, str]]:
 
 
 def diff_for(*, staged: bool, revision_range: str | None, cwd: str | None) -> str:
-    args = ["git", "diff", "--no-color", "--unified=0", "--no-ext-diff"]
+    args = ["diff", "--no-color", "--unified=0", "--no-ext-diff"]
     if revision_range:
         args.append(revision_range)
     elif staged:
         args.append("--cached")
-    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
-    return proc.stdout
+    return git_door.run(args, cwd=cwd, ceiling=False, keep_git_env=True).stdout
 
 
 def changed_paths(*, staged: bool, revision_range: str | None, cwd: str | None) -> list[str]:
     """The files a staged change or a revision range adds or modifies."""
-    args = ["git", "diff", "--name-only", "--no-renames", "--diff-filter=ACMR"]
+    args = ["diff", "--name-only", "--no-renames", "--diff-filter=ACMR"]
     if revision_range:
         args.append(revision_range)
     elif staged:
         args.append("--cached")
-    proc = subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=False)
+    proc = git_door.run(args, cwd=cwd, ceiling=False, keep_git_env=True)
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
@@ -308,12 +308,8 @@ def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Findi
 
 
 def messages_for(revision_range: str, cwd: str | None) -> list[tuple[str, int, str]]:
-    proc = subprocess.run(
-        ["git", "log", "--format=%H%x00%B%x01", revision_range],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = git_door.run(
+        ["log", "--format=%H%x00%B%x01", revision_range], cwd=cwd, ceiling=False, keep_git_env=True
     )
     lines: list[tuple[str, int, str]] = []
     for entry in proc.stdout.split("\x01"):

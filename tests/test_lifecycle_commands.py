@@ -423,8 +423,14 @@ def test_lease_release_refuses_when_it_cannot_tell_what_is_uncommitted(server, s
 
     with pytest.raises(lifecycle.LifecycleError) as exc:
         lifecycle.release_task_lease(task_id, reason="worker died")
-    assert "could not tell" in str(exc.value)
+    # Refused by the proof before any git ran: named, kept, and recorded.
+    assert str(worktree) in str(exc.value)
+    assert "no .git" in str(exc.value)
+    assert "The lease is kept" in str(exc.value)
     assert worktree.exists()
+    refused = _events(task_id, "git_write_refused")
+    assert len(refused) == 1 and refused[0]["path"] == str(worktree)
+    assert not _events(task_id, "lease_released")
 
     released = lifecycle.release_task_lease(task_id, reason="discard it", remove_branch=True)
     assert released["released"] is True

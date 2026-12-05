@@ -514,13 +514,19 @@ def _dead_pid() -> int:
 
 @pytest.mark.parametrize("status", ["requested", "in_progress"])
 @pytest.mark.parametrize("gone_row", [False, True])
-def test_deliver_is_not_refused_on_a_status_with_no_live_worker(team, status, gone_row):
+def test_deliver_is_not_refused_on_a_status_with_no_live_worker(team, status, gone_row, tmp_path):
     _sup, added = team
     conn = init_db()
     run_id = store.create_run(conn, "deliver")
     repo_row = store.get_repo(conn, added.name)
     task_id = store.add_task(conn, run_id=run_id, title="ship it", repo_id=repo_row["id"])
-    store.update_task_fields(conn, task_id, worktree_path=added.local_path, branch="mm/x")
+    # The task's own worktree: delivery never writes in the base clone.
+    worktree = tmp_path / "slot"
+    subprocess.run(
+        ["git", "-C", added.local_path, "worktree", "add", "-q", "-b", "mm/x", str(worktree)],
+        check=True,
+    )
+    store.update_task_fields(conn, task_id, worktree_path=str(worktree), branch="mm/x")
     store.set_task_status(conn, task_id, status)
     if gone_row:
         # A row whose process is gone names no worker either.

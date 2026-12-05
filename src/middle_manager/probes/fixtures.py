@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 from dataclasses import dataclass
+
+from middle_manager import git_door
 
 
 @dataclass
@@ -26,13 +27,7 @@ class Fixture:
 
 
 def _git(args: list[str], cwd: str) -> None:
-    subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    git_door.run([*args], cwd=cwd, check=True)
 
 
 def make_repo(prefix: str = "mm-probe-") -> Fixture:
@@ -60,11 +55,5 @@ def add_worktree(fixture: Fixture, name: str = "wt") -> str:
 
 def git_dirty(cwd: str) -> bool:
     """Return True if the working tree has uncommitted changes."""
-    proc = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["status", "--porcelain"], cwd=cwd)
     return bool(proc.stdout.strip())

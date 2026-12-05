@@ -30,10 +30,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from middle_manager import git_door
 from middle_manager.state import store
 
 #: Statuses under which a task's branch is still being written or still unmerged
@@ -137,12 +137,7 @@ def _changed_paths(task) -> list[str]:
     worktree, base = task["worktree_path"], task["base_sha"]
     if not worktree or not base or not os.path.isdir(worktree):
         return []
-    proc = subprocess.run(
-        ["git", "-C", worktree, "diff", "--name-only", f"{base}..HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["diff", "--name-only", f"{base}..HEAD"], cwd=worktree)
     if proc.returncode != 0:
         return []
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]

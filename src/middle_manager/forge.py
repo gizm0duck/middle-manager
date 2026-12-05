@@ -47,6 +47,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from middle_manager import git_door
+
 GITHUB = "github"
 BITBUCKET = "bitbucket"
 FORGES = (GITHUB, BITBUCKET)
@@ -153,12 +155,7 @@ def slug_from_checkout(cwd: str | None) -> str | None:
     from middle_manager.repos import FORGE_REMOTE
 
     for remote in (FORGE_REMOTE, "origin"):
-        proc = subprocess.run(
-            ["git", "-C", cwd, "remote", "get-url", remote],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = git_door.run(["remote", "get-url", remote], cwd=cwd)
         if proc.returncode == 0:
             slug = bitbucket_slug(proc.stdout.strip())
             if slug:
@@ -394,12 +391,7 @@ def expand_sha(short: str | None, cwd: str | None) -> str | None:
         return None
 
     def resolve() -> str | None:
-        proc = subprocess.run(
-            ["git", "-C", cwd, "rev-parse", "--verify", "--quiet", f"{short}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = git_door.run(["rev-parse", "--verify", "--quiet", f"{short}^{{commit}}"], cwd=cwd)
         full = proc.stdout.strip()
         return full if proc.returncode == 0 and len(full) == 40 else None
 
@@ -409,12 +401,7 @@ def expand_sha(short: str | None, cwd: str | None) -> str | None:
     from middle_manager.repos import FORGE_REMOTE
 
     for remote in (FORGE_REMOTE, "origin"):
-        subprocess.run(
-            ["git", "-C", cwd, "fetch", "--quiet", remote],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        git_door.run(["fetch", "--quiet", remote], cwd=cwd)
         found = resolve()
         if found:
             return found

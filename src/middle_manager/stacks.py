@@ -33,6 +33,7 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 
+from middle_manager import git_door
 from middle_manager.repos import fetch_branch
 from middle_manager.state import init_db, store
 
@@ -87,13 +88,7 @@ GIT_TIMEOUT_SECONDS = 300
 
 def _git(worktree: str, *args: str) -> tuple[int, str]:
     try:
-        proc = subprocess.run(
-            ["git", "-C", worktree, *args],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GIT_TIMEOUT_SECONDS,
-        )
+        proc = git_door.run([*args], cwd=worktree, timeout=GIT_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         return 124, ""
     return proc.returncode, proc.stdout.strip()
@@ -318,6 +313,15 @@ def _sync_worktree(conn, task) -> dict:
             "(it drops the commits the remote already holds and replays yours), then resume."
         )
 
+    # A hard reset in a folder that is not its own repository's top level resets
+    # the repository above it: proved before it runs, and refused by name.
+    try:
+        git_door.prove(task["worktree_path"], ["reset", "--hard"])
+    except git_door.GitWriteRefused as exc:
+        raise StackError(
+            f"task {task_id}: not moving the worktree onto {state.remote}/{state.branch}: "
+            f"{exc.path} is not a repository of its own ({exc.found})"
+        ) from None
     rc, _out = _git(
         task["worktree_path"], "reset", "--hard", "--quiet", state.remote_sha or "", "--"
     )

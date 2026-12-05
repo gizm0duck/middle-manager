@@ -27,6 +27,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.memory import seed_repo_memory
 from middle_manager.paths import ensure_layout, repos_dir
 from middle_manager.state import init_db, store
@@ -152,7 +153,7 @@ class SyncResult:
 
 
 def _git(args: list[str], cwd: str | None = None) -> str:
-    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    proc = git_door.run([*args], cwd=cwd)
     if proc.returncode != 0:
         raise RepoError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()
@@ -162,9 +163,7 @@ def _git_ok(
     args: list[str], cwd: str | None = None, *, timeout: float | None = None
 ) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout
-        )
+        proc = git_door.run([*args], cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 124, "", f"git {' '.join(args)} did not finish in {timeout} s"
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
@@ -228,12 +227,9 @@ def forge_default_branch(local_path: str, remote: str) -> str | None:
     it still named ``feat/repo-picker`` when GitHub's default was ``main``. None
     when the remote cannot be reached or names no HEAD.
     """
-    proc = subprocess.run(
-        ["git", "ls-remote", "--symref", remote, "HEAD"],
+    proc = git_door.run(
+        ["ls-remote", "--symref", remote, "HEAD"],
         cwd=local_path,
-        capture_output=True,
-        text=True,
-        check=False,
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
     if proc.returncode != 0:
@@ -393,12 +389,7 @@ def apply_sparse(path: str, paths: list[str]) -> str | None:
     result is read back: a checkout that is not sparse on these paths afterwards is
     a failure, never a silent full checkout.
     """
-    proc = subprocess.run(
-        ["git", "-C", path, "sparse-checkout", "set", "--cone", "--", *paths],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["sparse-checkout", "set", "--cone", "--", *paths], cwd=path)
     if proc.returncode != 0:
         return f"git sparse-checkout set failed: {(proc.stderr or proc.stdout).strip()[:240]}"
     return verify_sparse(path, paths)
@@ -406,20 +397,10 @@ def apply_sparse(path: str, paths: list[str]) -> str | None:
 
 def verify_sparse(path: str, paths: list[str]) -> str | None:
     """Why ``path`` is not sparse on exactly ``paths``, or None when it is."""
-    enabled = subprocess.run(
-        ["git", "-C", path, "config", "--get", "core.sparseCheckout"],
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
+    enabled = git_door.run(["config", "--get", "core.sparseCheckout"], cwd=path).stdout.strip()
     if enabled != "true":
         return "sparse checkout is not enabled; the whole repository is checked out"
-    listed = subprocess.run(
-        ["git", "-C", path, "sparse-checkout", "list"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    listed = git_door.run(["sparse-checkout", "list"], cwd=path)
     have = sorted(line.strip() for line in listed.stdout.splitlines() if line.strip())
     if listed.returncode != 0 or have != sorted(paths):
         return f"sparse directories are {have or 'root files only'}, expected {sorted(paths)}"
@@ -428,12 +409,7 @@ def verify_sparse(path: str, paths: list[str]) -> str | None:
 
 def disable_sparse(path: str) -> str | None:
     """Turn a checkout back into a full one. Returns why it failed, or None."""
-    proc = subprocess.run(
-        ["git", "-C", path, "sparse-checkout", "disable"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["sparse-checkout", "disable"], cwd=path)
     if proc.returncode != 0:
         return f"git sparse-checkout disable failed: {(proc.stderr or proc.stdout).strip()[:240]}"
     return None
@@ -490,11 +466,7 @@ def _describe_depth(depth: int) -> str:
 
 def is_shallow(path: str) -> bool:
     """Whether ``path`` is a shallow clone, or a worktree of one (they share its shallow file)."""
-    proc = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--is-shallow-repository"],
-        capture_output=True,
-        text=True,
-    )
+    proc = git_door.run(["rev-parse", "--is-shallow-repository"], cwd=str(path))
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
@@ -648,10 +620,9 @@ def shallow_roots(path: str) -> set[str]:
 
 def _has_commit_locally(path: str, sha: str) -> bool:
     """Whether ``sha`` is in the local object store, without asking the promisor remote."""
-    proc = subprocess.run(
-        ["git", "-C", str(path), "cat-file", "-e", f"{sha}^{{commit}}"],
-        capture_output=True,
-        text=True,
+    proc = git_door.run(
+        ["cat-file", "-e", f"{sha}^{{commit}}"],
+        cwd=str(path),
         env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
     )
     return proc.returncode == 0
@@ -1051,12 +1022,7 @@ def dirty_paths(local_path: str) -> list[str]:
     one exception is ``.mm/``, which is machine state accidentally created inside
     the clone (see ``STRAY_MM_CAUSE``) and is reported separately.
     """
-    proc = subprocess.run(
-        ["git", "-C", local_path, "status", "--porcelain", "--untracked-files=all"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["status", "--porcelain", "--untracked-files=all"], cwd=local_path)
     if proc.returncode != 0:
         raise RepoError(f"{local_path} is not a readable git clone: {proc.stderr.strip()}")
     paths: list[str] = []
@@ -1163,11 +1129,91 @@ def _move_shallow(
             "so it is not moved"
         )
     if current_branch == branch:
-        _git(["reset", "--quiet", "--hard", target, "--"], cwd=local_path)
+        # A base clone takes no reset (``git_door``). A two-tree read-tree moves the
+        # index and the files from the old tip's tree to the new one, the way a
+        # fast-forward checkout does, and refuses where a file was changed by hand
+        # rather than overwriting it; then the branch follows, only from ``before``.
+        # The marker names the move until both are done, so a sync interrupted
+        # between the two is finished by the next one (``finish_interrupted_move``)
+        # instead of being read as hand edits.
+        marker = _move_marker(local_path)
+        if marker is not None:
+            marker.write_text(json.dumps({"branch": branch, "from": before, "to": target}))
+        try:
+            _git(["read-tree", "-m", "-u", before, target], cwd=local_path)
+        except RepoError:
+            # Refused before anything moved: there is no move to finish.
+            if marker is not None:
+                marker.unlink(missing_ok=True)
+            raise
+        _git(["update-ref", f"refs/heads/{branch}", target, before], cwd=local_path)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
     else:
         _git(["update-ref", f"refs/heads/{branch}", target, before], cwd=local_path)
     after = _git(["rev-parse", branch], cwd=local_path)
     return after, after != before
+
+
+#: The file, in a shallow base clone's git dir, that names a move of its branch
+#: while the move is under way: the files first, then the branch.
+SHALLOW_MOVE_MARKER = "mm-shallow-move"
+
+
+def _move_marker(local_path: str) -> Path | None:
+    git_dir = Path(local_path) / ".git"
+    return git_dir / SHALLOW_MOVE_MARKER if git_dir.is_dir() else None
+
+
+def finish_interrupted_move(name: str, local_path: str) -> str | None:
+    """Finish a shallow sync interrupted between moving the files and moving the branch.
+
+    Only a marker left by :func:`_move_shallow` is read as an interrupted move;
+    the state is never inferred without one, so a hand-staged file is never taken
+    for half a sync. With the marker, the move is finished (or found finished, or
+    found never started) when the base clone is exactly in one of those states,
+    and refused, naming both commits, when it is in none of them. Returns the line
+    to tell, or None when there was nothing to finish.
+    """
+    marker = _move_marker(local_path)
+    if marker is None or not marker.exists():
+        return None
+    try:
+        recorded = json.loads(marker.read_text())
+        branch, old, new = recorded["branch"], recorded["from"], recorded["to"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RepoError(
+            f"refusing to sync {name!r}: {marker} names an interrupted sync but cannot be "
+            f"read ({exc}); check the base clone by hand, then remove that file"
+        ) from None
+    rc, current, _err = _git_ok(
+        ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], local_path
+    )
+    current = current if rc == 0 else ""
+
+    def index_at(commit: str) -> bool:
+        return _git_ok(["diff", "--cached", "--quiet", commit, "--"], local_path)[0] == 0
+
+    files_match_index = _git_ok(["diff", "--quiet", "--"], local_path)[0] == 0
+    if current == new:
+        marker.unlink(missing_ok=True)
+        return f"an interrupted sync had already moved {branch} to {new[:12]}; finished"
+    if current == old and files_match_index and index_at(new):
+        _git(["update-ref", f"refs/heads/{branch}", new, old], cwd=local_path)
+        marker.unlink(missing_ok=True)
+        return (
+            f"finished a sync interrupted after moving the files: {branch} moved from "
+            f"{old[:12]} to {new[:12]}"
+        )
+    if current == old and files_match_index and index_at(old):
+        marker.unlink(missing_ok=True)
+        return None
+    raise RepoError(
+        f"refusing to sync {name!r}: a sync was interrupted moving {branch} from {old} to "
+        f"{new}, and the base clone is in neither state now ({branch} is at "
+        f"{current or 'nothing'}; its files and index match neither commit). Check the "
+        f"base clone by hand, then remove {marker}."
+    )
 
 
 def fetch_default_branch(row) -> tuple[str, str, str | None]:
@@ -1241,6 +1287,7 @@ def sync_repo(name: str, *, clean_stray_mm: bool = False) -> SyncResult:
     local_path = row["local_path"]
     previous = row["base_sha"]
 
+    finished = finish_interrupted_move(name, local_path)
     dirty = dirty_paths(local_path)
     if dirty:
         shown = ", ".join(dirty[:10])
@@ -1254,10 +1301,14 @@ def sync_repo(name: str, *, clean_stray_mm: bool = False) -> SyncResult:
     remote, branch, forge_branch = fetch_default_branch(row)
     tip = remote_tip(local_path, remote, branch)
     behind = commits_behind(local_path, branch, tip) if tip else None
-    base_sha, moved = _fast_forward(local_path, branch, remote, recorded=previous)
+    # An interrupted move that was just finished took the branch from the recorded
+    # commit to the tip fetched then; a further move starts from there.
+    recorded = _git(["rev-parse", branch], cwd=local_path) if finished else previous
+    base_sha, moved = _fast_forward(local_path, branch, remote, recorded=recorded)
+    moved = moved or bool(finished)
     store.update_repo_base_sha(conn, name, base_sha)
     store.record_fetch(conn, name, behind=0)
-    notes: list[str] = []
+    notes: list[str] = [finished] if finished else []
     if row["default_branch"] != branch:
         store.update_repo_fields(conn, name, default_branch=branch)
         if row["default_branch"]:

@@ -44,6 +44,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.state import store
 
 WORKER_STOPPED = "worker_stopped"
@@ -146,13 +147,7 @@ def left_in_worktree(conn, task) -> LeftInWorktree:
     if not worktree:
         return LeftInWorktree()
     try:
-        head = subprocess.run(
-            ["git", "-C", worktree, "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
+        head = git_door.run(["rev-parse", "HEAD"], cwd=worktree, timeout=30)
         head_sha = head.stdout.strip() if head.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         head_sha = None
@@ -468,7 +463,7 @@ def push_time_limit(conn, task) -> int:
     return stacks.GIT_TIMEOUT_SECONDS
 
 
-def _run_push(argv: list[str], limit: float) -> subprocess.CompletedProcess | None:
+def _run_push(worktree: str, args: list[str], limit: float) -> subprocess.CompletedProcess | None:
     """Run a push in its own process group; None when it was cut at ``limit``.
 
     A cut push takes its whole group with it: the hooks it started (a pre-push
@@ -477,8 +472,13 @@ def _run_push(argv: list[str], limit: float) -> subprocess.CompletedProcess | No
     import os
     import signal
 
-    proc = subprocess.Popen(
-        argv,
+    try:
+        git_door.prove(worktree, args)
+    except git_door.GitWriteRefused as exc:
+        return subprocess.CompletedProcess(args, git_door.REFUSED_EXIT, "", str(exc))
+    proc = git_door.popen(
+        args,
+        cwd=worktree,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -494,7 +494,7 @@ def _run_push(argv: list[str], limit: float) -> subprocess.CompletedProcess | No
             proc.kill()
         proc.communicate()
         return None
-    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
@@ -502,11 +502,9 @@ def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
     from middle_manager import stacks
 
     try:
-        proc = subprocess.run(
-            ["git", "-C", worktree, "ls-remote", remote, f"refs/heads/{branch}"],
-            capture_output=True,
-            text=True,
-            check=False,
+        proc = git_door.run(
+            ["ls-remote", remote, f"refs/heads/{branch}"],
+            cwd=worktree,
             timeout=stacks.GIT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
@@ -580,13 +578,7 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
         )
     remote = stacks.push_remote(conn, task)
     try:
-        head = subprocess.run(
-            ["git", "-C", worktree, "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=stacks.GIT_TIMEOUT_SECONDS,
-        )
+        head = git_door.run(["rev-parse", "HEAD"], cwd=worktree, timeout=stacks.GIT_TIMEOUT_SECONDS)
         sha = head.stdout.strip() if head.returncode == 0 else None
     except subprocess.TimeoutExpired:
         sha = None
@@ -650,7 +642,7 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     limit = push_time_limit(conn, task)
     if (stop := over()) is not None:
         return stop
-    proc = _run_push(["git", "-C", worktree, "push", remote, f"{sha}:refs/heads/{branch}"], limit)
+    proc = _run_push(worktree, ["push", remote, f"{sha}:refs/heads/{branch}"], limit)
     if proc is None:
         # Cut at the limit: the remote may have taken it all the same (a slow
         # post-receive hook holds the reply, not the update), so it is asked.

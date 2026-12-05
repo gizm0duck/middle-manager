@@ -53,12 +53,12 @@ import json
 import re
 import shutil
 import sqlite3
-import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from middle_manager import git_door
 from middle_manager.paths import mm_home
 from middle_manager.state import init_db, store
 
@@ -331,9 +331,7 @@ def parse(text: str) -> Report:
 
 
 def _git(worktree: str, *args: str) -> str | None:
-    proc = subprocess.run(
-        ["git", "-C", worktree, *args], capture_output=True, text=True, check=False
-    )
+    proc = git_door.run([*args], cwd=worktree)
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 

@@ -20,8 +20,8 @@ import subprocess
 
 import pytest
 
-from conftest import approve_pinned
-from middle_manager import delivery, file_gate, gh_stack, repos, stack_merge, stacks
+from conftest import approve_pinned, fake_delivery_push
+from middle_manager import delivery, file_gate, gh_stack, git_door, repos, stack_merge, stacks
 from middle_manager.config import MERGE_OFF, MMConfig, save_config
 from middle_manager.state import init_db, store
 
@@ -654,6 +654,7 @@ def _deliverable(monkeypatch, fake: FakeGh, *, create_fails_as_existing: bool = 
         return subprocess.CompletedProcess(argv, 0, "https://github.com/acme/widgets/pull/1\n", "")
 
     monkeypatch.setattr(delivery, "_run", run)
+    fake_delivery_push(monkeypatch, calls)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     # The real head: the secret-file gate checks, and the push sends, exactly this commit.
     monkeypatch.setattr(delivery, "head_sha", lambda wt: _git(wt, "rev-parse", "HEAD"))
@@ -850,7 +851,7 @@ def test_repo_add_prints_what_it_could_not_do_about_the_default_branch(
     ],
 )
 def test_the_forge_default_branch_is_read_from_ls_remote_symref(
-    monkeypatch, stdout, expected
+    monkeypatch, tmp_path, stdout, expected
 ) -> None:
     asked: list[list[str]] = []
 
@@ -860,7 +861,8 @@ def test_the_forge_default_branch_is_read_from_ls_remote_symref(
 
     monkeypatch.setattr(repos, "remote_url", lambda path, remote="origin": "/a/local/forge")
     monkeypatch.setattr(repos.subprocess, "run", run)
-    assert repos.forge_default_branch("/nowhere", "origin") == expected
+    # A folder that exists: in one that is gone the door answers 128 without git.
+    assert repos.forge_default_branch(str(tmp_path), "origin") == expected
     assert asked == [["git", "ls-remote", "--symref", "origin", "HEAD"]]
 
 
@@ -1232,7 +1234,7 @@ def test_only_full_shas_name_a_commit() -> None:
     assert not stack_merge._same_commit(full[:12], full)
 
 
-def test_a_bitbucket_short_head_is_read_in_full_from_the_branch(monkeypatch) -> None:
+def test_a_bitbucket_short_head_is_read_in_full_from_the_branch(monkeypatch, tmp_path) -> None:
     """Bitbucket reports 12 characters. The branch tip is read with `git ls-remote` and
     must start with them; a prefix is never matched against a commit mm already has."""
     from middle_manager.stacks import Layer
@@ -1241,19 +1243,19 @@ def test_a_bitbucket_short_head_is_read_in_full_from_the_branch(monkeypatch) -> 
     answers = {"forge": subprocess.CompletedProcess([], 2, "", "no such remote")}
 
     def run(argv, **_kwargs):
-        remote = argv[4]
+        remote = argv[2]  # git ls-remote <remote> <ref>, run in cwd through git_door
         return answers.get(remote) or subprocess.CompletedProcess(
             argv, 0, f"{tip}\trefs/heads/feature\n", ""
         )
 
-    monkeypatch.setattr(stack_merge.subprocess, "run", run)
+    monkeypatch.setattr(git_door.subprocess, "run", run)
 
     def layer(head: str) -> Layer:
         return Layer(1, "t", "delivered", "feature", None, None, "approved", pr_head=head)
 
-    assert stack_merge._full_head(layer(tip[:12]), cwd="/repo") == tip
-    assert stack_merge._full_head(layer("abcdef999999"), cwd="/repo") is None
-    assert stack_merge._full_head(layer(tip.upper()), cwd="/repo") == tip
+    assert stack_merge._full_head(layer(tip[:12]), cwd=str(tmp_path)) == tip
+    assert stack_merge._full_head(layer("abcdef999999"), cwd=str(tmp_path)) is None
+    assert stack_merge._full_head(layer(tip.upper()), cwd=str(tmp_path)) == tip
 
 
 def test_a_layer_with_no_review_on_record_is_not_merged(mm_home, source_repo, monkeypatch) -> None:

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import tomllib
@@ -27,7 +28,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from middle_manager import compose
+from middle_manager import compose, git_door
 from middle_manager.companions import companion_bin
 from middle_manager.state import init_db, store
 
@@ -88,12 +89,8 @@ def _treehouse_max_trees(cwd: str | None) -> int | None:
     """
     if not cwd:
         return None
-    root = subprocess.run(
-        ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    # Finding the top level from wherever ``cwd`` is, as treehouse itself does.
+    root = git_door.run(["rev-parse", "--show-toplevel"], cwd=cwd, ceiling=False)
     if root.returncode != 0 or not root.stdout.strip():
         return None
     repo_config = Path(root.stdout.strip()) / "treehouse.toml"
@@ -400,6 +397,158 @@ def stopped_with_uncommitted_work(conn: sqlite3.Connection | None = None) -> lis
         if count:
             out.append({"task_id": task["id"], "title": task["title"], "uncommitted_files": count})
     return out
+
+
+def _pool_base_clone(root: Path, conn: sqlite3.Connection) -> str | None:
+    """The registered base clone a treehouse pool serves, when Middle Manager made it.
+
+    A treehouse home also holds the user's own pools, for the same repository too.
+    A pool is Middle Manager's when one of its slots is a linked worktree of a
+    registered base clone (read from the slot's ``.git``, no git run), or when a
+    lease Middle Manager recorded sits in it. Anything else is left out.
+    """
+    clones = {
+        git_door.on_disk(row["local_path"]): row["local_path"]
+        for row in store.list_repos(conn)
+        if row["local_path"]
+    }
+    try:
+        slots = sorted(p for p in root.iterdir() if p.is_dir())
+    except OSError:
+        return None
+    for slot in slots:
+        try:
+            candidates = [slot, *sorted(p for p in slot.iterdir() if p.is_dir())]
+        except OSError:
+            continue
+        for candidate in candidates:
+            common = git_door.common_dir_of(str(candidate))
+            if common and Path(common).name == ".git":
+                owner = clones.get(git_door.on_disk(Path(common).parent))
+                if owner:
+                    return owner
+    rows = conn.execute(
+        "SELECT l.worktree_path, r.local_path FROM leases l JOIN repos r ON r.id = l.repo_id"
+    ).fetchall()
+    for row in rows:
+        path = row["worktree_path"] or ""
+        if (
+            path
+            and row["local_path"]
+            and git_door.on_disk(path).startswith(git_door.on_disk(root) + os.sep)
+        ):
+            return row["local_path"]
+    return None
+
+
+def _lease_holding(slot: Path, folder: Path, leases: list[sqlite3.Row]) -> sqlite3.Row | None:
+    """The active lease whose worktree is this slot (or the checkout inside it)."""
+    for lease in leases:
+        path = lease["worktree_path"] or ""
+        if path and (git_door.same_folder(path, folder) or git_door.same_folder(path, slot)):
+            return lease
+    return None
+
+
+def unusable_slots(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """Pool slots that are not a repository of their own, so no lease will hand them out.
+
+    A slot like this (one that lost its ``.git`` and kept only leftovers such as a
+    ``docker/`` folder) is skipped at lease time with an event, and would make any
+    git command run in it reach the repository above. It is reported here with
+    what it holds and, unless a lease holds it, the command that rebuilds it;
+    nothing removes it unasked. Only pools Middle Manager made are scanned: its
+    own git-backend pool, and the treehouse pools that serve a registered base
+    clone. Read only.
+
+    ``rebuild`` holds a command and nothing else, every path in it quoted. It is
+    empty for a slot a lease holds (``held_by`` names the task): what is left in
+    that folder may be the task's only copy of its work.
+    """
+    from middle_manager.paths import worktree_pools_dir
+    from middle_manager.worktree import reclaim
+
+    conn = conn or init_db()
+    git_pool = worktree_pools_dir()
+    leases = store.active_leases(conn)
+    found: list[dict[str, Any]] = []
+    for root in reclaim.pool_roots(conn):
+        backend = "git" if git_door.same_folder(root, git_pool) else "treehouse"
+        base_clone = None
+        if backend == "treehouse":
+            base_clone = _pool_base_clone(root, conn)
+            if base_clone is None:
+                continue
+        try:
+            slots = sorted(p for p in root.iterdir() if p.is_dir())
+        except OSError:
+            continue
+        for slot in slots:
+            folder = slot
+            if backend == "treehouse":
+                try:
+                    children = sorted(p for p in slot.iterdir() if p.is_dir())
+                except OSError:
+                    continue
+                inner = [c for c in children if (c / ".git").exists()]
+                folder = inner[0] if inner else (children[0] if len(children) == 1 else slot)
+            top, _why = git_door.toplevel(folder)
+            if top is not None and git_door.same_folder(top, folder):
+                continue
+            what = git_door.describe_folder(folder)
+            if top is not None:
+                what += f"; git's top level for it is {top}"
+            lease = _lease_holding(slot, folder, leases)
+            if lease is not None:
+                rebuild = ""
+            elif backend == "git":
+                # Run against a scratch slot of this shape: it removes the folder, and
+                # the next lease builds a fresh slot under another name.
+                rebuild = f"rm -rf {shlex.quote(str(slot))}"
+            else:
+                # Run against a scratch treehouse pool: `treehouse destroy` skips a
+                # slot with no .git ("unverified", even with --include-unlanded
+                # --yes); removing the folder and pruning the base clone's record of
+                # it lets treehouse build the slot again on its next lease.
+                rebuild = (
+                    f"rm -rf {shlex.quote(str(slot))} && "
+                    f"git -C {shlex.quote(str(base_clone))} worktree prune"
+                )
+            found.append(
+                {
+                    "slot": slot.name,
+                    "pool": str(root),
+                    "path": str(folder),
+                    "backend": backend,
+                    "found": what,
+                    "held_by": lease["task_id"] if lease is not None else None,
+                    "lease": lease["id"] if lease is not None else None,
+                    "rebuild": rebuild,
+                }
+            )
+    return found
+
+
+def describe_unusable_slot(entry: dict[str, Any]) -> str:
+    """One line per unusable slot: which, what it holds, and what to do about it."""
+    where = f"worktree slot {entry['slot']} in {entry['pool']}: {entry['found']}."
+    if entry.get("held_by") is not None or entry.get("lease"):
+        task = entry.get("held_by")
+        holder = f"task {task}" if task is not None else "a lease with no task"
+        return (
+            f"{where} {holder} holds it (lease {entry.get('lease')}), so what is left there "
+            "may be that task's only copy of its work; nothing removes it unasked. "
+            + (f"`mm task show {task}` shows the task." if task is not None else "")
+        ).rstrip()
+    fresh = (
+        "mm builds a fresh slot for every lease"
+        if entry["backend"] == "git"
+        else "treehouse builds the slot again on its next lease"
+    )
+    return (
+        f"{where} It is never leased and nothing removes it unasked; once you agree, "
+        f"rebuild it with `{entry['rebuild']}` ({fresh})"
+    )
 
 
 def describe_stopped_work(entry: dict[str, Any]) -> str:

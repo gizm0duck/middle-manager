@@ -92,6 +92,12 @@ to step 1 for the workers it runs, then stop it and start it again. Until then
 
 In the harness root: `git status --porcelain` must be empty. A dirty harness checkout
 is not yours to resolve during an update — stop and show the user what is modified.
+
+No gating test run may be under way: a whole-suite run or `make contribution-check`
+in this checkout or any of its worktrees (a worker or another session building a
+change to Middle Manager). The suite fails a run when the checkout's HEAD moves
+during it, and this pull moves it. Wait for the run to finish, or tell whoever
+started it that the update will fail it and that they should run it again after.
 Then `git fetch origin main` and `git pull --ff-only origin main`. A non-fast-forward
 pull means the checkout is on a branch or has local commits; say so and stop. Record
 what arrived: `git log --oneline <old>..HEAD`, and read the commit messages — they
@@ -145,6 +151,8 @@ single most actionable thing now.
 
 - Never `git pull` with workers you have not accounted for; never `git reset`, stash,
   or force anything in the harness checkout — a dirty checkout is the user's call.
+- Never pull while a gating test run is under way in the checkout or its worktrees:
+  the suite fails the run when HEAD moves.
 - Never touch the registered repos or their worktrees during an update.
 - Never edit `.mm/config.toml` or `.mm/state.db` by hand; `mm doctor`, `mm setup`
   and `mm config` are the tools.

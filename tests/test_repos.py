@@ -11,6 +11,7 @@ import subprocess
 
 import pytest
 
+from conftest import fake_delivery_push
 from middle_manager import repos
 
 
@@ -403,6 +404,8 @@ def test_delivery_pushes_and_opens_the_pr_on_the_registered_forge(
         return SimpleNamespace(returncode=0, stdout="https://github.com/pr/1\n", stderr="")
 
     monkeypatch.setattr(delivery, "_run", fake_run)
+    # The base clone stands in for the task's worktree here; the push is recorded.
+    fake_delivery_push(monkeypatch, calls, stand_in=True)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     # The real head: the secret-file gate checks, and the push sends, exactly this commit.
     monkeypatch.setattr(delivery, "head_sha", lambda wt: _git(wt, "rev-parse", "HEAD"))

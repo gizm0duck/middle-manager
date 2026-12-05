@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from middle_manager import environment
+from middle_manager import environment, git_door
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.runner import worker_env
 
@@ -48,12 +48,7 @@ def _available_path(directory: Path, slug: str) -> Path:
 
 
 def _head(worktree: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", worktree, "rev-parse", "HEAD"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = git_door.run(["rev-parse", "HEAD"], cwd=worktree)
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 

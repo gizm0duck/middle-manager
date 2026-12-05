@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import make_git_repo
+from conftest import fake_delivery_push, make_git_repo
 from middle_manager import delivery, file_gate, final_report, pr_body
 from middle_manager.cli import main
 from middle_manager.state import init_db, store
@@ -276,6 +276,7 @@ def _fake_forge(monkeypatch, head: str, calls: list) -> None:
         return SimpleNamespace(returncode=0, stdout="https://example.test/pr/7\n", stderr="")
 
     monkeypatch.setattr(delivery, "_run", fake_run)
+    fake_delivery_push(monkeypatch, calls)
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
     monkeypatch.setattr(delivery, "head_sha", lambda wt: head)
     monkeypatch.setattr(delivery, "_pr_tool", lambda: "gh")
