@@ -2,9 +2,10 @@
 
 Every action the user takes in the Command Center (answering a card, commenting
 on a proposal or a map, running a routine, asking for a reply draft, sending a
-reply) is recorded twice: as a row in ``app_requests``, which stays open until the manager handles
-it, and as an event of the same kind, which is what wakes the manager. The event reaches it the
-way every other event does: ``mm wait`` returns on it (it is in
+reply, sending the manager a message) is recorded twice: as a row in
+``app_requests``, which stays open until the manager handles it, and as an event of
+the same kind, which is what wakes the manager. The event reaches it the way every
+other event does: ``mm wait`` returns on it (it is in
 ``store.ACTIONABLE_KINDS``), ``mm watch`` counts it in its next line, the session
 start hook lists what is still open, and the Stop hook hands the turn back once
 while something the manager has not seen yet is waiting.
@@ -13,7 +14,9 @@ Each request carries the exact ``mm`` command that handles it. Most are handled
 by the command that finishes the work (``mm inbox draft``, ``mm inbox sent``,
 ``mm doc resolve``, ``mm map resolve``, ``mm routine continue`` or ``finish``); a
 card answer is handled with ``mm app ack ID --note`` once its next step is done; the
-note (what the manager did) shows beside the answer in the Answered view.
+note (what the manager did) shows beside the answer in the Answered view. A message
+(``app_message``) is handled with ``mm app reply ID --text``: the reply is kept as the
+request's note and shows under the message in its thread.
 
 "Manager last checked in" is the last time any manager-side command ran (see
 ``CHECKIN_COMMANDS``). The app shows it so a stopped session never looks like an
@@ -36,6 +39,7 @@ MAP_COMMENT = "app_map_comment"
 ROUTINE_RUN = "app_routine_run"
 DRAFT_REQUESTED = "inbox_draft_requested"
 SEND_REQUESTED = "inbox_send_requested"
+APP_MESSAGE = "app_message"
 #: Every event kind the browser raises; each is actionable for ``mm wait``.
 KINDS = (
     CARD_ANSWERED,
@@ -44,11 +48,13 @@ KINDS = (
     ROUTINE_RUN,
     DRAFT_REQUESTED,
     SEND_REQUESTED,
+    APP_MESSAGE,
 )
 
-#: Kinds that close when the manager replies (``mm doc resolve``, ``mm map resolve``).
-#: ``mm app ack`` refuses them: an ack would leave the comment "Waiting on the manager".
-CLOSED_BY_REPLY = (DOC_COMMENT, MAP_COMMENT)
+#: Kinds that close when the manager replies (``mm doc resolve``, ``mm map resolve``,
+#: ``mm app reply``). ``mm app ack`` refuses them: an ack would leave the comment or
+#: the message "Waiting on the manager".
+CLOSED_BY_REPLY = (DOC_COMMENT, MAP_COMMENT, APP_MESSAGE)
 
 #: What the manager does about each kind, in the words ``mm app pending`` prints.
 REACTIONS = {
@@ -60,10 +66,12 @@ REACTIONS = {
     "judgment step: do it, then routine continue or finish (`mm app ack` instead drops the run)",
     DRAFT_REQUESTED: "the user wants a reply drafted: write it and hand it back with inbox draft",
     SEND_REQUESTED: "the user approved a reply: send exactly this text, then confirm it is sent",
+    APP_MESSAGE: "the user sent you a message from the Command Center: read it, act on it, "
+    "and answer with app reply (the user reads your reply under their message)",
 }
 
 #: Top-level ``mm`` commands that only the manager session runs; each one counts
-#: as the manager checking in. ``app`` counts only for ``mm app pending``.
+#: as the manager checking in. ``app`` counts only for ``mm app pending`` and ``mm app reply``.
 CHECKIN_COMMANDS = (
     "status",
     "wait",
@@ -75,6 +83,7 @@ CHECKIN_COMMANDS = (
     "doc",
     "map",
     "routine",
+    "workstream",
 )
 
 MANAGER_SEEN = "manager_seen_at"
@@ -124,7 +133,7 @@ def is_checkin(argv: list[str]) -> bool:
     if not argv:
         return False
     if argv[0] == "app":
-        return len(argv) > 1 and argv[1] == "pending"
+        return len(argv) > 1 and argv[1] in ("pending", "reply")
     return argv[0] in CHECKIN_COMMANDS
 
 
@@ -262,6 +271,26 @@ def handle(conn: sqlite3.Connection, request_id: int, note: str | None = None) -
     )
     conn.commit()
     return row
+
+
+def reply(conn: sqlite3.Connection, request_id: int, text: str) -> sqlite3.Row:
+    """Answer a message the user sent from the app; the reply shows under it.
+
+    Refuses an empty reply, a request that is not a message (each other kind has its
+    own command, named in its ``ack``), and one already answered.
+    """
+    text = (text or "").strip()
+    if not text:
+        raise ValueError("write the reply in --text; the user reads it under their message")
+    row = conn.execute("SELECT * FROM app_requests WHERE id = ?", (request_id,)).fetchone()
+    if row is None:
+        raise LookupError(f"no browser request {request_id} (see `mm app pending`)")
+    if row["kind"] != APP_MESSAGE:
+        raise LookupError(
+            f"#{request_id} is not a message ({row['kind']}); run the command it names: "
+            f"{row['ack']}"
+        )
+    return handle(conn, request_id, text)
 
 
 def handle_matching(conn: sqlite3.Connection, kind: str, **match: Any) -> int:

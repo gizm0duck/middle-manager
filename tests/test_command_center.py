@@ -295,7 +295,8 @@ def test_the_nav_marks_the_current_section_with_the_accent(app, conn) -> None:
 
 def test_the_sidebar_marks_exactly_the_current_section(app, conn) -> None:
     order = [item.key for item in web.NAV]
-    assert order[:3] == ["deck", "tasks", "maps"] and order[-1] == "history"
+    assert order[:4] == ["deck", "workstreams", "tasks", "maps"] and order[-1] == "history"
+    assert len(order) <= 9, "the desktop app's Go menu takes nine sections"
     for item in web.NAV:
         body = _get(app, item.path).body
         nav = body.split('<nav class="cc-nav" aria-label="Sections">', 1)[1].split("</nav>", 1)[0]

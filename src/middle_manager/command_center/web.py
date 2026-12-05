@@ -6,8 +6,8 @@ A later section touches neither this file's logic nor the other pages:
 
 - :func:`register_nav` adds a :class:`NavItem` to the sidebar: a ``key`` (the
   page passes it as ``active``), the ``label``, the ``path`` it links to, an
-  ``order`` (Your desk is 10, Tasks 12, Maps 15, Replies 20, Routines 25, Proposals 30,
-  Documents 35, History 40; leave gaps), optionally ``badge(conn) -> int`` for a
+  ``order`` (Your desk is 10, Workstreams 11, Tasks 12, Maps 15, Replies 20, Routines 25,
+  Proposals 30, Documents 35, History 40; leave gaps), optionally ``badge(conn) -> int`` for a
   count shown beside it, and optionally an ``icon``: the ``d`` of a 16 by 16 stroked
   SVG path, drawn the way :data:`ICONS` are (a section without one gets a plain dot).
 - :func:`register_route` maps a method and a path regex to a handler,
@@ -20,8 +20,8 @@ A later section touches neither this file's logic nor the other pages:
   on ``events`` names the task, so it never reads the whole table.
 
 Import the module that registers the section from ``command_center/pages.py``'s
-last lines, the way Maps (``maps_page.py``), Routines (``routines_page.py``) and Tasks
-(``tasks_page.py``) are.
+last lines, the way Maps (``maps_page.py``), Routines (``routines_page.py``), Tasks
+(``tasks_page.py``) and Workstreams (``workstreams_page.py``) are.
 """
 
 from __future__ import annotations
