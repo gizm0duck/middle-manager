@@ -133,8 +133,10 @@ def _url_parts(url: str | None) -> tuple[str, str, str] | None:
 
 
 def _git_config(key: str, cwd: str | None) -> str:
-    # A hygiene check runs from wherever it is invoked, below the top level too.
-    proc = git_door.run(["config", "--get", key], cwd=cwd, ceiling=False)
+    # A hygiene check runs from wherever it is invoked, below the top level too,
+    # and from a commit hook, whose staged changes are in the index git names
+    # there (GIT_INDEX_FILE): these reads keep git's own variables.
+    proc = git_door.run(["config", "--get", key], cwd=cwd, ceiling=False, keep_git_env=True)
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
@@ -266,7 +268,7 @@ def diff_for(*, staged: bool, revision_range: str | None, cwd: str | None) -> st
         args.append(revision_range)
     elif staged:
         args.append("--cached")
-    return git_door.run(args, cwd=cwd, ceiling=False).stdout
+    return git_door.run(args, cwd=cwd, ceiling=False, keep_git_env=True).stdout
 
 
 def changed_paths(*, staged: bool, revision_range: str | None, cwd: str | None) -> list[str]:
@@ -276,7 +278,7 @@ def changed_paths(*, staged: bool, revision_range: str | None, cwd: str | None) 
         args.append(revision_range)
     elif staged:
         args.append("--cached")
-    proc = git_door.run(args, cwd=cwd, ceiling=False)
+    proc = git_door.run(args, cwd=cwd, ceiling=False, keep_git_env=True)
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
@@ -306,7 +308,9 @@ def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Findi
 
 
 def messages_for(revision_range: str, cwd: str | None) -> list[tuple[str, int, str]]:
-    proc = git_door.run(["log", "--format=%H%x00%B%x01", revision_range], cwd=cwd, ceiling=False)
+    proc = git_door.run(
+        ["log", "--format=%H%x00%B%x01", revision_range], cwd=cwd, ceiling=False, keep_git_env=True
+    )
     lines: list[tuple[str, int, str]] = []
     for entry in proc.stdout.split("\x01"):
         if "\x00" not in entry:

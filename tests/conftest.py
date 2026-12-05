@@ -111,7 +111,27 @@ def _temp_roots(config) -> tuple[str, ...]:
     return tuple(roots)
 
 
+def _drop_git_env() -> list[str]:
+    """Remove git's own repository variables from this process's environment.
+
+    git sets ``GIT_INDEX_FILE`` (and, in a linked worktree, ``GIT_DIR``) for its
+    hooks, so a run started from a hook has them, and with them every git a test
+    starts lands in the repository they name, past any ceiling.
+    """
+    from middle_manager.git_door import GIT_LOCAL_ENV
+
+    found = sorted(name for name in GIT_LOCAL_ENV if name in os.environ)
+    for name in found:
+        os.environ.pop(name, None)
+    return found
+
+
+# Once, as the session starts: before any test, fixture or guard runs git.
+_drop_git_env()
+
+
 def pytest_sessionstart(session):
+    _drop_git_env()
     root = str(session.config.rootpath)
     temps = _temp_roots(session.config)
     session.config._mm_checkouts = {p: checkout_state(p, temps) for p in guarded_checkouts(root)}

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -444,7 +445,7 @@ def test_doctor_and_health_name_a_slot_without_git(mm_home, source_repo, tmp_pat
     assert [(s["slot"], s["path"], s["backend"]) for s in slots] == [("5", str(bad), "treehouse")]
     line = health.describe_unusable_slot(slots[0])
     assert "worktree slot 5" in line and "no .git; contains docker/" in line
-    assert f"treehouse destroy {bad}" in line
+    assert f"`rm -rf {bad.parent} && git -C {added.local_path} worktree prune`" in line
 
     text = doctor.render_text(doctor.collect())
     assert "Worktree slots that are never leased:" in text
@@ -458,8 +459,8 @@ def test_health_names_a_git_pool_slot_without_git(mm_home, source_repo):
     leftover = mm_home / "worktree-pools" / "0123456789ab"
     (leftover / "node_modules").mkdir(parents=True)
     slots = health.unusable_slots()
-    assert [(s["slot"], s["backend"], s["rebuild"]) for s in slots] == [
-        ("0123456789ab", "git", f"rm -rf {leftover}")
+    assert [(s["slot"], s["backend"], shlex.split(s["rebuild"])) for s in slots] == [
+        ("0123456789ab", "git", ["rm", "-rf", str(leftover)])
     ]
 
 

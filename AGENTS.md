@@ -98,11 +98,13 @@ run are `mm progress`, `mm reflect` and `mm report`, for their own task.
 - Use `uv` for all Python commands.
 - **Runtime git goes through `middle_manager.git_door`.** Start every git command
   in `src/` with `git_door.run` (or `git_door.popen`): it sets the git ceiling and
-  proves each write before it runs. `tests/test_git_door.py` fails on a git argv
+  proves each write before it runs, without git's own repository variables
+  (`git_door.GIT_LOCAL_ENV`). `tests/test_git_door.py` fails on a git argv
   anywhere else in `src/`, and the suite fails any test in which runtime code
   starts a git write without the door.
 - **The suite never writes to the checkout it runs in.** `tests/conftest.py` sets
-  `GIT_CEILING_DIRECTORIES` to the session's basetemp and fails the run if the
+  `GIT_CEILING_DIRECTORIES` to the session's basetemp, drops git's repository
+  variables (`GIT_DIR`, `GIT_INDEX_FILE`, ...) as it starts, and fails the run if the
   work tree it runs in, or the primary checkout that owns it, changed HEAD, branch
   or `git status`. Still keep pytest's basetemp and `TMPDIR` outside any checkout,
   or give the run a `GIT_CEILING_DIRECTORIES` of its own.

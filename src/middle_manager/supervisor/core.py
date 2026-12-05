@@ -367,6 +367,39 @@ def _needs_new_worktree(task) -> bool:
     return not (path and Path(path).is_dir())
 
 
+def _prove_slot_for_resume(conn, task) -> None:
+    """Refuse a resume into a worktree that is not a repository of its own.
+
+    Writes one ``git_write_refused`` event naming the folder and what it holds,
+    keeps the lease (the folder may hold the task's only copy of its work) and
+    starts nothing.
+    """
+    worktree = task["worktree_path"]
+    task_id = int(task["id"])
+    try:
+        git_door.prove(worktree, ["commit"])
+    except git_door.GitWriteRefused as exc:
+        summary = (
+            f"task {task_id} was not resumed: its worktree {exc.path} is not a repository "
+            f"of its own ({exc.found}); the lease is kept and nothing was started"
+        )
+        payload = {
+            "task_id": task_id,
+            "path": exc.path,
+            "found": exc.found,
+            "command": "resume",
+            "summary": summary,
+        }
+        last = conn.execute(
+            "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+            (task_id, git_door.REFUSED_EVENT),
+        ).fetchone()
+        # Said once: a deferred continuation retries the resume on every tick.
+        if last is None or json.loads(last["payload"]) != payload:
+            store.append_event(conn, kind=git_door.REFUSED_EVENT, payload=payload, task_id=task_id)
+        raise LaunchRefused(summary, code="worktree") from None
+
+
 def _repo_name(conn, task) -> str | None:
     row = conn.execute("SELECT name FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
     return row["name"] if row is not None else None
@@ -1372,6 +1405,11 @@ class Supervisor:
         if rebuilt is not None:
             task = store.get_task(conn, task_id)
         lifecycle.require_live_lease(conn, task_id, error_type=SupervisorError)
+        # A live lease whose slot has lost its .git since it was granted is no
+        # worktree: a worker started there would commit into whatever repository
+        # is above it. Proved before anything starts; refused, it keeps the lease
+        # and says why once.
+        _prove_slot_for_resume(conn, task)
         # A cascade may have rewritten this task's branch while it was stopped.
         # Resuming a worker into a worktree that is behind its own remote ends in
         # a force-push over the cascade, so the worktree is moved onto the remote

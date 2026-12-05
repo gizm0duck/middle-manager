@@ -30,6 +30,11 @@ from __future__ import annotations
 
 import os
 import subprocess
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - not on Windows
+    fcntl = None  # type: ignore[assignment]
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -248,8 +253,96 @@ def write_kind(args: Sequence[str]) -> str | None:
     return verb
 
 
-def _realpath(path: str | os.PathLike) -> str:
-    return os.path.realpath(os.fspath(path))
+#: git's own variables that name a repository, its index, its objects or its
+#: config (``git rev-parse --local-env-vars``, git 2.50.1). In the environment
+#: they override the folder a command runs in and the ceiling: with ``GIT_DIR``
+#: set, a folder with no ``.git`` is its own top level and a commit lands in the
+#: repository ``GIT_DIR`` names. git sets ``GIT_INDEX_FILE`` (and, in a linked
+#: worktree, ``GIT_DIR``) for its hooks, so a process started from a hook has
+#: them. A fixed list, so dropping them starts no git.
+GIT_LOCAL_ENV = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    }
+)
+
+
+def without_git_env(env: Mapping[str, str]) -> dict[str, str]:
+    """``env`` without :data:`GIT_LOCAL_ENV`: git finds its repository from the folder."""
+    return {key: value for key, value in env.items() if key not in GIT_LOCAL_ENV}
+
+
+def _spelled_on_disk(path: str) -> str:
+    """``path`` (which exists) as the file system spells it, letter case included.
+
+    On macOS ``os.path.realpath`` keeps the letter case it was given, while git
+    answers with the disk's; ``F_GETPATH`` on an open descriptor gives the disk's.
+    Elsewhere (a case-sensitive file system) the resolved path is already it.
+    """
+    get = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+    if get is None:
+        return path
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return path
+    try:
+        buf = fcntl.fcntl(fd, get, bytes(1024))
+    except OSError:
+        return path
+    finally:
+        os.close(fd)
+    return os.fsdecode(buf.split(b"\0", 1)[0]) or path
+
+
+def on_disk(path: str | os.PathLike) -> str:
+    """``path`` resolved and spelled as the disk spells it (the part that exists).
+
+    Every folder the door uses as a working folder, compares, or makes a ceiling
+    goes through this first.
+    """
+    real = os.path.realpath(os.fspath(path))
+    head, tail = real, []
+    while not os.path.lexists(head):
+        parent = os.path.dirname(head)
+        if parent == head:
+            return real
+        tail.append(os.path.basename(head))
+        head = parent
+    spelled = _spelled_on_disk(head)
+    return os.path.join(spelled, *reversed(tail)) if tail else spelled
+
+
+_realpath = on_disk
+
+
+def same_folder(a: str | os.PathLike, b: str | os.PathLike) -> bool:
+    """Whether ``a`` and ``b`` are one folder: the same file on disk, or (one is
+    missing) the same disk spelling."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return on_disk(a) == on_disk(b)
+
+
+def _inside(path: str | os.PathLike, root: str | os.PathLike) -> bool:
+    """Whether ``path`` is strictly below ``root``."""
+    real = Path(on_disk(path))
+    return any(same_folder(parent, root) for parent in real.parents)
 
 
 def _code_repository() -> str | None:
@@ -265,10 +358,43 @@ def protected_paths() -> set[str]:
     """Folders no runtime git write may land in: the manager's checkout and its code's repo."""
     from middle_manager.paths import checkout
 
-    found = {_realpath(checkout())}
+    found = {on_disk(checkout())}
     code = _code_repository()
     if code:
-        found.add(_realpath(code))
+        found.add(on_disk(code))
+    return found
+
+
+def _is_protected(path: str | os.PathLike) -> bool:
+    return any(same_folder(path, protected) for protected in protected_paths())
+
+
+def common_dir_of(folder: str) -> str | None:
+    """The git common dir of the checkout at ``folder``, read from its ``.git`` (no git run)."""
+    dot_git = Path(folder) / ".git"
+    if dot_git.is_dir():
+        return on_disk(dot_git)
+    try:
+        text = dot_git.read_text(errors="replace")
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    git_dir = Path(folder, text[len("gitdir:") :].strip())
+    try:
+        common = (git_dir / "commondir").read_text(errors="replace").strip()
+    except OSError:
+        return on_disk(git_dir)
+    return on_disk(git_dir / common)
+
+
+def protected_git_dirs() -> set[str]:
+    """The git directories of the protected checkouts: no write may land in one of them."""
+    found = set()
+    for folder in protected_paths():
+        common = common_dir_of(folder)
+        if common:
+            found.add(common)
     return found
 
 
@@ -276,15 +402,18 @@ def is_base_clone(path: str | os.PathLike) -> bool:
     """True for a folder under ``.mm/repos/``: a registered repository's base clone."""
     from middle_manager.paths import repos_dir
 
-    real = Path(_realpath(path))
-    root = Path(_realpath(repos_dir()))
-    return real != root and root in real.parents
+    return _inside(path, repos_dir())
 
 
-def ceiling_env(path: str | os.PathLike, env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """``env`` (default: this process's) with the parent of ``path`` first in the git ceiling."""
-    out = dict(os.environ if env is None else env)
-    parent = os.path.dirname(_realpath(path))
+def ceiling_env(
+    path: str | os.PathLike, env: Mapping[str, str] | None = None, *, keep_git_env: bool = False
+) -> dict[str, str]:
+    """``env`` (default: this process's) for a git in ``path``: the parent of ``path`` first
+    in the git ceiling, and none of git's own repository variables (:data:`GIT_LOCAL_ENV`)
+    unless ``keep_git_env`` (a read :func:`run` was asked to keep them for)."""
+    source = os.environ if env is None else env
+    out = dict(source) if keep_git_env else without_git_env(source)
+    parent = os.path.dirname(on_disk(path))
     existing = out.get("GIT_CEILING_DIRECTORIES", "")
     entries = [parent, *(e for e in existing.split(os.pathsep) if e and e != parent)]
     out["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(entries)
@@ -312,17 +441,35 @@ def describe_folder(path: str | os.PathLike) -> str:
 PROOF_TIMEOUT_SECONDS = 60
 
 
-def toplevel(path: str | os.PathLike, *, timeout: float | None = None) -> tuple[str | None, str]:
-    """git's top level for ``path`` under the ceiling, and git's words when there is none.
+@dataclass(frozen=True)
+class _Where:
+    """git's answer for a folder: its top level, git dir and common dir (disk spellings)."""
+
+    toplevel: str
+    git_dir: str
+    common_dir: str
+
+
+def _locate(path: str, *, timeout: float | None = None) -> tuple[_Where | None, str]:
+    """One ``rev-parse`` for ``path`` under the ceiling: where git's repository for it is.
 
     With ``timeout`` (the command being proved has one), a hung git raises
-    ``TimeoutExpired`` as that command would; without one, a probe that does not
-    answer in :data:`PROOF_TIMEOUT_SECONDS` counts as no top level.
+    ``TimeoutExpired`` as that command would; without one, a git that does not
+    answer in :data:`PROOF_TIMEOUT_SECONDS` counts as no answer.
     """
+    if not os.path.isdir(path):
+        return None, describe_folder(path)
     try:
         proc = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            cwd=os.fspath(path),
+            [
+                "git",
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+            ],
+            cwd=on_disk(path),
             capture_output=True,
             text=True,
             check=False,
@@ -333,10 +480,41 @@ def toplevel(path: str | os.PathLike, *, timeout: float | None = None) -> tuple[
         if timeout:
             raise
         return None, f"git rev-parse did not answer in {PROOF_TIMEOUT_SECONDS}s"
-    if proc.returncode != 0:
-        lines = (proc.stderr or proc.stdout).strip().splitlines()
-        return None, lines[0] if lines else f"git rev-parse exited {proc.returncode}"
-    return proc.stdout.strip(), ""
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode != 0 or len(lines) < 3:
+        said = (proc.stderr or proc.stdout).strip().splitlines()
+        return None, said[0] if said else f"git rev-parse exited {proc.returncode}"
+    return _Where(on_disk(lines[0]), on_disk(lines[1]), on_disk(lines[2])), ""
+
+
+def toplevel(path: str | os.PathLike, *, timeout: float | None = None) -> tuple[str | None, str]:
+    """git's top level for ``path`` under the ceiling, and git's words when there is none."""
+    where, why = _locate(os.fspath(path), timeout=timeout)
+    return (where.toplevel, "") if where else (None, why)
+
+
+def _whose_git(folder: str, real: str, where: _Where) -> str | None:
+    """Why a folder whose top level is itself still writes elsewhere; None when it does not.
+
+    A repository of its own keeps its git dir at ``<folder>/.git``. A linked
+    worktree (git dir apart from its common dir) writes its commits into its common
+    dir, which must not be a protected checkout's. A ``.git`` file naming another
+    repository's git dir is neither.
+    """
+    if where.git_dir == where.common_dir:
+        if same_folder(where.git_dir, os.path.join(real, ".git")):
+            return None
+        return (
+            f"{describe_folder(real)}; its .git names the git directory {where.git_dir}, "
+            "another repository's"
+        )
+    for protected in protected_git_dirs():
+        if same_folder(where.common_dir, protected):
+            return (
+                f"{describe_folder(real)}; it is a linked worktree of {where.common_dir}, "
+                "the Middle Manager checkout's own repository"
+            )
+    return None
 
 
 def prove(
@@ -345,11 +523,15 @@ def prove(
     """Prove a git write in ``path`` lands in that folder's own repository, or refuse.
 
     The one check every runtime git write passes before it runs (:func:`run`
-    calls it). Refuses, with :class:`GitWriteRefused` naming the folder and what
+    calls it). One ``rev-parse`` asks git for the folder's top level, git dir and
+    common dir. Refuses, with :class:`GitWriteRefused` naming the folder and what
     it holds, when:
 
     - git's top level for the folder is not the folder itself (no ``.git`` of its
       own, so a write would land in a repository above it);
+    - the folder's git dir is not its own: a repository of its own keeps it at
+      ``<folder>/.git``, and a linked worktree's common dir must not be the
+      Middle Manager checkout's (or its code's) repository;
     - the folder is the Middle Manager checkout, or the repository its code is in;
     - the folder is a base clone and the write is not one a base clone allows
       (:data:`BASE_CLONE_WRITES`): a commit, reset, switch or clean there is
@@ -368,22 +550,25 @@ def prove(
     if path is None:
         raise GitWriteRefused("(no folder)", "a git write needs the folder it writes in", kind)
     folder = os.fspath(path)
-    real = _realpath(folder)
+    real = on_disk(folder)
     if not os.path.isdir(real):
         raise GitWriteRefused(folder, describe_folder(folder), kind)
-    top, why = toplevel(real, timeout=timeout)
-    if top is None:
+    where, why = _locate(real, timeout=timeout)
+    if where is None:
         raise GitWriteRefused(folder, f"{describe_folder(real)} ({why})", kind)
-    if _realpath(top) != real:
+    if not same_folder(where.toplevel, real):
         raise GitWriteRefused(
-            folder, f"{describe_folder(real)}; git's top level for it is {top}", kind
+            folder, f"{describe_folder(real)}; git's top level for it is {where.toplevel}", kind
         )
-    if real in protected_paths():
+    if _is_protected(real):
         raise GitWriteRefused(folder, "it is the Middle Manager checkout itself", kind)
+    elsewhere = _whose_git(folder, real, where)
+    if elsewhere:
+        raise GitWriteRefused(folder, elsewhere, kind)
     base = is_base_clone(real)
     if base:
         _prove_base_clone_write(folder, real, kind, rest)
-    return Proof(path=real, toplevel=_realpath(top), base_clone=base)
+    return Proof(path=real, toplevel=where.toplevel, base_clone=base)
 
 
 def slot_problem(path: str | os.PathLike, base_clone: str | os.PathLike) -> str | None:
@@ -396,40 +581,34 @@ def slot_problem(path: str | os.PathLike, base_clone: str | os.PathLike) -> str 
     usually), described as :func:`describe_folder` says it.
     """
     folder = os.fspath(path)
-    real = _realpath(folder)
+    real = on_disk(folder)
     if not os.path.isdir(real):
         return describe_folder(folder)
-    top, why = toplevel(real)
-    if top is None:
+    where, why = _locate(real)
+    if where is None:
         return f"{describe_folder(real)} ({why})"
-    if _realpath(top) != real:
-        return f"{describe_folder(real)}; git's top level for it is {top}"
-    dirs = git_dirs(real)
-    base_dirs = git_dirs(_realpath(base_clone))
-    if dirs is None or base_dirs is None:
-        return f"git could not name the git directories of {folder} and {base_clone}"
-    git_dir, common = dirs
-    if git_dir == common:
-        return f"a repository of its own ({common}), not a linked worktree of {base_clone}"
-    if common != base_dirs[1]:
-        return f"a linked worktree of {common}, not of {base_clone}"
+    if not same_folder(where.toplevel, real):
+        return f"{describe_folder(real)}; git's top level for it is {where.toplevel}"
+    base_dirs = git_dirs(base_clone)
+    if base_dirs is None:
+        return f"git could not name the git directories of {base_clone}"
+    if where.git_dir == where.common_dir:
+        return (
+            f"a repository of its own ({where.common_dir}), not a linked worktree of {base_clone}"
+        )
+    if not same_folder(where.common_dir, base_dirs[1]):
+        return f"a linked worktree of {where.common_dir}, not of {base_clone}"
     return None
 
 
 def git_dirs(path: str | os.PathLike) -> tuple[str, str] | None:
-    """``path``'s git dir and common dir, real and absolute, read under the ceiling."""
-    proc = subprocess.run(
-        ["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
-        cwd=os.fspath(path),
-        capture_output=True,
-        text=True,
-        check=False,
-        env=ceiling_env(path),
-    )
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    if proc.returncode != 0 or len(lines) < 2:
-        return None
-    return _realpath(lines[0]), _realpath(lines[1])
+    """``path``'s git dir and common dir, on disk and absolute, read under the ceiling.
+
+    Bounded by :data:`PROOF_TIMEOUT_SECONDS`, as the proof is: a git that does not
+    answer counts as none.
+    """
+    where, _why = _locate(os.fspath(path))
+    return (where.git_dir, where.common_dir) if where else None
 
 
 def _prove_base_clone_write(folder: str, real: str, kind: str, rest: list[str]) -> None:
@@ -467,12 +646,20 @@ def _prove_create(path: str | os.PathLike | None, verb: str, rest: list[str]) ->
         target = os.fspath(path) if path is not None else os.getcwd()
         if positional:
             target = os.path.join(target, positional[0])
-    real = _realpath(target)
-    if real in protected_paths():
+    real = on_disk(target)
+    if _is_protected(real):
         raise GitWriteRefused(target, "it is the Middle Manager checkout itself", verb)
     if os.path.isdir(real) and verb == "clone" and any(os.scandir(real)):
         raise GitWriteRefused(target, f"{describe_folder(real)}; a clone needs an empty one", verb)
     return Proof(path=real, toplevel=real, base_clone=is_base_clone(real))
+
+
+def _missing_folder(args: Sequence[str], cwd: str, *, text: bool) -> subprocess.CompletedProcess:
+    """What ``git -C <cwd>`` gave for a folder that is gone: exit 128, naming it."""
+    message = f"fatal: cannot change to '{cwd}': No such file or directory\n"
+    return subprocess.CompletedProcess(
+        ["git", *args], REFUSED_EXIT, "" if text else b"", message if text else message.encode()
+    )
 
 
 def run(
@@ -480,6 +667,7 @@ def run(
     *,
     cwd: str | os.PathLike | None,
     ceiling: bool = True,
+    keep_git_env: bool = False,
     env: Mapping[str, str] | None = None,
     timeout: float | None = None,
     input: str | bytes | None = None,
@@ -492,12 +680,17 @@ def run(
 
     ``ceiling=False`` is for the few reads whose folder may sit below its
     repository's top level on purpose (a hygiene check run from anywhere in a
-    checkout); a write always runs under the ceiling. Everything else is
-    ``subprocess.run``'s, and so are its exceptions (``TimeoutExpired``).
+    checkout); a write always runs under the ceiling. git's own repository
+    variables (:data:`GIT_LOCAL_ENV`) are dropped from every git started here;
+    ``keep_git_env=True`` keeps them for a read only, the hygiene check a commit
+    hook runs, whose staged changes are in the index git names there. Everything
+    else is ``subprocess.run``'s, and so are its exceptions (``TimeoutExpired``).
 
-    A refused write runs nothing. It comes back the way a failed git command does
-    (exit 128, the refusal in stderr), so every caller's existing failure path
-    handles it and says why; with ``check=True`` it raises :class:`GitWriteRefused`.
+    A folder that is gone fails the way ``git -C`` did (exit 128, naming it), and
+    never raises. A refused write runs nothing. It comes back the way a failed git
+    command does (exit 128, the refusal in stderr), so every caller's existing
+    failure path handles it and says why; with ``check=True`` it raises
+    :class:`GitWriteRefused`.
     """
     try:
         proof = prove(cwd, args, timeout=timeout)
@@ -511,12 +704,21 @@ def run(
             "" if text else b"",
             message if text else message.encode(),
         )
+    if cwd is not None and not os.path.isdir(cwd):
+        gone = _missing_folder(args, os.fspath(cwd), text=text)
+        if check:
+            raise subprocess.CalledProcessError(
+                gone.returncode, gone.args, gone.stdout, gone.stderr
+            )
+        return gone
     base_env = dict(os.environ if env is None else env)
+    if proof is not None or not keep_git_env:
+        base_env = without_git_env(base_env)
     if cwd is not None and (ceiling or proof is not None):
-        base_env = ceiling_env(cwd, base_env)
+        base_env = ceiling_env(cwd, base_env, keep_git_env=proof is None and keep_git_env)
     return subprocess.run(
         ["git", *args],
-        cwd=None if cwd is None else os.fspath(cwd),
+        cwd=None if cwd is None else on_disk(cwd),
         capture_output=capture_output,
         text=text,
         check=check,
@@ -531,4 +733,7 @@ def popen(args: Sequence[str], *, cwd: str | os.PathLike, **kwargs) -> subproces
     """:func:`run`'s proof and ceiling for a git process the caller waits on itself."""
     prove(cwd, args)
     kwargs["env"] = ceiling_env(cwd, kwargs.get("env"))
-    return subprocess.Popen(["git", *args], cwd=os.fspath(cwd), **kwargs)
+    if not os.path.isdir(cwd):
+        # A read in a folder that is gone: git says so itself, as ``git -C`` did.
+        return subprocess.Popen(["git", "-C", os.fspath(cwd), *args], **kwargs)
+    return subprocess.Popen(["git", *args], cwd=on_disk(cwd), **kwargs)

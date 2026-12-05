@@ -267,8 +267,10 @@ class LeaseManager:
                 problem = git_door.slot_problem(data["path"], repo_path)
                 if problem is None:
                     return data["path"], data["lease_id"]
-                _record_skipped_slot(data["path"], problem, backend="treehouse", task_id=task_id)
+                # Noted for handing back first: if the event cannot be written (a
+                # locked database), the slot still goes back to the pool.
                 skipped.append((data["path"], data["lease_id"]))
+                _record_skipped_slot(data["path"], problem, backend="treehouse", task_id=task_id)
             raise LeaseError(
                 f"no usable worktree after {MAX_SLOT_ATTEMPTS} slots: none was a linked "
                 f"worktree of {repo_path} ({', '.join(path for path, _ in skipped)}); "

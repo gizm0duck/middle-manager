@@ -215,14 +215,17 @@ def worker_env(
     # or a temp folder inside the checkout, is "not a git repository" instead of
     # the checkout itself. Appended last, so no task value can drop it.
     env["GIT_CEILING_DIRECTORIES"] = worker_git_ceiling(env.get("GIT_CEILING_DIRECTORIES"))
-    return env
+    # git's own repository variables (GIT_DIR, GIT_INDEX_FILE, ...; a supervisor
+    # started from a git hook has them) would send a worker's git to the
+    # repository they name, past its worktree and the ceiling. None reach it.
+    return git_door.without_git_env(env)
 
 
 def worker_git_ceiling(existing: str | None) -> str:
     """``existing`` ceiling directories with the manager's checkout appended."""
     from middle_manager.paths import checkout
 
-    manager = os.path.realpath(checkout())
+    manager = git_door.on_disk(checkout())
     entries = [e for e in (existing or "").split(os.pathsep) if e]
     if manager not in entries:
         entries.append(manager)
