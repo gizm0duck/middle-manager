@@ -964,9 +964,10 @@ def tick(
         missing = []
     marks = ",".join("?" for _ in NEEDS_ME)
     needs_me = [
-        dict(r)
+        {**dict(r), "recent": _needs_me_recent(r["since"], now)}
         for r in conn.execute(
-            f"SELECT id, status, title FROM tasks WHERE status IN ({marks}) ORDER BY id",
+            f"SELECT id, status, title, updated_at AS since FROM tasks WHERE status IN ({marks}) "
+            "ORDER BY id",
             NEEDS_ME,
         ).fetchall()
     ]
@@ -1303,7 +1304,14 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
     does not hold the watch open; a machine that cannot see the forge would
     otherwise never fall quiet.
     """
-    if snapshot["in_flight"] or snapshot["needs_me"]:
+    if snapshot["in_flight"]:
+        return False
+    # A task that needs the user holds the watch open for a day; older ones only on
+    # the tick their daily count line is said (see _pace_needs_me).
+    older = [r for r in snapshot["needs_me"] if not r.get("recent", True)]
+    if len(older) < len(snapshot["needs_me"]):
+        return False
+    if older and snapshot.get("needs_me_older_due", True):
         return False
     if snapshot.get("forge"):
         return False
@@ -1324,6 +1332,55 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
         entry.get("ci") in ("pending", "fail") and not entry.get("held")
         for entry in snapshot["prs"]
     )
+
+
+#: How long a task that needs the user is named on the heartbeat's line. After that
+#: it joins one count line, said at most once a day; nothing is closed or hidden.
+NEEDS_ME_NAMED_SECONDS = 86400.0
+
+#: The command that lists every task waiting on the user, whatever its age.
+NEEDS_ME_COMMAND = "mm status --needs-me"
+
+
+def _needs_me_recent(since: object, now: datetime) -> bool:
+    """Did this task start needing the user within the last day? Unknown counts as recent."""
+    if not since:
+        return True
+    try:
+        then = datetime.fromisoformat(str(since))
+    except ValueError:
+        return True
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    return (now - then).total_seconds() < NEEDS_ME_NAMED_SECONDS
+
+
+def _needs_words(snapshot: dict[str, Any]) -> str:
+    """The needs-me segment: recent tasks by name, older ones as one count when it is due."""
+    rows = snapshot["needs_me"]
+    named = [
+        f"t{r['id']} {r['status']}" + (f' "{_short(r["title"], 40)}"' if r.get("title") else "")
+        for r in rows
+        if r.get("recent", True)
+    ]
+    older = len(rows) - len(named)
+    if older and snapshot.get("needs_me_older_due", True):
+        tasks = "1 older task needs" if older == 1 else f"{older} older tasks need"
+        named.append(f"{tasks} a decision: `{NEEDS_ME_COMMAND}`")
+    if named:
+        return ", ".join(named)
+    return "none new" if older else "none"
+
+
+def _pace_needs_me(snapshot: dict[str, Any], said: dict[str, float], now: float) -> None:
+    """Say the older-tasks count line on this tick only if a day has passed since it was said."""
+    older = sum(1 for r in snapshot["needs_me"] if not r.get("recent", True))
+    last = said.get("older")
+    due = bool(older) and (last is None or now - last >= NEEDS_ME_NAMED_SECONDS)
+    if due:
+        said["older"] = now
+    snapshot["needs_me_older_due"] = due
+    snapshot["idle"] = is_idle(snapshot)
 
 
 def _short(text: str, limit: int = 60) -> str:
@@ -1349,7 +1406,7 @@ def render(snapshot: dict[str, Any]) -> str:
         in_flight = f"in flight {len(parts)}: " + "; ".join(parts)
     else:
         in_flight = "no workers in flight"
-    needs = ", ".join(f"t{r['id']} {r['status']}" for r in snapshot["needs_me"]) or "none"
+    needs = _needs_words(snapshot)
     new = ", ".join(f"{k}×{v}" for k, v in sorted(snapshot["new_events"].items())) or "none"
     line = f"TEAM {when} — {first}{in_flight} | needs me: {needs}"
     segments = [s for s in (describe_pr(e) for e in snapshot.get("prs", [])) if s]
@@ -1726,6 +1783,8 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
     down_said = False
     # When this heartbeat last said each merge it would not record (monotonic seconds).
     unrecorded_said: dict[tuple, float] = {}
+    # When this heartbeat last said the count of older tasks that need the user.
+    needs_me_said: dict[str, float] = {}
     # The heartbeat remembers what the forge said, so it asks no more than it must;
     # a look asks about everything once.
     looks = None if once else ForgeLooks(recheck=pr_recheck_seconds(), tick_interval=interval)
@@ -1752,6 +1811,7 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         settled = settled_index(settled, snapshot["prs"])
         if not once:
             _pace_unrecorded(snapshot, unrecorded_said, time.monotonic())
+            _pace_needs_me(snapshot, needs_me_said, time.monotonic())
         # A supervisor that is not running is said first: by a look every time, by
         # the heartbeat once each time it goes down (said again if it comes back and
         # goes down again).

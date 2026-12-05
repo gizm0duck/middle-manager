@@ -211,6 +211,7 @@ hidden. Peek behind the curtain anytime:
 
 ```bash
 mm doctor                              # harnesses, capability-matrix drift, schema, unusable worktree slots
+mm status --needs-me                   # every task waiting on you, oldest wait first
 mm context show                        # how much of my context is left, and my pickup file
 mm setup --non-interactive --manager-provider claude --worker-provider codex
 mm config assessments --completed-runs 5 --max-days 14 --cooldown-days 7
