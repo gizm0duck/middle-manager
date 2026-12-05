@@ -252,3 +252,98 @@ def test_a_base_clone_that_lost_its_git_is_not_a_repository_to_sync(checkout, so
         assert proc.returncode == git_door.REFUSED_EXIT, args
         assert "not a git repository" in proc.stderr, args
     assert _state(tmp_path) == before
+
+
+def test_prune_refuses_in_a_base_clone_that_lost_its_git(checkout, source_repo, monkeypatch):
+    """Slot prune's `worktree remove` and `prune` are proved in the base clone.
+
+    The base clone loses its `.git` after prune has read which clone the slot belongs
+    to. Unproved, both writes would walk up into the checkout, and `worktree prune`
+    there drops the checkout's own registration of a worktree whose folder is away.
+    """
+    import shutil
+
+    from middle_manager import git_door
+    from middle_manager.worktree import reclaim
+
+    tmp_path, before = checkout
+    added = repos.add_repo(source_repo)
+    clone = Path(added.local_path)
+    slot = tmp_path / ".mm" / "worktree-pools" / added.name / "1"
+    slot.parent.mkdir(parents=True)
+    assert _git(clone, "worktree", "add", "-q", "-b", "mm/task-1", str(slot)).returncode == 0
+    away = tmp_path.parent / f"{tmp_path.name}-side"
+    assert _git(tmp_path, "worktree", "add", "-q", "-b", "side", str(away)).returncode == 0
+    shutil.rmtree(away)
+    registered = _git(tmp_path, "worktree", "list", "--porcelain").stdout
+    assert "prunable" in registered
+
+    (clone / ".git").rename(clone / "git-moved")
+    monkeypatch.setattr(reclaim, "_main_repo_of", lambda checkout: str(clone))
+    answers = []
+    real_run = git_door.run
+
+    def run(args, **kwargs):
+        proc = real_run(args, **kwargs)
+        answers.append((args[:2], proc.returncode, proc.stderr))
+        return proc
+
+    monkeypatch.setattr(git_door, "run", run)
+    entry = reclaim.WorktreeEntry(
+        lease_id="", path=str(slot), repo=added.name, task_id=None, task_status=None, branch=""
+    )
+    reclaim.remove_orphan_slot(entry)
+
+    assert [a[:2] for a in answers] == [
+        (["worktree", "remove"], git_door.REFUSED_EXIT),
+        (["worktree", "prune"], git_door.REFUSED_EXIT),
+    ]
+    assert all(str(clone) in stderr for _a, _rc, stderr in answers)
+    assert not slot.exists(), "the slot folder still goes, as before"
+    assert _git(tmp_path, "worktree", "list", "--porcelain").stdout == registered
+    assert _state(tmp_path) == before
+
+
+def test_prune_keeps_a_slot_without_git_above_a_clean_repository(checkout, source_repo):
+    """A finished slot that lost its `.git`, holding a file git never saw.
+
+    Its reads must not be answered by the clean repository above it: that answer
+    reads "clean, every commit on a remote" and prune deletes the folder. Prune's
+    keep-or-delete call starts with the auto-commit's status read, already under
+    the ceiling; prune's own reads (which base clone, which branch, which commits)
+    must say "not a repository" too, never name the checkout above.
+    """
+    from middle_manager.worktree import LeaseManager, reclaim
+
+    tmp_path, _before = checkout
+    _git(tmp_path, "commit", "-qam", "the edit, committed: the repository above is clean")
+    assert _git(tmp_path, "status", "--porcelain").stdout == ""
+    added = repos.add_repo(source_repo)
+    conn = init_db()
+    repo_row = store.get_repo(conn, added.name)
+    task_id = store.add_task(
+        conn, run_id=store.create_run(conn, "t"), title="t", repo_id=repo_row["id"]
+    )
+    lease = LeaseManager("git").acquire(
+        repo_path=repo_row["local_path"], repo_id=repo_row["id"], task_id=task_id
+    )
+    store.update_task_fields(
+        conn, task_id, branch=lease.branch, worktree_path=lease.worktree_path, lease_id=lease.id
+    )
+    store.set_task_status(conn, task_id, "closed")
+    slot = Path(lease.worktree_path)
+    assert slot.is_relative_to(tmp_path)
+    (slot / ".git").unlink()
+    (slot / "notes.txt").write_text("written after the last commit; git never saw it\n")
+
+    res = reclaim.prune()
+
+    assert res["removed"] == []
+    kept = [s for s in res["skipped"] if s["task_id"] == task_id]
+    assert kept and "not a readable git worktree" in kept[0]["reason"], res
+    assert (slot / "notes.txt").read_text().startswith("written after")
+    assert reclaim._main_repo_of(str(slot)) == "", "the checkout above is not its base clone"
+    assert reclaim._branch_of(str(slot)) == ""
+    rc, _out = reclaim._git(["rev-list", "--count", "HEAD", "--not", "--remotes"], str(slot))
+    assert rc != 0
+    assert _git(tmp_path, "status", "--porcelain").stdout == ""

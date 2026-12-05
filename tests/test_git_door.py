@@ -75,11 +75,9 @@ def outer(tmp_path, monkeypatch):
 # One door: nothing in src/ starts git anywhere else
 # --------------------------------------------------------------------------- #
 
-#: Files that may hold a git argv, and why. reclaim.py is the slot prune, which
-#: is changed on its own; discovery only asks git for its version.
+#: Files that may hold a git argv, and why.
 EXEMPT = {
     SRC / "git_door.py": "the door itself",
-    SRC / "worktree" / "reclaim.py": "worktree prune; changed separately",
 }
 #: Literals that start with "git" but start no git: a version probe, and the
 #: lease backends' names.

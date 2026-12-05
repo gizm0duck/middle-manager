@@ -1536,8 +1536,20 @@ checkout, and not a base clone, unless the write is one a base clone takes:
 fetch, worktree add/remove/prune and its own settings). A refused write runs
 nothing and names the folder and what it found: a lease release keeps the lease
 and records `git_write_refused`, a turn ends `worker_stopped` with nothing
-committed and the reason, and `mm deliver` refuses. Workers get the Middle
-Manager checkout as a git ceiling too, so a worker's git never walks up into it.
+committed and the reason, and `mm deliver` refuses. `mm worktree prune` uses the
+same door: its reads run under the ceiling, so a slot that has lost its `.git` is
+kept as "not a readable git worktree" rather than read as clean by the repository
+above it, and its `worktree remove` and `prune` are proved in the base clone, so a
+base clone that has lost its `.git` is refused, never the repository above it. Workers
+get the Middle Manager checkout as a git ceiling too, so a worker's git never walks
+up into it.
+
+An installation update and a gating test run never overlap. The test suite records
+the Middle Manager checkout's HEAD, branch and status when it starts and fails the
+run if any of them moved by the end, and an update's pull moves HEAD. So an update
+waits for a whole-suite run or `make contribution-check` in this checkout or any of
+its worktrees to finish, and a gating run is not started while an update is under
+way. A gating run that an update overlapped anyway is run again, not read.
 - **lavish-axi** ([kunchenguid/lavish-axi](https://github.com/kunchenguid/lavish-axi))
   is the optional fallback review surface for an installation where the Command
   Center can't run.

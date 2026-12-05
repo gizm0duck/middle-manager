@@ -24,12 +24,8 @@ from middle_manager.providers import capability
 
 _SRC = Path(__file__).resolve().parents[1] / "src" / "middle_manager"
 
-#: Runtime modules allowed to start git without the door, and why. reclaim.py is
-#: the prune of worktree slots, changed separately (its writes run in a registered
-#: base clone, where git refuses a path that is not one of its worktrees).
-GIT_DOOR_EXEMPT = {
-    _SRC / "worktree" / "reclaim.py": "worktree prune; its own change",
-}
+#: Runtime modules allowed to start git without the door, and why: none.
+GIT_DOOR_EXEMPT: dict[Path, str] = {}
 
 
 def _ceiling_with(path: str, existing: str | None) -> str:

@@ -53,6 +53,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from middle_manager import git_door
 from middle_manager.paths import repos_dir, treehouse_home, worktree_pools_dir
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import autocommit
@@ -119,7 +120,16 @@ class WorktreeEntry:
 
 
 def _git(args: list[str], cwd: str) -> tuple[int, str]:
-    proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=False)
+    """Run git in ``cwd`` through the door, under a ceiling at its parent.
+
+    A read in a slot that has lost its ``.git`` is "not a git repository", never
+    an answer from the repository above it (which would read "clean, every commit
+    on a remote" and have prune delete files git never saw). The writes here are
+    ``worktree remove`` and ``worktree prune`` in a base clone, so they get the base
+    clone's proof (its own top level); a base clone that has lost its ``.git`` is
+    refused, never the repository above it.
+    """
+    proc = git_door.run(args, cwd=cwd)
     return proc.returncode, proc.stdout.strip()
 
 
