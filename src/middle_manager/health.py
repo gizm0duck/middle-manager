@@ -193,12 +193,28 @@ def require_dispatch_capacity(repo: str | None = None) -> dict[str, Any]:
     return snapshot
 
 
+#: A task whose work is over: an advisory about it is history, not something to act on.
+FINISHED_SQL = (
+    "(t.status IN ('closed', 'cancelled') OR (t.merged_sha IS NOT NULL AND t.merged_sha != ''))"
+)
+
+
 def usage_advisories(
-    conn: sqlite3.Connection | None = None, *, task_id: int | None = None
+    conn: sqlite3.Connection | None = None,
+    *,
+    task_id: int | None = None,
+    unfinished: bool = False,
 ) -> list[dict[str, Any]]:
-    """Tasks above the configured task/reviewer input ceiling."""
+    """Tasks above the configured task/reviewer input ceiling.
+
+    ``unfinished`` leaves out a closed, cancelled or merged task: the heartbeat and
+    ``mm health`` speak about work still open; ``mm status`` lists every one.
+    """
     conn = conn or init_db()
-    where = "WHERE t.id = ?" if task_id is not None else ""
+    clauses = (["t.id = ?"] if task_id is not None else []) + (
+        [f"NOT {FINISHED_SQL}"] if unfinished else []
+    )
+    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     params = (task_id,) if task_id is not None else ()
     rows = conn.execute(
         f"""
@@ -229,6 +245,22 @@ def usage_advisories(
     return out
 
 
+#: How many over-ceiling tasks ``mm health`` names, largest first.
+HEALTH_ADVISORIES_SHOWN = 5
+
+
+def describe_usage_summary(advisories: list[dict[str, Any]]) -> list[str]:
+    """``mm health``'s usage lines: one count, then the largest few by name."""
+    if not advisories:
+        return []
+    count = len(advisories)
+    tasks = "1 unfinished task is" if count == 1 else f"{count} unfinished tasks are"
+    largest = sorted(advisories, key=lambda a: -int(a["input_tokens"]))[:HEALTH_ADVISORIES_SHOWN]
+    shown = "" if count <= len(largest) else f"; the {len(largest)} largest below"
+    lines = [f"usage: {tasks} over the input ceiling{shown} (`mm status` lists them all)"]
+    return lines + [describe_usage_advisory(item) for item in largest]
+
+
 def describe_usage_advisory(entry: dict[str, Any]) -> str:
     return (
         f'usage advisory: task {entry["task_id"]} "{entry["title"]}" used '
@@ -237,26 +269,66 @@ def describe_usage_advisory(entry: dict[str, Any]) -> str:
     )
 
 
+def forge_less_waiting(conn: sqlite3.Connection, repo_id: int) -> list[int]:
+    """Delivered tasks of a repository with no merge on record, oldest first."""
+    rows = conn.execute(
+        "SELECT t.id FROM tasks t WHERE t.repo_id = ? "
+        "AND (t.merged_sha IS NULL OR t.merged_sha = '') "
+        "AND t.status NOT IN ('closed', 'cancelled') AND (t.status = 'delivered' OR EXISTS "
+        "(SELECT 1 FROM events e WHERE e.task_id = t.id AND e.kind = 'delivered')) "
+        "ORDER BY t.id",
+        (repo_id,),
+    ).fetchall()
+    return [int(r["id"]) for r in rows]
+
+
 def repos_without_forge(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
-    """Registered repositories with no forge to ask (see ``repos.has_no_forge``)."""
+    """Registered repositories with no forge to ask (see ``repos.has_no_forge``).
+
+    Each names its remotes, the delivered tasks that cannot have a merge recorded
+    from the forge, and another registration of the same repository that has one.
+    """
     from middle_manager import repos
 
     conn = conn or init_db()
     out = []
     for row in store.list_repos(conn):
         if repos.has_no_forge(row["local_path"], row["forge_url"]):
-            out.append({"name": row["name"], "origin": repos.remote_url(row["local_path"])})
+            out.append(
+                {
+                    "name": row["name"],
+                    "remotes": repos.remote_urls(row["local_path"]),
+                    "waiting": forge_less_waiting(conn, int(row["id"])),
+                    "registered_as": repos.forge_registration_of(conn, row["name"], row["origin"]),
+                }
+            )
     return out
 
 
-def describe_repo_without_forge(name: str) -> str:
-    """The cause and the fix, for a repository whose pull requests cannot be read."""
+#: The most task numbers a forge-less repository's line names.
+FORGE_LESS_TASKS_NAMED = 5
+
+
+def describe_repo_without_forge(
+    name: str, waiting: list[int] | None = None, registered_as: str | None = None
+) -> str:
+    """The cause, what it costs and the fix, for a repository whose pull requests are unread."""
     from middle_manager import repos
 
-    return (
-        f"{name}: origin is a local path, its pull requests cannot be read; register it "
-        f"from its forge URL (`{repos.REGISTER_FROM_FORGE}`)"
-    )
+    line = f"{name}: origin is a local path, its pull requests cannot be read"
+    if waiting:
+        named = ", ".join(f"t{t}" for t in waiting[:FORGE_LESS_TASKS_NAMED])
+        more = "" if len(waiting) <= FORGE_LESS_TASKS_NAMED else ", ..."
+        tasks = "1 delivered task" if len(waiting) == 1 else f"{len(waiting)} delivered tasks"
+        line += (
+            f"; {tasks} ({named}{more}) cannot have a merge recorded from the forge: "
+            "`mm deliver <id> --merged <sha>` records one by hand"
+        )
+    if registered_as:
+        line += f"; {registered_as} registers the same repository from its forge"
+    else:
+        line += f"; register it from its forge URL (`{repos.REGISTER_FROM_FORGE}`)"
+    return line
 
 
 def _pid_alive(pid: int | None) -> bool:

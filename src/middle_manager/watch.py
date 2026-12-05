@@ -623,8 +623,12 @@ class ForgeLooks:
         self.hold: dict[str, float] = {}
         self.backoff: dict[str, float] = {}
         self.trouble: dict[str, str] = {}
-        # When each repository with no forge to ask was last said (see _pace_daily).
-        self.no_forge_said: dict[str, float] = {}
+        # When each standing line was last said (see _pace_daily): the heartbeat
+        # hands in the record it keeps on disk, so a restart repeats none.
+        self.said: dict[str, float] = {}
+        # Whether each repository has no forge, and when its remotes were read: once
+        # per heartbeat process, then again at most daily.
+        self.remotes_read: dict[str, tuple[float, bool]] = {}
 
     def now(self) -> float:
         return self._clock() if self._clock else time.monotonic()
@@ -698,6 +702,24 @@ class ForgeLooks:
         if self.trouble.pop(_ACCOUNT, None):
             news.append("GitHub answers again: pull request state is current")
         return news
+
+
+def _forge_less(looks: ForgeLooks | None, key: str, row: sqlite3.Row) -> bool:
+    """Has this tracked task's repository no forge to ask? (``repos.has_no_forge``)
+
+    The heartbeat reads a repository's remotes once per process and again at most
+    daily, not every tick; a look reads them each time.
+    """
+    from middle_manager import repos
+
+    if looks is None:
+        return repos.has_no_forge(row["local_path"], row["forge_url"])
+    now = looks.now()
+    read = looks.remotes_read.get(key)
+    if read is None or not 0 <= now - read[0] < STANDING_LINE_SECONDS:
+        read = (now, repos.has_no_forge(row["local_path"], row["forge_url"]))
+        looks.remotes_read[key] = read
+    return read[1]
 
 
 def _look_key(entry: dict[str, Any]) -> tuple:
@@ -798,7 +820,8 @@ def _pr_states(
     """
     rows = conn.execute(
         "SELECT t.id AS task_id, t.status, t.branch, t.worktree_path, t.repo_id, "
-        "r.local_path, r.name AS repo_name, r.forge_url, (SELECT MAX(e.created_at) FROM events e "
+        "r.local_path, r.name AS repo_name, r.forge_url, r.origin AS repo_origin, "
+        "(SELECT MAX(e.created_at) FROM events e "
         "WHERE e.task_id = t.id AND e.kind = 'delivered') AS delivered_at "
         f"FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id WHERE {TRACKED_SQL} ORDER BY t.id",
         (*PR_TRACKED, *PR_ABANDONED),
@@ -840,12 +863,14 @@ def _pr_states(
             continue
         if row["repo_id"] is not None and key not in forgeless:
             # A repository with no forge is never asked: the answer would be a
-            # failure that reads as an unreachable forge. Said once, then daily.
-            forgeless[key] = repos.has_no_forge(row["local_path"], row["forge_url"])
-            if forgeless[key] and (
-                looks is None or _pace_daily(looks.no_forge_said, key, looks.now())
-            ):
-                news.append(health.describe_repo_without_forge(str(row["repo_name"])))
+            # failure that reads as an unreachable forge. It is said, with what it
+            # costs, only while a delivered task waits on it: once, then daily.
+            forgeless[key] = _forge_less(looks, key, row)
+            waiting = health.forge_less_waiting(conn, int(row["repo_id"])) if forgeless[key] else []
+            if waiting and (looks is None or _pace_daily(looks.said, f"forge:{key}", looks.now())):
+                name = str(row["repo_name"])
+                other = repos.forge_registration_of(conn, name, row["repo_origin"])
+                news.append(health.describe_repo_without_forge(name, waiting, other))
         if forgeless.get(key):
             continue
         fresh = _recently_delivered(row["delivered_at"], wall)
@@ -1236,7 +1261,7 @@ def tick(
         "notes_expired": expired,
         "memory": memory_news,
         "capability": capability_news,
-        "usage_advisories": health.usage_advisories(conn),
+        "usage_advisories": health.usage_advisories(conn, unfinished=True),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
         "forge": forge_news,
         "browser": _browser_pending(conn),
@@ -1585,10 +1610,12 @@ def _pace_daily(said: dict[Any, float], key: Any, now: float) -> bool:
     """Is a standing line under ``key`` due on this tick? Marks it said when it is.
 
     The heartbeat's one pacing rule for a line that stays true: said the first
-    time, then again only once :data:`STANDING_LINE_SECONDS` have passed.
+    time, then again only once :data:`STANDING_LINE_SECONDS` have passed. The clock
+    is monotonic, so a machine asleep does not count; one that went back (a
+    reboot since the mark was kept) makes the line due.
     """
     last = said.get(key)
-    if last is not None and now - last < STANDING_LINE_SECONDS:
+    if last is not None and 0 <= now - last < STANDING_LINE_SECONDS:
         return False
     said[key] = now
     return True
@@ -1602,21 +1629,25 @@ def _pace_needs_me(snapshot: dict[str, Any], said: dict[str, float], now: float)
 
 
 class UsagePacing:
-    """Which multiple of its ceiling each over-ceiling task was last said at.
+    """Which whole multiple of its ceiling each unfinished task over it was last named at.
 
     On 2026-12-05 the heartbeat repeated every advisory on every tick, about 900
-    characters each time for tasks long finished. So a task over its ceiling is said
-    when it first crosses it, and again only when a running worker takes it past the
-    next whole multiple; a task with no worker never repeats. The tasks not named on
-    a tick are one count line, said at most once a day (:func:`_pace_daily`);
-    ``mm status`` and ``mm health`` list them all. A task already over its ceiling
-    with no worker when the heartbeat starts was said by an earlier heartbeat: it
-    joins the count line.
+    characters each time for tasks long finished. Now each new whole multiple of a
+    task's ceiling is named once, on the first tick after its usage is recorded (a
+    worker's usage is written as its turn ends), whether or not a worker is running
+    then, and never again. A changed ceiling re-bases a task already named without
+    naming it again. The tasks not named in the last day are one count line, said at
+    most once a day (:func:`_pace_daily`); ``mm status`` lists every one.
+
+    ``marks`` is the record the heartbeat keeps beside its cursor, so a restart
+    neither repeats a naming nor loses one. With no record at all (the first
+    heartbeat of this code, after one that named every advisory on every tick), a
+    task already over its ceiling with no worker joins the count line unnamed.
     """
 
-    def __init__(self) -> None:
-        self.multiple: dict[int, int] = {}
-        self.started = False
+    def __init__(self, marks: dict[str, dict[str, Any]] | None = None) -> None:
+        self.seed = marks is None
+        self.marks: dict[str, dict[str, Any]] = dict(marks or {})
 
 
 def _pace_usage(
@@ -1627,23 +1658,72 @@ def _pace_usage(
     running = {int(e["task_id"]) for e in snapshot.get("in_flight") or []}
     due: list[dict[str, Any]] = []
     for item in standing:
-        task = int(item["task_id"])
-        multiple = int(item["input_tokens"]) // max(int(item["ceiling"]), 1)
-        last = pacing.multiple.get(task)
-        if last is None and not pacing.started and task not in running:
-            pacing.multiple[task] = multiple
-        elif last is None or (multiple > last and task in running):
-            pacing.multiple[task] = multiple
+        task = str(item["task_id"])
+        ceiling = max(int(item["ceiling"]), 1)
+        multiple = int(item["input_tokens"]) // ceiling
+        mark = pacing.marks.get(task)
+        if mark is None and pacing.seed and int(item["task_id"]) not in running:
+            pacing.marks[task] = {"multiple": multiple, "ceiling": ceiling, "named": None}
+        elif mark is None or (mark.get("ceiling") == ceiling and multiple > mark["multiple"]):
+            pacing.marks[task] = {"multiple": multiple, "ceiling": ceiling, "named": now}
             due.append(item)
-    pacing.started = True
-    over = {int(item["task_id"]) for item in standing}
-    pacing.multiple = {t: m for t, m in pacing.multiple.items() if t in over}
-    unsaid = len(standing) - len(due)
+        elif mark.get("ceiling") != ceiling:
+            mark.update(multiple=multiple, ceiling=ceiling)
+    pacing.seed = False
+    over = {str(item["task_id"]) for item in standing}
+    pacing.marks = {t: m for t, m in pacing.marks.items() if t in over}
+
+    def named_lately(item: dict[str, Any]) -> bool:
+        named = pacing.marks[str(item["task_id"])].get("named")
+        return named is not None and 0 <= now - float(named) < STANDING_LINE_SECONDS
+
+    unsaid = sum(1 for item in standing if item not in due and not named_lately(item))
     snapshot["usage_standing"] = standing
     snapshot["usage_advisories"] = due
     snapshot["usage_count"] = unsaid if unsaid and _pace_daily(said, "usage", now) else 0
     snapshot["usage_due"] = bool(due or snapshot["usage_count"])
     snapshot["idle"] = is_idle(snapshot)
+
+
+def said_path() -> Path:
+    """What the heartbeat has said and when, kept beside its cursor (:func:`cursor_path`)."""
+    return run_dir() / "watch.said"
+
+
+def _read_said() -> dict[str, Any] | None:
+    """The said-marks an earlier heartbeat kept, or None when there are none to trust."""
+    try:
+        record = json.loads(said_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    daily, usage = record.get("daily"), record.get("usage")
+    if not isinstance(daily, dict) or not isinstance(usage, dict):
+        return None
+    try:
+        return {
+            "daily": {str(k): float(v) for k, v in daily.items()},
+            "usage": {
+                str(task): {
+                    "multiple": int(mark["multiple"]),
+                    "ceiling": int(mark["ceiling"]),
+                    "named": None if mark.get("named") is None else float(mark["named"]),
+                }
+                for task, mark in usage.items()
+            },
+        }
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def _write_said(daily: dict[str, float], usage: UsagePacing) -> None:
+    path = said_path()
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"daily": daily, "usage": usage.marks}), encoding="utf-8")
+        tmp.replace(path)
 
 
 def _short(text: str, limit: int = 60) -> str:
@@ -2057,14 +2137,18 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
     down_said = False
     # When this heartbeat last said each merge it would not record (monotonic seconds).
     unrecorded_said: dict[tuple, float] = {}
-    # When this heartbeat last said each standing line: the count of older tasks that
-    # need the user, the count of tasks over their usage ceiling.
-    standing_said: dict[str, float] = {}
-    # Which multiple of its ceiling each over-ceiling task was last said at.
-    usage = UsagePacing()
+    # What has been said, kept beside the cursor so a restart neither repeats a
+    # naming nor loses one: when each standing line was last said (the older
+    # needs-me count, the usage count, each repository with no forge), and which
+    # multiple of its ceiling each task over it was named at.
+    said = None if once else _read_said()
+    standing_said: dict[str, float] = dict(said["daily"]) if said else {}
+    usage = UsagePacing(said["usage"] if said else None)
     # The heartbeat remembers what the forge said, so it asks no more than it must;
     # a look asks about everything once.
     looks = None if once else ForgeLooks(recheck=pr_recheck_seconds(), tick_interval=interval)
+    if looks is not None:
+        looks.said = standing_said
 
     def emit(snapshot: dict[str, Any], text: str) -> None:
         line = json.dumps(snapshot, default=str) if as_json else text
@@ -2114,6 +2198,7 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
                 "(--exit-when-idle)",
             )
             _write_cursor(since)
+            _write_said(standing_said, usage)
             return 0
         if idle_ticks < 2:
             emit(snapshot, render(snapshot))
@@ -2126,4 +2211,5 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         # Past that, an idle tick says nothing at all: silence is the report.
         # Only after the line is out is its news counted as said.
         _write_cursor(since)
+        _write_said(standing_said, usage)
         sleep(interval)

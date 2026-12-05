@@ -263,17 +263,79 @@ def remote_head(local_path: str, remote: str) -> str | None:
     return out.split("/", 1)[-1] if rc == 0 and out else None
 
 
-def has_no_forge(local_path: str | None, forge_url: str | None) -> bool:
-    """True when nothing a registration holds points at a forge.
+#: The longest a read of a base clone's remotes may take before it counts as unread.
+REMOTE_READ_SECONDS = 10.0
+
+
+def on_this_machine(url: str | None) -> bool:
+    """Is this remote URL a repository on this machine, as git reads it?
+
+    A plain path and a ``file://`` URL are. Any other scheme is not, and neither is
+    git's scp-like form, a colon with no slash before it (``host:path`` and
+    ``user@host:path`` are both ssh). An empty URL is not known to be local.
+    """
+    if not url or not url.strip():
+        return False
+    candidate = url.strip()
+    if candidate.lower().startswith("file://"):
+        return True
+    if _REMOTE_SCHEME.match(candidate):
+        return False
+    colon, slash = candidate.find(":"), candidate.find("/")
+    return not (colon > 0 and (slash == -1 or colon < slash))
+
+
+def remote_urls(path: str, *, timeout: float = REMOTE_READ_SECONDS) -> list[str]:
+    """Every URL the repository at ``path`` has a remote for; [] when none or unread."""
+    if not os.path.isdir(path):
+        return []
+    rc, out, _err = _git_ok(["remote", "-v"], cwd=path, timeout=timeout)
+    if rc != 0:
+        return []
+    urls: list[str] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] not in urls:
+            urls.append(parts[1])
+    return urls
+
+
+def has_no_forge(
+    local_path: str | None, forge_url: str | None, *, timeout: float = REMOTE_READ_SECONDS
+) -> bool:
+    """True when nothing a registration holds can point at a forge.
 
     A repository registered before forge URLs were required can have no forge URL
-    and a path on this machine as its clone's ``origin``: there is no forge to ask
+    and only paths on this machine as its clone's remotes: there is no forge to ask
     about its pull requests, and dispatch already refuses it (:func:`upstream_remote`).
-    Reads only; a clone that cannot be read is not called forge-less.
+    ``gh`` reads every remote of the folder, not only ``origin``, so one remote off
+    this machine is enough to ask. Reads only, under a time limit; a clone that
+    cannot be read, or has no remote at all, is not called forge-less: when in
+    doubt, the forge is asked.
     """
     if forge_url or not local_path:
         return False
-    return is_local_remote(remote_url(local_path))
+    urls = remote_urls(local_path, timeout=timeout)
+    return bool(urls) and all(on_this_machine(url) for url in urls)
+
+
+def forge_registration_of(conn, name: str, origin: str | None) -> str | None:
+    """Another registration of the same repository that has a forge, by name, or None.
+
+    The same repository registered again from its forge URL has that forge's
+    repository name; the old registration's name, or its origin's folder name, is
+    compared with it.
+    """
+    wanted = {name.lower()}
+    if origin:
+        wanted.add(os.path.basename(origin.rstrip("/")).removesuffix(".git").lower())
+    for row in store.list_repos(conn):
+        if row["name"] == name or not row["forge_url"]:
+            continue
+        slug = forge_slug(row["forge_url"])
+        if slug and slug.rsplit("/", 1)[-1].lower() in wanted:
+            return str(row["name"])
+    return None
 
 
 #: What re-registers a forge-less repository. mm has no command that changes an
