@@ -420,10 +420,17 @@ def test_freshness_is_stale_after_two_missed_checks() -> None:
 def test_manager_side_commands_count_as_checking_in(mm_home, capsys) -> None:
     assert wake.is_checkin(["status"]) and wake.is_checkin(["app", "pending"])
     assert wake.is_checkin(["inbox", "sync", "--file", "x"]) and wake.is_checkin(["deck"])
+    assert wake.is_checkin(["app", "reply", "3", "--text", "Done."])
+    assert wake.is_checkin(["workstream", "sync", "--file", "ws.json"])
+    assert wake.is_checkin(["workstream", "list"]) and wake.is_checkin(["workstream", "show", "k"])
     assert not wake.is_checkin(["app", "serve"]) and not wake.is_checkin(["progress", "1"])
+    assert not wake.is_checkin(["app"]) and not wake.is_checkin(["app", "ack", "3"])
     conn = init_db()
     assert wake.get_meta(conn, wake.MANAGER_SEEN) is None
     assert cli.main(["app", "pending"]) == 0
+    assert wake.get_meta(conn, wake.MANAGER_SEEN) is not None
+    wake.set_meta(conn, wake.MANAGER_SEEN, None)
+    assert cli.main(["workstream", "list"]) == 0
     assert wake.get_meta(conn, wake.MANAGER_SEEN) is not None
 
 
