@@ -2025,6 +2025,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
     unproven = health.unproven_workers()
     stopped_work = health.stopped_with_uncommitted_work()
     slots = health.unusable_slots()
+    forgeless = health.repos_without_forge()
+    advisories = health.usage_advisories(unfinished=True)
     from middle_manager import daemon, watch
 
     # A heartbeat or listener left by older code: neither proven nor provably gone.
@@ -2052,6 +2054,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "supervisor_not_running": down,
                     "heartbeat_unproven": heartbeat,
                     "merges_not_recorded": unrecorded,
+                    "repos_without_forge": forgeless,
+                    "usage_advisories": advisories,
                 },
                 indent=2,
             )
@@ -2074,6 +2078,13 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_stopped_work(entry))
     for entry in slots:
         print(health.describe_unusable_slot(entry))
+    for repo in forgeless:
+        said = health.describe_repo_without_forge(
+            repo["name"], repo["waiting"], repo["registered_as"]
+        )
+        print(f"forge: {said}")
+    for line in health.describe_usage_summary(advisories):
+        print(line)
     pool = dispatch["pool"]
     if pool["known"]:
         print(f"worktree pool: {pool['free_slots']} of {pool['total_slots']} slot(s) free")
