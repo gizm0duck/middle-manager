@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -482,6 +483,57 @@ def approve_pinned(conn, task_id: int, head: str) -> None:
         kind="reviewed",
         payload={"task_id": task_id, "verdict": "approved", "head_sha": head, "pinned": True},
         task_id=task_id,
+    )
+
+
+#: A ``gh pr checks --json bucket`` value as the check run GitHub's GraphQL reports.
+_BUCKET_RUNS = {
+    "pass": ("COMPLETED", "SUCCESS"),
+    "fail": ("COMPLETED", "FAILURE"),
+    "cancel": ("COMPLETED", "CANCELLED"),
+    "skipping": ("COMPLETED", "SKIPPED"),
+    "pending": ("IN_PROGRESS", None),
+}
+
+
+def pr_query_branches(args) -> list[str]:
+    """The branches one heartbeat pull-request query (``gh api graphql``) asks about, in order."""
+    found: list[tuple[int, str]] = []
+    for flag, value in zip(args, args[1:], strict=False):
+        name, _, branch = str(value).partition("=")
+        if flag == "-f" and name[:1] == "b" and name[1:].isdigit():
+            found.append((int(name[1:]), branch))
+    return [branch for _i, branch in sorted(found)]
+
+
+def graphql_prs(args, rows, checks=None) -> str:
+    """Answer the heartbeat's one pull-request query per repository from canned rows.
+
+    ``rows`` is what ``gh pr list --head B --json ...`` would return for each branch
+    (a list for every branch, or a callable taking the branch), and ``checks`` the
+    ``gh pr checks --json name,bucket`` rows of an open one. Returns the stdout of
+    ``gh api graphql``, with the same fields under the same names, the checks as the
+    head commit's status rollup.
+    """
+    runs = [
+        {"__typename": "CheckRun", "name": c["name"], "status": status, "conclusion": conclusion}
+        for c in checks or []
+        for status, conclusion in [_BUCKET_RUNS[c["bucket"]]]
+    ]
+    rollup = {
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": runs}}}}]}
+    }
+    repository = {}
+    for i, branch in enumerate(pr_query_branches(args)):
+        found = rows(branch) if callable(rows) else rows
+        repository[f"b{i}"] = {"nodes": [{**rollup, **row} for row in found or []]}
+    return json.dumps(
+        {
+            "data": {
+                "rateLimit": {"remaining": 4999, "resetAt": "2026-12-04T19:00:00Z"},
+                "repository": repository,
+            }
+        }
     )
 
 

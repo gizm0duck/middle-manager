@@ -9,7 +9,7 @@ from itertools import count
 
 import pytest
 
-from conftest import approve_pinned
+from conftest import approve_pinned, graphql_prs
 from middle_manager import board, cli, compose, delivery, watch
 from middle_manager.config import MMConfig, save_config
 from middle_manager.state import init_db, store
@@ -49,11 +49,14 @@ def delivered_task(conn, tmp_path, branch: str, *, status: str = "delivered") ->
 
 
 def fake_forge(monkeypatch, *, pr: dict | None, checks: list[dict] | None = None):
-    """Answer `gh pr list` / `gh pr checks` from canned rows; record every call made."""
+    """Answer the heartbeat's one query per repository (and `gh pr list` / `gh pr
+    checks` for a single-branch lookup) from canned rows; record every call made."""
     calls: list[list[str]] = []
 
     def run_gh(args, cwd=None):
         calls.append(list(args))
+        if args[1] == "graphql":
+            return (0, graphql_prs(args, [pr] if pr else [], checks))
         if args[1] == "list":
             return (0, json.dumps([pr] if pr else []))
         # gh exits non-zero whenever a check is failing or still running.
@@ -283,7 +286,7 @@ def test_a_merged_pull_request_is_news_once_and_then_never_asked_about_again(
     line = watch.render(second)
     assert "changed: PR #779 open -> merged" in line
     assert "prs:" not in line  # the flip is the news; it earns no standing segment
-    assert [c[1] for c in calls] == ["list"]  # nothing left to ask the checks about
+    assert [c[1] for c in calls] == ["graphql"]  # one query, the checks in it
     settled = watch.settled_index(settled, second["prs"])
 
     calls.clear()
@@ -350,17 +353,22 @@ def test_closed_unmerged_and_non_boolean_merge_payloads_are_never_recorded(
     assert store.get_task(conn, closed)["merged_sha"] is None
 
     malformed = delivered_task(conn, tmp_path, "harness/malformed")
+    malformed_entry = {
+        "known": True,
+        "pr": 99,
+        "state": "MERGED",
+        "merged": "true",
+        "merge_commit": "b" * 40,
+        "ci": "none",
+        "failing": [],
+    }
     monkeypatch.setattr(
         watch,
-        "_lookup_pr",
-        lambda branch, cwd: {
-            "known": True,
-            "pr": 99,
-            "state": "MERGED",
-            "merged": "true",
-            "merge_commit": "b" * 40,
-            "ci": "none",
-            "failing": [],
+        "_lookup_prs",
+        lambda branches, cwd: {
+            "entries": {b: dict(malformed_entry) for b in branches},
+            "trouble": None,
+            "rate": {},
         },
     )
     assert watch.tick(conn)["recorded_merges"] == []
@@ -415,7 +423,7 @@ def test_run_stops_polling_a_pull_request_once_it_has_landed(home, tmp_path, mon
 
     with pytest.raises(KeyboardInterrupt):
         watch.run(interval=300, out=out, sleep=fake_sleep)
-    assert [c[1] for c in calls] == ["list"]  # three ticks, one query, then silence
+    assert [c[1] for c in calls] == ["graphql"]  # three ticks, one query, then silence
     assert "prs:" not in out.getvalue()
 
 
@@ -440,7 +448,7 @@ def test_a_tick_asks_the_forge_once_per_branch(home, tmp_path, monkeypatch) -> N
 
     snap = watch.tick(conn)
     assert [e["task_id"] for e in snap["prs"]] == [first, second]
-    assert [c[1] for c in calls] == ["list", "checks"]
+    assert [c[1] for c in calls] == ["graphql"]  # one query reads the state and the checks
 
 
 def test_the_line_names_what_flipped_since_the_last_tick(home, tmp_path, monkeypatch) -> None:
@@ -472,9 +480,7 @@ def test_run_compares_each_tick_with_the_one_before_it(home, tmp_path, monkeypat
     )
 
     def run_gh(args, cwd=None):
-        if args[1] == "list":
-            return (0, json.dumps([OPEN_PR]))
-        return (0, json.dumps(next(rounds)))
+        return (0, graphql_prs(args, [OPEN_PR], next(rounds)))
 
     monkeypatch.setattr(watch, "_run_gh", run_gh)
 
@@ -752,9 +758,8 @@ def test_the_running_heartbeat_asks_about_a_closed_pull_request_again(
     asked: list[float] = []
 
     def run_gh(args, cwd=None):
-        if args[1] == "list":
-            asked.append(clock[0])
-        return (0, json.dumps([forge["pr"]] if args[1] == "list" else []))
+        asked.append(clock[0])
+        return (0, graphql_prs(args, [forge["pr"]]))
 
     monkeypatch.setattr(watch, "_run_gh", run_gh)
     ticks = [0]
@@ -795,4 +800,5 @@ def test_closed_branches_come_due_a_few_at_a_time_oldest_first(home, tmp_path, m
     assert 0 < len(settled) < 12, "some, not all and not none, came due this tick"
     assert "harness/closed-11" not in settled, "the oldest comes due first"
     watch.tick(conn, settled_prs=settled)
-    assert len([c for c in calls if c[1] == "list"]) == 12 - len(settled)
+    # Each branch here is its own folder, so its own query.
+    assert len([c for c in calls if c[1] == "graphql"]) == 12 - len(settled)

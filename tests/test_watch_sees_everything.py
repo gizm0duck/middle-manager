@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from conftest import approve_pinned
+from conftest import approve_pinned, graphql_prs
 from middle_manager import cli, daemon, gh_stack, merge_card, stack_merge, stacks, watch
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import procs
@@ -92,6 +92,8 @@ def _forge(monkeypatch, *, state: str = "MERGED", head: str | None = REVIEWED) -
 
     def run_gh(args, cwd=None):
         calls.append(list(args))
+        if args[1] == "graphql":
+            return (0, graphql_prs(args, [row], [{"name": "Unit", "bucket": "pass"}]))
         if args[1] == "list":
             return (0, json.dumps([row]))
         return (0, json.dumps([{"name": "Unit", "bucket": "pass"}]))
@@ -248,18 +250,23 @@ def test_a_merge_killed_before_its_own_comparison_is_compared_by_the_heartbeat(
     assert not store.get_task(conn, ids[0])["merged_sha"]
 
     def heartbeat_sees(head: str) -> None:
+        entry = {
+            "known": True,
+            "pr": 101,
+            "state": "MERGED",
+            "merged": True,
+            "merge_commit": MERGE,
+            "head": head,
+            "ci": "none",
+            "failing": [],
+        }
         monkeypatch.setattr(
             watch,
-            "_lookup_pr",
-            lambda branch, cwd: {
-                "known": True,
-                "pr": 101,
-                "state": "MERGED",
-                "merged": True,
-                "merge_commit": MERGE,
-                "head": head,
-                "ci": "none",
-                "failing": [],
+            "_lookup_prs",
+            lambda branches, cwd: {
+                "entries": {b: dict(entry) for b in branches},
+                "trouble": None,
+                "rate": {},
             },
         )
         watch.tick(conn)
@@ -1059,7 +1066,7 @@ def test_a_merge_reported_without_its_merge_commit_is_read_again(home, tmp_path,
     monkeypatch.setattr(
         watch,
         "_run_gh",
-        lambda args, cwd=None: (0, json.dumps([row])) if args[1] == "list" else (0, "[]"),
+        lambda args, cwd=None: (0, graphql_prs(args, [row])),
     )
     settled: dict = {}
     snap = watch.tick(conn, settled_prs=settled)

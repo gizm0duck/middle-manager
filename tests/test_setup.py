@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from middle_manager import cli
@@ -423,3 +426,51 @@ def test_setup_cli_says_it_kept_the_config(mm_home, monkeypatch, capsys) -> None
     out = capsys.readouterr().out
     assert "kept the existing config; changed: nothing" in out
     assert load_config().forge.kind == "bitbucket"
+
+
+def _tool_bin(tmp_path, slow: str | None = None) -> str:
+    """A PATH holding only stand-ins for every tool discovery probes; ``slow`` hangs."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("claude", "codex", "git", "python3", "node", "gh", "uv"):
+        script = bin_dir / name
+        body = "exec /bin/sleep 30" if name == slow else f'echo "{name} version 1.2.3"'
+        script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        script.chmod(0o755)
+    return str(bin_dir)
+
+
+def test_doctor_probes_run_side_by_side(mm_home, tmp_path, monkeypatch) -> None:
+    """One slow tool must not make `mm doctor` wait for each probe in turn."""
+    monkeypatch.setenv("PATH", _tool_bin(tmp_path))
+    lock = threading.Lock()
+    running = [0, 0]  # now, most at once
+
+    def run(argv, timeout=15.0):
+        if "--version" in argv:
+            with lock:
+                running[0] += 1
+                running[1] = max(running[1], running[0])
+            time.sleep(0.3)
+            with lock:
+                running[0] -= 1
+            return 0, f"{argv[0]} 1.0"
+        return 0, "logged in"
+
+    monkeypatch.setattr(discovery, "_run", run)
+    report = discovery.discover()
+    assert running[1] > 1, "the version probes ran one after another"
+    assert [t["name"] for t in report["requirements"]] == ["git", "python3", "node", "gh", "uv"]
+    assert [t["name"] for t in report["harnesses"]] == ["claude", "codex"]
+
+
+def test_a_hung_version_probe_times_out_on_its_own(mm_home, tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("PATH", _tool_bin(tmp_path, slow="node"))
+    monkeypatch.setattr(discovery, "VERSION_TIMEOUT_SECONDS", 3.0)
+    started = time.monotonic()
+    report = discovery.discover()
+    elapsed = time.monotonic() - started
+    found = {t["name"]: t for t in report["requirements"]}
+    assert found["node"]["version"] is None and found["node"]["available"] is True
+    assert found["uv"]["version"] == "uv version 1.2.3"
+    assert elapsed < 15.0, f"the hung probe held discovery for {elapsed:.1f}s"

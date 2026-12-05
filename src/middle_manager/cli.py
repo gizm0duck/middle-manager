@@ -2837,7 +2837,47 @@ def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
     return f"heartbeat: running (pid {beat}), no listener{notes}"
 
 
+def _cmd_status_needs_me() -> int:
+    """Every task waiting on the user, oldest wait first: the heartbeat names only a day's."""
+    from datetime import UTC, datetime
+
+    from middle_manager import board, health
+    from middle_manager.state import init_db
+
+    marks = ",".join("?" for _ in board.NEEDS_ME)
+    rows = (
+        init_db()
+        .execute(
+            f"SELECT id, status, title, updated_at FROM tasks WHERE status IN ({marks}) "
+            "ORDER BY updated_at, id",
+            board.NEEDS_ME,
+        )
+        .fetchall()
+    )
+    if not rows:
+        print("needs me: nothing is waiting on you")
+        return 0
+    print(f"needs me: {len(rows)} task(s), oldest wait first")
+    now = datetime.now(UTC)
+    for row in rows:
+        waited = ""
+        try:
+            since = datetime.fromisoformat(str(row["updated_at"]))
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=UTC)
+            waited = f" for {health.humanize(int((now - since).total_seconds()))}"
+        except (TypeError, ValueError):
+            pass
+        task_id = row["id"]
+        print(
+            f'  task {task_id} {row["status"]}{waited}: "{row["title"]}" (`mm task show {task_id}`)'
+        )
+    return 0
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
+    if getattr(args, "needs_me", False):
+        return _cmd_status_needs_me()
     from middle_manager.paths import config_path, mm_home
     from middle_manager.repos import list_repos
 
@@ -4298,6 +4338,12 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile.set_defaults(func=_cmd_reconcile)
 
     status = sub.add_parser("status", help="show a compact runtime summary")
+    status.add_argument(
+        "--needs-me",
+        dest="needs_me",
+        action="store_true",
+        help="list every task waiting on you, oldest wait first, however long it has waited",
+    )
     status.set_defaults(func=_cmd_status)
 
     for name in ("start", "manager"):

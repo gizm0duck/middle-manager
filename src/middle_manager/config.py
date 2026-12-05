@@ -262,10 +262,19 @@ class ForgePolicy:
     ``github`` (``gh``) is the default. ``bitbucket`` drives Atlassian's ``twg``
     CLI and is used only when set explicitly; ``twg_path`` pins the executable for
     processes whose ``PATH`` does not reach it. See :mod:`middle_manager.forge`.
+
+    ``pr_recheck_minutes`` is how long the heartbeat lets an unchanged pull
+    request's last look stand before it asks the forge again (a just-delivered one
+    is asked about sooner). See :class:`middle_manager.watch.ForgeLooks`.
     """
 
     kind: str = "github"
     twg_path: str = ""
+    pr_recheck_minutes: int = 5
+
+
+#: The longest the heartbeat may let an unchanged pull request's last look stand.
+MAX_PR_RECHECK_MINUTES = 60
 
 
 #: The Command Center's default port on 127.0.0.1.
@@ -451,6 +460,16 @@ class MMConfig:
         if not isinstance(self.forge.twg_path, str):
             raise ConfigError("forge.twg_path must be a path string (empty for PATH lookup)")
         if (
+            isinstance(self.forge.pr_recheck_minutes, bool)
+            or not isinstance(self.forge.pr_recheck_minutes, int)
+            or not 1 <= self.forge.pr_recheck_minutes <= MAX_PR_RECHECK_MINUTES
+        ):
+            raise ConfigError(
+                f"forge.pr_recheck_minutes must be a whole number of minutes from 1 to "
+                f"{MAX_PR_RECHECK_MINUTES}; got {self.forge.pr_recheck_minutes!r} (a longer "
+                "wait would leave a merge unrecorded that long)"
+            )
+        if (
             isinstance(self.app.port, bool)
             or not isinstance(self.app.port, int)
             or not 1 <= self.app.port <= 65535
@@ -511,7 +530,11 @@ class MMConfig:
         # Written only when it differs from the default, so a GitHub install's
         # config is exactly what it was before forges were configurable.
         if self.forge != ForgePolicy():
-            data["forge"] = asdict(self.forge)
+            forge = asdict(self.forge)
+            # Likewise the re-check interval: a config that never set it stays as it was.
+            if forge["pr_recheck_minutes"] == ForgePolicy().pr_recheck_minutes:
+                del forge["pr_recheck_minutes"]
+            data["forge"] = forge
         if self.app != AppPolicy():
             data["app"] = asdict(self.app)
         if self.files != FilesPolicy():
