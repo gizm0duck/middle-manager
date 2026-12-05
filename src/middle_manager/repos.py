@@ -263,6 +263,24 @@ def remote_head(local_path: str, remote: str) -> str | None:
     return out.split("/", 1)[-1] if rc == 0 and out else None
 
 
+def has_no_forge(local_path: str | None, forge_url: str | None) -> bool:
+    """True when nothing a registration holds points at a forge.
+
+    A repository registered before forge URLs were required can have no forge URL
+    and a path on this machine as its clone's ``origin``: there is no forge to ask
+    about its pull requests, and dispatch already refuses it (:func:`upstream_remote`).
+    Reads only; a clone that cannot be read is not called forge-less.
+    """
+    if forge_url or not local_path:
+        return False
+    return is_local_remote(remote_url(local_path))
+
+
+#: What re-registers a forge-less repository. mm has no command that changes an
+#: existing registration's forge, and the old name is taken, so a new one is given.
+REGISTER_FROM_FORGE = "mm repo add https://github.com/<owner>/<repo> --name <new name>"
+
+
 def upstream_remote(row) -> str:
     """The remote a registered repo's work actually travels through, or a refusal.
 
