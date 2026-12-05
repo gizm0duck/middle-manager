@@ -662,6 +662,8 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
         "MYPY_CACHE_DIR": str(environment.task_cache_dir(task_id) / "mypy"),
         # A worker's git never walks up into the manager's checkout.
         "GIT_CEILING_DIRECTORIES": worker_git_ceiling(None),
+        # git's repository variables are dropped; replace refs stay off.
+        "GIT_NO_REPLACE_OBJECTS": "1",
     }
     assert child == expected
 

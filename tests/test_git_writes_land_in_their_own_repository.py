@@ -282,7 +282,9 @@ def test_a_worker_never_gets_gits_own_variables(mm_home, monkeypatch):
     base = {name: "/somewhere/else" for name in git_door.GIT_LOCAL_ENV}
     base["PATH"] = "/usr/bin"
     env = worker_env(base)
-    assert not git_door.GIT_LOCAL_ENV.intersection(env)
+    # Every one is dropped; replace refs then stay off, whatever came in.
+    assert git_door.GIT_LOCAL_ENV.intersection(env) == {"GIT_NO_REPLACE_OBJECTS"}
+    assert env["GIT_NO_REPLACE_OBJECTS"] == "1"
     assert env["PATH"].endswith("/usr/bin")
 
 

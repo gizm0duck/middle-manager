@@ -282,8 +282,15 @@ GIT_LOCAL_ENV = frozenset(
 
 
 def without_git_env(env: Mapping[str, str]) -> dict[str, str]:
-    """``env`` without :data:`GIT_LOCAL_ENV`: git finds its repository from the folder."""
-    return {key: value for key, value in env.items() if key not in GIT_LOCAL_ENV}
+    """``env`` without :data:`GIT_LOCAL_ENV`: git finds its repository from the folder.
+
+    ``GIT_NO_REPLACE_OBJECTS`` is in the list, so whatever value came in is dropped,
+    and then set to ``1`` again: Middle Manager reads objects as they are, never
+    through a replace ref (see ``middle_manager/__init__.py``).
+    """
+    out = {key: value for key, value in env.items() if key not in GIT_LOCAL_ENV}
+    out["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return out
 
 
 def _spelled_on_disk(path: str) -> str:

@@ -123,6 +123,9 @@ def _drop_git_env() -> list[str]:
     found = sorted(name for name in GIT_LOCAL_ENV if name in os.environ)
     for name in found:
         os.environ.pop(name, None)
+    # Set again: Middle Manager reads objects as they are, never through a replace
+    # ref (`middle_manager/__init__.py`), and so does every git a test starts.
+    os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
     return found
 
 
