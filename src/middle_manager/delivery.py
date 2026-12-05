@@ -10,6 +10,7 @@ Bitbucket (see :mod:`middle_manager.forge`), and is skippable for local fixtures
 
 from __future__ import annotations
 
+import contextlib
 import re
 import subprocess
 from dataclasses import dataclass
@@ -667,6 +668,11 @@ def record_merged(
         run_id=task["run_id"],
         task_id=task_id,
     )
+    # A merge refused as unchecked is now recorded by a person: its to-do is done.
+    from middle_manager import stack_merge
+
+    with contextlib.suppress(Exception):
+        stack_merge.close_unchecked_todos(conn, task_id)
     summary = f"recorded as delivered at {merged_sha[:8]} (already merged; nothing pushed)"
     if live:
         return DeliveryResult(

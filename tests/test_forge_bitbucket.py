@@ -455,6 +455,8 @@ def test_lookup_open_branch(bitbucket, monkeypatch) -> None:
         "failing": [],
         "merged": False,
         "merge_commit": None,
+        # Bitbucket reports a 12-character head; the heartbeat compares it by prefix.
+        "head": "49f3b57d59e8",
     }
     assert fake.calls[0] == (
         [

@@ -9,6 +9,7 @@ from itertools import count
 
 import pytest
 
+from conftest import approve_pinned
 from middle_manager import board, cli, compose, delivery, watch
 from middle_manager.config import MMConfig, save_config
 from middle_manager.state import init_db, store
@@ -22,12 +23,18 @@ def no_real_forge(monkeypatch):
     also the honest answer for every test that is not about pull requests.
     """
     monkeypatch.setattr(watch, "_run_gh", lambda args, cwd=None: (127, ""))
+    # No test here has a supervisor; whether one runs is tested on its own below.
+    monkeypatch.setattr(watch, "supervisor_down", lambda: None)
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("MM_HOME", str(tmp_path / ".mm"))
     return init_db()
+
+
+#: The head a test's pull request was reviewed and merged at.
+REVIEWED = "1" * 40
 
 
 def delivered_task(conn, tmp_path, branch: str, *, status: str = "delivered") -> int:
@@ -63,6 +70,16 @@ OPEN_PR = {
     "mergeable": "MERGEABLE",
     "mergeStateStatus": "CLEAN",
     "baseRefName": "main",
+}
+
+#: A complete merged answer: only one with its merge commit and its head is kept
+#: between ticks (a half answer is read again).
+MERGED_PR = {
+    **OPEN_PR,
+    "state": "MERGED",
+    "mergedAt": "2026-12-04T18:00:00Z",
+    "mergeCommit": {"oid": "c" * 40},
+    "headRefOid": "1" * 40,
 }
 
 
@@ -261,7 +278,7 @@ def test_a_merged_pull_request_is_news_once_and_then_never_asked_about_again(
     settled = watch.settled_index(None, first["prs"])
     assert settled == {}  # an open pull request has not stopped moving
 
-    calls = fake_forge(monkeypatch, pr={**OPEN_PR, "state": "MERGED"})
+    calls = fake_forge(monkeypatch, pr=MERGED_PR)
     second = watch.tick(conn, previous_prs=watch.pr_index(first["prs"]), settled_prs=settled)
     line = watch.render(second)
     assert "changed: PR #779 open -> merged" in line
@@ -281,6 +298,7 @@ def test_watch_records_the_forge_merge_commit_tears_down_and_retires_the_pr(
 ) -> None:
     conn = home
     task_id = delivered_task(conn, tmp_path, "harness/landing")
+    approve_pinned(conn, task_id, REVIEWED)
     compose.record_project(task_id, f"task_{task_id}", conn=conn)
     monkeypatch.setattr(
         compose,
@@ -301,6 +319,7 @@ def test_watch_records_the_forge_merge_commit_tears_down_and_retires_the_pr(
             "state": "MERGED",
             "mergedAt": "2026-09-11T18:00:00Z",
             "mergeCommit": {"oid": merge_sha},
+            "headRefOid": REVIEWED,
         },
     )
 
@@ -385,7 +404,7 @@ def test_record_merged_is_idempotent_for_a_racing_second_writer(
 def test_run_stops_polling_a_pull_request_once_it_has_landed(home, tmp_path, monkeypatch) -> None:
     conn = home
     delivered_task(conn, tmp_path, "harness/landed")
-    calls = fake_forge(monkeypatch, pr={**OPEN_PR, "state": "MERGED"})
+    calls = fake_forge(monkeypatch, pr=MERGED_PR)
     out = io.StringIO()
     naps: list[float] = []
 
@@ -619,6 +638,7 @@ def test_a_once_look_beside_the_heartbeat_does_not_take_its_merge_line(
     wakes the manager, never said `merged:`. A look does none of the tick-driven work."""
     conn = home
     task_id = delivered_task(conn, tmp_path, "harness/landing")
+    approve_pinned(conn, task_id, REVIEWED)
     merge_sha = "b" * 40
     fake_forge(
         monkeypatch,
@@ -627,6 +647,7 @@ def test_a_once_look_beside_the_heartbeat_does_not_take_its_merge_line(
             "state": "MERGED",
             "mergedAt": "2026-12-04T18:00:00Z",
             "mergeCommit": {"oid": merge_sha},
+            "headRefOid": REVIEWED,
         },
     )
 
@@ -702,7 +723,7 @@ def test_a_merged_pull_request_stays_settled_for_good(home, tmp_path, monkeypatc
     conn = home
     clock = _clock(monkeypatch, start=0.0)
     delivered_task(conn, tmp_path, "harness/merged-for-good")
-    fake_forge(monkeypatch, pr={**OPEN_PR, "state": "MERGED"})
+    fake_forge(monkeypatch, pr=MERGED_PR)
     settled = watch.settled_index(None, watch.tick(conn)["prs"])
     clock[0] += 10 * RECHECK
     assert "harness/merged-for-good" in watch.settled_index(settled, [])
