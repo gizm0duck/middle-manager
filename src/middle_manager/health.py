@@ -538,7 +538,7 @@ def describe_unusable_slot(entry: dict[str, Any]) -> str:
         return (
             f"{where} {holder} holds it (lease {entry.get('lease')}), so what is left there "
             "may be that task's only copy of its work; nothing removes it unasked. "
-            + (f"`mm task {task}` shows the task." if task is not None else "")
+            + (f"`mm task show {task}` shows the task." if task is not None else "")
         ).rstrip()
     fresh = (
         "mm builds a fresh slot for every lease"

@@ -735,6 +735,7 @@ def test_a_slot_a_live_task_holds_is_named_with_its_task_and_no_command(
         assert slots[0]["held_by"] == task_id and slots[0]["rebuild"] == ""
         line = health.describe_unusable_slot(slots[0])
         assert f"task {task_id} holds it" in line and "rm -rf" not in line
+        assert f"`mm task show {task_id}` shows the task." in line
     finally:
         (worktree / "git-link-moved").rename(worktree / ".git")
         gates.release("turn")
