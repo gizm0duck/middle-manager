@@ -237,6 +237,28 @@ def describe_usage_advisory(entry: dict[str, Any]) -> str:
     )
 
 
+def repos_without_forge(conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
+    """Registered repositories with no forge to ask (see ``repos.has_no_forge``)."""
+    from middle_manager import repos
+
+    conn = conn or init_db()
+    out = []
+    for row in store.list_repos(conn):
+        if repos.has_no_forge(row["local_path"], row["forge_url"]):
+            out.append({"name": row["name"], "origin": repos.remote_url(row["local_path"])})
+    return out
+
+
+def describe_repo_without_forge(name: str) -> str:
+    """The cause and the fix, for a repository whose pull requests cannot be read."""
+    from middle_manager import repos
+
+    return (
+        f"{name}: origin is a local path, its pull requests cannot be read; register it "
+        f"from its forge URL (`{repos.REGISTER_FROM_FORGE}`)"
+    )
+
+
 def _pid_alive(pid: int | None) -> bool:
     if not pid:
         return False

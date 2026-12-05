@@ -623,6 +623,8 @@ class ForgeLooks:
         self.hold: dict[str, float] = {}
         self.backoff: dict[str, float] = {}
         self.trouble: dict[str, str] = {}
+        # When each repository with no forge to ask was last said (see _pace_daily).
+        self.no_forge_said: dict[str, float] = {}
 
     def now(self) -> float:
         return self._clock() if self._clock else time.monotonic()
@@ -796,7 +798,7 @@ def _pr_states(
     """
     rows = conn.execute(
         "SELECT t.id AS task_id, t.status, t.branch, t.worktree_path, t.repo_id, "
-        "r.local_path, r.name AS repo_name, (SELECT MAX(e.created_at) FROM events e "
+        "r.local_path, r.name AS repo_name, r.forge_url, (SELECT MAX(e.created_at) FROM events e "
         "WHERE e.task_id = t.id AND e.kind = 'delivered') AS delivered_at "
         f"FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id WHERE {TRACKED_SQL} ORDER BY t.id",
         (*PR_TRACKED, *PR_ABANDONED),
@@ -826,11 +828,25 @@ def _pr_states(
             return None  # another repository's pull request, or one no longer tracked
         return found
 
+    from middle_manager import repos
+
     groups: dict[str, dict[str, Any]] = {}
     asked: set[LookId] = set()
+    news: list[str] = []
+    forgeless: dict[str, bool] = {}
     for row, key, cwd in keyed:
         branch = str(row["branch"])
         if settled_for(key, branch) is not None or (key, branch) in asked:
+            continue
+        if row["repo_id"] is not None and key not in forgeless:
+            # A repository with no forge is never asked: the answer would be a
+            # failure that reads as an unreachable forge. Said once, then daily.
+            forgeless[key] = repos.has_no_forge(row["local_path"], row["forge_url"])
+            if forgeless[key] and (
+                looks is None or _pace_daily(looks.no_forge_said, key, looks.now())
+            ):
+                news.append(health.describe_repo_without_forge(str(row["repo_name"])))
+        if forgeless.get(key):
             continue
         fresh = _recently_delivered(row["delivered_at"], wall)
         if looks is not None and not looks.due((key, branch), clock, fresh=fresh):
@@ -845,7 +861,6 @@ def _pr_states(
     bitbucket = forge.is_bitbucket()
     fetched: dict[LookId, dict[str, Any]] = {}
     held: set[LookId] = set()
-    news: list[str] = []
     limited = False  # a look stops at the first rate limit: the limit is the account's
     for key, group in groups.items():
         if bitbucket:
@@ -1511,6 +1526,8 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
         return False
     if snapshot.get("routines_due"):  # a schedule runs only when a tick says so
         return False
+    if snapshot.get("usage_due"):  # an advisory or its daily count line is due
+        return False
     # A held entry is the last look while the forge backs off: it says nothing new.
     return not any(
         entry.get("ci") in ("pending", "fail") and not entry.get("held")
@@ -1524,6 +1541,9 @@ NEEDS_ME_NAMED_SECONDS = 86400.0
 
 #: The command that lists every task waiting on the user, whatever its age.
 NEEDS_ME_COMMAND = "mm status --needs-me"
+
+#: The command that lists every usage advisory.
+USAGE_COMMAND = "mm status"
 
 
 def _needs_me_recent(since: object, now: datetime) -> bool:
@@ -1556,14 +1576,73 @@ def _needs_words(snapshot: dict[str, Any]) -> str:
     return "none new" if older else "none"
 
 
+#: How often a line that stands (the older needs-me count, the count of tasks over
+#: their usage ceiling, a repository with no forge to ask) is said again.
+STANDING_LINE_SECONDS = NEEDS_ME_NAMED_SECONDS
+
+
+def _pace_daily(said: dict[Any, float], key: Any, now: float) -> bool:
+    """Is a standing line under ``key`` due on this tick? Marks it said when it is.
+
+    The heartbeat's one pacing rule for a line that stays true: said the first
+    time, then again only once :data:`STANDING_LINE_SECONDS` have passed.
+    """
+    last = said.get(key)
+    if last is not None and now - last < STANDING_LINE_SECONDS:
+        return False
+    said[key] = now
+    return True
+
+
 def _pace_needs_me(snapshot: dict[str, Any], said: dict[str, float], now: float) -> None:
     """Say the older-tasks count line on this tick only if a day has passed since it was said."""
     older = sum(1 for r in snapshot["needs_me"] if not r.get("recent", True))
-    last = said.get("older")
-    due = bool(older) and (last is None or now - last >= NEEDS_ME_NAMED_SECONDS)
-    if due:
-        said["older"] = now
-    snapshot["needs_me_older_due"] = due
+    snapshot["needs_me_older_due"] = bool(older) and _pace_daily(said, "older", now)
+    snapshot["idle"] = is_idle(snapshot)
+
+
+class UsagePacing:
+    """Which multiple of its ceiling each over-ceiling task was last said at.
+
+    On 2026-12-05 the heartbeat repeated every advisory on every tick, about 900
+    characters each time for tasks long finished. So a task over its ceiling is said
+    when it first crosses it, and again only when a running worker takes it past the
+    next whole multiple; a task with no worker never repeats. The tasks not named on
+    a tick are one count line, said at most once a day (:func:`_pace_daily`);
+    ``mm status`` and ``mm health`` list them all. A task already over its ceiling
+    with no worker when the heartbeat starts was said by an earlier heartbeat: it
+    joins the count line.
+    """
+
+    def __init__(self) -> None:
+        self.multiple: dict[int, int] = {}
+        self.started = False
+
+
+def _pace_usage(
+    snapshot: dict[str, Any], pacing: UsagePacing, said: dict[Any, float], now: float
+) -> None:
+    """Keep in ``usage_advisories`` only the advisories due on this tick."""
+    standing = snapshot.get("usage_advisories") or []
+    running = {int(e["task_id"]) for e in snapshot.get("in_flight") or []}
+    due: list[dict[str, Any]] = []
+    for item in standing:
+        task = int(item["task_id"])
+        multiple = int(item["input_tokens"]) // max(int(item["ceiling"]), 1)
+        last = pacing.multiple.get(task)
+        if last is None and not pacing.started and task not in running:
+            pacing.multiple[task] = multiple
+        elif last is None or (multiple > last and task in running):
+            pacing.multiple[task] = multiple
+            due.append(item)
+    pacing.started = True
+    over = {int(item["task_id"]) for item in standing}
+    pacing.multiple = {t: m for t, m in pacing.multiple.items() if t in over}
+    unsaid = len(standing) - len(due)
+    snapshot["usage_standing"] = standing
+    snapshot["usage_advisories"] = due
+    snapshot["usage_count"] = unsaid if unsaid and _pace_daily(said, "usage", now) else 0
+    snapshot["usage_due"] = bool(due or snapshot["usage_count"])
     snapshot["idle"] = is_idle(snapshot)
 
 
@@ -1640,6 +1719,10 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | " + "; ".join(
             health.describe_usage_advisory(item) for item in snapshot["usage_advisories"]
         )
+    if snapshot.get("usage_count"):
+        count = snapshot["usage_count"]
+        tasks = "1 task is" if count == 1 else f"{count} tasks are"
+        line += f" | usage: {tasks} over the input ceiling (`{USAGE_COMMAND}` lists them)"
     return line + f" | open todos: {snapshot['open_todos']}"
 
 
@@ -1974,8 +2057,11 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
     down_said = False
     # When this heartbeat last said each merge it would not record (monotonic seconds).
     unrecorded_said: dict[tuple, float] = {}
-    # When this heartbeat last said the count of older tasks that need the user.
-    needs_me_said: dict[str, float] = {}
+    # When this heartbeat last said each standing line: the count of older tasks that
+    # need the user, the count of tasks over their usage ceiling.
+    standing_said: dict[str, float] = {}
+    # Which multiple of its ceiling each over-ceiling task was last said at.
+    usage = UsagePacing()
     # The heartbeat remembers what the forge said, so it asks no more than it must;
     # a look asks about everything once.
     looks = None if once else ForgeLooks(recheck=pr_recheck_seconds(), tick_interval=interval)
@@ -2002,7 +2088,8 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         settled = settled_index(settled, snapshot["prs"])
         if not once:
             _pace_unrecorded(snapshot, unrecorded_said, time.monotonic())
-            _pace_needs_me(snapshot, needs_me_said, time.monotonic())
+            _pace_needs_me(snapshot, standing_said, time.monotonic())
+            _pace_usage(snapshot, usage, standing_said, time.monotonic())
         # A supervisor that is not running is said first: by a look every time, by
         # the heartbeat once each time it goes down (said again if it comes back and
         # goes down again).
