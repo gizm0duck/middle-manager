@@ -1107,6 +1107,124 @@ def test_the_timeline_merges_events_and_decisions_in_order(app, conn) -> None:
     assert "Approved at commit aaaaaaaa" in body and "Cap at fifty?" in body
 
 
+_KIND_TAG = re.compile(r'<span class="cc-kind cc-kind--([a-z]+)">([^<]+)</span>')
+
+
+def test_every_kind_in_the_label_map_has_a_color_family() -> None:
+    families = set(history.FAMILIES)
+    assert families == {"worker", "manager", "system", "landed", "attention", "trouble"}
+    listed = [k for kinds in history.FAMILIES.values() for k in kinds]
+    assert len(listed) == len(set(listed)), "a kind belongs to one family"
+    for kind in [*history.LABELS, *history.WORKER_KINDS, "decision", "merged"]:
+        assert kind in listed, f"{kind} has no color family; add it to history.FAMILIES"
+    assert history.family("a_kind_nobody_has_named_yet") == "system"
+
+
+def test_each_kind_renders_its_label_in_its_family_color(app, conn) -> None:
+    run_id = store.create_run(conn, "Every kind")
+    task_id = store.add_task(conn, run_id=run_id, title="Every kind")
+    kinds = [k for k in history.LABELS if k not in history.SKIP]
+    for kind in kinds:
+        store.append_event(conn, kind=kind, payload={}, run_id=run_id, task_id=task_id)
+    tags = _KIND_TAG.findall(_get(app, f"/history/task/{task_id}").body)
+    assert tags == [(history.family(k), web.esc(history.LABELS[k])) for k in kinds]
+    assert ("worker", "Worker reflection") in tags and ("worker", "Final report") in tags
+    assert ("worker", "Progress note") in tags
+
+
+def _css_values(css: str, selector: str) -> dict[str, str]:
+    """Every custom property set in the blocks that open with exactly ``selector``."""
+    out: dict[str, str] = {}
+    for block in re.findall(re.escape(selector) + r"\s*\{([^{}]*)\}", css):
+        out.update(re.findall(r"(--[\w-]+):\s*([^;]+);", block))
+    return out
+
+
+def _contrast(fg: str, bg: tuple[float, ...]) -> float:
+    def lum(rgb):
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    hi, lo = sorted((lum(_rgb(fg)), lum(bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _rgb(hex_color: str) -> tuple[float, ...]:
+    h = hex_color.strip().lstrip("#")
+    return tuple(int(h[i : i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+def test_kind_colors_come_from_the_palette_and_read_in_light_and_dark() -> None:
+    from middle_manager.command_center import pages
+
+    house = deck_page.house_css()
+    themes = {
+        "light": (_css_values(web.APP_CSS, ":root"), _css_values(house, ":root")),
+        "dark": (
+            _css_values(web.APP_CSS, ':root[data-theme="dark"]'),
+            _css_values(house, ':root[data-theme="dark"]'),
+        ),
+    }
+    light_app = themes["light"][0]
+    system_dark = _css_values(web.APP_CSS, ':root:not([data-theme="light"])')
+    for name in history.FAMILIES:
+        token = f"--mm-kind-{name}"
+        assert f".cc-kind--{name} {{ --cc-kind: var({token}); }}" in pages._HISTORY_CSS
+        source = re.fullmatch(r"var\((--[\w-]+)\)", light_app[token])
+        assert source, f"{token} must name a palette color, not a new value"
+        palette = source.group(1)
+        for theme, (app_vars, house_vars) in themes.items():
+            value = app_vars.get(palette) or light_app[palette]
+            assert re.fullmatch(r"#[0-9A-Fa-f]{6}", value), (theme, palette, value)
+            tint = float((app_vars.get("--mm-kind-tint") or light_app["--mm-kind-tint"])[:-1])
+            surface = _rgb(house_vars["--ads-surface"])
+            fg = _rgb(value)
+            bg = tuple(
+                f * tint / 100 + s * (1 - tint / 100) for f, s in zip(fg, surface, strict=True)
+            )
+            assert _contrast(value, bg) >= 4.5, (name, theme, value)
+        # The same colors when the system, rather than the page, asks for dark.
+        for var in (palette, "--mm-kind-tint"):
+            assert system_dark.get(var) == themes["dark"][0].get(var), var
+
+
+def test_colored_labels_keep_the_timeline_in_time_order(app, conn) -> None:
+    from middle_manager import decisions
+
+    run_id = store.create_run(conn, "Mixed")
+    task_id = store.add_task(conn, run_id=run_id, title="Mixed")
+    story = [
+        "dispatched",
+        "worker_progress",
+        "question",
+        "answer",
+        "worker_progress",
+        "autocommit",
+        "error",
+        "final_report",
+        "worker_reflection",
+        "reviewed",
+        "delivered",
+    ]
+    start = datetime(2026, 1, 5, 9, 0, tzinfo=UTC)
+    for minute, kind in enumerate(story):
+        event = store.append_event(conn, kind=kind, payload={}, run_id=run_id, task_id=task_id)
+        at = (start + timedelta(minutes=10 * minute)).isoformat()
+        conn.execute("UPDATE events SET created_at = ? WHERE id = ?", (at, event))
+    decision = decisions.record_decision(
+        conn, question="Swap?", answer="Yes", scope="task", run_id=run_id, task_id=task_id
+    )
+    at = (start + timedelta(minutes=55)).isoformat()  # between the autocommit and the error
+    conn.execute("UPDATE decisions SET created_at = ? WHERE id = ?", (at, decision))
+    conn.commit()
+    tags = _KIND_TAG.findall(_get(app, f"/history/task/{task_id}").body)
+    expected = [history.family(k) for k in story[:6]] + ["manager"]
+    expected += [history.family(k) for k in story[6:]]
+    assert [family for family, _label in tags] == expected
+    assert [label for _family, label in tags][6] == "Decision"
+    assert len({family for family, _label in tags}) == 6, "every family, interleaved"
+
+
 def test_history_lists_runs_newest_first_and_filters(app, conn) -> None:
     _task_with_story(conn)
     other = store.create_run(conn, "Newer run")
