@@ -77,6 +77,11 @@ GH_TIMEOUT_SECONDS = 30.0
 
 # The `gh pr checks --json bucket` values that mean the run is not green.
 CI_BAD_BUCKETS = ("fail", "cancel")
+
+#: What :func:`_run_gh` returns when ``gh`` is not there to run (no forge tool at all).
+NO_TOOL = 127
+#: What :func:`_run_gh` returns when ``gh`` ran past :data:`GH_TIMEOUT_SECONDS`.
+TIMED_OUT = 124
 _SHA_RE = re.compile(r"[0-9a-fA-F]{7,40}\Z")
 
 
@@ -107,6 +112,8 @@ def _run_gh(args: list[str], cwd: str | None = None) -> tuple[int, str]:
     forge by replacing this function and never shell out. A missing, broken, or
     slow ``gh`` is not an error here: it returns a non-zero code and the caller
     reports the pull request state as unknown rather than failing the tick.
+    :data:`NO_TOOL` means there is no ``gh`` to ask; :data:`TIMED_OUT` means it did
+    not answer in time, which the heartbeat treats as an unreachable forge.
     """
     # Plain ``gh`` only: ``gh-axi`` is a different command surface (``--fields``
     # instead of ``--json``, no ``checks --json``), and on 2026-09-04 the first
@@ -124,6 +131,10 @@ def _run_gh(args: list[str], cwd: str | None = None) -> tuple[int, str]:
             check=False,
             timeout=GH_TIMEOUT_SECONDS,
         )
+    except subprocess.TimeoutExpired:
+        # A forge that did not answer in time is unreachable, not absent: the
+        # heartbeat says so once and backs off (see ForgeLooks).
+        return (TIMED_OUT, "")
     except (OSError, subprocess.SubprocessError):
         return (127, "")
     # `gh pr checks` exits non-zero when checks are failing or pending, so the
@@ -183,9 +194,22 @@ def _lookup_pr(branch: str, cwd: str | None) -> dict[str, Any]:
         return unknown
     if not rows:
         return {"known": True, "pr": None, "ci": "none", "failing": []}
-    row = rows[0]
-    if not isinstance(row, dict):
+    found = _pr_entry(rows[0])
+    if found is None:
         return unknown
+    if found["state"] != "OPEN":
+        return found  # a merged or closed pull request has nothing left to run
+    code, out = _run_gh(["pr", "checks", str(found["pr"]), "--json", "name,bucket"], cwd=cwd)
+    checks = _load_json(out)
+    if isinstance(checks, list):
+        found["ci"], found["failing"] = _ci_verdict(checks)
+    return found
+
+
+def _pr_entry(row: object) -> dict[str, Any] | None:
+    """The heartbeat's entry for one forge row (``gh pr list --json`` or GraphQL), CI unread."""
+    if not isinstance(row, dict):
+        return None
     merge_commit = row.get("mergeCommit")
     merge_oid = merge_commit.get("oid") if isinstance(merge_commit, dict) else None
     state = str(row.get("state") or "").upper()
@@ -212,13 +236,143 @@ def _lookup_pr(branch: str, cwd: str | None) -> dict[str, Any]:
         # head before a merge is recorded.
         "head": row.get("headRefOid") if isinstance(row.get("headRefOid"), str) else None,
     }
-    if found["state"] != "OPEN":
-        return found  # a merged or closed pull request has nothing left to run
-    code, out = _run_gh(["pr", "checks", str(found["pr"]), "--json", "name,bucket"], cwd=cwd)
-    checks = _load_json(out)
-    if isinstance(checks, list):
-        found["ci"], found["failing"] = _ci_verdict(checks)
     return found
+
+
+#: The most branches one query names; a repository with more is asked in parts.
+PRS_PER_QUERY = 100
+
+#: Everything the heartbeat reads about one pull request, CI included, in one node.
+_PR_FRAGMENT = """
+fragment pr on PullRequest {
+  number state mergeable mergeStateStatus baseRefName mergedAt headRefOid
+  mergeCommit { oid }
+  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { name status conclusion startedAt }
+    ... on StatusContext { context state createdAt }
+  } } } } } }
+}
+"""
+
+
+def _prs_query(branches: list[str]) -> list[str]:
+    """The ``gh`` arguments for one GraphQL query that reads every branch of one repository.
+
+    Each branch is a variable (``-f`` sends it as a raw string, never parsed), so a
+    branch name cannot change the query. ``{owner}`` and ``{repo}`` are filled by
+    ``gh`` from the folder the query runs in, as ``gh pr list`` does. The newest pull
+    request per branch, in any state, as ``gh pr list --head B --state all`` returns.
+    """
+    names = [f"b{i}" for i in range(len(branches))]
+    params = "".join(f", ${n}: String!" for n in names)
+    fields = " ".join(
+        f"{n}: pullRequests(headRefName: ${n}, first: 1, states: [OPEN, MERGED, CLOSED], "
+        "orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...pr } }"
+        for n in names
+    )
+    query = (
+        f"query($owner: String!, $repo: String!{params}) {{ rateLimit {{ remaining resetAt }} "
+        f"repository(owner: $owner, name: $repo) {{ {fields} }} }}" + _PR_FRAGMENT
+    )
+    args = ["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}"]
+    for name, branch in zip(names, branches, strict=True):
+        args += ["-f", f"{name}={branch}"]
+    return [*args, "-f", f"query={query}"]
+
+
+def _check_bucket(node: dict[str, Any]) -> str:
+    """A rollup context's bucket, as ``gh pr checks --json bucket`` names it."""
+    state = node.get("state")  # a commit status
+    if not state:
+        state = node.get("status")  # a check run: its conclusion once it completed
+        if str(state or "").upper() == "COMPLETED":
+            state = node.get("conclusion")
+    state = str(state or "").upper()
+    if state == "SUCCESS":
+        return "pass"
+    if state in ("SKIPPED", "NEUTRAL"):
+        return "skipping"
+    if state in ("ERROR", "FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"):
+        return "fail"
+    if state == "CANCELLED":
+        return "cancel"
+    return "pending"
+
+
+def _rollup_checks(node: dict[str, Any]) -> list[dict[str, Any]]:
+    """The head commit's checks as ``gh pr checks`` rows: the newest run per name."""
+    commits = (node.get("commits") or {}).get("nodes") or []
+    commit = (commits[-1] or {}).get("commit") if commits else None
+    rollup = (commit or {}).get("statusCheckRollup") or {}
+    contexts = (rollup.get("contexts") or {}).get("nodes") or []
+    newest: dict[str, tuple[str, dict[str, Any]]] = {}
+    for context in contexts:
+        if not isinstance(context, dict):
+            continue
+        name = str(context.get("name") or context.get("context") or "a check")
+        when = str(context.get("startedAt") or context.get("createdAt") or "")
+        if name not in newest or when >= newest[name][0]:
+            newest[name] = (when, {"name": name, "bucket": _check_bucket(context)})
+    return [row for _when, row in newest.values()]
+
+
+def _rate_limited(payload: object) -> bool:
+    """Does a forge answer say the account's rate limit is spent?"""
+    if not isinstance(payload, dict):
+        return False
+    errors = payload.get("errors") if isinstance(payload.get("errors"), list) else []
+    said = [str(payload.get("message") or "")]
+    for error in errors:
+        if isinstance(error, dict):
+            if str(error.get("type") or "").upper() == "RATE_LIMITED":
+                return True
+            said.append(str(error.get("message") or ""))
+    return any("rate limit" in text.lower() for text in said)
+
+
+def _lookup_prs(branches: list[str], cwd: str | None) -> dict[str, Any]:
+    """The forge's view of every branch of one repository, in one call.
+
+    Returns ``{"entries": {branch: entry}, "trouble": None | "rate_limited" |
+    "unreachable", "rate": {...}}``. A failed call returns no entries at all: the
+    caller holds what it last saw rather than reading anything into a failure. A
+    machine with no ``gh`` is not trouble; its branches are simply unknown.
+    """
+    unknown = {"known": False, "pr": None, "ci": "unknown", "failing": []}
+    if cwd is None:
+        return {"entries": {b: dict(unknown) for b in branches}, "trouble": None, "rate": {}}
+    entries: dict[str, dict[str, Any]] = {}
+    rate: dict[str, Any] = {}
+    for start in range(0, len(branches), PRS_PER_QUERY):
+        part = branches[start : start + PRS_PER_QUERY]
+        code, out = _run_gh(_prs_query(part), cwd=cwd)
+        if code == NO_TOOL:
+            return {"entries": {b: dict(unknown) for b in branches}, "trouble": None, "rate": {}}
+        payload = _load_json(out)
+        if _rate_limited(payload):
+            return {"entries": {}, "trouble": "rate_limited", "rate": {}}
+        data = payload.get("data") if isinstance(payload, dict) else None
+        repository = data.get("repository") if isinstance(data, dict) else None
+        if code != 0 or not isinstance(repository, dict) or payload.get("errors"):
+            return {"entries": {}, "trouble": "unreachable", "rate": {}}
+        if isinstance(data.get("rateLimit"), dict):
+            rate = data["rateLimit"]
+        for i, branch in enumerate(part):
+            nodes = (repository.get(f"b{i}") or {}).get("nodes")
+            if not isinstance(nodes, list):
+                return {"entries": {}, "trouble": "unreachable", "rate": {}}
+            if not nodes:
+                entries[branch] = {"known": True, "pr": None, "ci": "none", "failing": []}
+                continue
+            found = _pr_entry(nodes[0])
+            if found is None:
+                entries[branch] = dict(unknown)
+                continue
+            if found["state"] == "OPEN":
+                found["ci"], found["failing"] = _ci_verdict(_rollup_checks(nodes[0]))
+            entries[branch] = found
+    return {"entries": entries, "trouble": None, "rate": rate}
 
 
 def _first_existing(*paths: str | None) -> str | None:
@@ -258,13 +412,193 @@ def is_settled(entry: dict[str, Any]) -> bool:
     )
 
 
+#: How long an unchanged pull request's last look stands before the heartbeat asks
+#: the forge again. ``[forge] pr_recheck_minutes`` in the config sets it.
+DEFAULT_PR_RECHECK_SECONDS = 300.0
+
+#: How soon a pull request is asked about again when it was delivered within
+#: :data:`FRESH_WINDOW_SECONDS`, or when its last look changed something.
+FRESH_PR_RECHECK_SECONDS = 60.0
+FRESH_WINDOW_SECONDS = 1800.0
+
+#: The first wait after the forge fails to answer; it doubles up to the cap.
+FORGE_BACKOFF_SECONDS = 60.0
+FORGE_BACKOFF_MAX_SECONDS = 1800.0
+
+#: Below this many GraphQL points left in the hour, the heartbeat stops asking
+#: until the window resets, so the user's own ``gh`` keeps working.
+RATE_LIMIT_FLOOR = 250
+
+#: The back-off scope a spent rate limit sets: the limit is the account's, not a repository's.
+_ACCOUNT = "*"
+
+
+class ForgeLooks:
+    """What the long-running heartbeat last saw on the forge, and when to ask again.
+
+    On 2026-12-04 the heartbeat asked ``gh`` about each of 26 open pull requests on
+    every tick, two calls apiece: about 1,560 calls an hour at a tick a minute,
+    against 5,000 an hour for the whole account, and a tick took about 11 s. So:
+
+    - one query per repository reads every due branch (:func:`_lookup_prs`);
+    - an unchanged pull request is asked about again only after ``recheck``
+      seconds; one delivered in the last :data:`FRESH_WINDOW_SECONDS`, or whose
+      last look changed something, after :data:`FRESH_PR_RECHECK_SECONDS`. A
+      heartbeat that ticks no faster than that asks on every tick;
+    - a forge that is rate-limited or does not answer is said once, backed off
+      (doubling, capped), and nothing is read into it: each branch keeps its last
+      look, marked ``cached`` and ``held`` so nothing is recorded or settled from it.
+
+    A look (``mm watch --once``) has none of this: it asks about every branch.
+    """
+
+    def __init__(
+        self,
+        *,
+        recheck: float = DEFAULT_PR_RECHECK_SECONDS,
+        tick_interval: float = 0.0,
+        clock=None,
+    ) -> None:
+        self.recheck = float(recheck)
+        self.tick_interval = float(tick_interval)
+        self._clock = clock
+        self.seen: dict[str, dict[str, Any]] = {}
+        self.hold: dict[str, float] = {}
+        self.backoff: dict[str, float] = {}
+        self.trouble: dict[str, str] = {}
+
+    def now(self) -> float:
+        return self._clock() if self._clock else time.monotonic()
+
+    def due(self, branch: str, clock: float, *, fresh: bool) -> bool:
+        last = self.seen.get(branch)
+        if last is None:
+            return True
+        needed = self.recheck
+        if fresh or last.get("moving"):
+            needed = min(needed, FRESH_PR_RECHECK_SECONDS)
+        return self.tick_interval >= needed or clock - float(last["at"]) >= needed
+
+    def last(self, branch: str) -> dict[str, Any] | None:
+        found = self.seen.get(branch)
+        return dict(found["entry"]) if found else None
+
+    def saw(self, branch: str, entry: dict[str, Any], clock: float) -> None:
+        if not entry.get("known"):
+            return  # nothing learned: ask again next tick
+        before = self.seen.get(branch)
+        moving = before is not None and _look_key(before["entry"]) != _look_key(entry)
+        self.seen[branch] = {"entry": dict(entry), "at": clock, "moving": moving}
+
+    def forget_all_but(self, branches: set[str]) -> None:
+        for branch in [b for b in self.seen if b not in branches]:
+            del self.seen[branch]
+
+    def holding(self, key: str, clock: float) -> bool:
+        return clock < max(self.hold.get(key, 0.0), self.hold.get(_ACCOUNT, 0.0))
+
+    def failed(self, key: str, label: str, kind: str, clock: float) -> list[str]:
+        """Back off after a failed call; the words to say, once per spell of trouble."""
+        step = self.backoff.get(key, 0.0) * 2 or FORGE_BACKOFF_SECONDS
+        step = min(step, FORGE_BACKOFF_MAX_SECONDS)
+        self.backoff[key] = step
+        scope = _ACCOUNT if kind == "rate_limited" else key
+        self.hold[scope] = clock + step
+        if scope in self.trouble:
+            return []
+        self.trouble[scope] = kind
+        return [describe_forge_trouble(kind, label, wait=step)]
+
+    def answered(
+        self, key: str, label: str, rate: dict[str, Any], clock: float, wall: datetime
+    ) -> list[str]:
+        """The forge answered: clear the back-off, and stop early if the limit runs low."""
+        news: list[str] = []
+        self.backoff.pop(key, None)
+        self.hold.pop(key, None)
+        if self.trouble.pop(key, None):
+            news.append(f"the forge answers again for {label}: pull request state is current")
+        remaining = rate.get("remaining")
+        counted = isinstance(remaining, int) and not isinstance(remaining, bool)
+        if counted and remaining < RATE_LIMIT_FLOOR:
+            wait = _seconds_until(rate.get("resetAt"), wall) or FORGE_BACKOFF_MAX_SECONDS
+            self.hold[_ACCOUNT] = clock + wait
+            if self.trouble.get(_ACCOUNT) != "rate_low":
+                self.trouble[_ACCOUNT] = "rate_low"
+                news.append(
+                    f"GitHub's rate limit is nearly spent ({remaining} left this hour): "
+                    "pull request state held from the last look, asking again in "
+                    f"{_describe_wait(wait)}"
+                )
+            return news
+        if self.trouble.pop(_ACCOUNT, None):
+            news.append("GitHub answers again: pull request state is current")
+        return news
+
+
+def _look_key(entry: dict[str, Any]) -> tuple:
+    return (
+        entry.get("pr"),
+        entry.get("state"),
+        entry.get("ci"),
+        tuple(entry.get("failing") or ()),
+        _mergeability(entry),
+        entry.get("head"),
+    )
+
+
+def _seconds_until(when: object, wall: datetime) -> float | None:
+    try:
+        then = datetime.fromisoformat(str(when).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    seconds = (then - wall).total_seconds()
+    return min(max(seconds, FORGE_BACKOFF_SECONDS), 3600.0)
+
+
+def _describe_wait(seconds: float) -> str:
+    from middle_manager.config import describe_duration
+
+    return describe_duration(seconds)
+
+
+def describe_forge_trouble(kind: str, label: str, *, wait: float | None) -> str:
+    """One line for a forge that would not answer; ``wait`` is None for a look."""
+    held = (
+        f"pull request state held from the last look, asking again in {_describe_wait(wait)}"
+        if wait is not None
+        else "pull request state unknown on this look"
+    )
+    if kind == "rate_limited":
+        return f"GitHub's rate limit is spent: {held}"
+    return f"the forge did not answer for {label}: {held}"
+
+
+def _recently_delivered(delivered_at: object, wall: datetime) -> bool:
+    if not delivered_at:
+        return False
+    try:
+        then = datetime.fromisoformat(str(delivered_at))
+    except ValueError:
+        return False
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    return (wall - then).total_seconds() < FRESH_WINDOW_SECONDS
+
+
 def pr_states(
-    conn: sqlite3.Connection, *, settled: dict[str, dict[str, Any]] | None = None
+    conn: sqlite3.Connection,
+    *,
+    settled: dict[str, dict[str, Any]] | None = None,
+    looks: ForgeLooks | None = None,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """One entry per delivered/finished task whose branch could still be on the forge.
 
-    Three things keep the forge traffic proportional to live work rather than to
-    the length of the history:
+    Four things keep the forge traffic proportional to live work rather than to
+    the length of the history or the number of pull requests:
 
     - a task whose merge is on the record (``mm deliver --merged``) is never
       asked about again — a ``delivered`` task stays delivered forever, so
@@ -273,29 +607,113 @@ def pr_states(
       ``settled``, and so is a closed one until :data:`CLOSED_RECHECK_SECONDS` have
       passed (a closed pull request can be reopened). A served entry is marked
       ``cached`` so it is not recorded again as a fresh look;
-    - within a tick, results are cached per branch, so two tasks stacked on one
-      branch cost one lookup pair.
+    - the branches still due are read with one query per repository, and a
+      branch two tasks share is asked about once;
+    - the heartbeat's ``looks`` serve a branch inside its re-check interval, and
+      hold every branch of a repository whose forge is backing off (see
+      :class:`ForgeLooks`).
+    """
+    return _pr_states(conn, settled=settled, looks=looks, now=now)[0]
+
+
+def _pr_states(
+    conn: sqlite3.Connection,
+    *,
+    settled: dict[str, dict[str, Any]] | None,
+    looks: ForgeLooks | None,
+    now: datetime | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """:func:`pr_states`, with what this tick has to say about the forge itself.
+
+    No transaction is open and no lock is held while the forge is asked: every
+    query runs before the tick writes anything.
     """
     rows = conn.execute(
-        "SELECT t.id AS task_id, t.status, t.branch, t.worktree_path, r.local_path "
+        "SELECT t.id AS task_id, t.status, t.branch, t.worktree_path, t.repo_id, "
+        "r.local_path, r.name AS repo_name, (SELECT MAX(e.created_at) FROM events e "
+        "WHERE e.task_id = t.id AND e.kind = 'delivered') AS delivered_at "
         f"FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id WHERE {TRACKED_SQL} ORDER BY t.id",
         (*PR_TRACKED, *PR_ABANDONED),
     ).fetchall()
-    cache: dict[str, dict[str, Any]] = dict(settled or {})
+    settled = settled or {}
+    clock = looks.now() if looks is not None else 0.0
+    wall = now or datetime.now(UTC)
+    groups: dict[str, dict[str, Any]] = {}
+    asked: set[str] = set()
+    for row in rows:
+        branch = str(row["branch"])
+        if branch in settled or branch in asked:
+            continue
+        fresh = _recently_delivered(row["delivered_at"], wall)
+        if looks is not None and not looks.due(branch, clock, fresh=fresh):
+            continue
+        asked.add(branch)
+        # One query per repository, run from its clone (or any of its worktrees).
+        if row["repo_id"] is not None:
+            key = f"repo:{row['repo_id']}"
+            cwd = _first_existing(row["local_path"], row["worktree_path"])
+        else:
+            cwd = _first_existing(row["worktree_path"], row["local_path"])
+            key = f"dir:{cwd}"
+        label = row["repo_name"] or os.path.basename(cwd or "") or "a repository"
+        group = groups.setdefault(key, {"cwd": cwd, "label": label, "branches": []})
+        group["cwd"] = group["cwd"] or cwd
+        group["branches"].append(branch)
+    from middle_manager import forge
+
+    bitbucket = forge.is_bitbucket()
+    fetched: dict[str, dict[str, Any]] = {}
+    held: set[str] = set()
+    news: list[str] = []
+    for key, group in groups.items():
+        if bitbucket:
+            # Bitbucket has no query that reads many branches at once: each due
+            # branch is still one lookup, but only when its re-check comes due.
+            for branch in group["branches"]:
+                fetched[branch] = forge.lookup(branch, group["cwd"])
+            continue
+        if looks is not None and looks.holding(key, clock):
+            held.update(group["branches"])
+            continue
+        answer = _lookup_prs(group["branches"], group["cwd"])
+        if answer["trouble"]:
+            held.update(group["branches"])
+            if looks is not None:
+                news += looks.failed(key, group["label"], answer["trouble"], clock)
+            else:
+                news.append(describe_forge_trouble(answer["trouble"], group["label"], wait=None))
+            continue
+        if looks is not None:
+            news += looks.answered(key, group["label"], answer["rate"], clock, wall)
+        fetched.update(answer["entries"])
+    if looks is not None:
+        for branch, entry in fetched.items():
+            looks.saw(branch, entry, clock)
+    unknown = {"known": False, "pr": None, "ci": "unknown", "failing": []}
     states: list[dict[str, Any]] = []
     for row in rows:
         branch = str(row["branch"])
-        if branch not in cache:
-            cwd = _first_existing(row["worktree_path"], row["local_path"])
-            cache[branch] = _lookup_pr(branch, cwd)
-        entry = dict(cache[branch])
-        if branch in (settled or {}):
-            entry["cached"] = True
+        if branch in settled:
+            entry = {**settled[branch], "cached": True}
+        elif branch in fetched:
+            entry = dict(fetched[branch])
+        else:
+            last = looks.last(branch) if looks is not None else None
+            if last is None:
+                entry = dict(unknown)
+            else:
+                # Not asked this tick: inside its re-check interval, or held while the
+                # forge backs off. Either way it is not a new look.
+                entry = {**last, "cached": True}
+                if branch in held:
+                    entry["held"] = True
         entry["task_id"] = int(row["task_id"])
         entry["branch"] = branch
         entry["status"] = str(row["status"])
         states.append(entry)
-    return states
+    if looks is not None:
+        looks.forget_all_but({str(row["branch"]) for row in rows})
+    return states, news
 
 
 def settled_index(
@@ -418,6 +836,7 @@ def tick(
     previous_prs: dict[str, dict[str, Any]] | None = None,
     settled_prs: dict[str, dict[str, Any]] | None = None,
     announce: bool = True,
+    looks: ForgeLooks | None = None,
 ) -> dict[str, Any]:
     """One snapshot of team state, plus the events that arrived since ``since_event_id``.
 
@@ -426,14 +845,15 @@ def tick(
     retiring notes, sweeping memory) and marks an expired note as said. Only the one
     long-running watch passes it, because only its log is the announcement channel.
     Without it the tick is a look (`--once`): it reports state and takes no news
-    away from the heartbeat.
+    away from the heartbeat. ``looks`` is the long-running heartbeat's memory of the
+    forge (:class:`ForgeLooks`); without it every branch is asked about.
     """
     conn = conn or init_db()
     now = now or datetime.now(UTC)
     in_flight = health.check(conn, now=now)
     for entry in in_flight:
         entry["phase"] = _latest_phase(conn, entry["task_id"])
-    prs = pr_states(conn, settled=settled_prs)
+    prs, forge_news = _pr_states(conn, settled=settled_prs, looks=looks, now=now)
     # The deck's merge card reads the last look at each pull request (its checks,
     # and whether it has merged or closed) from state, never from the forge.
     from middle_manager import merge_card
@@ -618,6 +1038,7 @@ def tick(
         "capability": capability_news,
         "usage_advisories": health.usage_advisories(conn),
         "pr_changes": pr_changes(previous_prs, pr_index(prs)),
+        "forge": forge_news,
         "browser": _browser_pending(conn),
         "routines_due": _routines_due(conn, now),
     }
@@ -884,6 +1305,8 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
     """
     if snapshot["in_flight"] or snapshot["needs_me"]:
         return False
+    if snapshot.get("forge"):
+        return False
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
         return False
     if snapshot.get("unrecorded_merges") or snapshot.get("worktrees_gone"):
@@ -896,7 +1319,11 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
         return False
     if snapshot.get("routines_due"):  # a schedule runs only when a tick says so
         return False
-    return not any(entry.get("ci") in ("pending", "fail") for entry in snapshot["prs"])
+    # A held entry is the last look while the forge backs off: it says nothing new.
+    return not any(
+        entry.get("ci") in ("pending", "fail") and not entry.get("held")
+        for entry in snapshot["prs"]
+    )
 
 
 def _short(text: str, limit: int = 60) -> str:
@@ -961,6 +1388,8 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | " + "; ".join(snapshot["memory"])
     if snapshot.get("capability"):
         line += " | " + "; ".join(snapshot["capability"])
+    if snapshot.get("forge"):
+        line += " | forge: " + "; ".join(snapshot["forge"])
     if snapshot.get("browser"):
         line += f" | browser: {snapshot['browser']} waiting (`mm app pending`)"
     if snapshot.get("routines_due"):
@@ -1273,6 +1702,16 @@ def _stood(since: object) -> str | None:
     return f"{hours} h {minutes} min" if hours else f"{minutes} min"
 
 
+def pr_recheck_seconds() -> float:
+    """The configured re-check interval for an unchanged pull request (the default without one)."""
+    try:
+        from middle_manager.config import load_config
+
+        return float(load_config().forge.pr_recheck_minutes) * 60.0
+    except Exception:  # noqa: BLE001 - a config problem must never take the heartbeat down
+        return DEFAULT_PR_RECHECK_SECONDS
+
+
 def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int:
     conn = init_db()
     newest = max_event_id(conn)
@@ -1287,6 +1726,9 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
     down_said = False
     # When this heartbeat last said each merge it would not record (monotonic seconds).
     unrecorded_said: dict[tuple, float] = {}
+    # The heartbeat remembers what the forge said, so it asks no more than it must;
+    # a look asks about everything once.
+    looks = None if once else ForgeLooks(recheck=pr_recheck_seconds(), tick_interval=interval)
 
     def emit(snapshot: dict[str, Any], text: str) -> None:
         line = json.dumps(snapshot, default=str) if as_json else text
@@ -1303,6 +1745,7 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
             settled_prs=settled,
             now=clock() if clock else None,
             announce=not once,
+            looks=looks,
         )
         since = snapshot["last_event_id"]
         previous = pr_index(snapshot["prs"])

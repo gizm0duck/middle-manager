@@ -327,18 +327,21 @@ def test_watch_keeps_its_last_look_at_each_pull_request(mm_home, tmp_path, monke
     task_id = _delivered(conn, tmp_path)
     monkeypatch.setattr(
         watch,
-        "pr_states",
-        lambda conn, settled=None: [
-            {
-                "known": True,
-                "pr": 41,
-                "state": "MERGED",
-                "ci": "pass",
-                "task_id": task_id,
-                "branch": "mm/wt",
-                "merged": False,
-            }
-        ],
+        "_pr_states",
+        lambda conn, **kw: (
+            [
+                {
+                    "known": True,
+                    "pr": 41,
+                    "state": "MERGED",
+                    "ci": "pass",
+                    "task_id": task_id,
+                    "branch": "mm/wt",
+                    "merged": False,
+                }
+            ],
+            [],
+        ),
     )
     watch.tick(conn)
     seen = json.loads(store.get_task_env(conn, task_id, merge_card.OBSERVED_KEY))
