@@ -65,6 +65,10 @@ about no workstream in particular. A message raises ``app_message`` through
 :func:`wake.raise_request`, so it reaches the manager as every other browser action
 does; ``mm app reply ID --text`` answers it, and the reply shows under it. Its
 thread shows each message as sent, seen (``mm app pending`` showed it) or replied.
+The request's subject, the one line the hooks show, names only the request's id and
+the workstream's key; the message itself reaches the manager only JSON-encoded in
+``mm app pending`` and ``mm wait`` (see :func:`send_message`). A title is one line:
+the sync refuses line breaks and other control characters in it.
 
 Everything the manager or the user wrote is untrusted text and escaped where shown.
 """
@@ -74,6 +78,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -145,6 +150,28 @@ def _text(value: Any, where: str, limit: int, *, required: bool = False) -> str:
         raise WorkstreamError(f"{where} is required")
     if len(value) > limit:
         raise WorkstreamError(f"{where} is longer than {limit} characters")
+    return value
+
+
+#: Unicode categories a title may not hold: control characters (line breaks and tabs
+#: among them) and the line and paragraph separators.
+_NOT_IN_A_TITLE = ("Cc", "Zl", "Zp")
+
+
+def _title(value: Any, where: str) -> str:
+    """A workstream's title: required, and one line of plain text.
+
+    The title is the manager's own words, shown in the app and printed by ``mm
+    workstream list`` and ``show``; a line break in it would start a line of its own
+    there, so it is refused rather than cleaned up.
+    """
+    value = _text(value, where, MAX_TITLE, required=True)
+    for ch in value:
+        if unicodedata.category(ch) in _NOT_IN_A_TITLE:
+            raise WorkstreamError(
+                f"{where} must be one line of text, with no line breaks, tabs or other "
+                f"control characters; it holds {ch!r}"
+            )
     return value
 
 
@@ -226,7 +253,7 @@ def parse_sync(data: Any) -> tuple[list[Spec], bool]:
         specs.append(
             Spec(
                 key=key,
-                title=_text(raw.get("title"), f"{where} 'title'", MAX_TITLE, required=True),
+                title=_title(raw.get("title"), f"{where} 'title'"),
                 summary=_text(raw.get("summary"), f"{where} 'summary'", MAX_SUMMARY),
                 items=tuple(items),
                 links=tuple(links),
@@ -808,23 +835,26 @@ def unsorted(ctx: Context) -> Unsorted:
 
 
 def send_message(conn: sqlite3.Connection, text: str, key: str | None = None) -> int:
-    """Record a message to the manager and raise ``app_message``; return the request id."""
+    """Record a message to the manager and raise ``app_message``; return the request id.
+
+    The subject (what the Stop and session-start hooks, ``mm app pending`` and ``mm
+    wait`` show as the request's one line) holds no text anyone typed: only the
+    request's id and the workstream's key, which :data:`KEY` keeps to letters, digits
+    and ``. _ -``. The user's words go only in the summary, JSON-encoded after "The
+    user wrote:", and the payload, so nothing in them can close a quote or start a
+    line of its own in a hook line. The workstream's title stays out too.
+    """
     text = (text or "").strip()
     if not text:
         raise WorkstreamError("write a message first")
     if len(text) > MAX_MESSAGE:
         raise WorkstreamError(f"a message is at most {MAX_MESSAGE} characters")
-    title = None
     if key:
-        row = exists(conn, key)
-        if row is None:
+        if not KEY.match(key) or exists(conn, key) is None:
             raise WorkstreamError(f"there is no workstream {key!r}")
-        title = str(row["title"])
-    said = clip(text, 100)
-    if title:
-        subject = f"Message about the workstream “{title}”: “{said}”"
+        subject = f"Message from the Command Center (#{{id}}, workstream {key})"
     else:
-        subject = f"Message from the Command Center: “{said}”"
+        subject = "Message from the Command Center (#{id})"
     return wake.raise_request(
         conn,
         kind=wake.APP_MESSAGE,
@@ -833,6 +863,7 @@ def send_message(conn: sqlite3.Connection, text: str, key: str | None = None) ->
         + (f" (workstream {key}; `mm workstream show {key}`)" if key else ""),
         ack='mm app reply {id} --text "<your reply>"',
         payload={"workstream": key or None, "text": text},
+        subject_has_id=True,
     )
 
 

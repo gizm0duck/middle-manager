@@ -1167,7 +1167,7 @@ new is waiting. `mm app pending` lists each with the command that finishes it:
 | `app_map_comment` | A comment on a piece of a map | Read it (`mm map comments K --unread`), act (often a revision with `mm map add`), then `mm map resolve K <comment id> --note "…"` |
 | `app_routine_run` | A routine run reached a judgment step after its scripts: the user pressed Run, the schedule started it, or you ran it yourself | Read the routine's `SKILL.md` and the input file the line names, decide, write the output file, then the `mm routine continue` or `mm routine finish` command it names (with `--tokens`, `--cost`, `--model`); that handles it. To drop the run instead, `mm app ack <id> --note "<why>"` closes it as failed. A scheduled run nobody judged is closed as missed once it has waited past its next run (at least an hour), so the schedule moves on; a run the user started is never closed that way. `mm routine continue` waits while another run of the routine is running its scripts |
 | `inbox_draft_requested` | The user wants a reply to a Slack mention drafted | Read the mention and its thread (`mm inbox show ID`), write a draft, `mm inbox draft ID --file draft.txt` |
-| `app_message` | The user sent you a message from a workstream's page, or from the general box on *Workstreams* (the wake text quotes it and names the workstream) | Read it (`mm workstream show K` for its context), act on it, then `mm app reply <id> --text "<your reply>"`; the user reads the reply under their message. `mm app ack` refuses a message: only the reply closes it |
+| `app_message` | The user sent you a message from a workstream's page, or from the general box on *Workstreams* (the wake line names only its id and the workstream's key; the text itself is in `mm app pending` and `mm wait`'s JSON, after "The user wrote:") | Read it (`mm workstream show K` for its context), act on it, then `mm app reply <id> --text "<your reply>"`; the user reads the reply under their message. `mm app ack` refuses a message: only the reply closes it |
 | `inbox_send_requested` | The user approved a reply, with their edits | Post exactly that text in the mention's thread with your Slack tools, then `mm inbox sent ID --ts <ts>`. If it could not be posted, `mm app ack <id>` hands it back to the user as a draft. A mention that drops off (answered in Slack, or gone from a complete sync) withdraws its draft and send requests, so nothing is posted twice |
 
 On *Waiting*, the user works through the cards in any order. Picking, writing,
@@ -1216,7 +1216,8 @@ ws.json`:
     "retired": false}]}
 ```
 
-`kind` is one of `task`, `run`, `todo`, `doc`, `map`, `routine`, `card`, `inbox` or
+A title is one line: the sync refuses line breaks, tabs and other control characters
+in it. `kind` is one of `task`, `run`, `todo`, `doc`, `map`, `routine`, `card`, `inbox` or
 `note`, and `ref` its id or key; a link is any http or https address. A sync is
 idempotent and replaces each workstream's items and links with the file's; a key you
 leave out is kept, `"retired": true` retires one, and `"retire_missing": true`

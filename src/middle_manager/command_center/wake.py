@@ -197,8 +197,13 @@ def raise_request(
     payload: dict[str, Any] | None = None,
     run_id: int | None = None,
     task_id: int | None = None,
+    subject_has_id: bool = False,
 ) -> int:
-    """Record what the browser asked for and raise the event that wakes the manager."""
+    """Record what the browser asked for and raise the event that wakes the manager.
+
+    ``{id}`` in ``ack`` becomes the request's id. So does ``{id}`` in ``subject``
+    when ``subject_has_id`` is set; other subjects are stored as given.
+    """
     if kind not in KINDS:
         raise ValueError(f"unknown request kind {kind!r}")
     payload = dict(payload or {})
@@ -209,6 +214,8 @@ def raise_request(
         (kind, subject, summary, ack, json.dumps(payload), run_id, task_id, created),
     )
     request_id = int(cur.lastrowid)
+    if subject_has_id:
+        subject = subject.replace("{id}", str(request_id))
     event_id = store.append_event(
         conn,
         kind=kind,
@@ -224,8 +231,8 @@ def raise_request(
         task_id=task_id,
     )
     conn.execute(
-        "UPDATE app_requests SET event_id = ?, ack = ? WHERE id = ?",
-        (event_id, ack.replace("{id}", str(request_id)), request_id),
+        "UPDATE app_requests SET event_id = ?, subject = ?, ack = ? WHERE id = ?",
+        (event_id, subject, ack.replace("{id}", str(request_id)), request_id),
     )
     conn.commit()
     return request_id
