@@ -87,25 +87,46 @@ def guarded_checkouts(root: str) -> list[str]:
     return found
 
 
-def checkout_state(path: str) -> dict[str, str | None]:
-    """HEAD, branch and ``git status --porcelain`` of one checkout."""
+def checkout_state(path: str, temp_roots: tuple[str, ...] = ()) -> dict[str, str | None]:
+    """HEAD, branch and ``git status --porcelain`` of one checkout.
+
+    ``temp_roots`` are the run's own temp folders; one that sits inside the
+    checkout (a run told to keep its temp files there) is left out of the status.
+    """
+    real = os.path.realpath(path)
+    excluded = [
+        f":(exclude){os.path.relpath(root, real)}"
+        for root in (os.path.realpath(r) for r in temp_roots)
+        if root.startswith(real + os.sep)
+    ]
     return {
         "HEAD": _guard_git(path, "rev-parse", "HEAD"),
         "branch": _guard_git(path, "symbolic-ref", "-q", "--short", "HEAD") or "(detached)",
-        "status": _guard_git(path, "status", "--porcelain"),
+        "status": _guard_git(path, "status", "--porcelain", "--", ".", *excluded),
     }
+
+
+def _temp_roots(config) -> tuple[str, ...]:
+    import tempfile
+
+    roots = [tempfile.gettempdir()]
+    if config.option.basetemp:
+        roots.append(str(config.option.basetemp))
+    return tuple(roots)
 
 
 def pytest_sessionstart(session):
     root = str(session.config.rootpath)
-    session.config._mm_checkouts = {p: checkout_state(p) for p in guarded_checkouts(root)}
+    temps = _temp_roots(session.config)
+    session.config._mm_checkouts = {p: checkout_state(p, temps) for p in guarded_checkouts(root)}
 
 
 def pytest_sessionfinish(session, exitstatus):
     before = getattr(session.config, "_mm_checkouts", None) or {}
+    temps = _temp_roots(session.config)
     changed = []
     for path, was in before.items():
-        now = checkout_state(path)
+        now = checkout_state(path, temps)
         for key in ("HEAD", "branch", "status"):
             if now[key] != was[key]:
                 changed.append(f"{path}: {key} was {was[key]!r}, is now {now[key]!r}")

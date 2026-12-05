@@ -151,6 +151,9 @@ BASE_CLONE_WRITES = frozenset(
         "update-ref",
         "merge --ff-only",
         "read-tree two-tree",
+        # Writes objects only (no ref, index or file): the stack merge's own check
+        # that a forge-made merge commit is the clean merge of what it accepted.
+        "merge-tree",
     }
 )
 

@@ -321,6 +321,7 @@ def test_a_base_clone_takes_no_commit_reset_switch_or_clean(base_clone, args):
         ["remote", "add", "forge", "https://example.com/acme/app.git"],
         ["config", "core.sparseCheckout", "false"],
         ["merge", "--ff-only", "--quiet", "origin/main"],
+        ["merge-tree", "--write-tree", "HEAD", "HEAD"],
     ],
 )
 def test_a_base_clone_takes_fetch_worktrees_and_its_own_settings(base_clone, args):
@@ -536,6 +537,20 @@ def test_the_suite_guards_both_checkouts(tmp_path):
     was = conftest.checkout_state(str(primary))
     (primary / "notes.txt").write_text("changed\n")
     assert conftest.checkout_state(str(primary))["status"] != was["status"]
+
+
+def test_the_guard_leaves_out_only_the_runs_own_temp_folder(tmp_path):
+    """A run told to keep its temp files inside the checkout is not a change to it."""
+    import conftest
+
+    repo = make_repo(tmp_path / "repo")
+    temp = repo / ".tmp-runs" / "run-1"
+    was = conftest.checkout_state(str(repo), (str(temp),))
+    (temp / "pytest-0").mkdir(parents=True)
+    (temp / "pytest-0" / "made.txt").write_text("x\n")
+    assert conftest.checkout_state(str(repo), (str(temp),)) == was
+    (repo / ".tmp-runs" / "stray.txt").write_text("x\n")
+    assert conftest.checkout_state(str(repo), (str(temp),))["status"] != was["status"]
 
 
 def test_the_incident_a_release_test_run_inside_a_dirty_checkout_leaves_it_untouched(
