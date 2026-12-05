@@ -264,9 +264,6 @@ def test_a_merge_killed_before_its_own_comparison_is_compared_by_the_heartbeat(
         )
         watch.tick(conn)
 
-    # The review is withdrawn meanwhile: only the intent's checked head is accepted.
-    conn.execute("DELETE FROM reviews WHERE task_id = ?", (ids[0],))
-    conn.commit()
     heartbeat_sees(OTHER)
     assert not store.get_task(conn, ids[0])["merged_sha"]
     assert _unchecked_events(conn, ids[0])[-1]["checked"] == f"{101:040x}"
@@ -870,3 +867,387 @@ def test_a_worktree_removed_under_a_task_is_said_once_with_what_to_run(home, tmp
     out = io.StringIO()  # a look says the one that stands, and writes nothing
     watch.run(interval=1, once=True, out=out)
     assert f"task {task_id}'s worktree {path} is gone" in out.getvalue()
+
+
+# --------------------------------------------------------------------------- #
+# Verdict 30: nothing starts a task the tick marked; a person's resume carries the queue
+# --------------------------------------------------------------------------- #
+
+
+def _until(predicate, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.03)
+    raise AssertionError("timed out waiting")
+
+
+def _status(task_id: int) -> str:
+    return store.get_task(init_db(), task_id)["status"]
+
+
+def _typed(conn, task_id: int, kind: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id", (task_id, kind)
+    ).fetchall()
+    return [json.loads(r["payload"]) for r in rows]
+
+
+def _finished_task(source_repo) -> tuple[Supervisor, int]:
+    from middle_manager import repos
+
+    added = repos.add_repo(source_repo)
+    sup = Supervisor()
+    task_id = sup.dispatch_task(
+        repo=added.name, title="real task", instructions="do it", provider="fake"
+    )["task_id"]
+    _until(lambda: _status(task_id) == "worker_done")
+    _until(lambda: not store.live_runners_for_task(init_db(), task_id))
+    return sup, task_id
+
+
+def _settle(task_id: int) -> None:
+    _until(lambda: _status(task_id) != "in_progress", timeout=30)
+    _until(lambda: not store.live_runners_for_task(init_db(), task_id), timeout=30)
+    time.sleep(0.3)
+    _until(lambda: not store.live_runners_for_task(init_db(), task_id), timeout=30)
+
+
+def test_the_tick_that_marks_an_orphan_never_relaunches_it_through_a_deferred_steer(
+    mm_home, source_repo
+) -> None:
+    """A steer queued under an earlier supervisor whose delivery was refused (deferred,
+    retried every minute), then that supervisor and its worker died. The tick marks the
+    task needs_recovery and does not resume it; the person's `mm resume` carries the steer."""
+    first, task_id = _finished_task(source_repo)
+    first.STOP_DRAIN_SECONDS = 0.0
+    first.shutdown()
+    conn = init_db()
+    run_id = store.get_task(conn, task_id)["run_id"]
+    store.set_task_status(conn, task_id, "in_progress")
+    runner = f"old-{task_id}"
+    store.register_runner(conn, runner_id=runner, task_id=task_id, provider="fake")
+    store.update_runner(
+        conn, runner, pid=_dead_pid(), pid_started="Thu Dec  3 00:00:00 2026", status="running"
+    )
+    steer = store.append_event(
+        conn,
+        kind="steer",
+        payload={"task_id": task_id, "mode": "checkpoint_pending", "message": "also this"},
+        run_id=run_id,
+        task_id=task_id,
+    )
+    store.append_event(
+        conn,
+        kind="continuation_deferred",
+        payload={
+            "task_id": task_id,
+            "kind": "steer",
+            "reason": "worker capacity is full",
+            "reason_code": "capacity",
+            "steer_events": [steer],
+        },
+        run_id=run_id,
+        task_id=task_id,
+    )
+    resumed_before = len(_typed(conn, task_id, "resumed"))
+    server = SupervisorServer()
+    _tick(server)
+    _tick(server)
+    assert _status(task_id) == "needs_recovery"
+    assert _typed(conn, task_id, "resumed")[resumed_before:] == [], "the tick relaunched it"
+    assert server.supervisor._all_terminal(run_id) is True, "nothing restarts it by itself"
+
+    server.supervisor.resume_task(task_id)  # what `mm resume N` runs
+    try:
+        carried = _typed(conn, task_id, "resumed")[-1]
+        assert steer in (carried.get("steer_events") or []), carried
+        assert "also this" in (carried.get("message") or "")
+    finally:
+        _settle(task_id)
+
+
+def test_an_automatic_launch_never_starts_a_task_that_needs_recovery(mm_home) -> None:
+    from middle_manager.supervisor.core import LaunchRefused
+
+    conn = init_db()
+    run_id = store.create_run(conn, "objective")
+    task_id = store.add_task(conn, run_id=run_id, title="needs a person")
+    store.set_task_status(conn, task_id, "needs_recovery")
+    sup = Supervisor()
+    with pytest.raises(LaunchRefused) as refused:
+        sup.resume_task(task_id, "go", continuation={"steer_events": []}, plan_gate=False)
+    assert refused.value.code == "needs_recovery"
+    sup._defer_continuation(
+        conn, task_id=task_id, run_id=run_id, kind="steer", reason="x", reason_code="worktree"
+    )
+    assert _typed(conn, task_id, "continuation_deferred") == [], "a deferral a tick retries"
+
+
+# --------------------------------------------------------------------------- #
+# Verdict 30 M2: the command the worktree line names works after `rm -rf`
+# --------------------------------------------------------------------------- #
+
+
+def test_resume_after_rm_rf_clears_the_stale_registration_and_says_so(mm_home, source_repo) -> None:
+    import shutil
+
+    sup, task_id = _finished_task(source_repo)
+    conn = init_db()
+    path = store.get_task(conn, task_id)["worktree_path"]
+    shutil.rmtree(path)  # removed outside mm; git still lists it
+    line = watch.render(watch.tick(conn, announce=False))
+    assert f"`mm resume {task_id}` rebuilds it from its branch" in line
+    reply = sup.resume_task(task_id, "carry on")
+    try:
+        rebuilt = reply["worktree_rebuilt"]
+        assert rebuilt["stale_registration_cleared"] is True
+        assert "stale registration was cleared" in rebuilt["summary"]
+    finally:
+        _settle(task_id)
+
+
+def test_the_worktree_line_names_mm_answer_for_a_blocked_task() -> None:
+    said = watch.describe_missing_worktree({"task_id": 7, "status": "blocked", "path": "/x"})
+    assert "`mm answer 7 --answer" in said and "`mm resume 7`" not in said
+
+
+def test_a_worktree_gone_again_at_the_same_path_is_said_again(home, tmp_path) -> None:
+    conn = home
+    task_id = _task(conn, tmp_path, "harness/twice", "worker_done", pr=False)
+    path = store.get_task(conn, task_id)["worktree_path"]
+    store.add_lease(
+        conn,
+        lease_id="lease-2",
+        repo_id=None,
+        task_id=task_id,
+        branch="harness/twice",
+        worktree_path=path,
+        base_sha=None,
+        backend="git",
+    )
+    store.update_task_fields(conn, task_id, lease_id="lease-2")
+    os.rmdir(path)
+    watch.tick(conn)
+    watch.tick(conn)
+    assert len(_typed(conn, task_id, watch.WORKTREE_MISSING_EVENT)) == 1
+    os.mkdir(path)
+    watch.tick(conn)
+    os.rmdir(path)
+    watch.tick(conn)
+    assert len(_typed(conn, task_id, watch.WORKTREE_MISSING_EVENT)) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Verdict 30 M3: a half-reported merge is read again, not cached
+# --------------------------------------------------------------------------- #
+
+
+def test_a_merge_reported_without_its_merge_commit_is_read_again(home, tmp_path, monkeypatch):
+    conn = home
+    task_id = _task(conn, tmp_path, "harness/half", "delivered")
+    approve_pinned(conn, task_id, REVIEWED)
+    row = {
+        "number": 779,
+        "state": "MERGED",
+        "mergedAt": "2026-12-04T18:00:00Z",
+        "mergeCommit": None,
+        "headRefOid": REVIEWED,
+        "baseRefName": "main",
+    }
+    monkeypatch.setattr(
+        watch,
+        "_run_gh",
+        lambda args, cwd=None: (0, json.dumps([row])) if args[1] == "list" else (0, "[]"),
+    )
+    settled: dict = {}
+    snap = watch.tick(conn, settled_prs=settled)
+    settled = watch.settled_index(settled, snap["prs"])
+    assert not store.get_task(conn, task_id)["merged_sha"]
+    assert settled == {}, "a half answer was cached"
+    row["mergeCommit"] = {"oid": MERGE}
+    watch.tick(conn, settled_prs=settled)
+    assert store.get_task(conn, task_id)["merged_sha"] == MERGE
+
+
+# --------------------------------------------------------------------------- #
+# Verdict 30 M4: the accepted heads follow the review history, newest word last
+# --------------------------------------------------------------------------- #
+
+
+def _review(conn, task_id: int, verdict: str, head: str) -> None:
+    conn.execute(
+        "INSERT INTO reviews (task_id, base_sha, head_sha, verdict, findings, note, created_at)"
+        " VALUES (?, ?, ?, ?, '', '', '2026-12-04T03:00:00+00:00')",
+        (task_id, "1" * 40, head, verdict),
+    )
+    conn.commit()
+    store.append_event(
+        conn,
+        kind="review_requested" if verdict == "changes_requested" else "reviewed",
+        payload={"task_id": task_id, "verdict": verdict, "head_sha": head, "pinned": True},
+        task_id=task_id,
+    )
+
+
+def test_an_old_merge_intent_does_not_outlive_a_later_review(home, tmp_path) -> None:
+    conn = home
+    task_id = _task(conn, tmp_path, "harness/second-thoughts", "worker_done")
+    approve_pinned(conn, task_id, REVIEWED)
+    store.append_event(
+        conn,
+        kind=stack_merge.MERGE_INTENT_EVENT,
+        payload={"task_id": task_id, "pr": 779, "checked_head": REVIEWED, "how": "merge"},
+        task_id=task_id,
+    )
+    assert stack_merge.accepted_heads(conn, task_id) == {REVIEWED}
+    _review(conn, task_id, "changes_requested", REVIEWED)
+    assert stack_merge.accepted_heads(conn, task_id) == set()
+    _review(conn, task_id, "approved", "2" * 40)  # a different head approved later
+    assert stack_merge.accepted_heads(conn, task_id) == {"2" * 40}, "the old intent counted"
+
+
+# --------------------------------------------------------------------------- #
+# Verdict 30 ruling: NOT RECORDED is said when first seen, then at most hourly
+# --------------------------------------------------------------------------- #
+
+
+def test_the_heartbeat_says_an_unrecorded_merge_once_then_hourly_and_looks_always(
+    home, tmp_path, monkeypatch, capsys
+) -> None:
+    conn = home
+    monkeypatch.setattr(watch, "supervisor_down", lambda: None)
+    task_id = _task(conn, tmp_path, "harness/loud", "delivered")
+    approve_pinned(conn, task_id, REVIEWED)
+    _forge(monkeypatch, head=OTHER)
+    out = io.StringIO()
+    naps: list[float] = []
+
+    def sleep(_seconds: float) -> None:
+        naps.append(_seconds)
+        if len(naps) == 12:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        watch.run(interval=300, out=out, sleep=sleep)
+    assert out.getvalue().count("NOT RECORDED") == 1, out.getvalue()
+    assert len(_unchecked_events(conn, task_id)) == 1
+
+    # An hour on, it is said again, with how long it has stood.
+    item = {
+        "task_id": task_id,
+        "pr": 779,
+        "unchecked": True,
+        "merged_head": OTHER,
+        "since": "2026-12-04T00:00:00+00:00",
+    }
+    base = {"in_flight": [], "needs_me": [], "new_events": {}, "pr_changes": [], "prs": []}
+    said: dict = {}
+    first = {**base, "unrecorded_merges": [item]}
+    watch._pace_unrecorded(first, said, 100.0)
+    soon = {**base, "unrecorded_merges": [item]}
+    watch._pace_unrecorded(soon, said, 200.0)
+    later = {**base, "unrecorded_merges": [item]}
+    watch._pace_unrecorded(later, said, 100.0 + watch.UNRECORDED_REMINDER_SECONDS)
+    assert [len(s["unrecorded_merges"]) for s in (first, soon, later)] == [1, 0, 1]
+    assert soon["idle"] is True
+    assert "NOT RECORDED (standing" in watch._describe_unchecked(later["unrecorded_merges"][0])
+
+    for _ in range(2):  # a look, status and health say it every time
+        look = io.StringIO()
+        watch.run(interval=1, once=True, out=look)
+        assert "NOT RECORDED" in look.getvalue()
+        assert "records it)" not in look.getvalue()
+        cli.main(["status"])
+        assert "NOT RECORDED" in capsys.readouterr().out
+        cli.main(["health"])
+        assert "NOT RECORDED" in capsys.readouterr().out
+
+
+def test_recording_the_merge_by_hand_closes_its_to_do(home, tmp_path, monkeypatch) -> None:
+    from middle_manager import board, delivery
+
+    conn = home
+    task_id = _task(conn, tmp_path, "harness/by-hand", "delivered")
+    approve_pinned(conn, task_id, REVIEWED)
+    _forge(monkeypatch, head=OTHER)
+    watch.tick(conn)
+    assert any("UNCHECKED HEAD" in t["text"] for t in board.open_todos(conn))
+    delivery.record_merged(task_id, MERGE)
+    assert not any("UNCHECKED HEAD" in t["text"] for t in board.open_todos(conn))
+    assert watch.standing_unchecked_merges(conn) == []
+
+
+# --------------------------------------------------------------------------- #
+# Verdict 30 low items
+# --------------------------------------------------------------------------- #
+
+
+def test_doctor_calls_a_busy_supervisor_busy_not_stopped(mm_home, capsys) -> None:
+    import socket
+
+    from middle_manager.supervisor.server import default_socket_path
+
+    init_db()
+    path = default_socket_path()
+    if os.path.exists(path):
+        os.unlink(path)
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.bind(path)
+    sock.listen(8)  # accepts, never answers
+    try:
+        assert cli.main(["doctor"]) == 1
+        out = capsys.readouterr().out
+        assert "did not answer" in out.splitlines()[0]
+        assert "supervisor: [FAILED] did not answer" in out
+        assert "not running — `mm supervisor start`" not in out
+    finally:
+        sock.close()
+        os.unlink(path)
+
+
+def test_a_dead_row_beside_a_live_worker_of_the_same_task_marks_nothing(mm_home, request):
+    conn = init_db()
+    _run_id, task_id = _orphan(conn, _dead_pid(), started="Thu Dec  3 00:00:00 2026")
+    alive = _live(request)
+    store.register_runner(conn, runner_id="old-live", task_id=task_id, provider="fake")
+    store.update_runner(
+        conn,
+        "old-live",
+        pid=alive.pid,
+        pid_started=procs.process_started(alive.pid),
+        status="running",
+    )
+    _tick(SupervisorServer())
+    assert _status(task_id) == "in_progress"
+    assert _errors(conn, task_id) == []
+    assert [r["id"] for r in store.live_runners_for_task(conn, task_id)] == ["old-live"]
+
+
+def test_a_blocked_task_its_thread_is_about_to_answer_is_not_all_terminal(
+    mm_home, source_repo, monkeypatch
+) -> None:
+    from middle_manager import decisions, repos
+
+    added = repos.add_repo(source_repo)
+    sup = Supervisor()
+    conn = init_db()
+    decisions.record_decision(conn, question="which database?", answer="postgres", scope="global")
+    seen: list[bool] = []
+    real = sup._maybe_auto_answer
+
+    def look_then_answer(spec, question):
+        seen.append(sup._all_terminal(spec.run_id))
+        return real(spec, question)
+
+    monkeypatch.setattr(sup, "_maybe_auto_answer", look_then_answer)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="ASK:which database?", provider="fake"
+    )["task_id"]
+    _until(lambda: bool(seen))
+    _until(lambda: bool(_typed(init_db(), task_id, "resumed")))
+    try:
+        assert seen[0] is False
+    finally:
+        _settle(task_id)

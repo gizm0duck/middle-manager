@@ -72,6 +72,16 @@ OPEN_PR = {
     "baseRefName": "main",
 }
 
+#: A complete merged answer: only one with its merge commit and its head is kept
+#: between ticks (a half answer is read again).
+MERGED_PR = {
+    **OPEN_PR,
+    "state": "MERGED",
+    "mergedAt": "2026-12-04T18:00:00Z",
+    "mergeCommit": {"oid": "c" * 40},
+    "headRefOid": "1" * 40,
+}
+
 
 def test_tick_reports_owed_tasks_new_events_and_the_ledger(home) -> None:
     conn = home
@@ -268,7 +278,7 @@ def test_a_merged_pull_request_is_news_once_and_then_never_asked_about_again(
     settled = watch.settled_index(None, first["prs"])
     assert settled == {}  # an open pull request has not stopped moving
 
-    calls = fake_forge(monkeypatch, pr={**OPEN_PR, "state": "MERGED"})
+    calls = fake_forge(monkeypatch, pr=MERGED_PR)
     second = watch.tick(conn, previous_prs=watch.pr_index(first["prs"]), settled_prs=settled)
     line = watch.render(second)
     assert "changed: PR #779 open -> merged" in line
@@ -394,7 +404,7 @@ def test_record_merged_is_idempotent_for_a_racing_second_writer(
 def test_run_stops_polling_a_pull_request_once_it_has_landed(home, tmp_path, monkeypatch) -> None:
     conn = home
     delivered_task(conn, tmp_path, "harness/landed")
-    calls = fake_forge(monkeypatch, pr={**OPEN_PR, "state": "MERGED"})
+    calls = fake_forge(monkeypatch, pr=MERGED_PR)
     out = io.StringIO()
     naps: list[float] = []
 
@@ -713,7 +723,7 @@ def test_a_merged_pull_request_stays_settled_for_good(home, tmp_path, monkeypatc
     conn = home
     clock = _clock(monkeypatch, start=0.0)
     delivered_task(conn, tmp_path, "harness/merged-for-good")
-    fake_forge(monkeypatch, pr={**OPEN_PR, "state": "MERGED"})
+    fake_forge(monkeypatch, pr=MERGED_PR)
     settled = watch.settled_index(None, watch.tick(conn)["prs"])
     clock[0] += 10 * RECHECK
     assert "harness/merged-for-good" in watch.settled_index(settled, [])

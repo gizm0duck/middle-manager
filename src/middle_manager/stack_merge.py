@@ -319,35 +319,54 @@ def record_intent(conn, layer, head: str, *, how: str) -> None:
 def accepted_heads(conn, task_id: int) -> set[str]:
     """Every head a merge of this task's pull request may land at without a new look.
 
-    The head the newest review approved (pinned or not: the deliver gate bound it
-    to the head it delivered), each head mm's own update-branch made from it, and
-    the head the newest merge intent was checked at. Empty when the newest review
-    is not an approval, or there is none: then nothing that merges was reviewed.
+    Built from the task's history in order, so the newest word wins: an approval
+    accepts the head it names (pinned or not: the deliver gate bound it to the head
+    it delivered) and drops whatever an older review or intent accepted; each
+    `gh pr update-branch` mm made from an accepted head accepts the commit it made;
+    a merge intent accepts the head it was checked at; a review that requests
+    changes accepts nothing until the next approval. Empty too while the newest row
+    in the reviews table is not an approval, or there is none: then nothing that
+    merges was reviewed.
     """
-    heads: set[str] = set()
     review = conn.execute(
         "SELECT verdict, head_sha FROM reviews WHERE task_id = ? ORDER BY id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     reviewed = _full(review["head_sha"]) if review is not None else None
-    if reviewed and review["verdict"] == "approved":
-        event = conn.execute(
-            "SELECT id FROM events WHERE task_id = ? AND kind = 'reviewed' "
-            "ORDER BY id DESC LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        heads |= _updated_heads(conn, task_id, reviewed, int(event["id"]) if event else 0)
-    intent = conn.execute(
-        "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+    if not reviewed or review["verdict"] != "approved":
+        return set()
+    rows = conn.execute(
+        "SELECT kind, payload FROM events WHERE task_id = ? AND kind IN "
+        "('reviewed', 'review_requested', 'pr_branch_updated', ?) ORDER BY id",
         (task_id, MERGE_INTENT_EVENT),
-    ).fetchone()
-    if intent is not None:
+    ).fetchall()
+    # An approval from before review events were written has no event: it starts
+    # the history, as the reviews table's newest row.
+    if not any(r["kind"] in ("reviewed", "review_requested") for r in rows):
+        heads: set[str] = {reviewed}
+    else:
+        heads = set()
+    for row in rows:
         try:
-            checked = _full((json.loads(intent["payload"] or "{}") or {}).get("checked_head"))
+            payload = json.loads(row["payload"] or "{}") or {}
         except (TypeError, ValueError):
-            checked = None
-        if checked:
-            heads.add(checked)
+            continue
+        if not isinstance(payload, dict):
+            continue
+        kind = row["kind"]
+        if kind == "reviewed":
+            approved = _full(payload.get("head_sha"))
+            heads = {approved} if approved else set()
+        elif kind == "review_requested":
+            heads = set()
+        elif kind == "pr_branch_updated":
+            start, made = _full(payload.get("from")), _full(payload.get("to"))
+            if start in heads and made:
+                heads.add(made)
+        else:
+            checked = _full(payload.get("checked_head"))
+            if checked:
+                heads.add(checked)
     return heads
 
 
@@ -366,6 +385,43 @@ def expected_head(conn, task_id: int) -> str | None:
             head = None
         if head:
             return head
+    return None
+
+
+def close_unchecked_todos(conn, task_id: int) -> list[int]:
+    """Close the to-dos an unchecked merge of this task opened: its merge is now recorded."""
+    from middle_manager import board
+
+    closed: list[int] = []
+    for row in conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = ?",
+        (task_id, UNCHECKED_MERGE_EVENT),
+    ).fetchall():
+        try:
+            todo = (json.loads(row["payload"] or "{}") or {}).get("todo")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not isinstance(todo, int):
+            continue
+        current = store.get_todo(conn, todo)
+        if current is not None and current["status"] == "open":
+            board.done(todo, conn=conn)
+            closed.append(todo)
+    return closed
+
+
+def unchecked_since(conn, task_id: int, pr: object, landed: object) -> str | None:
+    """When the unchecked merge of this pull request at this head was first said, or None."""
+    for row in conn.execute(
+        "SELECT payload, created_at FROM events WHERE task_id = ? AND kind = ? ORDER BY id",
+        (task_id, UNCHECKED_MERGE_EVENT),
+    ).fetchall():
+        try:
+            before = json.loads(row["payload"] or "{}") or {}
+        except (TypeError, ValueError):
+            continue
+        if before.get("pr") == pr and before.get("merged_head") == landed:
+            return str(row["created_at"])
     return None
 
 
@@ -1232,6 +1288,7 @@ def unchecked_merge(
             if before.get("pr") == pr and before.get("merged_head") == landed:
                 return said  # already said and on the ledger
         task = store.get_task(conn, task_id)
+        todo = board.add(said, task_id=task_id if task is not None else None, conn=conn)
         store.append_event(
             conn,
             kind=UNCHECKED_MERGE_EVENT,
@@ -1241,13 +1298,13 @@ def unchecked_merge(
                 "checked": checked,
                 "merged_head": landed,
                 "merge_commit": merge_commit,
+                "todo": todo,
                 "said": said,
                 "summary": said,
             },
             run_id=task["run_id"] if task is not None else None,
             task_id=task_id,
         )
-        board.add(said, conn=conn)
     except Exception:  # noqa: BLE001 - the line is still said if the record fails
         pass
     return said

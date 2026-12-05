@@ -237,8 +237,25 @@ CLOSED_RECHECKS_PER_TICK = 5
 
 
 def is_settled(entry: dict[str, Any]) -> bool:
-    """Has this pull request stopped moving for now? Merged is final; closed is rechecked."""
-    return bool(entry.get("known")) and entry.get("state") in ("MERGED", "CLOSED")
+    """Has this pull request stopped moving for now? Merged is final; closed is rechecked.
+
+    Only a complete answer settles: a merge with its merge commit and its head. The
+    forge fills the merge commit a moment after the state flips, so a half answer is
+    read again on the next tick instead of being kept for the life of the process.
+    """
+    if not entry.get("known"):
+        return False
+    if entry.get("state") == "CLOSED":
+        return True
+    if entry.get("state") != "MERGED" or entry.get("merged") is not True:
+        return False
+    merged_sha, head = entry.get("merge_commit"), entry.get("head")
+    return (
+        isinstance(merged_sha, str)
+        and _SHA_RE.fullmatch(merged_sha) is not None
+        and isinstance(head, str)
+        and re.fullmatch(r"[0-9a-fA-F]{12,40}", head) is not None
+    )
 
 
 def pr_states(
@@ -437,25 +454,21 @@ def tick(
         if not isinstance(merged_sha, str) or not _SHA_RE.fullmatch(merged_sha):
             continue
         if not announce:
-            # Merged on the forge and not on the record: a duty until it is recorded.
-            unrecorded.append(
-                {"task_id": int(entry["task_id"]), "pr": entry.get("pr"), "unchecked": False}
-            )
+            # Merged on the forge and not on the record: a duty until it is recorded. A
+            # look compares too, reading only, so it says what the heartbeat will do.
+            if _head_accepted(conn, entry):
+                unrecorded.append(
+                    {"task_id": int(entry["task_id"]), "pr": entry.get("pr"), "unchecked": False}
+                )
+            else:
+                unrecorded.append(_unchecked_item(conn, entry, merged_sha))
             continue
         # Compared before it is recorded: the head that merged must be one that was
         # reviewed (or checked by the merge call's intent). A merge of anything else
         # is said loudly, once, and the task is not marked delivered.
         unchecked = _unchecked(conn, entry, merged_sha)
         if unchecked is not None:
-            unrecorded.append(
-                {
-                    "task_id": int(entry["task_id"]),
-                    "pr": entry.get("pr"),
-                    "unchecked": True,
-                    "merged_head": entry.get("head"),
-                    "merge_commit": merged_sha,
-                }
-            )
+            unrecorded.append(_unchecked_item(conn, entry, merged_sha))
             continue
         from middle_manager.delivery import DeliveryError, record_merged
 
@@ -525,6 +538,7 @@ def tick(
     try:
         missing = missing_worktrees(conn)
         if announce:
+            note_worktrees_back(conn, missing)
             note_missing_worktrees(conn, missing)
     except Exception:  # noqa: BLE001 - a missing folder must never take the heartbeat down
         missing = []
@@ -611,6 +625,29 @@ def tick(
     return snapshot
 
 
+def _head_accepted(conn: sqlite3.Connection, entry: dict[str, Any]) -> bool:
+    """Did this pull request merge at a head mm accepted? Reads only."""
+    from middle_manager import stack_merge
+
+    accepted = stack_merge.accepted_heads(conn, int(entry["task_id"]))
+    return stack_merge.landed_on_accepted(entry.get("head"), accepted)
+
+
+def _unchecked_item(conn: sqlite3.Connection, entry: dict[str, Any], merged_sha: str) -> dict:
+    """What a line says about a merge at a head nobody reviewed, with when it was first said."""
+    from middle_manager import stack_merge
+
+    task_id = int(entry["task_id"])
+    return {
+        "task_id": task_id,
+        "pr": entry.get("pr"),
+        "unchecked": True,
+        "merged_head": entry.get("head"),
+        "merge_commit": merged_sha,
+        "since": stack_merge.unchecked_since(conn, task_id, entry.get("pr"), entry.get("head")),
+    }
+
+
 def _unchecked(conn: sqlite3.Connection, entry: dict[str, Any], merged_sha: str) -> str | None:
     """Why the head this pull request merged at was never checked, or None when it was.
 
@@ -625,8 +662,7 @@ def _unchecked(conn: sqlite3.Connection, entry: dict[str, Any], merged_sha: str)
     from middle_manager import stack_merge
 
     task_id = int(entry["task_id"])
-    accepted = stack_merge.accepted_heads(conn, task_id)
-    if stack_merge.landed_on_accepted(entry.get("head"), accepted):
+    if _head_accepted(conn, entry):
         return None
     return stack_merge.unchecked_merge(
         task_id,
@@ -664,10 +700,17 @@ def missing_worktrees(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 def describe_missing_worktree(item: dict[str, Any]) -> str:
     task_id = item["task_id"]
+    if item.get("status") == "blocked":
+        # A blocked task waits on an answer: a bare resume is refused, the answer is not.
+        rebuild = (
+            f'`mm answer {task_id} --answer "..."` rebuilds it from its branch and gives '
+            "the worker your answer"
+        )
+    else:
+        rebuild = f"`mm resume {task_id}` rebuilds it from its branch and starts the worker"
     return (
         f"task {task_id}'s worktree {item['path']} is gone (removed outside mm): "
-        f"`mm resume {task_id}` rebuilds it from its branch and starts the worker, or "
-        f'`mm task close {task_id} --reason "..."` lets the task go'
+        f'{rebuild}, or `mm task close {task_id} --reason "..."` lets the task go'
     )
 
 
@@ -676,12 +719,7 @@ def note_missing_worktrees(conn: sqlite3.Connection, missing: list[dict[str, Any
     from middle_manager.state import store
 
     for item in missing:
-        said = conn.execute(
-            "SELECT 1 FROM events WHERE task_id = ? AND kind = ? "
-            "AND json_extract(payload, '$.path') = ? LIMIT 1",
-            (item["task_id"], WORKTREE_MISSING_EVENT, item["path"]),
-        ).fetchone()
-        if said is not None:
+        if _absence_said(conn, item["task_id"], item["path"]):
             continue
         task = store.get_task(conn, item["task_id"])
         store.append_event(
@@ -690,6 +728,86 @@ def note_missing_worktrees(conn: sqlite3.Connection, missing: list[dict[str, Any
             payload={**item, "summary": describe_missing_worktree(item)},
             run_id=task["run_id"] if task is not None else None,
             task_id=item["task_id"],
+        )
+
+
+def standing_unchecked_merges(conn: sqlite3.Connection) -> list[str]:
+    """Every merge refused as unchecked whose task's merge is still not recorded, said whole.
+
+    Read from the events the refusal wrote once, so `mm status` and `mm health` say each
+    one on every look, with how long it has stood, until `mm deliver N --merged` records it.
+    """
+    rows = conn.execute(
+        "SELECT e.task_id, e.payload, e.created_at FROM events e JOIN tasks t ON t.id = e.task_id "
+        "WHERE e.kind = 'merged_unchecked_head' AND COALESCE(t.merged_sha, '') = '' "
+        "AND t.status NOT IN ('closed', 'cancelled') ORDER BY e.id"
+    ).fetchall()
+    said: list[str] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}") or {}
+        except (TypeError, ValueError):
+            continue
+        item = {
+            "task_id": int(row["task_id"]),
+            "pr": payload.get("pr"),
+            "unchecked": True,
+            "merged_head": payload.get("merged_head"),
+            "merge_commit": payload.get("merge_commit"),
+            "since": row["created_at"],
+        }
+        said.append(_describe_unchecked(item))
+    return said
+
+
+def _describe_unchecked(item: dict[str, Any]) -> str:
+    commit = item.get("merge_commit") or "<merge sha>"
+    stood = _stood(item.get("since"))
+    return (
+        f"NOT RECORDED{f' (standing {stood})' if stood else ''}: "
+        f"task {item['task_id']} PR #{item['pr']} merged at "
+        f"{str(item.get('merged_head') or 'a head the forge did not report')[:12]}, "
+        f"not a reviewed head; review what merged, then `mm deliver {item['task_id']} "
+        f"--merged {commit}`"
+    )
+
+
+#: Written once when a folder said missing is back at its path, so a later removal
+#: of it is said again.
+WORKTREE_BACK_EVENT = "worktree_back"
+
+
+def _absence_said(conn: sqlite3.Connection, task_id: int, path: str) -> bool:
+    """Is the current absence of this task's worktree at ``path`` already said?"""
+    rows = conn.execute(
+        "SELECT kind FROM events WHERE task_id = ? AND kind IN (?, ?) "
+        "AND json_extract(payload, '$.path') = ? ORDER BY id DESC LIMIT 1",
+        (task_id, WORKTREE_MISSING_EVENT, WORKTREE_BACK_EVENT, path),
+    ).fetchone()
+    return rows is not None and rows["kind"] == WORKTREE_MISSING_EVENT
+
+
+def note_worktrees_back(conn: sqlite3.Connection, missing: list[dict[str, Any]]) -> None:
+    """Close each said absence whose folder is back, so the next removal is said again."""
+    from middle_manager.state import store
+
+    gone = {(item["task_id"], item["path"]) for item in missing}
+    rows = conn.execute(
+        "SELECT DISTINCT task_id, json_extract(payload, '$.path') AS path FROM events "
+        "WHERE kind = ?",
+        (WORKTREE_MISSING_EVENT,),
+    ).fetchall()
+    for row in rows:
+        task_id, path = int(row["task_id"]), row["path"]
+        if not path or (task_id, path) in gone or not os.path.isdir(path):
+            continue
+        if not _absence_said(conn, task_id, path):
+            continue
+        store.append_event(
+            conn,
+            kind=WORKTREE_BACK_EVENT,
+            payload={"task_id": task_id, "path": path},
+            task_id=task_id,
         )
 
 
@@ -769,7 +887,7 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
     if snapshot["new_events"] or snapshot["pr_changes"] or snapshot.get("recorded_merges"):
         return False
     if snapshot.get("unrecorded_merges") or snapshot.get("worktrees_gone"):
-        return False  # named on every tick until it is recorded or seen to
+        return False  # said when due (the heartbeat paces a standing merge to hourly)
     if snapshot.get("supervisor_news"):
         return False
     if snapshot.get("plans") or snapshot.get("notes_expired") or snapshot.get("memory"):
@@ -821,18 +939,12 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | merged: " + landed
     for item in snapshot.get("unrecorded_merges") or []:
         if item.get("unchecked"):
-            commit = item.get("merge_commit") or "<merge sha>"
-            line += (
-                f" | NOT RECORDED: task {item['task_id']} PR #{item['pr']} merged at "
-                f"{str(item.get('merged_head') or 'a head the forge did not report')[:12]}, "
-                f"not a reviewed head; review what merged, then `mm deliver {item['task_id']} "
-                f"--merged {commit}`"
-            )
+            line += " | " + _describe_unchecked(item)
         else:
             line += (
                 f" | merged on the forge, not recorded in mm: task {item['task_id']} "
-                f"PR #{item['pr']} (the heartbeat compares it with the reviewed head and "
-                "records it)"
+                f"PR #{item['pr']} (it merged at the reviewed head; the heartbeat records "
+                "it at its next tick)"
             )
     if snapshot.get("worktrees_gone"):
         line += " | " + "; ".join(snapshot["worktrees_gone"])
@@ -1102,6 +1214,48 @@ def run(
             os.close(lock_fd)  # closing drops the flock
 
 
+#: How often the heartbeat says again a merge it would not record, while it stands.
+UNRECORDED_REMINDER_SECONDS = 3600.0
+
+
+def _pace_unrecorded(snapshot: dict[str, Any], said: dict[tuple, float], now: float) -> None:
+    """Keep in this tick's line only the unrecorded merges due to be said.
+
+    The event and the to-do are written once; the heartbeat's line says a merge it
+    would not record when it first sees it, then at most once an hour while it stands,
+    with how long it has stood. A line every tick trains the reader to stop reading.
+    `mm watch --once`, `mm status` and `mm health` say it every time.
+    """
+    standing = snapshot.get("unrecorded_merges") or []
+    due: list[dict[str, Any]] = []
+    for item in standing:
+        key = (item.get("task_id"), item.get("pr"), item.get("merged_head"), item.get("unchecked"))
+        last = said.get(key)
+        if last is None or now - last >= UNRECORDED_REMINDER_SECONDS:
+            said[key] = now
+            due.append(item)
+    snapshot["unrecorded_standing"] = standing
+    snapshot["unrecorded_merges"] = due
+    snapshot["idle"] = is_idle(snapshot)
+
+
+def _stood(since: object) -> str | None:
+    """How long something said at ``since`` (ISO time) has stood, or None under a minute."""
+    if not since:
+        return None
+    try:
+        then = datetime.fromisoformat(str(since))
+    except ValueError:
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    minutes = int((datetime.now(UTC) - then).total_seconds() // 60)
+    if minutes < 1:
+        return None
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+
 def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int:
     conn = init_db()
     newest = max_event_id(conn)
@@ -1114,6 +1268,8 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
     settled: dict[str, dict[str, Any]] = {}
     idle_ticks = 0
     down_said = False
+    # When this heartbeat last said each merge it would not record (monotonic seconds).
+    unrecorded_said: dict[tuple, float] = {}
 
     def emit(snapshot: dict[str, Any], text: str) -> None:
         line = json.dumps(snapshot, default=str) if as_json else text
@@ -1134,6 +1290,8 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         since = snapshot["last_event_id"]
         previous = pr_index(snapshot["prs"])
         settled = settled_index(settled, snapshot["prs"])
+        if not once:
+            _pace_unrecorded(snapshot, unrecorded_said, time.monotonic())
         # A supervisor that is not running is said first: by a look every time, by
         # the heartbeat once each time it goes down (said again if it comes back and
         # goes down again).

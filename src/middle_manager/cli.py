@@ -2030,6 +2030,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
     heartbeat = [
         r.note() for r in (daemon.recorded("watch"), daemon.recorded(watch.FOLLOWER)) if r.unproven
     ]
+    from middle_manager.state import init_db as _init_db
+
+    unrecorded = watch.standing_unchecked_merges(_init_db())
     if args.json:
         print(
             json.dumps(
@@ -2046,11 +2049,14 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "supervisor_outdated": outdated,
                     "supervisor_not_running": down,
                     "heartbeat_unproven": heartbeat,
+                    "merges_not_recorded": unrecorded,
                 },
                 indent=2,
             )
         )
         return 0
+    for said in unrecorded:
+        print(f"merge: {said}")
     print(health.describe_claude_tools(tools))
     for entry in drift:
         print(health.describe_drift(entry))
@@ -2857,6 +2863,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         from middle_manager import watch as _watch
 
         print(_heartbeat_line(busy=bool(running or waiting), duties=_watch.duties(conn)))
+        for said in _watch.standing_unchecked_merges(conn):
+            print(f"merge:   {said}")
         nxt = board.next_steps(conn)
         blocked = board.waiting(conn)
         print(f"todos:   {len(nxt)} next, {len(blocked)} waiting")

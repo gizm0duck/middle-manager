@@ -225,7 +225,11 @@ def render_text(data: dict) -> str:
     if first:
         lines.append(first)
     lines.append(f"mm home:   {data['mm_home']}")
-    if data.get("supervisor_not_running"):
+    down = data.get("supervisor_not_running")
+    if down and "did not answer" in down:
+        # It holds its socket and is busy or hung: `mm supervisor start` is refused.
+        lines.append("supervisor: [FAILED] did not answer — `mm supervisor status` checks it again")
+    elif down:
         lines.append("supervisor: [FAILED] not running — `mm supervisor start`")
     elif "supervisor_not_running" in data:
         lines.append("supervisor: [ok] answering")
