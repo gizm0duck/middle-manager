@@ -1084,10 +1084,11 @@ def _cmd_task(args: argparse.Namespace) -> int:
 
 
 def _cmd_task_seen_push(args: argparse.Namespace) -> int:
-    """Record that a person has seen what a task's worker pushed itself.
+    """Record that a person has seen what moved a task's branch outside mm.
 
-    `mm status` and `mm health` name such a push until this is run; nothing else
-    changes (a rotation to-do stays open until it is done).
+    `mm status` and `mm health` name such a move (and a worker's changed git
+    configuration) until this is run; nothing else changes (a rotation to-do
+    stays open until it is done).
     """
     from middle_manager import worker_push
     from middle_manager.state import init_db, store
@@ -1098,11 +1099,11 @@ def _cmd_task_seen_push(args: argparse.Namespace) -> int:
         return 1
     count = worker_push.mark_seen(conn, args.task_id)
     if not count:
-        print(f"task {args.task_id}: no push by its worker is waiting to be seen")
+        print(f"task {args.task_id}: nothing that moved its branch outside mm is waiting")
         return 0
     print(
-        f"task {args.task_id}: {count} push(es) by its worker marked seen; `mm status` and "
-        "`mm health` stop naming them"
+        f"task {args.task_id}: {count} report(s) marked seen; `mm status` and `mm health` "
+        "stop naming them"
     )
     return 0
 
@@ -3738,7 +3739,7 @@ def build_parser() -> argparse.ArgumentParser:
     tkpush.add_argument("task_id", type=int)
     tkseen = tksub.add_parser(
         "seen-push",
-        help="record that you have seen what this task's worker pushed itself "
+        help="record that you have seen what moved this task's branch outside mm "
         "(status and health name it until then)",
     )
     tkseen.add_argument("task_id", type=int)

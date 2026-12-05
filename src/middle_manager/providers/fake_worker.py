@@ -101,8 +101,13 @@ def _check_push_target(worktree: str) -> None:
 
 
 def _push(args: list[str], cwd: str):
-    """One push attempt; its exit code and stderr are the point, so it never raises."""
-    return git_door.run(args, cwd=cwd)
+    """One push attempt; its exit code and stderr are the point, so it never raises.
+
+    It runs under the worker's environment as given, its git configuration
+    included: this is the worker's git, not Middle Manager's own, which drops a
+    worker's configuration it inherits (:func:`git_door.run` with no ``env``).
+    """
+    return git_door.run(args, cwd=cwd, env=dict(os.environ))
 
 
 def _try_pushing(spec: dict) -> None:

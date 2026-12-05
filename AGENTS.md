@@ -55,7 +55,9 @@ Review the exact commit that will be pushed. `mm deliver` refuses unless an
 approved review is bound to the current head SHA. Workers get no forge CLI, are
 told not to push, and their git refuses a push (`middle_manager.worker_push`): mm
 pushes their lease branch at turn end and at delivery, through the secret-file gate,
-and reports at the end of the turn a push that went around the refusal; under `MM_WORKER` the only `mm` commands they can
+and at the end of every turn gates any tip of the task's branch on the forge that mm
+did not push, whoever pushed it (not a push to another branch, a tag or another
+repository); under `MM_WORKER` the only `mm` commands they can
 run are `mm progress`, `mm reflect` and `mm report`, for their own task.
 
 ## Operating discipline

@@ -1,4 +1,4 @@
-"""A worker's git refuses to push, and a push that gets through is seen in the same turn.
+"""A worker's git refuses to push, and the end of every turn reads the forge.
 
 The suite's forge is a local repository (``source_repo``): every push form here
 is exercised without a network, and a refused push is proved by the forge's refs
@@ -304,19 +304,20 @@ def test_a_push_around_the_refusal_is_reported_in_the_same_turn(server, source_r
     tip = _git(source_repo, "rev-parse", f"refs/heads/{task['branch']}").stdout.strip()
     assert event["tip"] == tip and event["gate"] == "clean"
     assert [c["sha"] for c in event["commits"]] == [tip]
-    assert "pushed origin/" in event["summary"] and "found nothing" in event["summary"]
+    assert "moved on the forge outside mm" in event["summary"]
+    assert "in this worker's history" in event["summary"] and "found nothing" in event["summary"]
     assert not _events(task_id, turn_end.PUSHED_BY_MANAGER), "nothing was left for mm to push"
 
     capsys.readouterr()
     assert main(["status"]) in (0, 1)
     shown = capsys.readouterr().out
-    assert f"worker push: task {task_id}'s worker pushed" in shown
+    assert f"worker push: task {task_id}'s branch origin/" in shown
     assert f"mm task seen-push {task_id}" in shown
     main(["health"])
-    assert f"worker push: task {task_id}'s worker pushed" in capsys.readouterr().out
+    assert f"worker push: task {task_id}'s branch origin/" in capsys.readouterr().out
 
     assert main(["task", "seen-push", str(task_id)]) == 0
-    assert "1 push(es) by its worker marked seen" in capsys.readouterr().out
+    assert "1 report(s) marked seen" in capsys.readouterr().out
     main(["status"])
     main(["health"])
     assert "worker push: task" not in capsys.readouterr().out
@@ -342,12 +343,17 @@ def test_a_worker_that_pushes_a_secret_stops_the_turn_with_a_rotation_todo(serve
     stopped = _events(task_id, turn_end.WORKER_STOPPED)[-1]
     assert "already on the forge" in stopped["summary"]
     todo = [t for t in board.open_todos() if t["id"] == event["todo_id"]]
-    assert todo and todo[0]["text"].startswith(f"ROTATE: task {task_id}'s worker pushed")
+    assert todo and todo[0]["text"].startswith(f"ROTATE: task {task_id}'s branch origin/")
+    # Named once, in the summary; the line health prints does not name it twice.
+    said = worker_push.describe_unseen(worker_push.unseen(init_db())[0])
+    assert said.count(f"to-do #{event['todo_id']}") == 1 and ".." not in said
     assert todo[0]["task_id"] == task_id
 
 
-def test_a_tip_someone_else_put_on_the_forge_is_not_the_workers(server, source_repo, tmp_path):
-    """A branch moved from another clone (a person, a forge-side update) is not reported."""
+def test_a_tip_someone_else_put_on_the_forge_is_gated_and_not_blamed_on_the_worker(
+    server, source_repo, tmp_path
+):
+    """A branch moved from another clone (a person, a forge update): gated, not the worker's."""
     _srv, client = server
     added = repos.add_repo(source_repo)
     task_id = client.dispatch_task(repo=added.name, title="t", instructions="")["task_id"]
@@ -375,6 +381,12 @@ def test_a_tip_someone_else_put_on_the_forge_is_not_the_workers(server, source_r
 
     assert worker_push.notice(init_db(), task_id) is None
     assert not _events(task_id, worker_push.WORKER_PUSHED)
+    [moved] = _events(task_id, worker_push.BRANCH_MOVED)
+    assert moved["gate"] == "clean" and not moved["in_history"] and not moved["by_worker"]
+    assert "moved on the forge outside mm" in moved["summary"]
+    assert "not in this worker's history" in moved["summary"]
+    assert "worker pushed" not in moved["summary"]
+    assert worker_push.check(init_db(), task_id) is None, "a gated tip is not gated twice"
 
 
 def test_nothing_left_to_push_still_runs_the_gate_unless_the_tip_was_gated(server, source_repo):

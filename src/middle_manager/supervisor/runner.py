@@ -159,6 +159,13 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
 _TERMINAL_STATUS = {"completed": "worker_done", "blocked": "blocked", "failed": "failed"}
 
 
+#: What :func:`worker_env` sets that makes a process act as a worker: ``mm`` refuses
+#: manager commands under the first two, and git refuses every push under the
+#: last. A process that is not a worker, but was started by one (this repository's
+#: suite, run by a worker), drops them.
+WORKER_ENV_KEYS = (worker_process.ENV, worker_process.TASK_ENV, "GIT_CONFIG_GLOBAL")
+
+
 def worker_env(
     base: dict[str, str] | None = None,
     *,
@@ -899,6 +906,9 @@ class RunnerGuardian:
             worker_status=result.status,
             worker_summary=result.summary,
         )
+        # The turn is no longer the task's, but what it did on the forge is: a
+        # task closed or delivered meanwhile has no later turn to read it.
+        _check_forge(conn, spec)
         self._proc = None
         return result
 
@@ -1052,29 +1062,18 @@ class RunnerGuardian:
                 task_id=spec.task_id,
             )
 
-        # Every turn, however it ended: did the worker push its branch itself? Its
-        # git refuses a push, so one that got through went around that on purpose
-        # or by accident. Read before the harness's own push moves the tip, and
-        # gated now: a secret it carried is already on the forge, and the turn
-        # stops saying so instead of waiting for delivery to find it.
-        try:
-            noticed = worker_push.notice(conn, spec.task_id)
-        except Exception as exc:  # noqa: BLE001 - the turn is still recorded
-            noticed = None
-            store.append_event(
-                conn,
-                kind="worker_push_check_failed",
-                payload={
-                    "task_id": spec.task_id,
-                    "error": str(exc),
-                    "summary": f"could not check whether the worker pushed its branch: {exc}",
-                },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
-            )
+        # Every turn, however it ended: did the task's branch move on the forge
+        # outside mm? The worker's git refuses a push, so a move went around that
+        # (or came from somewhere else). Read before the harness's own push moves
+        # the tip, and gated now, whoever moved it: a secret it carried is already
+        # on the forge, and the turn stops saying so instead of waiting for
+        # delivery to find it. The worker's git configuration is compared too.
+        noticed = _check_forge(conn, spec)
         if noticed is not None and noticed.stops_turn:
             verdict.stopped = True
             verdict.reasons.append(noticed.line)
+        with contextlib.suppress(Exception):
+            worker_push.check_config(conn, spec.task_id)
 
         # A worker that filed its done note and left commits behind is missing one
         # thing only its own lease branch can be given, so the harness pushes it —
@@ -1118,8 +1117,8 @@ class RunnerGuardian:
         # A turn that failed or stopped after its blocked note keeps that status,
         # which is how it ended, but its question is still recorded and quoted, so
         # `mm answer` can answer it and a bare resume is not sent back with nothing.
-        # A worker's own push that carried a refused file stops the turn, and still
-        # does after a push of the harness's that judged the turn afresh.
+        # A move of the branch outside mm that carried a refused file stops the
+        # turn, and still does after a push of the harness's that judged it afresh.
         if noticed is not None and noticed.stops_turn:
             verdict.stopped = True
             if noticed.line not in verdict.reasons:
@@ -1290,6 +1289,28 @@ class TurnOver:
 
 def _reason(over: TurnOver | None) -> str | None:
     return over.reason if over is not None else None
+
+
+def _check_forge(conn, spec: TaskSpec):
+    """:func:`worker_push.check` for a turn's end; a check that raises is recorded, owed."""
+    try:
+        return worker_push.check(conn, spec.task_id)
+    except Exception as exc:  # noqa: BLE001 - the turn is still recorded
+        store.append_event(
+            conn,
+            kind=worker_push.FORGE_CHECK_OWED,
+            payload={
+                "task_id": spec.task_id,
+                "error": str(exc),
+                "summary": (
+                    f"could not check whether the branch moved on the forge outside mm: {exc}; "
+                    "the check is owed, and mm compares before its next push of the branch"
+                ),
+            },
+            run_id=spec.run_id,
+            task_id=spec.task_id,
+        )
+        return None
 
 
 def _ending_of(conn, task_id: int) -> str | None:
