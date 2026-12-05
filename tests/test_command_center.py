@@ -295,7 +295,8 @@ def test_the_nav_marks_the_current_section_with_the_accent(app, conn) -> None:
 
 def test_the_sidebar_marks_exactly_the_current_section(app, conn) -> None:
     order = [item.key for item in web.NAV]
-    assert order[:3] == ["deck", "tasks", "maps"] and order[-1] == "history"
+    assert order[:4] == ["deck", "workstreams", "tasks", "maps"] and order[-1] == "history"
+    assert len(order) <= 9, "the desktop app's Go menu takes nine sections"
     for item in web.NAV:
         body = _get(app, item.path).body
         nav = body.split('<nav class="cc-nav" aria-label="Sections">', 1)[1].split("</nav>", 1)[0]
@@ -419,10 +420,17 @@ def test_freshness_is_stale_after_two_missed_checks() -> None:
 def test_manager_side_commands_count_as_checking_in(mm_home, capsys) -> None:
     assert wake.is_checkin(["status"]) and wake.is_checkin(["app", "pending"])
     assert wake.is_checkin(["inbox", "sync", "--file", "x"]) and wake.is_checkin(["deck"])
+    assert wake.is_checkin(["app", "reply", "3", "--text", "Done."])
+    assert wake.is_checkin(["workstream", "sync", "--file", "ws.json"])
+    assert wake.is_checkin(["workstream", "list"]) and wake.is_checkin(["workstream", "show", "k"])
     assert not wake.is_checkin(["app", "serve"]) and not wake.is_checkin(["progress", "1"])
+    assert not wake.is_checkin(["app"]) and not wake.is_checkin(["app", "ack", "3"])
     conn = init_db()
     assert wake.get_meta(conn, wake.MANAGER_SEEN) is None
     assert cli.main(["app", "pending"]) == 0
+    assert wake.get_meta(conn, wake.MANAGER_SEEN) is not None
+    wake.set_meta(conn, wake.MANAGER_SEEN, None)
+    assert cli.main(["workstream", "list"]) == 0
     assert wake.get_meta(conn, wake.MANAGER_SEEN) is not None
 
 
