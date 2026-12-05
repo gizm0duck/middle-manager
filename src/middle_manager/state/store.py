@@ -357,6 +357,7 @@ ACTIONABLE_KINDS = (
     "app_routine_run",
     "inbox_draft_requested",
     "inbox_send_requested",
+    "app_message",
 )
 
 

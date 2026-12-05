@@ -40,6 +40,8 @@ mm app                      # the URL, and opens the user's browser signed in
 mm app pending              # what they did, each with the command that finishes it
 mm app ack ID --note "…"    # after an answered card's next step: what you did, for the user
 mm doc resolve K ID --note "…"   # your reply to a comment, shown under it
+mm app reply ID --text "…"       # your reply to a message from a workstream page
+mm workstream sync --file ws.json   # keep the Workstreams page current (you define them)
 ```
 
 *Your desk* is the deck, on the home page: every call waiting on the user, one card at a time
@@ -78,6 +80,12 @@ When the user asks what the team is working on, or what a worker was told and
 said back, point them at *Tasks* (`/tasks`): every active task, and under each one
 its conversation with the worker, read straight from mm's record. It changes nothing.
 `mm deck list` is still the one answer to "what do you need from me".
+*Workstreams* (`/workstreams`) is where the user coordinates with you: every piece of
+work, active first (worked out from what it links to, never set by hand), each with
+its tasks, linked items, outside links and a message box to you. You keep it current
+with `mm workstream sync --file ws.json` whenever work starts, changes or finishes and
+at every handoff; open work you have not filed shows there as *Unsorted*. A message
+raises `app_message`; answer it with `mm app reply ID --text "…"`, shown under it.
 
 The app shows when you last checked in (any `mm status`, `mm wait`, `mm deck`,
 `mm inbox sync` or `mm app pending`), so the user can tell a quiet day from a

@@ -1215,3 +1215,4 @@ register_route("GET", "/api/changes", _changes)
 from middle_manager.command_center import maps_page as _maps_page  # noqa: E402,F401,I001
 from middle_manager.command_center import routines_page as _routines_page  # noqa: E402,F401,I001
 from middle_manager.command_center import tasks_page as _tasks_page  # noqa: E402,F401,I001
+from middle_manager.command_center import workstreams_page as _workstreams_page  # noqa: E402,F401,I001
