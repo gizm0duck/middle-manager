@@ -44,6 +44,8 @@ LABELS = {
     "worker_done": "Worker finished",
     "worker_stopped": "Worker stopped before finishing",
     "worker_quiet": "Worker went quiet",
+    "worker_reflection": "Worker reflection",
+    "worker_error": "Worker error",
     "plan_missing": "No plan posted",
     "question": "Worker is blocked",
     "answer": "Question answered",
@@ -70,6 +72,72 @@ LABELS = {
     "app_card_answered": "Answered in the Command Center",
 }
 
+#: Which family each kind of entry belongs to, for the color of its label. Each family
+#: has one color (``--mm-kind-<family>`` in the app's stylesheet), so a kind looks the
+#: same wherever it is listed, and its words still say what it is without the color.
+#: The color marks the label only: entries stay in time order. ``decision`` and
+#: ``merged`` are the entries the timeline adds beside the events.
+FAMILIES = {
+    # The worker's own words.
+    "worker": ("worker_progress", "worker_reflection", "final_report", "worker_done"),
+    # The manager and its reviews: handing work out, reviewing it, answering, steering.
+    "manager": (
+        "dispatched",
+        "plan_reviewed",
+        "plan_review_forced",
+        "reviewed",
+        "review_requested",
+        "answer",
+        "auto_answered",
+        "steer",
+        "steer_applied",
+        "resumed",
+        "status_set",
+        "pushed_by_manager",
+        "task_closed",
+        "app_card_answered",
+        "decision",
+    ),
+    # Bookkeeping mm does on its own.
+    "system": (
+        "autocommit",
+        "stack_linked",
+        "base_refreshed",
+        "preflight_accepted",
+        "environment_assigned",
+        "worktree_provisioned",
+        "worktree_rebuilt",
+        "lease_released",
+        "plan_part_started",
+    ),
+    # The work landed.
+    "landed": ("delivered", "merged"),
+    # Something waits on a look: a block, a missing plan, a quiet worker, a warning.
+    "attention": (
+        "question",
+        "blocked",
+        "plan_missing",
+        "worker_quiet",
+        "warning",
+        "preflight_refused",
+    ),
+    # Something went wrong.
+    "trouble": ("error", "worker_error", "worker_stopped"),
+}
+
+_FAMILY_OF = {kind: name for name, kinds in FAMILIES.items() for kind in kinds}
+
+
+def family(kind: str) -> str:
+    """The color family of a kind of entry; a kind not listed is bookkeeping."""
+    return _FAMILY_OF.get(kind, "system")
+
+
+def label_html(text: str, kind_family: str) -> str:
+    """An entry's label as a colored tag; its words carry the meaning on their own."""
+    return f'<span class="cc-kind cc-kind--{esc(kind_family)}">{esc(text)}</span>'
+
+
 #: Events folded into a richer entry or not worth a line of their own.
 SKIP = ("app_card_answered", "runner_superseded", "compose_down", "compose_project_ignored")
 
@@ -91,7 +159,7 @@ class Entry:
     at: str
     label: str
     body: str  # HTML, already escaped
-    tone: str = "brand"
+    family: str = "system"
     order: int = 0
 
 
@@ -244,11 +312,6 @@ def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
         if kind in SKIP:
             continue
         p = _payload(row)
-        tone = (
-            "danger"
-            if kind in ("error", "worker_stopped", "review_requested")
-            else ("success" if kind in ("delivered", "reviewed") else "brand")
-        )
         entries.append(
             Entry(
                 at=row["created_at"],
@@ -258,7 +321,7 @@ def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
                     else LABELS.get(kind, kind.replace("_", " ").capitalize())
                 ),
                 body=event_body(conn, kind, p),
-                tone=tone,
+                family=family(kind),
                 order=int(row["id"]),
             )
         )
@@ -268,7 +331,7 @@ def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
                 at=d["created_at"],
                 label="Answered card" if d["card_key"] else "Decision",
                 body=decision_html(d),
-                tone="discovery",
+                family=family("decision"),
             )
         )
     task = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -278,7 +341,7 @@ def timeline(conn: sqlite3.Connection, task_id: int) -> list[Entry]:
                 at=task["merged_at"],
                 label="Merged",
                 body=_p(f"Landed at commit {str(task['merged_sha'] or '')[:8]}"),
-                tone="success",
+                family=family("merged"),
             )
         )
     entries.sort(key=lambda e: (wake.parse_time(e.at) or datetime.min.replace(tzinfo=UTC), e.order))

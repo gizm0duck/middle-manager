@@ -218,6 +218,18 @@ APP_CSS = """
 }
 :root[data-theme="dark"] { --mm-hue-1: #E9C46A; --mm-hue-2: #F2A0AE; --mm-hue-3: #AEB8F5;
   --mm-hue-4: #F4A183; --mm-hue-5: #9CCFEA; --mm-hue-6: #86CFC0; }
+/* One color per family of history entry, all from the colors above, so each follows
+   light and dark with them: the worker's words indigo, the manager and its reviews
+   blue, bookkeeping ink, what landed green, what waits on a look amber, what went
+   wrong rose. A label's tint is that color over the page; its text clears 4.5:1. */
+:root { --mm-kind-worker: var(--mm-hue-3); --mm-kind-manager: var(--mm-hue-5);
+  --mm-kind-system: var(--ads-bg-brand-bold); --mm-kind-landed: var(--mm-go);
+  --mm-kind-attention: var(--mm-hue-1); --mm-kind-trouble: var(--mm-hue-2);
+  --mm-kind-tint: 10%; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --mm-kind-tint: 16%; }
+}
+:root[data-theme="dark"] { --mm-kind-tint: 16%; }
 body { margin: 0; --cc-bar-h: 0px; }
 [hidden] { display: none !important; }
 /* Shared rules for every page: quiet facts instead of all-caps tags, one set of control
