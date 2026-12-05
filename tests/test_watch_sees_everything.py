@@ -1251,3 +1251,34 @@ def test_a_blocked_task_its_thread_is_about_to_answer_is_not_all_terminal(
         assert seen[0] is False
     finally:
         _settle(task_id)
+
+
+def test_the_quiet_and_exit_lines_name_a_merge_that_stands_not_recorded(
+    home, tmp_path, monkeypatch
+) -> None:
+    """Verdict 31: the hourly pacing makes a tick with no reminder due idle, but the line
+    that says so, and the exit line, must not claim plain "idle" while one stands."""
+    conn = home
+    monkeypatch.setattr(watch, "supervisor_down", lambda: None)
+    task_id = _task(conn, tmp_path, "harness/standing", "delivered")
+    approve_pinned(conn, task_id, REVIEWED)
+    _forge(monkeypatch, head=OTHER)
+    out = io.StringIO()
+    naps: list[float] = []
+
+    def sleep(_seconds: float) -> None:
+        naps.append(_seconds)
+        if len(naps) == 6:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        watch.run(interval=300, out=out, sleep=sleep)
+    quiet = [line for line in out.getvalue().splitlines() if "watch quiet" in line]
+    assert quiet, out.getvalue()
+    assert "idle; 1 merge stands not recorded, see `mm status`" in quiet[0], quiet[0]
+
+    out = io.StringIO()
+    assert watch.run(interval=300, out=out, sleep=lambda _s: None, exit_when_idle=True) == 0
+    exiting = out.getvalue().splitlines()[-1]
+    assert "watch exiting" in exiting
+    assert "idle; 1 merge stands not recorded, see `mm status`" in exiting, exiting

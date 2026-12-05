@@ -1239,6 +1239,23 @@ def _pace_unrecorded(snapshot: dict[str, Any], said: dict[tuple, float], now: fl
     snapshot["idle"] = is_idle(snapshot)
 
 
+def _idle_words(snapshot: dict[str, Any]) -> str:
+    """ "idle", naming any merge that stands NOT RECORDED while its hourly line is not due.
+
+    The pacing keeps the heartbeat quiet between reminders, but a quiet line (or an
+    exit) that says plain "idle" would claim nothing is owed while one stands.
+    """
+    standing = sum(1 for item in snapshot.get("unrecorded_standing") or [] if item.get("unchecked"))
+    if not standing:
+        return "idle"
+    merges = (
+        "1 merge stands not recorded"
+        if standing == 1
+        else (f"{standing} merges stand not recorded")
+    )
+    return f"idle; {merges}, see `mm status`"
+
+
 def _stood(since: object) -> str | None:
     """How long something said at ``since`` (ISO time) has stood, or None under a minute."""
     if not since:
@@ -1310,13 +1327,21 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
             return 0
         idle_ticks = idle_ticks + 1 if snapshot["idle"] else 0
         if idle_ticks >= 2 and exit_when_idle:
-            emit(snapshot, f"TEAM {_when(snapshot)} — idle; watch exiting (--exit-when-idle)")
+            emit(
+                snapshot,
+                f"TEAM {_when(snapshot)} — {_idle_words(snapshot)}; watch exiting "
+                "(--exit-when-idle)",
+            )
             _write_cursor(since)
             return 0
         if idle_ticks < 2:
             emit(snapshot, render(snapshot))
         elif idle_ticks == 2:
-            emit(snapshot, f"TEAM {_when(snapshot)} — idle; watch quiet until something changes")
+            emit(
+                snapshot,
+                f"TEAM {_when(snapshot)} — {_idle_words(snapshot)}; watch quiet until "
+                "something changes",
+            )
         # Past that, an idle tick says nothing at all: silence is the report.
         # Only after the line is out is its news counted as said.
         _write_cursor(since)
