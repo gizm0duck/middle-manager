@@ -73,6 +73,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
     overrides = _collect_overrides(args)
     kept = config_path().exists() and not args.reset
+    new_home = _home_is_new()
     try:
         cfg = run_setup(non_interactive=args.non_interactive, overrides=overrides, reset=args.reset)
     except ConfigError as exc:
@@ -95,10 +96,40 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     if cfg.forge.kind != "github":
         print(f"forge {cfg.forge.kind} (twg); check access with `mm doctor`")
     _setup_context_handoff(edit_statusline=args.statusline)
+    _setup_shipped_routines(new_home=new_home)
     if not args.skip_tools:
         print("provisioning companion tools (treehouse, lavish-axi, gh-axi)…")
         _print_provision(_provision(force=False))
     return 0
+
+
+def _home_is_new() -> bool:
+    """A home is new when it holds nothing yet: no config, no database, no routines folder.
+
+    Asked before setup writes anything. Any one of them means the home is in use,
+    so a shipped schedule is installed paused there.
+    """
+    from middle_manager.command_center import routines
+    from middle_manager.paths import config_path, db_path
+
+    return not any(p.exists() for p in (config_path(), db_path(), routines.routines_dir()))
+
+
+def _setup_shipped_routines(*, new_home: bool) -> None:
+    """Install the routines Middle Manager ships that this home lacks; one line each.
+
+    Only a new home gets a shipped schedule switched on; on an existing one a
+    scheduled routine is installed paused, so setup never starts one unattended.
+    Nothing here ends setup: a problem is one plain line, and setup carries on.
+    """
+    try:
+        from middle_manager.command_center import routine_templates
+
+        for outcome in routine_templates.install(enable_schedules=new_home):
+            print(f"routine {outcome.line}")
+    except Exception as exc:  # noqa: BLE001 - the routine step never stops setup
+        detail = str(exc).replace("\n", " ") or type(exc).__name__
+        print(f"routines: the shipped routines were not installed: {detail}")
 
 
 def _setup_context_handoff(*, edit_statusline: bool) -> None:

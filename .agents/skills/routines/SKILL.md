@@ -21,8 +21,10 @@ dependencies are behind", after every deploy "did the error rate move". Doing ea
 one from scratch costs the same tokens and the same minutes every time, and the
 user never sees how it went last time. A routine is that ask made efficient,
 inspectable and repeatable. It lives in `<MM_HOME>/routines/<name>/` on this machine
-and **is never committed**: `.mm/` is gitignored, and `mm hygiene check` refuses a
-routine's files even under `git add -f`.
+and **your copy is never committed**: `.mm/` is gitignored, and `mm hygiene check`
+refuses a routine's files even under `git add -f`. The one exception is a routine
+Middle Manager itself ships, as a template in the repository (see "Shipped
+routines" below).
 
 ## Noticing: offer once, then respect the answer
 
@@ -78,7 +80,7 @@ Detecting repetition is your judgment. mm gives you only the mechanics.
 | `routine.json` | The manifest (below). Validated like a map spec: every problem at once, unknown fields refused |
 | `SKILL.md` | The goal, what the scripts do, what only the model decides, what a good result looks like |
 | `scripts/` | The mechanical steps |
-| `state/` | What one run leaves for the next; mm keeps a schedule's paused or active state in `state/mm-schedule.json` |
+| `state/` | What one run leaves for the next; mm keeps a schedule's paused or active state in `state/mm-schedule.json`, and a shipped routine's origin in `state/mm-template.json` |
 | `runs/<run_id>/` | `inputs.json`, each step's `<step>.json`, `logs/<step>.stdout.txt` and `.stderr.txt`, judgment files, `output.json`, `summary.txt` |
 | `view.html` (optional) | A fully custom view, shown in a frame that runs no script; `{{ path }}` placeholders are filled with escaped values |
 
@@ -258,8 +260,50 @@ declared types and reach the scripts only as environment variables and
 `inputs.json`, never in an argument list or through a shell. One run per routine
 at a time. The browser never starts a model: the judgment is always yours.
 
-## Never committed
+## Shipped routines
 
-Routines are local to this installation. Don't copy one into the repository, a
-pull request, an issue or a skill. Describe the pattern generically if it is worth
-sharing.
+Middle Manager can ship a routine everyone gets. It lives in the repository as a
+template, `src/middle_manager/routine_templates/<name>/`, holding only
+`routine.json`, `SKILL.md`, an optional `view.html` and `scripts/`: never `state/`
+or `runs/` (not even under `scripts/`), no database, and nothing from anyone's
+installation.
+
+- **`mm setup` and `mm routine install` copy a template in once,** only when the
+  home has no routine of that name and was never offered this one. They say one
+  line per shipped routine: *installed*; *skipped* (offered before: installed and
+  since removed by the user, left out because the user had their own routine of
+  that name, an install that never finished, or a name that already has run
+  history here); *left alone* (a routine of that name is there); or *not
+  installed* (with why). `--dry-run` prints the same lines and creates nothing,
+  not even the home.
+- **What was offered is recorded** in `<MM_HOME>/routines/shipped.json`, replaced
+  whole under a lock. A removed routine stays removed, and a routine of the
+  user's own keeps the shipped one out even after they delete it. Every *skipped*
+  line names `mm routine install NAME`, which adds it on purpose; never run that
+  without the user asking. A record that cannot be read installs nothing and
+  changes nothing, and the lines name the file: repair it, don't delete it, since
+  deleting it lets removed routines back in.
+- **The user's copy is theirs.** Nothing is ever overwritten or merged into it, and
+  a newer template is never applied by itself: the *left alone* line says when the
+  template has changed since it was installed. Edit the copy like any routine.
+- **A scheduled template runs unattended, so it never starts silently.** Only in
+  a new home (the first `mm setup` in a home with no config, no database and no
+  routines folder) is it installed active, and its line says the schedule and when
+  it first runs. Everywhere else (`mm setup` again, `--reset`, an update,
+  `mm routine install`) it is installed paused. Tell the user, and leave
+  `mm routine resume NAME` to them.
+- **Nothing in this step ends `mm setup`.** A problem (a folder that can't be
+  read, a broken template) is one plain line, and setup carries on. A leftover
+  from an install that was cut short is removed with a line.
+- **Where a copy came from** is in its `state/mm-template.json` (the template and
+  the digest of its files when installed); `mm routine list` shows it.
+
+## Your routines are never committed
+
+Your routine copies are local to this installation. Don't copy one into the
+repository, a pull request, an issue or a skill, and never turn one into a
+template by copying its folder: `mm hygiene check` refuses a `state/` or `runs/`
+folder, a database, or any file a template doesn't hold, under the template root,
+and a private host name in a template. A shipped routine is written for everyone, in
+its own pull request, under the `improve-middle-manager` rules. Describe the
+pattern generically if it is worth sharing.
