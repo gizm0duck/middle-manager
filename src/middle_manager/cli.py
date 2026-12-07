@@ -72,7 +72,8 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     from middle_manager.setup.wizard import run_setup
 
     overrides = _collect_overrides(args)
-    kept = config_path().exists() and not args.reset
+    new_home = not config_path().exists()
+    kept = not new_home and not args.reset
     try:
         cfg = run_setup(non_interactive=args.non_interactive, overrides=overrides, reset=args.reset)
     except ConfigError as exc:
@@ -95,10 +96,23 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     if cfg.forge.kind != "github":
         print(f"forge {cfg.forge.kind} (twg); check access with `mm doctor`")
     _setup_context_handoff(edit_statusline=args.statusline)
+    _setup_shipped_routines(new_home=new_home)
     if not args.skip_tools:
         print("provisioning companion tools (treehouse, lavish-axi, gh-axi)…")
         _print_provision(_provision(force=False))
     return 0
+
+
+def _setup_shipped_routines(*, new_home: bool) -> None:
+    """Install the routines Middle Manager ships that this home lacks; one line each.
+
+    Only a new home gets a shipped schedule switched on; on an existing one a
+    scheduled routine is installed paused, so setup never starts one unattended.
+    """
+    from middle_manager.command_center import routine_templates
+
+    for outcome in routine_templates.install(enable_schedules=new_home):
+        print(f"routine {outcome.line}")
 
 
 def _setup_context_handoff(*, edit_statusline: bool) -> None:

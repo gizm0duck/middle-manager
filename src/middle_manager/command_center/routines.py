@@ -2,7 +2,9 @@
 
 A routine is a folder on this machine, ``<MM_HOME>/routines/<name>/``. ``.mm/`` is
 gitignored and ``mm hygiene check`` refuses to commit a routine even when the
-ignore is bypassed, so a routine never leaves the installation. The folder holds:
+ignore is bypassed, so a user's routine never leaves the installation. Routines
+Middle Manager ships are templates in the repository, copied into a home once
+(see :mod:`routine_templates`). The folder holds:
 
 - ``routine.json``, the manifest, validated like a map spec (every problem at
   once, unknown fields refused). See :func:`validate`.

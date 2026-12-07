@@ -115,7 +115,12 @@ Every step is idempotent; run all of them, in order:
 3. `mm tools install` — companions at the versions the new `tools.lock` pins.
 4. `mm status` — any `mm` command migrates `.mm/state.db` forward; this is the one
    that shows you the result.
-5. Reread [`docs/manager-runtime.md`](../../../docs/manager-runtime.md) — it is your
+5. `mm routine install` — copies in any routine Middle Manager now ships that the
+   home lacks and never had. It never overwrites one, never brings back one the
+   user removed, and installs a scheduled one paused. Tell the user each
+   `installed` line, and that a paused one starts with `mm routine resume NAME`;
+   switching it on is their call.
+6. Reread [`docs/manager-runtime.md`](../../../docs/manager-runtime.md) — it is your
    contract and the update may have changed a command, a flag, a default, or a rule.
    Then any skill the commit messages name. If the runtime now says what one of
    your learnings says, retire it (`mm learn retire ID --reason "the runtime says

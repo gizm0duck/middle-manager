@@ -334,6 +334,9 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
 - `routines/` — the routines I built for the work you ask for again and again:
   each one's manifest, scripts, skill, state and every run. Local to this machine
   and never committed (`mm hygiene check` refuses them even under `git add -f`).
+  Routines Middle Manager ships are templates in `src/middle_manager/routine_templates/`;
+  `mm setup` copies each one in once, never over one you have and never back after
+  you remove it (`shipped.json` remembers which were installed).
 - `memory/`: human-readable files beside the state, namely the generated work board
   (`tasks.md`), the latest handoff snapshot (`handoff.md`), the curated history of
   performance reviews (`improvements.md`), and the per-repo shared worker workspace

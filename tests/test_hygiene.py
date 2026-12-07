@@ -245,3 +245,52 @@ def test_hygiene_refuses_a_routine_or_local_state_even_when_forced(tmp_path, mon
     assert "local to its installation" in found["notes/routines/mine/routine.json"]
     assert "local to its installation" in found["notes/routines/mine/run.py"]
     assert "docs/routines/SKILL.md" not in found, "a file merely about routines is fine"
+
+
+def test_hygiene_lets_a_shipped_template_through_but_never_a_users_copy(
+    tmp_path, monkeypatch
+) -> None:
+    """Templates in the repository pass; a routine copied out of a home is still refused.
+
+    The old rule (any folder under a ``routines/`` directory that holds a
+    ``routine.json``) stays as it was. Under the template root only a template's
+    own files pass: a copy that brings its ``state/`` or ``runs/`` is refused, and
+    so is a link to a private host.
+    """
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / ".gitignore").write_text(".mm/\n")
+    shipped = repo / "src" / "middle_manager" / "routine_templates" / "weekly"
+    (shipped / "scripts").mkdir(parents=True)
+    (shipped / "routine.json").write_text("{}\n")
+    (shipped / "SKILL.md").write_text("See http://127.0.0.1:7717/routines/weekly\n")
+    (shipped / "view.html").write_text("<p>{{ summary }}</p>\n")
+    (shipped / "scripts" / "collect.py").write_text("print('https://github.com/acme/x')\n")
+    copied = repo / "src" / "middle_manager" / "routine_templates" / "copied"
+    for rel in ("state", "runs/20261207-150000-abcd"):
+        (copied / rel).mkdir(parents=True)
+    (copied / "routine.json").write_text("{}\n")
+    (copied / "notes.txt").write_text("mine\n")
+    (copied / "SKILL.md").write_text("Post to https://wiki.corp-internal.com/team\n")
+    (copied / "state" / "mm-template.json").write_text("{}\n")
+    (copied / "runs" / "20261207-150000-abcd" / "output.json").write_text("{}\n")
+    home_copy = repo / ".mm" / "routines" / "weekly"
+    home_copy.mkdir(parents=True)
+    (home_copy / "routine.json").write_text("{}\n")
+    elsewhere = repo / "examples" / "routines" / "weekly"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "routine.json").write_text("{}\n")
+    monkeypatch.chdir(repo)
+    _git(repo, "add", "-f", ".")
+
+    found = {f.where: f.reason for f in hygiene.check(staged=True, cwd=str(repo))}
+
+    base = "src/middle_manager/routine_templates/"
+    for rel in ("routine.json", "SKILL.md", "view.html", "scripts/collect.py"):
+        assert base + "weekly/" + rel not in found, rel
+    for rel in ("state/mm-template.json", "runs/20261207-150000-abcd/output.json", "notes.txt"):
+        assert "belong to a user's copy" in found[base + "copied/" + rel], rel
+    assert found[base + "copied/SKILL.md"] == "a host in a shipped routine template"
+    assert "never committed" in found[".mm/routines/weekly/routine.json"]
+    assert "local to its installation" in found["examples/routines/weekly/routine.json"]

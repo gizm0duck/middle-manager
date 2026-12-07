@@ -19,8 +19,15 @@ Two kinds of finding:
 A third kind is about paths, not text: **local state is never committed.**
 Anything under ``.mm/``, and any file of a routine (a folder under a
 ``routines/`` directory that holds a ``routine.json``), is refused even when
-``.gitignore`` was bypassed with ``git add -f``. Routines are local to the
-installation that made them.
+``.gitignore`` was bypassed with ``git add -f``. A user's routines are local to
+the installation that made them. The routines Middle Manager ships are templates
+under ``src/middle_manager/routine_templates/<name>/`` (see
+:mod:`middle_manager.command_center.routine_templates`), and there only a
+template's own files pass: ``routine.json``, ``SKILL.md``, ``view.html`` and
+``scripts/``. A ``state/`` or ``runs/`` folder, or any other file, is what a
+routine copied out of a home carries, and is refused. A template's added lines
+are also refused a link to any host that is not a public forge, a reserved
+example domain or this machine.
 
 Only added lines are read, so existing text never blocks a commit. Text that
 leaves the installation another way, such as an issue's title and body or a
@@ -282,8 +289,22 @@ def changed_paths(*, staged: bool, revision_range: str | None, cwd: str | None) 
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _template_parts(path: str) -> tuple[str, ...] | None:
+    """The path inside one shipped template's folder, or None when ``path`` is not in one."""
+    from middle_manager.command_center.routine_templates import TEMPLATE_ROOT
+
+    root = Path(TEMPLATE_ROOT).parts
+    parts = Path(path).parts
+    if parts[: len(root)] != root or len(parts) < len(root) + 2:
+        return None
+    return parts[len(root) + 1 :]
+
+
 def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Finding]:
-    """Paths that are this installation's own state: ``.mm/`` and routine folders."""
+    """Paths that are this installation's own state: ``.mm/``, routine folders, and
+    anything in a shipped template's folder that is not a template's own file."""
+    from middle_manager.command_center.routine_templates import is_template_file
+
     root = Path(cwd or ".")
     listed = set(paths)
     findings = []
@@ -291,6 +312,19 @@ def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Findi
         parts = Path(path).parts
         if ".mm" in parts:
             findings.append(Finding(path, 0, path, "local state under .mm/ is never committed"))
+            continue
+        inside = _template_parts(path)
+        if inside is not None and not is_template_file(Path(*inside)):
+            findings.append(
+                Finding(
+                    path,
+                    0,
+                    path,
+                    "a shipped routine template holds only routine.json, SKILL.md, view.html "
+                    "and scripts/; state/, runs/ and the rest belong to a user's copy, never "
+                    "committed",
+                )
+            )
             continue
         for i, part in enumerate(parts[:-2]):
             if part != "routines":
@@ -304,6 +338,28 @@ def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Findi
                     )
                 )
                 break
+    return findings
+
+
+_LINK_HOST = re.compile(r"\b[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?(?P<host>[A-Za-z0-9.-]+)")
+
+
+def host_findings(lines: list[tuple[str, int, str]]) -> list[Finding]:
+    """Links to a host that is not a public forge, a reserved example domain or this machine."""
+    findings = []
+    for where, number, text in lines:
+        if ALLOW_MARKER in text:
+            continue
+        for match in _LINK_HOST.finditer(text):
+            host = match.group("host").lower().rstrip(".")
+            if (
+                _is_public_host(host)
+                or host in ("localhost", "127.0.0.1")
+                or host.rsplit(".", 1)[-1] in RESERVED_TLDS
+                or any(host == d or host.endswith("." + d) for d in ALLOWED_EMAIL_DOMAINS)
+            ):
+                continue
+            findings.append(Finding(where, number, host, "a host in a shipped routine template"))
     return findings
 
 
@@ -350,9 +406,11 @@ def check(
         lines += text_lines(Path(path).read_text(encoding="utf-8"), path)
     found: list[Finding] = []
     if staged or revision_range:
-        lines += added_lines(diff_for(staged=staged, revision_range=revision_range, cwd=cwd))
+        added = added_lines(diff_for(staged=staged, revision_range=revision_range, cwd=cwd))
+        lines += added
         paths = changed_paths(staged=staged, revision_range=revision_range, cwd=cwd)
         found += local_state_findings(paths, cwd)
+        found += host_findings([line for line in added if _template_parts(line[0]) is not None])
     if revision_range:
         lines += messages_for(revision_range, cwd)
     return found + scan_lines(lines, terms)
