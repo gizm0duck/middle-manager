@@ -498,12 +498,18 @@ def _run_push(worktree: str, args: list[str], limit: float) -> subprocess.Comple
 
 
 def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
-    """The commit ``remote`` has for ``branch``; "" for no such branch; None if unreadable."""
+    """The commit ``remote`` has for ``branch``; "" for no such branch; None if unreadable.
+
+    Only the line naming exactly ``refs/heads/<branch>`` counts: ``ls-remote``
+    matches a pattern against the end of every ref, so ``refs/heads/x/refs/heads/
+    <branch>`` is listed too, and sorts first.
+    """
     from middle_manager import stacks
 
+    want = f"refs/heads/{branch}"
     try:
         proc = git_door.run(
-            ["ls-remote", remote, f"refs/heads/{branch}"],
+            ["ls-remote", remote, want],
             cwd=worktree,
             timeout=stacks.GIT_TIMEOUT_SECONDS,
         )
@@ -511,8 +517,11 @@ def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
         return None
     if proc.returncode != 0:
         return None
-    first = proc.stdout.split()
-    return first[0] if first else ""
+    for line in proc.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.strip() == want:
+            return sha.strip()
+    return ""
 
 
 def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:

@@ -315,6 +315,16 @@ def added_blobs(
             f"the range reaches the shallow clone's boundary at {sorted(boundary)[0][:12]} "
             "before the forge's branch"
         )
+    return added_by(worktree, commits, tracked=tracked)
+
+
+def added_by(worktree: str, commits: list[str], *, tracked: str | None = None) -> list[Added]:
+    """Every content one of ``commits`` gave a file ``tracked`` lacks (:func:`added_blobs`).
+
+    For a caller that listed the commits itself: the ones a ref on the forge gained
+    that nothing mm pushed and nothing the forge held before holds
+    (:mod:`middle_manager.worker_push`).
+    """
     if not commits:
         return []
     proc = _git(
@@ -336,7 +346,7 @@ def added_blobs(
     if proc.returncode != 0:
         said = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         raise GateError(
-            f"git could not list the files {head[:12]} adds"
+            f"git could not list the files {commits[0][:12]} adds"
             + (": " + " ".join(said) if said else "")
         )
     found: list[Added] = []

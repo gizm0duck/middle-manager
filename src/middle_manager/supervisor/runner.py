@@ -441,6 +441,13 @@ class RunnerGuardian:
         #: What the launch wrote to the worker's git configuration
         #: (:class:`worker_push.Stamp`), compared at the end of the turn.
         self.guard_stamp: worker_push.Stamp | None = None
+        #: Every ref of the forge, read as the worker launched (None: not read):
+        #: the end of the turn compares with this, never with a file the worker
+        #: could rewrite.
+        self.launch_refs: dict[str, str] | None = None
+        #: What the launch's read found moved since the last read kept (between
+        #: turns): it stops this turn as the end's own findings do.
+        self.launch_found: list[worker_push.Noticed] = []
         #: The worker's start time, read at launch: part of the proof a signal needs.
         self._pid_started: str | None = None
         #: Set to stop reading output that a process outside the group holds open.
@@ -705,6 +712,13 @@ class RunnerGuardian:
         # the end of the turn compares with this, never with a record the worker
         # could rewrite along with the file.
         self.guard_stamp = worker_push.Stamp.of(Path(env["GIT_CONFIG_GLOBAL"]))
+        # Every ref of the forge, read once before the worker can push anything: a
+        # push to another branch or a tag is what has moved by the end of the turn.
+        self.launch_refs, self.launch_found = None, []
+        try:
+            self.launch_refs, self.launch_found = worker_push.read_at_launch(conn, spec.task_id)
+        except Exception:  # noqa: BLE001 - the end of the turn uses the last read kept
+            self.launch_refs, self.launch_found = None, []
 
         # `mm task close` may land while the launch is still leasing or starting:
         # a task that is already over is never started.
@@ -919,7 +933,7 @@ class RunnerGuardian:
         )
         # The turn is no longer the task's, but what it did on the forge is: a
         # task closed or delivered meanwhile has no later turn to read it.
-        _check_forge(conn, spec)
+        _check_forge(conn, spec, self.launch_refs, self.launch_found)
         self._proc = None
         return result
 
@@ -1079,10 +1093,11 @@ class RunnerGuardian:
         # the tip, and gated now, whoever moved it: a secret it carried is already
         # on the forge, and the turn stops saying so instead of waiting for
         # delivery to find it. The worker's git configuration is compared too.
-        noticed = _check_forge(conn, spec)
-        if noticed is not None and noticed.stops_turn:
+        checked = _check_forge(conn, spec, self.launch_refs, self.launch_found)
+        noticed = checked.branch
+        for stop in checked.stopping():
             verdict.stopped = True
-            verdict.reasons.append(noticed.line)
+            verdict.reasons.append(stop.line)
         with contextlib.suppress(Exception):
             worker_push.check_config(conn, spec.task_id, self.guard_stamp)
 
@@ -1130,10 +1145,10 @@ class RunnerGuardian:
         # `mm answer` can answer it and a bare resume is not sent back with nothing.
         # A move of the branch outside mm that carried a refused file stops the
         # turn, and still does after a push of the harness's that judged it afresh.
-        if noticed is not None and noticed.stops_turn:
+        for stop in checked.stopping():
             verdict.stopped = True
-            if noticed.line not in verdict.reasons:
-                verdict.reasons.append(noticed.line)
+            if stop.line not in verdict.reasons:
+                verdict.reasons.append(stop.line)
         # Over its limit, the turn is a stop whatever else it says; first among the
         # reasons, and again after a push that judged the turn afresh.
         if over_limit:
@@ -1302,10 +1317,21 @@ def _reason(over: TurnOver | None) -> str | None:
     return over.reason if over is not None else None
 
 
-def _check_forge(conn, spec: TaskSpec):
-    """:func:`worker_push.check` for a turn's end; a check that raises is recorded, owed."""
+def _check_forge(
+    conn,
+    spec: TaskSpec,
+    launch_refs: dict[str, str] | None = None,
+    launch_found: list | None = None,
+):
+    """:func:`worker_push.check_all` for a turn's end, with what the launch's read found.
+
+    A check that raises is recorded, owed.
+    """
+    found = list(launch_found or [])
     try:
-        return worker_push.check(conn, spec.task_id)
+        checked = worker_push.check_all(conn, spec.task_id, launch_refs=launch_refs)
+        checked.refs[:0] = found
+        return checked
     except Exception as exc:  # noqa: BLE001 - the turn is still recorded
         store.append_event(
             conn,
@@ -1321,7 +1347,7 @@ def _check_forge(conn, spec: TaskSpec):
             run_id=spec.run_id,
             task_id=spec.task_id,
         )
-        return None
+        return worker_push.Checked(refs=found)
 
 
 def _ending_of(conn, task_id: int) -> str | None:

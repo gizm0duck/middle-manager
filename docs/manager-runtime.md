@@ -1035,12 +1035,24 @@ that see one slice with no context.
   fetch and push URL with the forge it recorded: a rewrite in the slot's own
   configuration (`url.<x>.insteadOf`, `pushInsteadOf`, `pushurl`) is not
   followed; one `forge_route_changed` event, the turn stops, and health names
-  it until seen. What the end of the turn does not see: a push to **another
-  branch name or a tag**, a push to **another repository** (a second clone
-  pushing the task's own branch is seen, as a move outside mm), and a secret
-  pushed and then **covered by a clean force-push inside one turn**: the forge
-  is read once, at the turn's end, and sees only the clean tip, while the
-  leaked commit stays in the forge's object store, seen by nothing.
+  it until seen. **Every other ref** of the forge is read in the same
+  `ls-remote`, as the worker launches (compared with the last read mm kept, so
+  a move between turns is judged too) and at the end of the turn: another branch
+  or a tag that is new or moved, whose commit is in the slot and has commits
+  nothing mm pushed and nothing the forge held before has, is gated. A refused
+  file is one `forge_ref_moved_outside_mm` event naming the ref: the turn stops
+  and the rotation to-do opens, whoever made it; a clean push is reported once,
+  and only when the commits are the worker's own. Other tasks' branches, the
+  default branch moved by a merge, and a tag whose commit the slot never had are
+  not reported. With no earlier read to compare with (the first launch's read
+  failed), one `forge_refs_uncompared` event says a push before then cannot be
+  seen. What the end of the turn does not see: a push to **another repository**
+  (nothing of it is on this forge; a second clone pushing the task's own branch
+  is seen, as a move outside mm), a clean push to another ref of commits the
+  worker did not make in its worktree (`commit-tree`, a second worktree), and a
+  secret pushed and then **covered by a clean force-push inside one turn**: the
+  forge is read at launch and at the turn's end, and sees only the clean tip,
+  while the leaked commit stays in the forge's object store, seen by nothing.
   When the file is **already on the forge**, the refusal says so: treat the
   secret as leaked and rotate it, because removing the file from the branch does
   not unpublish it.

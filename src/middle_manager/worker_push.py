@@ -56,9 +56,21 @@ Two layers stand in the way.
    URL with the forge mm recorded (:func:`repos.forge_route_problem`); a rewrite in
    the slot's own configuration is not followed: one event, and the turn stops.
 
-   What it does not see: a push to another branch name or a tag, a push to
-   another repository, and a secret pushed and then covered by a clean force-push
-   inside one turn (the forge is read once, at the turn's end).
+   Every other ref is read in the same ``ls-remote``, which reads all of them,
+   once as the worker launches and once at the end of the turn
+   (:func:`check_all`). A ref that is new or moved, is not a task's branch, and
+   whose commit is in the slot's object store with commits nothing mm pushed and
+   nothing the forge held at launch has, is gated: a refused file is reported
+   (``forge_ref_moved_outside_mm``) and opens the rotation to-do whoever made it;
+   a clean one is reported only when the commits are this worker's. Other people's
+   and mm's refs (other tasks' branches, the default branch moved by a merge, a
+   tag whose commit the slot never had) are neither fetched nor reported.
+
+   What it does not see: a push to another repository (nothing of it is on this
+   forge), a clean push of commits the worker did not make in its worktree (built
+   with ``commit-tree``, or made in a second worktree) to another ref, and a
+   secret pushed and then covered by a clean force-push inside one turn (the
+   forge is read at launch and at the turn's end, not between).
 """
 
 from __future__ import annotations
@@ -105,10 +117,26 @@ FORGE_PUSH_INTENDED = "forge_push_intended"
 FORGE_ROUTE_CHANGED = "forge_route_changed"
 #: A launch wrote a worker's git configuration: its digest, inode and change time.
 CONFIG_WRITTEN = "worker_git_config_written"
+#: A ref of the forge that is not a task's branch (another branch, a tag) moved to
+#: commits the slot holds and mm did not push: gated, and said once.
+REF_MOVED = "forge_ref_moved_outside_mm"
+#: mm read every ref of the forge for a task (the launch or the end of a turn, or
+#: a check made later) and kept what it read: the digest of the file it wrote.
+REFS_READ = "forge_refs_read"
+#: The forge's other refs had no earlier read to compare with, so a push to
+#: another branch or a tag before this read cannot be seen.
+REFS_UNCOMPARED = "forge_refs_uncompared"
 
 #: What `mm status` and `mm health` show until `mm task seen-push` (a clean move
 #: of commits not in the worker's history is left to the heartbeat's one line).
-REPORTED = (WORKER_PUSHED, BRANCH_MOVED, CONFIG_CHANGED, FORGE_ROUTE_CHANGED)
+REPORTED = (
+    WORKER_PUSHED,
+    BRANCH_MOVED,
+    CONFIG_CHANGED,
+    FORGE_ROUTE_CHANGED,
+    REF_MOVED,
+    REFS_UNCOMPARED,
+)
 
 #: The events whose commit is a tip of the task's branch that mm put there or
 #: already gated: its own pushes (end of turn, `mm task push`, delivery, a
@@ -445,7 +473,7 @@ def file_problem(
 def forget(conn, task_id: int) -> None:
     """A closed or merged task's files, its digest and mm's ref of its forge tip go."""
     path = config_path(task_id)
-    for each in (path, digest_path(path), side_path(task_id)):
+    for each in (path, digest_path(path), side_path(task_id), refs_path(task_id)):
         with contextlib.suppress(OSError):
             each.unlink()
     task = store.get_task(conn, task_id)
@@ -639,7 +667,8 @@ def check_config(conn, task_id: int, stamp: Stamp | None | object = _UNGIVEN) ->
 
 @dataclass
 class Noticed:
-    """A tip of the task's branch on the forge that mm did not put there, gated."""
+    """A tip on the forge that mm did not put there, gated: of the task's branch, or
+    of another ref (``ref`` set: another branch, a tag)."""
 
     task_id: int
     branch: str
@@ -658,14 +687,30 @@ class Noticed:
     refusal: str | None = None
     todo_id: int | None = None
     line: str = ""
+    #: Another ref of the forge (``refs/heads/x``, ``refs/tags/v1``), not the task's branch.
+    ref: str | None = None
 
     @property
     def kind(self) -> str:
+        if self.ref:
+            return REF_MOVED
         return WORKER_PUSHED if self.by_worker else BRANCH_MOVED
 
     @property
     def stops_turn(self) -> bool:
         return self.gate != "clean"
+
+
+@dataclass
+class Checked:
+    """One read of the forge's refs, judged: the task's branch, and every other ref."""
+
+    branch: Noticed | None = None
+    refs: list[Noticed] = field(default_factory=list)
+
+    def stopping(self) -> list[Noticed]:
+        """What stops the turn, the task's branch first."""
+        return [n for n in [self.branch, *self.refs] if n is not None and n.stops_turn]
 
 
 def known_tips(conn, task_id: int) -> set[str]:
@@ -961,18 +1006,18 @@ def _fetched(worktree: str, tip: str) -> bool:
 
 
 def _commits(
-    worktree: str, tip: str, known: set[str], remote: str, default: str
+    worktree: str, tip: str, known: set[str], default_tip: str | None
 ) -> tuple[list[dict], bool]:
-    """The commits ``tip`` has that no known tip and the default branch have.
+    """The commits ``tip`` has that no known tip and the forge's default branch have.
 
-    The second value is False when there are none to name and the tip itself is
-    named instead (a push of a commit the default branch already holds).
+    ``default_tip`` is the default branch as the forge holds it, from the same read
+    as ``tip`` (never the local tracking ref, which a worker can move). The second
+    value is False when there are none to name and the tip itself is named instead
+    (a push of a commit the default branch already holds).
     """
     exclude = [sha for sha in sorted(known) if _present(worktree, sha)]
-    tracking = f"refs/remotes/{remote}/{default}"
-    has = _git(worktree, "rev-parse", "--verify", "--quiet", tracking)
-    if has is not None and has.returncode == 0:
-        exclude.append(tracking)
+    if default_tip and _present(worktree, default_tip):
+        exclude.append(default_tip)
     proc = _git(
         worktree,
         "log",
@@ -991,51 +1036,427 @@ def _commits(
     return (out, True) if out else ([{"sha": tip, "subject": ""}], False)
 
 
-def check(conn, task_id: int) -> Noticed | None:
-    """Did the task's branch move on the forge outside mm? Gate it if so, whoever moved it.
+# --------------------------------------------------------------------------- #
+# Every ref of the forge: one read at launch, one at the end of the turn
+# --------------------------------------------------------------------------- #
 
-    Reads the branch's tip from the forge (``ls-remote``, never a local ref), after
-    comparing the slot's route to it with the forge mm recorded: a slot that
-    resolves it elsewhere is not followed (one event, and the turn stops). A tip mm
-    recorded in the database (its own push or the intent to make it, a delivery, a
-    confirmed update, a cascade, one already gated) is nothing new. Any other tip
-    is fetched and the secret and size gate runs over it. Once the gate has read
-    it, one event records it, which makes it a recorded tip: it is not gated
-    twice. The event is ``worker_pushed`` only when the commits are this worker's
-    own (in its history, and not fetched from the forge after someone else pushed
-    them), ``branch_moved_outside_mm`` otherwise; either way it states that the
-    branch moved outside mm. A forge that cannot be read leaves the check owed and
-    returns None; a tip the gate cannot read leaves it owed too, unrecorded, and
-    stops the turn (:func:`before_push`).
+#: Refs the forge makes itself, which nobody can push (a pull or merge request's
+#: head and merge commit): never judged.
+_FORGE_MADE = ("refs/pull/", "refs/merge-requests/")
+
+
+def forge_refs(worktree: str, remote: str) -> dict[str, str] | None:
+    """Every ref the forge has, in one ``ls-remote``: ``{ref: object}``; None if unreadable.
+
+    An annotated tag's commit is under ``<ref>^{}``, as ``ls-remote`` prints it.
     """
-    from middle_manager import file_gate, repos, turn_end
+    from middle_manager import stacks
 
+    try:
+        proc = git_door.run(["ls-remote", remote], cwd=worktree, timeout=stacks.GIT_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    refs: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if sha.strip() and ref.strip():
+            refs[ref.strip()] = sha.strip()
+    return refs
+
+
+def refs_path(task_id: int) -> Path:
+    """Where the last read of the forge's refs for a task is kept."""
+    return config_dir().parent / "forge-refs" / f"task-{task_id}.refs"
+
+
+def _serialize(refs: dict[str, str]) -> bytes:
+    return "".join(f"{sha}\t{ref}\n" for ref, sha in sorted(refs.items())).encode()
+
+
+def keep_refs(conn, task, refs: dict[str, str], *, at: str) -> None:
+    """Keep this read as the next one's baseline: the file, and its digest in an event.
+
+    The file is read only when no runner holds the launch's read (a check made
+    later, or a launch whose read failed), and then only if it is what mm wrote.
+    """
+    data = _serialize(refs)
+    path = refs_path(int(task["id"]))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _replace(path, data)
+    except OSError:
+        return
+    store.append_event(
+        conn,
+        kind=REFS_READ,
+        payload={
+            "task_id": task["id"],
+            "digest": _digest(data),
+            "count": len(refs),
+            "at": at,
+            "summary": f"read the forge's {len(refs)} ref(s) for task {task['id']} ({at})",
+        },
+        run_id=task["run_id"],
+        task_id=task["id"],
+    )
+
+
+def kept_refs(conn, task_id: int) -> dict[str, str] | None:
+    """The last read mm kept for the task, when the file is exactly what it wrote."""
+    row = conn.execute(
+        "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+        (task_id, REFS_READ),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        digest = json.loads(row["payload"]).get("digest")
+        data = refs_path(task_id).read_bytes()
+    except (OSError, TypeError, ValueError, AttributeError):
+        return None
+    if not digest or _digest(data) != digest:
+        return None
+    refs: dict[str, str] = {}
+    for line in data.decode("utf-8", "replace").splitlines():
+        sha, _, ref = line.partition("\t")
+        if sha and ref:
+            refs[ref] = sha
+    return refs
+
+
+def read_at_launch(conn, task_id: int) -> tuple[dict[str, str] | None, list[Noticed]]:
+    """Every ref of the forge, read as a worker launches: ``(the end's baseline, found)``.
+
+    The read is compared with the last one mm kept (the end of the task's last
+    turn), so a ref moved between turns is judged too, and kept. The runner holds
+    the first value for the turn, and the end of the turn compares with it: this
+    read, or, when it fails, the last read kept (read now, before the worker can
+    touch the file). With neither, the end of the turn has nothing to compare with
+    and says so. ``found`` is what this read reported or left owed.
+    """
     task = store.get_task(conn, task_id)
-    if task is None:
-        return None
-    worktree, branch = task["worktree_path"], task["branch"]
-    if not worktree or not branch or not os.path.isdir(worktree):
-        return None
-    remote, refused = remote_for(conn, task)
+    if task is None or not task["worktree_path"] or not os.path.isdir(task["worktree_path"]):
+        return None, []
+    kept = kept_refs(conn, task_id)
+    remote, _refused = remote_for(conn, task)
     if remote is None:
-        return Noticed(
-            task_id=task_id, branch=branch, remote="", tip="", gate="route", line=refused or ""
+        return kept, []
+    refs = forge_refs(task["worktree_path"], remote)
+    if refs is None:
+        return kept, []
+    if kept is None:
+        keep_refs(conn, task, refs, at="launch")
+        return refs, []
+    return _compare_and_keep(conn, task, remote, refs, kept, at="launch")
+
+
+def _compare_and_keep(
+    conn, task, remote: str, refs: dict[str, str], baseline: dict[str, str], *, at: str
+) -> tuple[dict[str, str], list[Noticed]]:
+    """Judge every other ref against ``baseline`` and keep this read: ``(kept, found)``.
+
+    A ref whose check is owed is kept as the baseline had it, so the next read
+    judges it again.
+    """
+    found, owed_refs = _judge_refs(conn, task, remote, refs, baseline)
+    keep = dict(refs)
+    for ref in owed_refs:
+        for key in (ref, f"{ref}^{{}}"):
+            keep.pop(key, None)
+            if key in baseline:
+                keep[key] = baseline[key]
+    keep_refs(conn, task, keep, at=at)
+    return keep, found
+
+
+def _peeled(refs: dict[str, str], ref: str) -> str:
+    return refs.get(f"{ref}^{{}}", refs[ref])
+
+
+def _present_of(worktree: str, shas: list[str]) -> set[str]:
+    """Which of ``shas`` are commits in the slot's object store: one ``cat-file``."""
+    wanted = list(dict.fromkeys(s for s in shas if s))
+    if not wanted:
+        return set()
+    try:
+        proc = git_door.run(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            cwd=worktree,
+            input="".join(f"{sha}\n" for sha in wanted),
+            timeout=_GIT_SECONDS,
         )
-    tip = turn_end._remote_tip(worktree, remote, branch)
-    if tip is None:
-        _owe(conn, task, remote, "ls-remote failed or timed out")
+    except (subprocess.TimeoutExpired, OSError):
+        return set()
+    if proc.returncode != 0:
+        return set()
+    found = set()
+    for line in proc.stdout.splitlines():
+        sha, _, kind = line.partition(" ")
+        if kind.strip() == "commit":
+            found.add(sha)
+    return found
+
+
+#: The events whose commit mm itself put on a branch of the forge, for any task.
+_MM_PUSHED = {
+    "pushed_by_manager": "head_sha",
+    "delivered": "head_sha",
+    FORGE_PUSH_INTENDED: "tip",
+    FORGE_TIP_RECORDED: "tip",
+    "worktree_cascaded": "to",
+    "pr_branch_updated": "to",
+}
+
+
+def _repo_tasks(conn, repo_id) -> list:
+    return conn.execute("SELECT id, branch FROM tasks WHERE repo_id = ?", (repo_id,)).fetchall()
+
+
+def _mm_pushed(conn, task_ids: list[int]) -> set[str]:
+    if not task_ids:
+        return set()
+    kinds = ",".join("?" for _ in _MM_PUSHED)
+    ids = ",".join("?" for _ in task_ids)
+    rows = conn.execute(
+        f"SELECT kind, payload FROM events WHERE kind IN ({kinds}) AND task_id IN ({ids})",
+        (*_MM_PUSHED, *task_ids),
+    ).fetchall()
+    out: set[str] = set()
+    for row in rows:
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            sha = json.loads(row["payload"]).get(_MM_PUSHED[row["kind"]])
+            if sha:
+                out.add(str(sha))
+    return out
+
+
+def _reported_refs(conn, task_ids: list[int]) -> set[tuple[str, str]]:
+    """Every (ref, commit) a check already judged and recorded, for any task of the repo."""
+    if not task_ids:
+        return set()
+    ids = ",".join("?" for _ in task_ids)
+    rows = conn.execute(
+        f"SELECT payload FROM events WHERE kind = ? AND task_id IN ({ids})",
+        (REF_MOVED, *task_ids),
+    ).fetchall()
+    out = set()
+    for row in rows:
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            payload = json.loads(row["payload"])
+            if payload.get("gate") in ("clean", "refused"):
+                out.add((str(payload.get("ref")), str(payload.get("tip"))))
+    return out
+
+
+def _new_commits(worktree: str, tip: str, exclude: set[str]) -> list[str] | None:
+    """The commits ``tip`` has that none of ``exclude`` has; None if git cannot say."""
+    feed = f"{tip}\n" + "".join(f"^{sha}\n" for sha in sorted(exclude))
+    try:
+        proc = git_door.run(["rev-list", "--stdin"], cwd=worktree, input=feed, timeout=_GIT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
         return None
-    was_owed = owed(conn, task_id)
-    known = known_tips(conn, task_id)
-    if tip and tip not in known:
-        # Fetched so the gate can read it; the tip stays what ls-remote said.
-        _fetch(worktree, remote, branch, task_id)
-    if not tip or tip in known:
-        if was_owed:
-            _settle(conn, task, tip)
+    if proc.returncode != 0:
         return None
+    return proc.stdout.split()
+
+
+def _repo_overrides(conn, task_ids: list[int]) -> set:
+    """Every file a person let through on any task of the repository, by content."""
+    from middle_manager import file_gate
+
+    allowed: set = set()
+    for task_id in task_ids:
+        row = store.get_task(conn, task_id)
+        if row is not None:
+            with contextlib.suppress(Exception):
+                allowed |= file_gate.recorded_overrides(conn, row)
+    return allowed
+
+
+def _gate_commits(conn, task, worktree: str, commits: list[str], tracked: str | None, ids):
+    """``(refused files, None)`` or ``(None, why it could not be read)`` for these commits."""
+    from middle_manager import file_gate, repos
+
+    if repos.shallow_roots(worktree).intersection(commits):
+        return None, "its commits reach the shallow clone's boundary"
+    try:
+        added = file_gate.added_by(worktree, commits, tracked=tracked)
+        repo_row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+        caught = file_gate.check_added(added, worktree, file_gate.rules_for(repo_row))
+    except file_gate.GateError as exc:
+        return None, str(exc)
+    allowed = _repo_overrides(conn, ids) if caught else set()
+    refused = {item: why for item, why in caught.items() if item not in allowed}
+    return file_gate.by_path(refused), None
+
+
+def _judge_refs(
+    conn, task, remote: str, refs: dict[str, str], baseline: dict[str, str]
+) -> tuple[list[Noticed], set[str]]:
+    """Every other ref that is new or moved since ``baseline``, judged.
+
+    A ref is judged when it is not a task's branch, its commit is in the slot's
+    object store, and it has commits that nothing mm pushed and nothing the forge
+    held at ``baseline`` has. Those commits are gated. A refused file is reported
+    whoever made it (it is on the forge); a clean one only when the commits are
+    this worker's (made in this worktree, or in its history). A ref whose commit
+    the slot never had, or whose commits mm pushed, is other people's or mm's, and
+    nothing is said. Returns what was reported or left owed, and the refs whose
+    check is owed (kept out of the next baseline, so they are judged again).
+    """
+    worktree = task["worktree_path"]
+    rows = _repo_tasks(conn, task["repo_id"])
+    ids = [int(row["id"]) for row in rows]
+    task_branches = {f"refs/heads/{row['branch']}" for row in rows if row["branch"]}
+    candidates = [
+        ref
+        for ref, obj in refs.items()
+        if ref != "HEAD"
+        and not ref.endswith("^{}")
+        and ref not in task_branches
+        and not ref.startswith(_FORGE_MADE)
+        and (baseline.get(ref), baseline.get(f"{ref}^{{}}")) != (obj, refs.get(f"{ref}^{{}}"))
+    ]
+    if not candidates:
+        return [], set()
+    present = _present_of(worktree, [_peeled(refs, ref) for ref in candidates])
+    candidates = [ref for ref in candidates if _peeled(refs, ref) in present]
+    if not candidates:
+        return [], set()
+    already = _reported_refs(conn, ids)
+    candidates = [ref for ref in candidates if (ref, _peeled(refs, ref)) not in already]
+    if not candidates:
+        return [], set()
+    before = [_peeled(baseline, ref) for ref in baseline if not ref.endswith("^{}")]
+    exclude = _present_of(worktree, [*before, *_mm_pushed(conn, ids)])
+    from middle_manager import repos
+
     default = repos.recorded_default_branch(conn, task["repo_id"])
-    commits, own = _commits(worktree, tip, known, remote, default)
+    # Paths the default branch tracked before are never caught, as for a task's push
+    # (before: a push to the default branch itself must not make its own file tracked).
+    defaults = [baseline.get(f"refs/heads/{default}"), refs.get(f"refs/heads/{default}")]
+    tracked = next((sha for sha in defaults if sha in _present_of(worktree, defaults)), None)
+    made = _made_here(worktree)
+    out: list[Noticed] = []
+    owed_refs: set[str] = set()
+    for ref in candidates:
+        tip = _peeled(refs, ref)
+        new = _new_commits(worktree, tip, exclude)
+        if new is not None and not new:
+            continue  # nothing mm did not push, or the forge did not already hold
+        in_history = _from_this_worktree(worktree, tip)
+        noticed = Noticed(
+            task_id=int(task["id"]),
+            branch=task["branch"] or "",
+            remote=remote,
+            tip=tip,
+            commits=[{"sha": sha, "subject": ""} for sha in (new or [tip])[:_COMMITS_NAMED]],
+            in_history=in_history,
+            by_worker=in_history or bool(set(new or []) & made),
+            ref=ref,
+        )
+        was = baseline.get(ref)
+        where = f"{remote} {ref}"
+        count = f"{len(new or [])}{'+' if len(new or []) > _COMMITS_NAMED else ''}"
+        moved = (
+            f"task {task['id']}: {where} {'moved' if was else 'appeared'} on the forge outside "
+            f"mm, at {tip[:8]} ({count} commit(s) mm did not push)"
+        )
+        moved += (
+            "; the commits are this worker's (made in its worktree, or in its history)"
+            if noticed.by_worker
+            else "; the commits are in the slot's object store, not in this worker's history"
+        )
+        refused, unread = (
+            (None, "git could not list its commits")
+            if new is None
+            else _gate_commits(conn, task, worktree, new, tracked, ids)
+        )
+        if unread is not None:
+            noticed.gate, noticed.refusal = "unchecked", unread
+            noticed.line = (
+                f"{moved}; the secret and size gate could not read it ({unread}). The content "
+                "is on the forge unread: the check is owed, and mm does not push or deliver "
+                "the branch until it is made"
+            )
+            _owe(conn, task, remote, f"the gate could not read {where} at {tip[:8]}", tip=tip)
+            owed_refs.add(ref)
+            out.append(noticed)
+            continue
+        if refused:
+            files = ", ".join(sorted(refused))
+            noticed.gate = "refused"
+            noticed.refusal = "the secret and size gate refuses: " + "; ".join(
+                f"{path} ({why})" for path, why in sorted(refused.items())
+            )
+            noticed.todo_id = _rotation_todo(conn, task, where, tip, files, what="ref")
+            todo = f" (to-do #{noticed.todo_id})" if noticed.todo_id else ""
+            noticed.line = (
+                f"{moved}. It holds what the secret and size gate refuses ({files}), and that "
+                f"content is already on the forge, in {where} at {tip[:8]}: treat any secret "
+                f"in it as leaked and rotate it{todo}; removing the ref does not take it back"
+            )
+        elif noticed.by_worker:
+            noticed.line = f"{moved}; the secret and size gate found nothing in it"
+        else:
+            continue  # someone else's commits, clean: not this worker's to report
+        store.append_event(
+            conn,
+            kind=REF_MOVED,
+            payload={
+                "task_id": task["id"],
+                "ref": ref,
+                "remote": remote,
+                "tip": tip,
+                "object": refs[ref],
+                "was": was,
+                "commits": noticed.commits,
+                "in_history": in_history,
+                "by_worker": noticed.by_worker,
+                "gate": noticed.gate,
+                "refusal": noticed.refusal,
+                "todo_id": noticed.todo_id,
+                "summary": noticed.line,
+            },
+            run_id=task["run_id"],
+            task_id=task["id"],
+        )
+        out.append(noticed)
+    return out, owed_refs
+
+
+def _uncompared(conn, task) -> None:
+    line = (
+        f"task {task['id']}: the forge's refs were not read when the worker launched, and mm "
+        "kept no earlier read to compare with, so a push to another branch or a tag before "
+        "now cannot be seen; this read is the next one's baseline"
+    )
+    store.append_event(
+        conn,
+        kind=REFS_UNCOMPARED,
+        payload={"task_id": task["id"], "summary": line},
+        run_id=task["run_id"],
+        task_id=task["id"],
+    )
+
+
+def _judge_branch(
+    conn, task, remote: str, tip: str, refs: dict[str, str]
+) -> tuple[Noticed | None, bool]:
+    """The task's branch at ``tip`` on the forge: ``(what was noticed, whether it is new)``."""
+    from middle_manager import file_gate, repos
+
+    task_id = int(task["id"])
+    worktree, branch = task["worktree_path"], task["branch"]
+    known = known_tips(conn, task_id)
+    if not tip or tip in known:
+        return None, False
+    # Fetched so the gate can read it; the tip stays what ls-remote said.
+    _fetch(worktree, remote, branch, task_id)
+    default = repos.recorded_default_branch(conn, task["repo_id"])
+    commits, own = _commits(worktree, tip, known, refs.get(f"refs/heads/{default}"))
     in_history = _from_this_worktree(worktree, tip)
     pulled = (
         in_history
@@ -1093,7 +1514,7 @@ def check(conn, task_id: int) -> Noticed | None:
             "deliver the branch until it is made"
         )
         _owe(conn, task, remote, f"the gate could not read {tip[:8]}", tip=tip)
-        return noticed
+        return noticed, True
     else:
         noticed.line = f"{moved}; the secret and size gate found nothing in it"
     store.append_event(
@@ -1115,7 +1536,63 @@ def check(conn, task_id: int) -> Noticed | None:
         run_id=task["run_id"],
         task_id=task_id,
     )
-    return noticed
+    return noticed, True
+
+
+def check_all(conn, task_id: int, *, launch_refs: dict[str, str] | None = None) -> Checked:
+    """Did anything move on the forge outside mm? One read of every ref, judged.
+
+    The task's branch: a tip mm did not record (its own push or the intent to make
+    it, a delivery, a confirmed update, a cascade, one already gated) is fetched
+    and gated, whoever put it there. Once the gate has read it, one event records
+    it, which makes it a recorded tip: it is not gated twice. The event is
+    ``worker_pushed`` only when the commits are this worker's own (in its history,
+    and not fetched from the forge after someone else pushed them),
+    ``branch_moved_outside_mm`` otherwise. A tip the gate cannot read leaves the
+    check owed, unrecorded, and stops the turn (:func:`before_push`).
+
+    Every other ref (another branch, a tag): compared with ``launch_refs``, the
+    read the runner made as the worker launched, or else the last read mm kept
+    (:func:`_judge_refs`).
+
+    The route to the forge is compared with the one mm recorded first: a slot that
+    resolves it elsewhere is not followed (one event, and the turn stops). A forge
+    that cannot be read leaves the check owed.
+    """
+    task = store.get_task(conn, task_id)
+    if task is None:
+        return Checked()
+    worktree, branch = task["worktree_path"], task["branch"]
+    if not worktree or not branch or not os.path.isdir(worktree):
+        return Checked()
+    remote, refused = remote_for(conn, task)
+    if remote is None:
+        return Checked(
+            branch=Noticed(
+                task_id=task_id, branch=branch, remote="", tip="", gate="route", line=refused or ""
+            )
+        )
+    refs = forge_refs(worktree, remote)
+    if refs is None:
+        _owe(conn, task, remote, "ls-remote failed or timed out")
+        return Checked()
+    was_owed = owed(conn, task_id)
+    noticed, new = _judge_branch(conn, task, remote, refs.get(f"refs/heads/{branch}", ""), refs)
+    baseline = launch_refs if launch_refs is not None else kept_refs(conn, task_id)
+    others: list[Noticed] = []
+    if baseline is None:
+        _uncompared(conn, task)
+        keep_refs(conn, task, refs, at="check")
+    else:
+        _kept, others = _compare_and_keep(conn, task, remote, refs, baseline, at="check")
+    if was_owed and not new and not any(n.gate == "unchecked" for n in others):
+        _settle(conn, task, refs.get(f"refs/heads/{branch}", ""))
+    return Checked(branch=noticed, refs=others)
+
+
+def check(conn, task_id: int) -> Noticed | None:
+    """:func:`check_all`'s answer for the task's branch (other refs are judged too)."""
+    return check_all(conn, task_id).branch
 
 
 def notice(conn, task_id: int) -> Noticed | None:
@@ -1133,18 +1610,19 @@ def before_push(conn, task) -> Noticed | None:
 
     Otherwise mm's push would move the branch over what the forge holds now, and
     that tip would never be compared with what mm recorded. A check that is still
-    owed afterwards (the forge or its tip could not be read again) holds the push,
+    owed afterwards (the forge or a tip could not be read again) holds the push,
     however many times it fails: what comes back stops it.
     """
     task_id = int(task["id"])
     if not owed(conn, task_id):
         return None
-    made = check(conn, task_id)
-    if made is not None and made.stops_turn:
-        return made
+    made = check_all(conn, task_id)
+    stopping = made.stopping()
+    if stopping:
+        return stopping[0]
     held = _owed_row(conn, task_id)
     if held is None:
-        return made
+        return made.branch
     try:
         said = json.loads(held["payload"]).get("summary") or ""
     except (TypeError, ValueError):
@@ -1159,14 +1637,17 @@ def before_push(conn, task) -> Noticed | None:
     )
 
 
-def _rotation_todo(conn, task, where: str, tip: str, files: str) -> int | None:
+def _rotation_todo(
+    conn, task, where: str, tip: str, files: str, *, what: str = "branch"
+) -> int | None:
     from middle_manager import board
 
+    subject = f"task {task['id']}'s branch {where}" if what == "branch" else where
     text = (
-        f"ROTATE: task {task['id']}'s branch {where} moved on the forge outside mm, to "
+        f"ROTATE: {subject} moved on the forge outside mm, to "
         f"{tip[:8]}, and it holds {files}, which the secret and size gate refuses. The "
         "content is on the forge: rotate every secret in it, then decide what happens to "
-        "the branch."
+        f"the {'branch' if what == 'branch' else 'ref'}."
     )
     try:
         return board.add(text, run_id=task["run_id"], task_id=task["id"], conn=conn)
@@ -1252,6 +1733,8 @@ _HEADINGS = {
     BRANCH_MOVED: "branch moved outside mm",
     CONFIG_CHANGED: "worker git configuration",
     FORGE_ROUTE_CHANGED: "forge route changed",
+    REF_MOVED: "forge ref moved outside mm",
+    REFS_UNCOMPARED: "forge refs not compared",
 }
 
 
