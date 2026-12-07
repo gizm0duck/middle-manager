@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from middle_manager import cli, compose, environment, memory, progress, repos, review
+from middle_manager import cli, compose, environment, memory, progress, repos, review, worker_push
 from middle_manager.config import MMConfig, WorkerCeiling, save_config
 from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.claude import ClaudeAdapter
@@ -664,6 +664,8 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
         "GIT_CEILING_DIRECTORIES": worker_git_ceiling(None),
         # git's repository variables are dropped; replace refs stay off.
         "GIT_NO_REPLACE_OBJECTS": "1",
+        # A worker's git reads a configuration of its own that refuses a push.
+        "GIT_CONFIG_GLOBAL": str(worker_push.config_path(None)),
     }
     assert child == expected
 

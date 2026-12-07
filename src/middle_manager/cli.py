@@ -1084,6 +1084,8 @@ def _cmd_task(args: argparse.Namespace) -> int:
             return 0
         if args.task_cmd == "push":
             return _cmd_task_push(args)
+        if args.task_cmd == "seen-push":
+            return _cmd_task_seen_push(args)
         if args.task_cmd == "set-status":
             res = set_task_status(args.task_id, args.status, args.note)
             note = f" — {args.note}" if args.note else ""
@@ -1093,6 +1095,31 @@ def _cmd_task(args: argparse.Namespace) -> int:
         print(f"task {args.task_cmd}: {exc}", file=sys.stderr)
         return 1
     return _cmd_task_show(args)
+
+
+def _cmd_task_seen_push(args: argparse.Namespace) -> int:
+    """Record that a person has seen what moved a task's branch outside mm.
+
+    `mm status` and `mm health` name such a move (and a worker's changed git
+    configuration) until this is run; nothing else changes (a rotation to-do
+    stays open until it is done).
+    """
+    from middle_manager import worker_push
+    from middle_manager.state import init_db, store
+
+    conn = init_db()
+    if store.get_task(conn, args.task_id) is None:
+        print(f"task {args.task_id} not found", file=sys.stderr)
+        return 1
+    count = worker_push.mark_seen(conn, args.task_id)
+    if not count:
+        print(f"task {args.task_id}: nothing that moved its branch outside mm is waiting")
+        return 0
+    print(
+        f"task {args.task_id}: {count} report(s) marked seen; `mm status` and `mm health` "
+        "stop naming them"
+    )
+    return 0
 
 
 def _cmd_task_push(args: argparse.Namespace) -> int:
@@ -2041,14 +2068,17 @@ def _cmd_health(args: argparse.Namespace) -> int:
     slots = health.unusable_slots()
     forgeless = health.repos_without_forge()
     advisories = health.usage_advisories(unfinished=True)
-    from middle_manager import daemon, watch
+    from middle_manager import daemon, watch, worker_push
+    from middle_manager.state import init_db as _init_db
+
+    push_guard = worker_push.guard_status()
+    worker_pushes = worker_push.unseen(_init_db())
+    forge_owed = worker_push.owed_checks(_init_db())
 
     # A heartbeat or listener left by older code: neither proven nor provably gone.
     heartbeat = [
         r.note() for r in (daemon.recorded("watch"), daemon.recorded(watch.FOLLOWER)) if r.unproven
     ]
-    from middle_manager.state import init_db as _init_db
-
     unrecorded = watch.standing_unchecked_merges(_init_db())
     if args.json:
         print(
@@ -2064,6 +2094,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "unproven_workers": unproven,
                     "stopped_with_uncommitted_work": stopped_work,
                     "unusable_slots": slots,
+                    "worker_push_guard": push_guard,
+                    "worker_pushes_unseen": worker_pushes,
+                    "forge_checks_owed": forge_owed,
                     "supervisor_outdated": outdated,
                     "supervisor_not_running": down,
                     "heartbeat_unproven": heartbeat,
@@ -2078,6 +2111,11 @@ def _cmd_health(args: argparse.Namespace) -> int:
     for said in unrecorded:
         print(f"merge: {said}")
     print(health.describe_claude_tools(tools))
+    print(worker_push.describe_guard(push_guard))
+    for entry in worker_pushes:
+        print(worker_push.describe_unseen(entry))
+    for entry in forge_owed:
+        print(worker_push.describe_owed(entry))
     for entry in drift:
         print(health.describe_drift(entry))
     for plan in plans:
@@ -2948,6 +2986,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print(f"  next:  #{t['id']} {t['text']}")
         for advisory in health.usage_advisories(conn):
             print(health.describe_usage_advisory(advisory))
+        from middle_manager import worker_push
+
+        for pushed in worker_push.unseen(conn):
+            print(worker_push.describe_unseen(pushed))
+        for entry in worker_push.owed_checks(conn):
+            print(worker_push.describe_owed(entry))
         _ = store
     except Exception:  # noqa: BLE001 - status must never crash
         pass
@@ -3713,6 +3757,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="push a task's lease worktree onto its own branch (what the harness does itself)",
     )
     tkpush.add_argument("task_id", type=int)
+    tkseen = tksub.add_parser(
+        "seen-push",
+        help="record that you have seen what moved this task's branch outside mm "
+        "(status and health name it until then)",
+    )
+    tkseen.add_argument("task_id", type=int)
     tkset = tksub.add_parser("set-status", help="repair a task's status, with a note")
     tkset.add_argument("task_id", type=int)
     tkset.add_argument("status", choices=list(TASK_STATUSES))

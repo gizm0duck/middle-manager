@@ -363,6 +363,78 @@ def upstream_remote(row) -> str:
     return remote
 
 
+class ForgeRouteChanged(RepoError):
+    """A slot's own git configuration sends the forge's URL somewhere else."""
+
+
+#: How long what the user's own configuration makes of a forge URL is kept.
+_ROUTE_SECONDS = 60.0
+_routes: dict[str, tuple[float, str | None, str | None]] = {}
+
+
+def _resolved(cwd: str, remote: str) -> tuple[str | None, str | None]:
+    """The fetch and push URL git resolves for ``remote`` in ``cwd``, rewrites applied."""
+    found: list[str | None] = []
+    for extra in ([], ["--push"]):
+        rc, out, _err = _git_ok(
+            ["remote", "get-url", *extra, remote], cwd=cwd, timeout=REMOTE_READ_SECONDS
+        )
+        found.append(out or None if rc == 0 else None)
+    return found[0], found[1]
+
+
+def _expected_route(forge_url: str) -> tuple[str | None, str | None]:
+    """What git makes of ``forge_url`` under the user's own configuration and no repository's.
+
+    A user's global ``insteadOf`` or ``pushInsteadOf`` (https to ssh, a mirror) is
+    theirs, and applies to mm's git too; only a rewrite in the slot is compared.
+    Read in an empty repository made for it, and kept a minute.
+    """
+    import tempfile
+    import time
+
+    now = time.monotonic()
+    kept = _routes.get(forge_url)
+    if kept is not None and 0 <= now - kept[0] < _ROUTE_SECONDS:
+        return kept[1], kept[2]
+    with tempfile.TemporaryDirectory(prefix="mm-route-") as scratch:
+        probe = os.path.join(scratch, "probe.git")
+        rc, _out, _err = _git_ok(["init", "--quiet", "--bare", probe], cwd=scratch)
+        if rc != 0:
+            return None, None
+        rc, _out, _err = _git_ok(["remote", "add", "forge", forge_url], cwd=probe)
+        if rc != 0:
+            return None, None
+        fetch, push = _resolved(probe, "forge")
+    _routes[forge_url] = (now, fetch, push)
+    return fetch, push
+
+
+def forge_route_problem(worktree: str, remote: str, forge_url: str) -> str | None:
+    """What sends ``remote`` in the slot anywhere but the forge mm recorded, or None.
+
+    git resolves a remote's fetch and push URL through the repository's own
+    configuration (``url.<x>.insteadOf``, ``pushInsteadOf``, ``pushurl``, the URL
+    itself), which a worker can write. Every forge read and push of mm's compares
+    both with what the recorded forge URL resolves to without that configuration.
+    """
+    want_fetch, want_push = _expected_route(forge_url)
+    got_fetch, got_push = _resolved(worktree, remote)
+    wrong = []
+    for what, got, want in (("fetch", got_fetch, want_fetch), ("push", got_push, want_push)):
+        # A remote the slot does not have leads nowhere: git refuses the read or the
+        # push itself, so only a URL that resolves elsewhere is a route to refuse.
+        if got is not None and not _same_remote(got, want or forge_url):
+            wrong.append(f"its {what} URL resolves to {got}")
+    if not wrong:
+        return None
+    return (
+        f"the slot's remote {remote!r} no longer reaches the forge mm recorded ({forge_url}): "
+        + "; ".join(wrong)
+        + " (a rewrite or URL in the slot's own git configuration). mm does not follow it"
+    )
+
+
 def _same_remote(a: str | None, b: str | None) -> bool:
     if not a or not b:
         return False

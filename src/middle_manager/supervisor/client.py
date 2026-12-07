@@ -153,6 +153,10 @@ class SupervisorClient:
     def reconcile(self) -> dict:
         return self._call({"cmd": "reconcile"})
 
+    def guard_stamps(self, timeout: float = 60.0) -> dict:
+        """What each runner holds of its worker's git configuration (`mm health`)."""
+        return self._call({"cmd": "guard_stamps"}, timeout=timeout)
+
     def shutdown(self) -> dict:
         # The supervisor drains its workers first: up to 20 s for interrupted
         # workers to exit, then 5 s after killing the ones that did not.

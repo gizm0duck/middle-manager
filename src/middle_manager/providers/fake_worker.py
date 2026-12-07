@@ -19,21 +19,30 @@ without any model. Behavior is driven by instruction markers:
   result, as a worker that takes a while to wind down does.
 - ``IGNOREINT`` -> ignore SIGINT altogether, as a hung worker does.
 - ``NOCOMMIT`` -> write work AND an evidence directory, then finish without
-  committing, so the supervisor's end-of-task auto-commit is what runs.
+  committing, so the supervisor's end-of-task auto-commit is what runs. With
+  ``COMMITFIRST`` it commits one file of its own first, and leaves the rest.
 - ``NODONE`` -> finish without filing a ``--phase done`` progress note.
-- ``NOPUSH`` -> finish without pushing the branch.
+- ``SELFPUSH`` -> also try to push the branch itself, as a worker told not to
+  might: by remote name, by URL and with ``git -C``. A worker's git refuses each
+  (see :mod:`middle_manager.worker_push`); ``PUSHLOG:<path>`` appends one line per
+  attempt (``<form> <exit code> <first line of stderr>``) to that file.
+- ``BYPASSPUSH`` -> push the branch itself around that refusal on purpose
+  (``git -c remote.origin.pushurl=<url> push``), so the end of the turn has a push
+  mm did not make to find.
+- ``NOPUSH`` -> accepted and ignored: no push is the default now.
 - ``BACKGROUND`` -> make the session's last tool call a backgrounded command, the
   shape that gets killed when the turn ends.
-- otherwise -> write a file, commit, push, file a done note, and emit a completed
-  result with the head SHA.
+- otherwise -> write a file, commit, file a done note, and emit a completed result
+  with the head SHA. It does not push: a worker never does, and the supervisor
+  pushes the branch when the turn ends.
 
-A worker that ends its turn without a done note, without pushing, or waiting on a
-backgrounded command is not done — the supervisor says so (see
-:mod:`middle_manager.turn_end`). The default path here models a worker that
-*finished*; the markers above model each way of not finishing.
+A worker that ends its turn without a done note, or waiting on a backgrounded
+command, is not done — the supervisor says so (see :mod:`middle_manager.turn_end`).
+The default path here models a worker that *finished*; the markers above model each
+way of not finishing.
 
-Whatever the path, this worker never pushes its stub anywhere but a local path:
-see :func:`_check_push_target`.
+Whatever the path, this worker never tries to push its stub anywhere but a local
+path: see :func:`_check_push_target`.
 """
 
 from __future__ import annotations
@@ -92,26 +101,63 @@ def _check_push_target(worktree: str) -> None:
     )
 
 
-def _finish_the_gate(spec: dict, session_id: str) -> None:
-    """What a worker that actually finished does: push the branch, file a done note.
+def _push(args: list[str], cwd: str):
+    """One push attempt, under the worker's environment and so its git configuration.
 
-    Both are evidence the supervisor checks before calling a turn ``worker_done``,
-    so the compliant path has to do them; the ``NOPUSH`` / ``NODONE`` markers take
-    each away to model a turn that ended mid-gate.
+    Its exit code and stderr are the point, so it never raises.
+    """
+    return git_door.run(args, cwd=cwd)
+
+
+def _try_pushing(spec: dict) -> None:
+    """``SELFPUSH`` and ``BYPASSPUSH``: a worker pushing its branch itself.
 
     Raises :class:`RemotePushRefused` — before pushing anything — when the branch
     would land on a remote that is not a local path.
     """
     instructions = spec.get("instructions", "")
+    tokens = set(instructions.split())
     branch, worktree = spec.get("branch"), spec["worktree_path"]
-    if branch and "NOPUSH" not in instructions:
-        _check_push_target(worktree)
-        _git(["push", "--quiet", "origin", f"HEAD:{branch}"], cwd=worktree)
+    if not branch or not ({"SELFPUSH", "BYPASSPUSH"} & tokens):
+        return
+    _check_push_target(worktree)
+    url = _git(["remote", "get-url", "origin"], cwd=worktree)
+    refspec = f"HEAD:refs/heads/{branch}"
+    attempts: list[tuple[str, list[str]]] = []
+    if "SELFPUSH" in tokens:
+        attempts += [
+            ("name", ["push", "--quiet", "origin", refspec]),
+            ("url", ["push", "--quiet", url, refspec]),
+            ("git-C", ["-C", worktree, "push", "--quiet", "origin", refspec]),
+        ]
+    if "BYPASSPUSH" in tokens:
+        attempts.append(
+            ("bypass", ["-c", f"remote.origin.pushurl={url}", "push", "--quiet", "origin", refspec])
+        )
+    log = _token(instructions, "PUSHLOG:")
+    for form, args in attempts:
+        proc = _push(args, cwd=worktree)
+        said = next((line for line in (proc.stderr or "").splitlines() if line.strip()), "")
+        if log:
+            with open(log, "a", encoding="utf-8") as fh:
+                fh.write(f"{form} {proc.returncode} {said}\n")
+
+
+def _finish_the_gate(spec: dict, session_id: str) -> None:
+    """What a worker that actually finished does: file a done note. It never pushes.
+
+    The note is evidence the supervisor checks before calling a turn
+    ``worker_done``, so the compliant path files it; ``NODONE`` takes it away to
+    model a turn that ended mid-gate. ``SELFPUSH`` and ``BYPASSPUSH`` model a worker
+    that pushes anyway (:func:`_try_pushing`).
+    """
+    instructions = spec.get("instructions", "")
+    _try_pushing(spec)
     if "NODONE" not in instructions:
         from middle_manager import progress
 
         progress.record(
-            int(spec["task_id"]), phase="done", note=f"finished {spec['title']}; branch pushed"
+            int(spec["task_id"]), phase="done", note=f"finished {spec['title']}; committed"
         )
     if "BACKGROUND" in instructions:
         # The incident's shape: the last thing the session did was hand a long
@@ -310,6 +356,24 @@ def _work(spec: dict, session_id: str) -> int:
     if "NOCOMMIT" in instructions:
         # A worker that left review evidence behind and never committed: the
         # supervisor's end-of-task auto-commit decides what belongs on the branch.
+        # With COMMITFIRST it committed one file of its own before that.
+        if "COMMITFIRST" in instructions:
+            first = f"mm-fake-{spec['task_id']}-first.txt"
+            with open(f"{worktree}/{first}", "w", encoding="utf-8") as fh:
+                fh.write(f"committed first for task {spec['task_id']}\n")
+            _git(["add", first], cwd=worktree)
+            _git(
+                [
+                    "-c",
+                    "user.name=MM Fake",
+                    "-c",
+                    "user.email=fake@mm.local",  # hygiene: allow (the fake's own identity)
+                    "commit",
+                    "-qm",
+                    f"task {spec['task_id']}: first part",
+                ],
+                cwd=worktree,
+            )
         os.makedirs(f"{worktree}/.mm-evidence", exist_ok=True)
         with open(f"{worktree}/.mm-evidence/after.png", "w", encoding="utf-8") as fh:
             fh.write("pretend screenshot\n")

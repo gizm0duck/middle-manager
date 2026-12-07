@@ -312,10 +312,21 @@ def test_pushing_a_stopped_task_by_hand_finishes_the_job(server, source_repo) ->
     assert _events(task_id, turn_end.PUSHED_BY_MANAGER)[-1]["branch"] == task["branch"]
 
 
-def test_the_safety_commit_made_after_the_worker_pushed_goes_up_too(server, source_repo) -> None:
-    """A worker that pushed, left an edit and filed done must not end holding a commit."""
+@pytest.mark.parametrize("pushed_first", [False, True])
+def test_the_safety_commit_goes_up_with_the_workers_commits(
+    server, source_repo, pushed_first
+) -> None:
+    """A worker that left an edit and filed done must not end holding a commit.
+
+    ``pushed_first``: the worker committed part of its work and pushed that commit
+    itself (around its git's refusal) before the safety commit. That push is
+    reported, and the safety commit still goes up on top of it.
+    """
+    from middle_manager import worker_push
+
     srv, client = server
-    resp = _dispatch(client, source_repo, "NOCOMMIT")
+    marks = "NOCOMMIT COMMITFIRST BYPASSPUSH" if pushed_first else "NOCOMMIT"
+    resp = _dispatch(client, source_repo, marks)
     task_id = resp["task_id"]
     _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
 
@@ -325,6 +336,14 @@ def test_the_safety_commit_made_after_the_worker_pushed_goes_up_too(server, sour
     assert _events(task_id, "autocommit")[-1]["head_sha"] == head
     assert _branch_sha(source_repo, task["branch"]) == head, "the safety commit was pushed"
     assert _events(task_id, turn_end.PUSHED_BY_MANAGER)[-1]["head_sha"] == head
+    reported = _events(task_id, worker_push.WORKER_PUSHED)
+    if pushed_first:
+        workers_own = _git(task["worktree_path"], "rev-parse", "HEAD~1")
+        assert workers_own != task["base_sha"], "the worker pushed a commit of its own"
+        assert [event["tip"] for event in reported] == [workers_own]
+        assert _git(task["worktree_path"], "merge-base", "--is-ancestor", workers_own, head) == ""
+    else:
+        assert reported == []
 
 
 def test_a_resumed_turn_does_not_inherit_the_last_turns_done_note(server, source_repo) -> None:
@@ -335,8 +354,11 @@ def test_a_resumed_turn_does_not_inherit_the_last_turns_done_note(server, source
     _wait_status(client, task_id, {"worker_done"})
     task = client.task_status(task_id)["task"]
     pushed_before = _branch_sha(source_repo, task["branch"])
+    # The first turn's branch went up the one way a branch does: mm pushed it.
+    pushes_before = len(_events(task_id, turn_end.PUSHED_BY_MANAGER))
+    assert pushes_before == 1
 
-    # The worker commits a partial fix and ends the turn without a note or a push.
+    # The worker commits a partial fix and ends the turn without a note.
     assert client.resume_task(task_id, "NODONE NOPUSH address the review")["ok"]
     _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
 
@@ -345,7 +367,7 @@ def test_a_resumed_turn_does_not_inherit_the_last_turns_done_note(server, source
     assert "no done note was filed this turn" in stopped["summary"]
     assert "'done', is from before the resume" in stopped["summary"]
     assert _branch_sha(source_repo, task["branch"]) == pushed_before, "nothing was pushed"
-    assert not _events(task_id, turn_end.PUSHED_BY_MANAGER)
+    assert len(_events(task_id, turn_end.PUSHED_BY_MANAGER)) == pushes_before
 
 
 # --------------------------------------------------------------------------- #
