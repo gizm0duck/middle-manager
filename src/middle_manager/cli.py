@@ -2059,6 +2059,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
 
     push_guard = worker_push.guard_status()
     worker_pushes = worker_push.unseen(_init_db())
+    forge_owed = worker_push.owed_checks(_init_db())
 
     # A heartbeat or listener left by older code: neither proven nor provably gone.
     heartbeat = [
@@ -2081,6 +2082,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "unusable_slots": slots,
                     "worker_push_guard": push_guard,
                     "worker_pushes_unseen": worker_pushes,
+                    "forge_checks_owed": forge_owed,
                     "supervisor_outdated": outdated,
                     "supervisor_not_running": down,
                     "heartbeat_unproven": heartbeat,
@@ -2098,6 +2100,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
     print(worker_push.describe_guard(push_guard))
     for entry in worker_pushes:
         print(worker_push.describe_unseen(entry))
+    for entry in forge_owed:
+        print(worker_push.describe_owed(entry))
     for entry in drift:
         print(health.describe_drift(entry))
     for plan in plans:
@@ -2972,6 +2976,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
         for pushed in worker_push.unseen(conn):
             print(worker_push.describe_unseen(pushed))
+        for entry in worker_push.owed_checks(conn):
+            print(worker_push.describe_owed(entry))
         _ = store
     except Exception:  # noqa: BLE001 - status must never crash
         pass

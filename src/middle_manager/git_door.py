@@ -293,24 +293,6 @@ def without_git_env(env: Mapping[str, str]) -> dict[str, str]:
     return out
 
 
-def _inherited(env: Mapping[str, str] | None) -> dict[str, str]:
-    """``env``, or this process's own environment without a worker's git configuration.
-
-    A worker's ``GIT_CONFIG_GLOBAL`` (a file under ``<MM_HOME>/run/worker-git/``,
-    :mod:`middle_manager.worker_push`) refuses every push. Middle Manager's own git
-    never runs under one it inherited: a supervisor started inside a worker (this
-    repository's suite, run by a worker) would have every push of its own refused.
-    An environment a caller passes is left as it is.
-    """
-    if env is not None:
-        return dict(env)
-    out = dict(os.environ)
-    given = out.get("GIT_CONFIG_GLOBAL")
-    if given and Path(given).parent.name == "worker-git" and given.endswith(".gitconfig"):
-        out.pop("GIT_CONFIG_GLOBAL")
-    return out
-
-
 def _spelled_on_disk(path: str) -> str:
     """``path`` (which exists) as the file system spells it, letter case included.
 
@@ -736,7 +718,7 @@ def run(
                 gone.returncode, gone.args, gone.stdout, gone.stderr
             )
         return gone
-    base_env = _inherited(env)
+    base_env = dict(os.environ if env is None else env)
     if proof is not None or not keep_git_env:
         base_env = without_git_env(base_env)
     if cwd is not None and (ceiling or proof is not None):
@@ -757,7 +739,7 @@ def run(
 def popen(args: Sequence[str], *, cwd: str | os.PathLike, **kwargs) -> subprocess.Popen:
     """:func:`run`'s proof and ceiling for a git process the caller waits on itself."""
     prove(cwd, args)
-    kwargs["env"] = ceiling_env(cwd, _inherited(kwargs.get("env")))
+    kwargs["env"] = ceiling_env(cwd, kwargs.get("env"))
     if not os.path.isdir(cwd):
         # A read in a folder that is gone: git says so itself, as ``git -C`` did.
         return subprocess.Popen(["git", "-C", os.fspath(cwd), *args], **kwargs)

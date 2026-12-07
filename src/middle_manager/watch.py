@@ -1231,6 +1231,13 @@ def tick(
         over_limit = _over_limit_news(conn, since_event_id, upto=last_id)
     except Exception:  # noqa: BLE001 - a news line must never take the heartbeat down
         over_limit = []
+    try:
+        from middle_manager import worker_push
+
+        branch_moves = worker_push.news_since(conn, since_event_id, upto=last_id)
+        forge_owed = worker_push.owed_checks(conn)
+    except Exception:  # noqa: BLE001 - a news line must never take the heartbeat down
+        branch_moves, forge_owed = [], []
     if announce:
         try:
             capability_news = health.drift_news_since(conn, since_event_id, upto=last_id)
@@ -1257,6 +1264,8 @@ def tick(
         "supervisor": supervisor_down(),
         "plans": plan_news,
         "over_limit": over_limit,
+        "branch_moves": branch_moves,
+        "forge_owed": forge_owed,
         "retired": retired,
         "notes_expired": expired,
         "memory": memory_news,
@@ -1549,6 +1558,8 @@ def is_idle(snapshot: dict[str, Any]) -> bool:
         return False
     if snapshot.get("capability"):
         return False
+    if snapshot.get("branch_moves") or snapshot.get("forge_owed"):
+        return False  # an owed check is said once, then daily (see _pace_owed)
     if snapshot.get("routines_due"):  # a schedule runs only when a tick says so
         return False
     if snapshot.get("usage_due"):  # an advisory or its daily count line is due
@@ -1619,6 +1630,16 @@ def _pace_daily(said: dict[Any, float], key: Any, now: float) -> bool:
         return False
     said[key] = now
     return True
+
+
+def _pace_owed(snapshot: dict[str, Any], said: dict[str, float], now: float) -> None:
+    """Keep in this tick's line only the owed forge checks due: said once, then daily."""
+    snapshot["forge_owed"] = [
+        entry
+        for entry in snapshot.get("forge_owed") or []
+        if _pace_daily(said, f"owed:{entry['task_id']}", now)
+    ]
+    snapshot["idle"] = is_idle(snapshot)
 
 
 def _pace_needs_me(snapshot: dict[str, Any], said: dict[str, float], now: float) -> None:
@@ -1779,6 +1800,12 @@ def render(snapshot: dict[str, Any]) -> str:
         line += " | plans: " + "; ".join(snapshot["plans"])
     if snapshot.get("over_limit"):
         line += " | over time: " + "; ".join(snapshot["over_limit"])
+    if snapshot.get("branch_moves"):
+        line += " | " + "; ".join(snapshot["branch_moves"])
+    if snapshot.get("forge_owed"):
+        from middle_manager import worker_push
+
+        line += " | " + "; ".join(worker_push.describe_owed(e) for e in snapshot["forge_owed"])
     if snapshot.get("notes_expired"):
         named = "; ".join(f'#{n["id"]} "{_short(n["text"])}"' for n in snapshot["notes_expired"])
         line += f" | notes expired: {named} (`mm note renew ID` keeps one)"
@@ -2173,6 +2200,7 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         if not once:
             _pace_unrecorded(snapshot, unrecorded_said, time.monotonic())
             _pace_needs_me(snapshot, standing_said, time.monotonic())
+            _pace_owed(snapshot, standing_said, time.monotonic())
             _pace_usage(snapshot, usage, standing_said, time.monotonic())
         # A supervisor that is not running is said first: by a look every time, by
         # the heartbeat once each time it goes down (said again if it comes back and

@@ -208,9 +208,13 @@ def _worker_push_guard() -> dict:
     except Exception as exc:  # noqa: BLE001 - doctor reports; it never fails on this check
         return {
             "in_force": False,
-            "helper_found": False,
+            "config_written": False,
             "config_dir": "",
+            "helper": "",
+            "helper_found": False,
             "problem": f"the check itself failed: {exc}",
+            "tasks_not_in_force": [],
+            "system_rewrites": [],
         }
 
 

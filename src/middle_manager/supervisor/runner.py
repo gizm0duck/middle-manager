@@ -172,6 +172,7 @@ def worker_env(
     task_values: dict[str, str] | None = None,
     task_id: int | None = None,
     worktree: str | None = None,
+    launch: bool = False,
 ) -> dict[str, str]:
     """Environment for a worker process: it can call ``mm``, and it can install things.
 
@@ -189,7 +190,9 @@ def worker_env(
 
     Its git reads a configuration of its own that refuses every push
     (:mod:`middle_manager.worker_push`); ``worktree`` names the slot whose remotes
-    that configuration covers by URL. Raises ``OSError`` when it cannot be written:
+    that configuration covers by URL. ``launch`` says this is a worker's launch,
+    the only thing that writes a task's own file while its worker runs
+    (:func:`worker_push.write_for`). Raises ``OSError`` when it cannot be written:
     a worker is never launched without it.
     """
     from middle_manager.manager.launch import repo_root
@@ -231,7 +234,7 @@ def worker_env(
     # A worker does not push: its git reads a configuration that sends every push
     # URL to a helper that refuses it, and includes the user's own global files.
     # Set last, so no task value can point it elsewhere.
-    env["GIT_CONFIG_GLOBAL"] = str(worker_push.write_config(env, task_id, worktree))
+    env["GIT_CONFIG_GLOBAL"] = str(worker_push.write_for(env, task_id, worktree, launch=launch))
     # git's own repository variables (GIT_DIR, GIT_INDEX_FILE, ...; a supervisor
     # started from a git hook has them) would send a worker's git to the
     # repository they name, past its worktree and the ceiling. None reach it.
@@ -435,6 +438,9 @@ class RunnerGuardian:
         self._limit_lock = threading.Lock()
         #: The limit, in seconds, this turn ran over, once it did.
         self.over_limit: float | None = None
+        #: What the launch wrote to the worker's git configuration
+        #: (:class:`worker_push.Stamp`), compared at the end of the turn.
+        self.guard_stamp: worker_push.Stamp | None = None
         #: The worker's start time, read at launch: part of the proof a signal needs.
         self._pid_started: str | None = None
         #: Set to stop reading output that a process outside the group holds open.
@@ -693,7 +699,12 @@ class RunnerGuardian:
             task_values=spec.process_env,
             task_id=spec.task_id,
             worktree=spec.worktree_path,
+            launch=True,
         )
+        # What the launch wrote to the worker's git configuration, held for the turn:
+        # the end of the turn compares with this, never with a record the worker
+        # could rewrite along with the file.
+        self.guard_stamp = worker_push.Stamp.of(Path(env["GIT_CONFIG_GLOBAL"]))
 
         # `mm task close` may land while the launch is still leasing or starting:
         # a task that is already over is never started.
@@ -1073,7 +1084,7 @@ class RunnerGuardian:
             verdict.stopped = True
             verdict.reasons.append(noticed.line)
         with contextlib.suppress(Exception):
-            worker_push.check_config(conn, spec.task_id)
+            worker_push.check_config(conn, spec.task_id, self.guard_stamp)
 
         # A worker that filed its done note and left commits behind is missing one
         # thing only its own lease branch can be given, so the harness pushes it —
@@ -1101,7 +1112,7 @@ class RunnerGuardian:
                 spec.task_id,
                 verdict,
                 turn_over=lambda: _reason(self._turn_over(conn, spec.task_id, runner_id)),
-                gated=noticed is not None,
+                gated=noticed is not None and noticed.gate in ("clean", "refused"),
             )
             if pushed is not None and pushed.over is not None:
                 over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(

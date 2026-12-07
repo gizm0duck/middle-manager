@@ -155,8 +155,10 @@ secret-file gate, and a worker's git refuses a push (its launch gets a git
 configuration that sends every push to a refusing helper). At the end of every
 turn a tip of the task's branch on the forge that mm did not push is fetched and
 gated at once, whoever pushed it: a `worker_pushed` event when the commits are the
-worker's own, `branch_moved_outside_mm` otherwise. A push to another branch name,
-a tag or another repository is not seen there. Claude
+worker's own, `branch_moved_outside_mm` otherwise. A tip the gate cannot read is
+not recorded: the check is owed, and mm's own push and delivery wait for it. A
+push to another branch name, a tag or another repository is not seen there, nor
+is a secret pushed and then covered by a clean force-push inside one turn. Claude
 workers are told the same thing up front in the injected command rules.
 
 For repeatable proof, `mm receipt <task> -- <command>` runs in that task's clean,

@@ -19,7 +19,8 @@ without any model. Behavior is driven by instruction markers:
   result, as a worker that takes a while to wind down does.
 - ``IGNOREINT`` -> ignore SIGINT altogether, as a hung worker does.
 - ``NOCOMMIT`` -> write work AND an evidence directory, then finish without
-  committing, so the supervisor's end-of-task auto-commit is what runs.
+  committing, so the supervisor's end-of-task auto-commit is what runs. With
+  ``COMMITFIRST`` it commits one file of its own first, and leaves the rest.
 - ``NODONE`` -> finish without filing a ``--phase done`` progress note.
 - ``SELFPUSH`` -> also try to push the branch itself, as a worker told not to
   might: by remote name, by URL and with ``git -C``. A worker's git refuses each
@@ -101,13 +102,11 @@ def _check_push_target(worktree: str) -> None:
 
 
 def _push(args: list[str], cwd: str):
-    """One push attempt; its exit code and stderr are the point, so it never raises.
+    """One push attempt, under the worker's environment and so its git configuration.
 
-    It runs under the worker's environment as given, its git configuration
-    included: this is the worker's git, not Middle Manager's own, which drops a
-    worker's configuration it inherits (:func:`git_door.run` with no ``env``).
+    Its exit code and stderr are the point, so it never raises.
     """
-    return git_door.run(args, cwd=cwd, env=dict(os.environ))
+    return git_door.run(args, cwd=cwd)
 
 
 def _try_pushing(spec: dict) -> None:
@@ -357,6 +356,24 @@ def _work(spec: dict, session_id: str) -> int:
     if "NOCOMMIT" in instructions:
         # A worker that left review evidence behind and never committed: the
         # supervisor's end-of-task auto-commit decides what belongs on the branch.
+        # With COMMITFIRST it committed one file of its own before that.
+        if "COMMITFIRST" in instructions:
+            first = f"mm-fake-{spec['task_id']}-first.txt"
+            with open(f"{worktree}/{first}", "w", encoding="utf-8") as fh:
+                fh.write(f"committed first for task {spec['task_id']}\n")
+            _git(["add", first], cwd=worktree)
+            _git(
+                [
+                    "-c",
+                    "user.name=MM Fake",
+                    "-c",
+                    "user.email=fake@mm.local",  # hygiene: allow (the fake's own identity)
+                    "commit",
+                    "-qm",
+                    f"task {spec['task_id']}: first part",
+                ],
+                cwd=worktree,
+            )
         os.makedirs(f"{worktree}/.mm-evidence", exist_ok=True)
         with open(f"{worktree}/.mm-evidence/after.png", "w", encoding="utf-8") as fh:
             fh.write("pretend screenshot\n")

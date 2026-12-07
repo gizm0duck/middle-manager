@@ -411,7 +411,10 @@ def test_a_stop_reports_output_held_outside_the_group_as_what_it_is(
     )
     supervisor = Supervisor()
     supervisor.STOP_DRAIN_SECONDS = 1.0
-    supervisor.STOP_KILL_SECONDS = 1.0
+    # The supervisor's own window for recording a turn after the kill: this test is
+    # about what the stop reports, not about how fast the turn's end is recorded
+    # (the end of a turn reads the forge and the worker's git file, as every turn's).
+    assert supervisor.STOP_KILL_SECONDS == 5.0
     task_id = supervisor.dispatch_task(
         repo=repo, title="helper", instructions="x", time_limit="none"
     )["task_id"]

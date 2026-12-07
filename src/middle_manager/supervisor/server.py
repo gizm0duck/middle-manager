@@ -499,6 +499,8 @@ class SupervisorServer:
                 }
             if cmd == "reconcile":
                 return {"ok": True, **sup.reconcile()}
+            if cmd == "guard_stamps":
+                return {"ok": True, "stamps": sup.guard_stamps()}
             if cmd == "shutdown":
                 drained = self.drain()
                 self._stop.set()

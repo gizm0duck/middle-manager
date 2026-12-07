@@ -3081,6 +3081,20 @@ class Supervisor:
             marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
         return marked
 
+    def guard_stamps(self) -> dict[str, dict]:
+        """What each runner's launch wrote to its worker's git configuration, by task.
+
+        Held in the runner's memory for the turn, so `mm health` compares a task's
+        file with it rather than with a record the worker could rewrite.
+        """
+        with self._lock:
+            runners = dict(self._runners)
+        return {
+            str(task_id): stamp.payload()
+            for task_id, runner in runners.items()
+            if (stamp := getattr(runner, "guard_stamp", None)) is not None
+        }
+
     def reconcile(self) -> dict:
         """Find half-alive runners and mark them for recovery (fail-closed)."""
         conn = init_db()

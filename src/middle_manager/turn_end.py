@@ -576,7 +576,13 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
             branch=branch,
             stderr=f"the lease worktree {worktree} is gone, so there is nothing left to push",
         )
-    remote = stacks.push_remote(conn, task)
+    from middle_manager import worker_push
+
+    # The slot's own configuration can send the forge remote anywhere: a route that
+    # is not the recorded forge is not followed, and nothing is pushed.
+    remote, off_route = worker_push.remote_for(conn, task)
+    if remote is None:
+        return PushResult(task_id=task_id, pushed=False, branch=branch, stderr=off_route or "")
     try:
         head = git_door.run(["rev-parse", "HEAD"], cwd=worktree, timeout=stacks.GIT_TIMEOUT_SECONDS)
         sha = head.stdout.strip() if head.returncode == 0 else None
@@ -636,9 +642,8 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     if (stop := over()) is not None:
         return stop
     # A forge read that failed at a turn's end left a check owed: it is made before
-    # this push moves the branch, or what was there would never be compared.
-    from middle_manager import worker_push
-
+    # this push moves the branch, or what was there would never be compared. One
+    # still owed afterwards holds the push.
     early = worker_push.before_push(conn, task)
     if early is not None and early.stops_turn:
         return PushResult(
@@ -651,6 +656,9 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     limit = push_time_limit(conn, task)
     if (stop := over()) is not None:
         return stop
+    # Recorded before the push: a crash or a cut push that landed all the same never
+    # leaves mm's own commit to be read as a move outside mm.
+    worker_push.intend_tip(conn, task, sha, by="mm", remote=remote)
     proc = _run_push(worktree, ["push", remote, f"{sha}:refs/heads/{branch}"], limit)
     if proc is None:
         # Cut at the limit: the remote may have taken it all the same (a slow
@@ -774,12 +782,14 @@ def _gate_published(conn, task) -> str | None:
     Only a refusal over a caught file counts: a range that cannot be read here is
     read again by delivery, which refuses then.
     """
-    from middle_manager import file_gate, stacks, worker_push
+    from middle_manager import file_gate, worker_push
 
     worktree = task["worktree_path"]
     if not worktree or not task["branch"] or not Path(worktree).is_dir():
         return None
-    remote = stacks.push_remote(conn, task)
+    remote, off_route = worker_push.remote_for(conn, task)
+    if remote is None:
+        return off_route
     published = worker_push.forge_head(conn, task)
     check = file_gate.check_task_push(
         conn, task, worktree=worktree, remote=remote, head=published or None

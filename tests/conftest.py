@@ -207,6 +207,10 @@ def _popen_through_the_door(self, args, *a, **kw):
         _DOOR_VIOLATIONS.append(where)
         self._child_created = False  # nothing was started; keeps Popen.__del__ quiet
         raise AssertionError(where)
+    if kw.get("env") is not None and _starts_git(args):
+        # The suite's network limit, written into a git's own environment however
+        # it was built (see `_no_network_from_git`).
+        kw["env"] = {**kw["env"], **LOCAL_ONLY}
     _REAL_POPEN_INIT(self, args, *a, **kw)
 
 
@@ -247,16 +251,35 @@ def _not_a_worker_process(monkeypatch):
 def _no_network_from_git(monkeypatch):
     """No test opens a network connection through git, even with a guard under test broken.
 
-    git refuses every transport but a local path and the worker push helper's,
-    and ssh is ``false``: a push the worker guard should have refused fails on
-    its own instead of looking up a host. Tests that need another transport set
-    their own.
-    """
-    from middle_manager import worker_push
+    git refuses every transport but a local path and the worker push helper's (a
+    local script that exits 1), and ssh is ``false``: a push the worker guard
+    should have refused fails on its own instead of looking up a host.
 
-    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", f"file:{worker_push.HELPER}")
-    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
-    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    Set in this process's environment, which every git started with no ``env`` of
+    its own inherits, and written into the ``env`` of every git this process starts
+    with one, however that environment was built (from nothing included), by the
+    same ``Popen`` hook that keeps git writes in the door: a wall, not inheritance.
+    A worker the suite's supervisor launches gets them through ``worker_env``,
+    which keeps the environment it is given.
+    """
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", LOCAL_ONLY["GIT_ALLOW_PROTOCOL"])
+    monkeypatch.setenv("GIT_SSH_COMMAND", LOCAL_ONLY["GIT_SSH_COMMAND"])
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", LOCAL_ONLY["GIT_TERMINAL_PROMPT"])
+
+
+#: What `_no_network_from_git` puts in every git's environment.
+LOCAL_ONLY = {
+    "GIT_ALLOW_PROTOCOL": "file:mm-worker-push-refused",
+    "GIT_SSH_COMMAND": "false",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+
+def _starts_git(args) -> bool:
+    first = args.split()[0] if isinstance(args, str) and args.split() else None
+    if isinstance(args, list | tuple) and args:
+        first = args[0]
+    return first is not None and os.path.basename(os.fspath(first)) == "git"
 
 
 class Gates:

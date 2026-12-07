@@ -133,6 +133,12 @@ def push_remote(conn, task) -> str:
     A worktree inherits the base clone's ``origin``, which for a repo registered
     from a local path reaches nobody. Every question about where this branch
     stands — and every push of it — goes through the same answer.
+
+    Raises :class:`repos.RepoError` when that remote is not the forge: a checkout
+    on this machine (:func:`repos.upstream_remote`), or, for a repository with a
+    recorded forge, a slot whose own configuration resolves the remote's fetch or
+    push URL anywhere else (:class:`repos.ForgeRouteChanged`). Nothing is read
+    from or pushed to it.
     """
     from middle_manager import repos
 
@@ -142,10 +148,27 @@ def push_remote(conn, task) -> str:
     row = conn.execute("SELECT * FROM repos WHERE id = ?", (repo_id,)).fetchone()
     if row is None:
         return "origin"
+    worktree = task["worktree_path"] if "worktree_path" in task.keys() else None  # noqa: SIM118
+    if row["forge_url"] and worktree and os.path.isdir(worktree):
+        named = repos.ensure_forge_remote(row["local_path"], row["forge_url"])
+        problem = repos.forge_route_problem(worktree, named, row["forge_url"])
+        if problem:
+            raise repos.ForgeRouteChanged(problem)
+    return repos.upstream_remote(row)
+
+
+class ForgeRouteError(StackError):
+    """:func:`push_remote` refused: the branch's remote is not the forge."""
+
+
+def _remote_for(conn, task) -> str:
+    """:func:`push_remote`, its refusal as a :class:`ForgeRouteError`."""
+    from middle_manager import repos
+
     try:
-        return repos.upstream_remote(row)
-    except repos.RepoError:
-        return "origin"
+        return push_remote(conn, task)
+    except repos.RepoError as exc:
+        raise ForgeRouteError(f"task {task['id']}: {exc}") from exc
 
 
 def task_branch_state(conn, task) -> BranchState | None:
@@ -153,7 +176,7 @@ def task_branch_state(conn, task) -> BranchState | None:
     worktree, branch = task["worktree_path"], task["branch"]
     if not worktree or not branch:
         return None
-    return branch_state(worktree, branch, push_remote(conn, task))
+    return branch_state(worktree, branch, _remote_for(conn, task))
 
 
 def unpushed_commits(conn, task) -> int:
@@ -171,6 +194,10 @@ def unpushed_commits(conn, task) -> int:
         return 0
     try:
         state = task_branch_state(conn, task)
+    except ForgeRouteError:
+        # The forge cannot be asked through this slot: what no remote holds is
+        # still counted, so nothing reads as pushed that may not be.
+        state = None
     except StackError:
         return 0
     if state is not None and state.on_remote:
@@ -229,7 +256,7 @@ def refresh_stacked_base(conn, task) -> str | None:
     parent = store.get_task(conn, int(parent_id))
     if parent is None or parent["merged_sha"]:
         return None
-    parent_head, _why = fetch_branch(worktree, push_remote(conn, task), parent_branch)
+    parent_head, _why = fetch_branch(worktree, _remote_for(conn, task), parent_branch)
     recorded = task["base_sha"] or ""
     if not parent_head or parent_head == recorded:
         return None
@@ -261,6 +288,8 @@ def _sync_worktree(conn, task) -> dict:
     task_id = int(task["id"])
     try:
         state = task_branch_state(conn, task)
+    except ForgeRouteError:
+        raise  # the forge cannot be asked through this slot: a person sorts it out
     except StackError:
         # An unreadable worktree is not this check's problem to report: whatever
         # runs next (a push, a diff, a resume) fails on it with a better message.
@@ -280,12 +309,28 @@ def _sync_worktree(conn, task) -> dict:
         return {"task_id": task_id, "action": "none", "note": "worktree matches the remote branch"}
 
     # The move below is recorded as a cascade, which makes the forge's tip one mm
-    # knows. A tip mm never recorded (a push the worker made, then reset away) is
-    # checked first, against the worktree as the worker left it.
+    # knows. A tip mm never recorded is checked first, against the worktree as the
+    # worker left it. One in this worker's history (a push it made, then reset
+    # away) is no cascade: it is reported as what it is, and the worktree is not
+    # moved onto it. Nor is it moved onto a tip the check could not read or refused.
     from middle_manager import worker_push
 
     if state.remote_sha and state.remote_sha not in worker_push.known_tips(conn, task_id):
-        worker_push.check(conn, task_id)
+        noticed = worker_push.check(conn, task_id)
+        if noticed is None or noticed.in_history or noticed.gate != "clean":
+            why = (
+                noticed.line.split("\n", 1)[0]
+                if noticed is not None
+                else "the forge could not be read or gated, and the check is owed"
+            )
+            return {
+                "task_id": task_id,
+                "action": "none",
+                "note": (
+                    f"{state.remote}/{state.branch} is at {state.remote_sha[:8]}, which mm "
+                    f"did not put there, so the worktree was not moved onto it: {why}"
+                ),
+            }
 
     # The move is a hard reset, which throws away uncommitted edits to tracked
     # files (work a refused auto-commit left behind on purpose, or a stopped
