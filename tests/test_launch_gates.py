@@ -254,7 +254,9 @@ def test_an_interrupt_steer_is_refused_before_the_turn_is_interrupted(team, monk
     task_id = supervisor.dispatch_task(
         repo=added.name, title="interruptible", instructions="HOLD:8", provider="fake"
     )["task_id"]
-    _wait_for(lambda: _live(task_id))
+    # Running: the runner is registered and the worker started (`in_progress` is
+    # written once its process exists, a moment after the runner row).
+    _wait_for(lambda: _live(task_id) and _status(task_id) == "in_progress")
     _free_gb(monkeypatch, 0.2)  # below even the hard floor of a launch into its worktree
 
     with pytest.raises(SupervisorError) as exc:

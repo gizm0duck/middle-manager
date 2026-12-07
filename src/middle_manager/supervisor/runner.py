@@ -714,6 +714,7 @@ class RunnerGuardian:
         self.guard_stamp = worker_push.Stamp.of(Path(env["GIT_CONFIG_GLOBAL"]))
         # Every ref of the forge, read once before the worker can push anything: a
         # push to another branch or a tag is what has moved by the end of the turn.
+        # Only once the guard is written: a launch refused for it reads nothing.
         self.launch_refs, self.launch_found = None, []
         try:
             self.launch_refs, self.launch_found = worker_push.read_at_launch(conn, spec.task_id)
