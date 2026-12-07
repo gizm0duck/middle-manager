@@ -398,8 +398,10 @@ def _expected_route(forge_url: str) -> tuple[str | None, str | None]:
     if kept is not None and 0 <= now - kept[0] < _ROUTE_SECONDS:
         return kept[1], kept[2]
     with tempfile.TemporaryDirectory(prefix="mm-route-") as scratch:
-        probe = os.path.join(scratch, "probe.git")
-        rc, _out, _err = _git_ok(["init", "--quiet", "--bare", probe], cwd=scratch)
+        # A work tree: git_door proves a write like `remote add` against one, and
+        # refuses it in a bare repository (which left this answer always empty).
+        probe = os.path.join(scratch, "probe")
+        rc, _out, _err = _git_ok(["init", "--quiet", probe], cwd=scratch)
         if rc != 0:
             return None, None
         rc, _out, _err = _git_ok(["remote", "add", "forge", forge_url], cwd=probe)

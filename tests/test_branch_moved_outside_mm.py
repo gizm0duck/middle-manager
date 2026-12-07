@@ -622,6 +622,28 @@ def test_an_insteadof_in_the_slot_is_not_followed(server, source_repo, tmp_path,
     assert turn_end.push_lease_branch(init_db(), task_id).pushed
 
 
+def test_a_users_own_rewrite_of_the_forge_url_is_theirs_not_a_changed_route(
+    mm_home, tmp_path, monkeypatch
+):
+    """The route mm expects is read in a scratch repository under the user's own
+    configuration. It was a bare one, where `remote add` is refused, so the answer
+    was always empty and a user's global https-to-ssh rewrite read as a change."""
+    url = "https://example.test/acme/widget.git"
+    mine = tmp_path / "user.gitconfig"
+    mine.write_text('[url "ssh://git@example.test/"]\n\tinsteadOf = https://example.test/\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(mine))
+    repos._routes.clear()
+    slot = tmp_path / "slot"
+    _git(tmp_path, "init", "-q", str(slot))
+    _git(slot, "remote", "add", "origin", url)
+
+    assert repos.forge_route_problem(str(slot), "origin", url) is None
+    _git(slot, "config", "url.ssh://git@elsewhere.test/.insteadOf", "https://example.test/acme/")
+    assert "no longer reaches the forge" in (
+        repos.forge_route_problem(str(slot), "origin", url) or ""
+    )
+
+
 def test_a_push_rewrite_in_the_slot_is_not_followed_either(server, source_repo, tmp_path):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
