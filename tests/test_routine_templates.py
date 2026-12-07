@@ -19,7 +19,7 @@ import pytest
 
 from middle_manager import cli
 from middle_manager.command_center import routine_templates, routines
-from middle_manager.paths import config_path
+from middle_manager.paths import config_path, db_path, mm_home
 from middle_manager.setup import wizard
 from middle_manager.state import init_db
 from test_setup import _fake_report
@@ -148,9 +148,15 @@ def test_a_removed_routine_stays_removed(root) -> None:
 
     assert outcome.action == "skipped"
     assert outcome.line == (
-        "weekly: skipped; it was installed on 2026-12-07 and you removed it, so it stays removed."
+        "weekly: skipped; it was installed on 2026-12-07 and you removed it, so it stays "
+        "removed (`mm routine install weekly` adds it back)."
     )
     assert not (routines.routines_dir() / "weekly").exists()
+
+    # Asked for by name, it comes back.
+    [again] = routine_templates.install(now=NOW, names=["weekly"])
+    assert again.action == "installed"
+    assert routines.load("weekly").title == "The weekly routine"
 
 
 def test_a_dry_run_says_the_same_lines_and_writes_nothing(root) -> None:
@@ -284,7 +290,8 @@ def test_the_scan_finds_home_paths_emails_hosts_and_a_users_state(tmp_path) -> N
     assert "Acmecorp" in joined
     assert "github.com" not in joined and "docs.example.com" not in joined
     assert "127.0.0.1" not in joined
-    assert len(found) == 5
+    # The email is found twice: as an address, and as a private host after user@.
+    assert len(found) == 6
 
 
 def _term(text: str):
@@ -302,3 +309,309 @@ def test_a_template_holding_a_users_state_does_not_load(root) -> None:
 
     assert outcome.action == "not_installed"
     assert "runs/20261207-150000-abcd/output.json" in outcome.line
+
+
+# --------------------------------------------------------------------------- the user's own
+
+
+def test_a_users_own_routine_of_that_name_is_never_overwritten_nor_replaced(root, capsys) -> None:
+    """A routine the user made, never installed from the template, is left alone and
+    recorded as offered; deleting it later does not let the template arrive by itself."""
+    routines.scaffold("weekly", "My weekly", "Mine alone.")
+    (routines.routines_dir() / "weekly" / "state" / "seen.json").write_text('{"runs": 9}')
+    _template(root, "weekly", schedule=WEEKLY)
+    before = _snapshot(routines.routines_dir() / "weekly")
+
+    [first] = routine_templates.install(now=NOW)
+
+    assert _snapshot(routines.routines_dir() / "weekly") == before
+    assert first.line == (
+        "weekly: left alone; you already have a routine with this name, and it is never "
+        "overwritten."
+    )
+    assert routine_templates.ledger()["weekly"]["state"] == "offered"
+
+    shutil.rmtree(routines.routines_dir() / "weekly")
+    [second] = routine_templates.install(now=NOW)
+
+    assert second.action == "skipped"
+    assert second.line == (
+        "weekly: skipped; not installed: you had your own routine by this name when it was "
+        "offered, so it is not added by itself; `mm routine install weekly` adds it."
+    )
+    assert not (routines.routines_dir() / "weekly").exists()
+    assert cli.main(["routine", "install", "weekly"]) == 0
+    assert capsys.readouterr().out.startswith("routine weekly: installed (The weekly routine).")
+
+
+def test_a_name_that_ran_here_before_is_not_given_to_a_shipped_routine(root) -> None:
+    conn = init_db()
+    routines.scaffold("weekly", "My weekly", "Mine.")
+    row = routines.advance(conn, routines.start_run(conn, routines.load("weekly"), {})["run_id"])
+    assert row["status"] == "succeeded", row["error"]
+    shutil.rmtree(routines.routines_dir() / "weekly")
+    _template(root, "weekly")
+
+    [outcome] = routine_templates.install(now=NOW)
+
+    assert outcome.action == "skipped"
+    assert "a routine named weekly ran here before and its history is kept" in outcome.line
+    assert not (routines.routines_dir() / "weekly").exists()
+
+
+# --------------------------------------------------------------------------- schedules
+
+
+def _setup(capsys, *extra: str) -> str:
+    capsys.readouterr()
+    assert cli.main(["setup", "--non-interactive", "--skip-tools", *extra]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.fixture
+def setup_ready(root, monkeypatch):
+    monkeypatch.setattr(wizard, "discover", lambda: _fake_report(["claude"]))
+    monkeypatch.setattr(cli, "_setup_context_handoff", lambda **_: None)
+    return root
+
+
+PAUSED = "nothing runs until `mm routine resume hourly`"
+HOURLY = {"every": "1h"}
+
+
+def test_routine_install_never_switches_a_schedule_on(setup_ready, capsys) -> None:
+    """Even in a home that holds nothing at all."""
+    _template(setup_ready, "hourly", schedule=HOURLY)
+    assert not mm_home().exists()
+
+    assert cli.main(["routine", "install"]) == 0
+
+    assert PAUSED in capsys.readouterr().out
+    assert routines.schedule_state(routines.load("hourly"))["paused"] is True
+
+
+def test_setup_reset_is_not_a_new_home(setup_ready, capsys) -> None:
+    _setup(capsys)
+    _template(setup_ready, "hourly", schedule=HOURLY)
+
+    assert PAUSED in _setup(capsys, "--reset")
+    assert routines.schedule_state(routines.load("hourly"))["paused"] is True
+
+
+@pytest.mark.parametrize("held", ["database", "routines folder"])
+def test_a_home_without_a_config_but_in_use_is_not_new(setup_ready, capsys, held) -> None:
+    if held == "database":
+        init_db()
+    else:
+        routines.routines_dir().mkdir(parents=True)
+    assert not config_path().exists()
+    _template(setup_ready, "hourly", schedule=HOURLY)
+
+    assert PAUSED in _setup(capsys)
+    assert routines.schedule_state(routines.load("hourly"))["paused"] is True
+
+
+def test_a_window_that_opens_in_the_skipped_hour_opens_when_the_clocks_jump() -> None:
+    """The night the clocks go forward, 2:30am does not exist: the window opens at 3am."""
+    between = {"start": "02:30", "end": "04:00", "tz": "America/Los_Angeles"}
+    at = datetime(2027, 3, 14, 9, 0, tzinfo=UTC)  # 1am Pacific standard time
+
+    assert routines.next_open(between, at) == datetime(2027, 3, 14, 10, 0, tzinfo=UTC)
+    # An ordinary day is unchanged.
+    at = datetime(2027, 3, 15, 8, 0, tzinfo=UTC)
+    assert routines.next_open(between, at) == datetime(2027, 3, 15, 9, 30, tzinfo=UTC)
+
+
+# --------------------------------------------------------------------------- the record
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "not an object", "unreadable"])
+def test_a_ledger_that_cannot_be_read_changes_nothing(root, capsys, damage) -> None:
+    _template(root, "weekly")
+    _template(root, "nightly")
+    routine_templates.install(now=NOW)
+    shutil.rmtree(routines.routines_dir() / "weekly")
+    ledger = routines.routines_dir() / "shipped.json"
+    if damage == "corrupt":
+        ledger.write_text(ledger.read_text()[:-20])
+    elif damage == "not an object":
+        ledger.write_text("[]\n")
+    kept = ledger.read_bytes()
+    before = _snapshot(routines.routines_dir())
+    if damage == "unreadable":
+        ledger.chmod(0o000)
+    try:
+        outcomes = {o.name: o for o in routine_templates.install(now=NOW)}
+        code = cli.main(["routine", "install"])
+    finally:
+        ledger.chmod(0o644)
+
+    assert ledger.read_bytes() == kept
+    assert _snapshot(routines.routines_dir()) == before
+    assert {o.action for o in outcomes.values()} == {"blocked"}
+    assert str(ledger) in outcomes["weekly"].line
+    assert "nothing was installed or changed; repair it" in outcomes["weekly"].line
+    assert code == 1
+    assert capsys.readouterr().out.count("not installed;") == 2
+
+
+def test_an_entry_that_is_not_an_object_still_counts_as_installed(root) -> None:
+    _template(root, "weekly")
+    routines.routines_dir().mkdir(parents=True)
+    (routines.routines_dir() / "shipped.json").write_text('{"installed": {"weekly": "2026-12-01"}}')
+
+    [outcome] = routine_templates.install(now=NOW)
+
+    assert outcome.line.startswith("weekly: skipped; it was installed on an earlier date")
+
+
+def _fail_ledger_write(monkeypatch, which: int):
+    """Make the ``which``-th ledger write (1: the intent, 2: the completed record) fail."""
+    real = routine_templates._write_json
+    seen = []
+
+    def write(path, data):
+        if path.name == routine_templates.LEDGER:
+            seen.append(path)
+            if len(seen) == which:
+                raise OSError(28, "No space left on device")
+        real(path, data)
+
+    monkeypatch.setattr(routine_templates, "_write_json", write)
+
+
+@pytest.mark.parametrize("which", [1, 2])
+def test_an_install_the_ledger_cannot_record_leaves_no_live_routine(
+    root, monkeypatch, which
+) -> None:
+    _template(root, "hourly", schedule=HOURLY)
+    _fail_ledger_write(monkeypatch, which)
+
+    [outcome] = routine_templates.install(enable_schedules=True, now=NOW)
+
+    assert outcome.action == "not_installed"
+    assert outcome.line == "hourly: not installed; [Errno 28] No space left on device"
+    assert sorted(p.name for p in routines.routines_dir().iterdir()) == (
+        [] if which == 1 else ["shipped.json"]
+    )
+    assert "hourly" not in routine_templates.ledger()
+    assert routines.start_due(init_db(), NOW) == []
+
+
+def test_an_install_killed_after_its_folder_went_in_place_is_completed(root) -> None:
+    """What a kill between the folder and the completed record leaves: an intent and a
+    folder. The next install completes the record, so a later removal sticks."""
+    _template(root, "weekly")
+    routine_templates.install(now=NOW)
+    ledger = routines.routines_dir() / "shipped.json"
+    data = json.loads(ledger.read_text())
+    data["installed"]["weekly"]["state"] = "installing"
+    ledger.write_text(json.dumps(data))
+
+    [outcome] = routine_templates.install(now=NOW)
+
+    assert outcome.action == "left_alone"
+    assert routine_templates.ledger()["weekly"]["state"] == "installed"
+    shutil.rmtree(routines.routines_dir() / "weekly")
+    [after] = routine_templates.install(now=NOW)
+    assert after.action == "skipped"
+
+
+def test_an_intent_with_no_folder_is_not_installed_by_itself(root) -> None:
+    _template(root, "weekly")
+    routines.routines_dir().mkdir(parents=True)
+    entry = {"state": "installing", "digest": "", "at": NOW.isoformat()}
+    (routines.routines_dir() / "shipped.json").write_text(
+        json.dumps({"installed": {"weekly": entry}})
+    )
+
+    [outcome] = routine_templates.install(now=NOW)
+
+    assert outcome.line == (
+        "weekly: skipped; not installed: an earlier install of it did not finish; "
+        "`mm routine install weekly` adds it."
+    )
+
+
+def test_a_leftover_from_a_cut_short_install_is_removed_and_said(root) -> None:
+    _template(root, "weekly")
+    leftover = routines.routines_dir() / ".weekly.0a1b2c3d.installing"
+    shutil.copytree(root / "weekly", leftover)
+    assert [name for name, _, _ in routines.list_routines()] == []
+
+    outcomes = routine_templates.install(now=NOW)
+
+    assert outcomes[0].line == (
+        "weekly: removed .weekly.0a1b2c3d.installing, left by an install that was cut short."
+    )
+    assert outcomes[1].action == "installed"
+    assert not leftover.exists()
+    assert [name for name, _, _ in routines.list_routines()] == ["weekly"]
+
+
+def test_a_template_folder_without_a_manifest_gets_a_line(root) -> None:
+    (root / "weekly" / "scripts").mkdir(parents=True)
+
+    [outcome] = routine_templates.install(now=NOW)
+
+    assert outcome.line == (
+        "weekly: not installed; the shipped template does not load: it has no routine.json"
+    )
+
+
+def test_a_dry_run_in_an_empty_home_creates_nothing(root, capsys) -> None:
+    _template(root, "weekly")
+    assert not mm_home().exists()
+
+    assert cli.main(["routine", "install", "--dry-run"]) == 0
+
+    assert capsys.readouterr().out.startswith("dry run: routine weekly: installed")
+    assert not mm_home().exists()
+    assert not db_path().exists()
+
+
+# --------------------------------------------------------------------------- setup carries on
+
+
+@pytest.mark.parametrize("trouble", ["routines folder", "user's file", "ledger entry"])
+def test_nothing_in_the_routine_step_ends_setup(setup_ready, capsys, trouble) -> None:
+    _setup(capsys)
+    _template(setup_ready, "weekly")
+    folder = routines.routines_dir()
+    locked = None
+    if trouble == "routines folder":
+        folder.mkdir(parents=True, exist_ok=True)
+        locked, expect = folder, "routine weekly: not installed; the routines folder cannot be used"
+    elif trouble == "user's file":
+        routine_templates.install(now=NOW)
+        locked, expect = folder / "weekly" / "scripts" / "collect.py", "your copy could not be read"
+    else:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "shipped.json").write_text('{"installed": {"weekly": 7}}')
+        expect = "routine weekly: skipped; it was installed on an earlier date"
+    if locked is not None:
+        locked.chmod(0o000)
+    try:
+        out = _setup(capsys)
+    finally:
+        if locked is not None:
+            locked.chmod(0o755)
+
+    assert expect in out
+    assert "Traceback" not in out
+    assert len([line for line in out.splitlines() if line.startswith("routine")]) == 1
+
+
+def test_a_failure_the_install_does_not_expect_is_still_one_line(
+    setup_ready, capsys, monkeypatch
+) -> None:
+    _setup(capsys)
+
+    def boom(**_):
+        raise RuntimeError("something unforeseen")
+
+    monkeypatch.setattr(routine_templates, "install", boom)
+
+    out = _setup(capsys)
+
+    assert "routines: the shipped routines were not installed: something unforeseen" in out

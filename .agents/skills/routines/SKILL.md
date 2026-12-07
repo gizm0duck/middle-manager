@@ -265,21 +265,36 @@ at a time. The browser never starts a model: the judgment is always yours.
 Middle Manager can ship a routine everyone gets. It lives in the repository as a
 template, `src/middle_manager/routine_templates/<name>/`, holding only
 `routine.json`, `SKILL.md`, an optional `view.html` and `scripts/`: never `state/`
-or `runs/`, and nothing from anyone's installation.
+or `runs/` (not even under `scripts/`), no database, and nothing from anyone's
+installation.
 
 - **`mm setup` and `mm routine install` copy a template in once,** only when the
-  home has no routine of that name and never had this one, and say one line per
-  shipped routine: *installed*, *skipped* (it was installed and the user removed
-  it, so it stays removed; `<MM_HOME>/routines/shipped.json` remembers) or *left
-  alone* (a routine by that name is already there). `--dry-run` prints the same
-  lines and writes nothing.
+  home has no routine of that name and was never offered this one. They say one
+  line per shipped routine: *installed*; *skipped* (offered before: installed and
+  since removed by the user, left out because the user had their own routine of
+  that name, an install that never finished, or a name that already has run
+  history here); *left alone* (a routine of that name is there); or *not
+  installed* (with why). `--dry-run` prints the same lines and creates nothing,
+  not even the home.
+- **What was offered is recorded** in `<MM_HOME>/routines/shipped.json`, replaced
+  whole under a lock. A removed routine stays removed, and a routine of the
+  user's own keeps the shipped one out even after they delete it. Every *skipped*
+  line names `mm routine install NAME`, which adds it on purpose; never run that
+  without the user asking. A record that cannot be read installs nothing and
+  changes nothing, and the lines name the file: repair it, don't delete it, since
+  deleting it lets removed routines back in.
 - **The user's copy is theirs.** Nothing is ever overwritten or merged into it, and
   a newer template is never applied by itself: the *left alone* line says when the
   template has changed since it was installed. Edit the copy like any routine.
-- **A scheduled template runs unattended, so it never starts silently.** In a new
-  home (the first `mm setup`) it is installed active, and its line says the schedule
-  and when it first runs. In an existing home (an update, `mm routine install`) it
-  is installed paused. Tell the user, and leave `mm routine resume NAME` to them.
+- **A scheduled template runs unattended, so it never starts silently.** Only in
+  a new home (the first `mm setup` in a home with no config, no database and no
+  routines folder) is it installed active, and its line says the schedule and when
+  it first runs. Everywhere else (`mm setup` again, `--reset`, an update,
+  `mm routine install`) it is installed paused. Tell the user, and leave
+  `mm routine resume NAME` to them.
+- **Nothing in this step ends `mm setup`.** A problem (a folder that can't be
+  read, a broken template) is one plain line, and setup carries on. A leftover
+  from an install that was cut short is removed with a line.
 - **Where a copy came from** is in its `state/mm-template.json` (the template and
   the digest of its files when installed); `mm routine list` shows it.
 
@@ -288,7 +303,7 @@ or `runs/`, and nothing from anyone's installation.
 Your routine copies are local to this installation. Don't copy one into the
 repository, a pull request, an issue or a skill, and never turn one into a
 template by copying its folder: `mm hygiene check` refuses a `state/` or `runs/`
-folder, or any file a template doesn't hold, under the template root, and a link
-to a private host in a template. A shipped routine is written for everyone, in
+folder, a database, or any file a template doesn't hold, under the template root,
+and a private host name in a template. A shipped routine is written for everyone, in
 its own pull request, under the `improve-middle-manager` rules. Describe the
 pattern generically if it is worth sharing.

@@ -294,3 +294,37 @@ def test_hygiene_lets_a_shipped_template_through_but_never_a_users_copy(
     assert found[base + "copied/SKILL.md"] == "a host in a shipped routine template"
     assert "never committed" in found[".mm/routines/weekly/routine.json"]
     assert "local to its installation" in found["examples/routines/weekly/routine.json"]
+
+
+def test_a_template_host_is_found_however_it_is_written() -> None:
+    lines = [
+        ("t/SKILL.md", 1, "Post to HTTPS://wiki.corp-internal.com/team"),
+        # Built from parts, so this file itself never carries an address.
+        ("t/SKILL.md", 2, "ssh deploy" + "@build.corp-internal.com"),
+        ("t/scripts/x.py", 3, 'HOST = "wiki.corp-internal.com"'),
+        ("t/SKILL.md", 4, "Docs at HTTPS://docs.example.com and git@github.com:acme/x"),
+        ("t/scripts/x.py", 5, "json.dumps(routine.json) os.environ SKILL.md"),
+    ]
+
+    found = {(f.line, f.match) for f in hygiene.host_findings(lines)}
+
+    assert found == {
+        (1, "wiki.corp-internal.com"),
+        (2, "build.corp-internal.com"),
+        (3, "wiki.corp-internal.com"),
+    }
+
+
+def test_scripts_in_a_template_never_carry_a_users_state() -> None:
+    base = "src/middle_manager/routine_templates/weekly/scripts/"
+    smuggled = [
+        base + "state/mm-schedule.json",
+        base + "runs/20261207-150000-abcd/output.json",
+        base + "cache.sqlite",
+        base + "lib/seen.db",
+    ]
+    fine = [base + "collect.py", base + "lib/util.py"]
+
+    found = {f.where for f in hygiene.local_state_findings(smuggled + fine)}
+
+    assert found == set(smuggled)

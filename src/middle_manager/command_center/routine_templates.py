@@ -4,59 +4,91 @@ A user's routine lives only in ``<MM_HOME>/routines/<name>/`` and is never
 committed (see :mod:`routines`). A *template* is the other kind: a routine written
 for everyone, kept in the repository at :data:`TEMPLATE_ROOT`/``<name>/`` with
 nothing but :data:`TEMPLATE_FILES` (``routine.json``, ``SKILL.md``, an optional
-``view.html`` and ``scripts/``). It never holds ``state/`` or ``runs/``: those are
-what a run leaves in a user's copy, and ``mm hygiene check`` refuses them under
-the template root, so a routine copied out of a home cannot pass as a template.
+``view.html`` and ``scripts/``). It never holds ``state/`` or ``runs/``, at its top
+or under ``scripts/``, nor a database: those are what a run leaves in a user's
+copy, and ``mm hygiene check`` refuses them under the template root, so a routine
+copied out of a home cannot pass as a template.
 
-:func:`install` copies each template into the home **only when the home has no
-routine of that name and never had this one**, and says one line per template:
+:func:`install` copies a template into the home **only when the home has no
+routine of that name and was never offered this one**, and says one line per
+template:
 
 - *installed*, with whether it runs on a schedule and when it first runs, or that
   its schedule was installed paused;
-- *skipped*, when it was installed once and the user has since removed it: the
-  ledger (:data:`LEDGER`, ``<MM_HOME>/routines/shipped.json``) records every
-  template ever installed, so a removed one stays removed;
+- *skipped*, when it was offered before: installed and since removed by the user,
+  left out because the user had their own routine of that name (which they may
+  since have deleted), or an install that never finished. A routine of that name
+  that ran here before is skipped too, so a shipped copy never inherits someone
+  else's run history. Each such line names ``mm routine install <name>``, which
+  adds it on purpose;
 - *left alone*, when the home already has a routine of that name, whether it came
   from this template (edited or not) or is the user's own. Nothing is ever
   overwritten or merged, and a newer template is never applied by itself: the
-  line says when the template has changed since it was installed.
+  line says when the template has changed since it was installed;
+- *not installed*, when the template does not load or the install failed, with
+  why.
+
+The record of what was offered is the ledger, :data:`LEDGER` in
+``<MM_HOME>/routines/``. It is read strictly: a ledger that exists but cannot be
+read or is malformed installs nothing and changes nothing, and every line names
+it. It is replaced whole (a temporary file and a rename), under an exclusive lock
+on the routines folder that the whole install holds. An install records its
+intent first, then puts the folder in place, then completes the record; a failure
+at any step takes the folder back out, so no routine is live that the record does
+not hold. A process killed between the folder and the record leaves an intent and
+a folder, which the next install completes.
 
 What a copy came from is in its ``state/`` folder, :data:`MARKER`: the template's
 name and the digest of its files when installed, so a later version can offer an
 upgrade (never force one). The digest (:func:`digest`) is a SHA-256 over the
 template's files, so no version number has to be kept by hand.
 
-A template with a ``schedule`` runs unattended. On a new home (``mm setup``'s
-first run) it is installed active and its line says when it first runs; on an
-existing home (an update, ``mm routine install``) it is installed with its
-schedule paused, so an update never switches a routine on without the user.
+A template with a ``schedule`` runs unattended. In a new home (``mm setup`` in a
+home that held no configuration, no database and no routines folder) it is
+installed active and its line says when it first runs; in every other case,
+``mm routine install`` included, it is installed with its schedule paused, so an
+update never switches a routine on without the user.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
-from dataclasses import dataclass
+import sqlite3
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from middle_manager.command_center import routines
+from middle_manager.paths import db_path
 
 #: Where shipped templates live, relative to the repository root.
 TEMPLATE_ROOT = "src/middle_manager/routine_templates"
-#: The only files a template holds: these, and anything under ``scripts/``.
+#: The only files a template holds: these, and what ``scripts/`` may hold.
 TEMPLATE_FILES = ("routine.json", "SKILL.md", "view.html")
 TEMPLATE_DIRS = ("scripts",)
+#: Folders a run leaves in a user's copy; never in a template, not even under scripts/.
+_RUN_FOLDERS = {"state", "runs"}
+#: Files that hold data, not code: never in a template.
+_DATA_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 #: Never part of a template, though a checkout may have them next to one.
 _IGNORED = {"__pycache__", ".DS_Store"}
 #: In a copy's ``state/``: which template it came from.
 MARKER = "mm-template.json"
-#: In ``<MM_HOME>/routines/``: every template this home has installed.
+#: In ``<MM_HOME>/routines/``: every template this home was offered.
 LEDGER = "shipped.json"
+#: A ledger entry's ``state``.
+INSTALLING, INSTALLED, OFFERED = "installing", "installed", "offered"
+#: The folder an install stages a copy in, beside the routines.
+_STAGING = re.compile(r"^\.[a-z0-9][a-z0-9-]{0,47}\.[0-9a-f]{8}\.(installing|removing)$")
 
 
 def templates_root() -> Path:
@@ -71,7 +103,9 @@ def is_template_file(rel: str | Path) -> bool:
         return False
     if len(parts) == 1:
         return parts[0] in TEMPLATE_FILES
-    return parts[0] in TEMPLATE_DIRS
+    if parts[0] not in TEMPLATE_DIRS or any(p in _RUN_FOLDERS for p in parts[1:]):
+        return False
+    return not parts[-1].lower().endswith(_DATA_SUFFIXES)
 
 
 def _files(folder: Path) -> list[tuple[str, Path]]:
@@ -125,50 +159,120 @@ class Template:
     digest: str
 
 
+def _load_template(folder: Path) -> Template:
+    manifest, problem, sha = None, None, ""
+    try:
+        if not (folder / "routine.json").is_file():
+            raise routines.RoutineError("it has no routine.json")
+        stray = [rel for rel, _ in _files(folder) if not is_template_file(rel)]
+        if stray:
+            raise routines.RoutineError(
+                f"it holds {', '.join(stray)}; a template holds only "
+                f"{', '.join(TEMPLATE_FILES)} and scripts/ (no state/, runs/ or database)"
+            )
+        spec = json.loads((folder / "routine.json").read_text(encoding="utf-8"))
+        manifest = routines.validate(spec, folder)
+        sha = digest(folder)
+    except ValueError as exc:
+        problem = f"routine.json is not valid JSON: {exc}"
+    except routines.RoutineError as exc:
+        problem = str(exc).replace("\n", " ")
+    except OSError as exc:
+        problem = str(exc)
+    return Template(folder.name, folder, manifest, problem, sha)
+
+
 def shipped(root: Path | None = None) -> list[Template]:
-    """Every template folder under ``root``, loaded and checked like a routine."""
+    """Every template folder under ``root``, loaded and checked like a routine.
+
+    A folder without a ``routine.json`` is listed too, with that as its problem, so
+    it gets a line rather than nothing.
+    """
     root = root or templates_root()
     if not root.is_dir():
         return []
-    out = []
-    for folder in sorted(p for p in root.iterdir() if (p / "routine.json").is_file()):
-        manifest, problem = None, None
-        stray = [rel for rel, _ in _files(folder) if not is_template_file(rel)]
-        try:
-            if stray:
-                raise routines.RoutineError(
-                    f"it holds {', '.join(stray)}; a template holds only "
-                    f"{', '.join(TEMPLATE_FILES)} and scripts/"
-                )
-            spec = json.loads((folder / "routine.json").read_text(encoding="utf-8"))
-            manifest = routines.validate(spec, folder)
-        except ValueError as exc:
-            problem = f"routine.json is not valid JSON: {exc}"
-        except routines.RoutineError as exc:
-            problem = str(exc).replace("\n", " ")
-        out.append(Template(folder.name, folder, manifest, problem, digest(folder)))
-    return out
+    folders = sorted(
+        p
+        for p in root.iterdir()
+        if p.is_dir() and not p.name.startswith(".") and p.name not in _IGNORED
+    )
+    return [_load_template(folder) for folder in folders]
+
+
+# --------------------------------------------------------------------------- the ledger
+
+
+class LedgerUnreadable(routines.RoutineError):
+    """The ledger exists but cannot be read or is malformed; nothing may change."""
 
 
 def _ledger_path() -> Path:
     return routines.routines_dir() / LEDGER
 
 
-def ledger() -> dict[str, dict[str, Any]]:
-    """Every template this home has installed: name to ``{digest, installed_at}``."""
+def ledger() -> dict[str, Any]:
+    """Every template this home was offered: name to its entry.
+
+    An entry is ``{"state", "digest", "at"}`` with ``state`` one of
+    :data:`INSTALLING`, :data:`INSTALLED` and :data:`OFFERED`; an entry that is not
+    an object still records that the template was offered. A missing ledger is
+    empty; one that exists but cannot be read, or is not ``{"installed": {...}}``,
+    raises :class:`LedgerUnreadable`.
+    """
+    path = _ledger_path()
     try:
-        data = json.loads(_ledger_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return {}
-    installed = data.get("installed") if isinstance(data, dict) else None
-    return installed if isinstance(installed, dict) else {}
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LedgerUnreadable(f"{path} cannot be read ({_plain(exc)})") from exc
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise LedgerUnreadable(f"{path} is not valid JSON ({exc})") from exc
+    entries = data.get("installed") if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        raise LedgerUnreadable(f'{path} is not {{"installed": {{...}}}}')
+    return entries
 
 
 def _write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _write_ledger(entries: dict[str, Any]) -> None:
+    _write_json(_ledger_path(), {"installed": entries})
+
+
+def _state(entry: Any) -> str:
+    """An entry's state; one that is not an object counts as installed."""
+    if isinstance(entry, dict) and entry.get("state") in (INSTALLING, INSTALLED, OFFERED):
+        return entry["state"]
+    return INSTALLED
+
+
+@contextlib.contextmanager
+def _locked() -> Iterator[None]:
+    """Hold an exclusive lock on the routines folder, so installs never interleave."""
+    folder = routines.routines_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+# --------------------------------------------------------------------------- planning
 
 
 def origin(folder: Path) -> dict[str, Any] | None:
@@ -183,9 +287,19 @@ def origin(folder: Path) -> dict[str, Any] | None:
 @dataclass(frozen=True)
 class Outcome:
     name: str
-    #: installed, skipped, left_alone or not_installed
+    #: installed, skipped, left_alone, not_installed, cleaned (a leftover removed), or
+    #: blocked (the home itself is in the way: nothing was installed or changed)
     action: str
     line: str
+    #: The ledger entry this outcome records, if any (not part of what it says).
+    record: dict[str, Any] | None = field(default=None, compare=False, repr=False)
+
+
+def _plain(exc: BaseException) -> str:
+    if isinstance(exc, OSError) and exc.strerror:
+        where = f": {exc.filename}" if exc.filename else ""
+        return f"{exc.strerror}{where}"
+    return str(exc).replace("\n", " ") or type(exc).__name__
 
 
 def _schedule_words(manifest: dict[str, Any], active: bool, now: datetime) -> str:
@@ -200,61 +314,166 @@ def _schedule_words(manifest: dict[str, Any], active: bool, now: datetime) -> st
         )
     tz = routines.schedule_zone(schedule)
     first = routines.next_open(schedule["between"], now)
-    when = (
-        "at the next heartbeat (its window is open now)"
-        if first <= now
-        else f"at {routines.moment_words(first, tz, now)}"
-    )
+    if first > now:
+        when = f"at {routines.moment_words(first, tz, now)}"
+    elif schedule["between"]:
+        when = "at the next heartbeat (its window is open now)"
+    else:
+        when = "at the next heartbeat"
     return (
         f"It runs on a schedule, {words[0].lower() + words[1:]}; the first run is {when}, "
         f"while a manager session's heartbeat runs. `mm routine pause {name}` stops it."
     )
 
 
-def plan(
-    root: Path | None = None, *, enable_schedules: bool = False, now: datetime | None = None
-) -> list[tuple[Template, Outcome]]:
-    """What :func:`install` would do for each template, without writing anything."""
-    now = (now or datetime.now(UTC)).astimezone(UTC)
-    home = routines.routines_dir()
-    done = ledger()
-    out = []
-    for t in shipped(root):
-        folder = home / t.name
-        if folder.exists():
-            came = origin(folder)
-            if came is None or came.get("template") != t.name:
-                why = "you already have a routine with this name, and it is never overwritten"
-            else:
-                edited = digest(folder) != came.get("digest")
-                newer = t.digest != came.get("digest")
-                why = "installed from the shipped template"
-                if edited:
-                    why += "; your edits are kept"
-                if newer:
-                    why += (
-                        "; the shipped template has changed since, and the change is not "
-                        "applied to your copy"
-                    )
-            out.append((t, Outcome(t.name, "left_alone", f"{t.name}: left alone; {why}.")))
-            continue
-        if t.name in done:
-            when = str(done[t.name].get("installed_at", ""))[:10] or "earlier"
+def _ran_before(name: str) -> bool:
+    """Has a routine of this name run in this home? Read-only; never creates the database."""
+    path = db_path()
+    if not path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM routine_runs WHERE routine = ? LIMIT 1", (name,)
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def _add(name: str) -> str:
+    return f"`mm routine install {name}` adds it"
+
+
+def _decide(
+    t: Template, entry: Any, *, explicit: bool, enable_schedules: bool, now: datetime
+) -> Outcome:
+    at = now.isoformat(timespec="seconds")
+    folder = routines.routines_dir() / t.name
+    if folder.exists() or folder.is_symlink():
+        came = origin(folder)
+        if came is None or came.get("template") != t.name:
+            why = "you already have a routine with this name, and it is never overwritten"
+            record = None if entry is not None else {"state": OFFERED, "digest": t.digest, "at": at}
+            return Outcome(t.name, "left_alone", f"{t.name}: left alone; {why}.", record)
+        why = "installed from the shipped template"
+        try:
+            if digest(folder) != came.get("digest"):
+                why += "; your edits are kept"
+        except OSError as exc:
+            why += f"; your copy could not be read to compare ({_plain(exc)})"
+        if t.digest and t.digest != came.get("digest"):
+            why += (
+                "; the shipped template has changed since, and the change is not applied "
+                "to your copy"
+            )
+        record = None
+        if entry is None or _state(entry) != INSTALLED:
+            # An install cut short after its folder went in place: complete its record.
+            record = {
+                "state": INSTALLED,
+                "digest": came.get("digest", ""),
+                "at": came.get("installed_at", at),
+            }
+        return Outcome(t.name, "left_alone", f"{t.name}: left alone; {why}.", record)
+    if t.manifest is None:
+        line = f"{t.name}: not installed; the shipped template does not load: {t.problem}"
+        return Outcome(t.name, "not_installed", line)
+    if entry is not None and not explicit:
+        state = _state(entry)
+        if state == OFFERED:
+            why = (
+                "you had your own routine by this name when it was offered, so it is not "
+                f"added by itself; {_add(t.name)}"
+            )
+        elif state == INSTALLING:
+            why = f"an earlier install of it did not finish; {_add(t.name)}"
+        else:
+            when = (
+                (entry.get("at") or entry.get("installed_at")) if isinstance(entry, dict) else None
+            )
+            when = str(when)[:10] if when else "an earlier date"
             line = (
                 f"{t.name}: skipped; it was installed on {when} and you removed it, so it "
-                "stays removed."
+                f"stays removed ({_add(t.name)} back)."
             )
-            out.append((t, Outcome(t.name, "skipped", line)))
-            continue
-        if t.manifest is None:
-            line = f"{t.name}: not installed; the shipped template does not load: {t.problem}"
+            return Outcome(t.name, "skipped", line)
+        return Outcome(t.name, "skipped", f"{t.name}: skipped; not installed: {why}.")
+    if not explicit and _ran_before(t.name):
+        why = (
+            f"a routine named {t.name} ran here before and its history is kept, so the "
+            f"shipped one is not added by itself; {_add(t.name)}"
+        )
+        return Outcome(t.name, "skipped", f"{t.name}: skipped; not installed: {why}.")
+    line = f"{t.name}: installed ({t.manifest['title']}). " + _schedule_words(
+        t.manifest, enable_schedules, now
+    )
+    return Outcome(t.name, "installed", line)
+
+
+def plan(
+    root: Path | None = None,
+    *,
+    enable_schedules: bool = False,
+    now: datetime | None = None,
+    names: list[str] | None = None,
+) -> list[tuple[Template, Outcome]]:
+    """What :func:`install` would do for each template, without writing anything.
+
+    ``names`` installs only those templates, on purpose: one offered before (removed,
+    left out for the user's own routine, or cut short) is installed again if its
+    folder is absent. Nothing is ever overwritten.
+    """
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    templates = shipped(root)
+    unknown: set[str] = set()
+    if names:
+        known = {t.name: t for t in templates}
+        unknown = {n for n in names if n not in known}
+        templates = [
+            known.get(n) or Template(n, Path(n), None, None, "") for n in dict.fromkeys(names)
+        ]
+    try:
+        done = ledger()
+    except LedgerUnreadable as exc:
+        why = (
+            f"{exc}. It records which shipped routines this home has had, so nothing was "
+            "installed or changed; repair it, then run `mm routine install`"
+        )
+        return [
+            (t, Outcome(t.name, "blocked", f"{t.name}: not installed; {why}.")) for t in templates
+        ]
+    out = []
+    for t in templates:
+        if t.name in unknown:
+            line = f"{t.name}: not installed; Middle Manager ships no routine of that name."
             out.append((t, Outcome(t.name, "not_installed", line)))
             continue
-        line = f"{t.name}: installed ({t.manifest['title']}). " + _schedule_words(
-            t.manifest, enable_schedules, now
-        )
-        out.append((t, Outcome(t.name, "installed", line)))
+        try:
+            outcome = _decide(
+                t,
+                done.get(t.name),
+                explicit=bool(names),
+                enable_schedules=enable_schedules,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001 - one template never stops the others
+            outcome = Outcome(t.name, "not_installed", f"{t.name}: not installed; {_plain(exc)}")
+        out.append((t, outcome))
     return out
+
+
+# --------------------------------------------------------------------------- installing
+
+
+def _leftovers() -> list[Path]:
+    folder = routines.routines_dir()
+    if not folder.is_dir():
+        return []
+    return sorted(p for p in folder.iterdir() if _STAGING.match(p.name) and p.is_dir())
 
 
 def install(
@@ -263,29 +482,87 @@ def install(
     enable_schedules: bool = False,
     dry_run: bool = False,
     now: datetime | None = None,
+    names: list[str] | None = None,
 ) -> list[Outcome]:
-    """Install every shipped template this home lacks and never had; one outcome each.
+    """Install every shipped template this home lacks and was never offered; one outcome each.
 
     ``enable_schedules`` is for a new home only: otherwise a scheduled template is
-    installed paused. ``dry_run`` returns the same outcomes and writes nothing.
+    installed paused. ``dry_run`` returns the same outcomes and writes nothing. A
+    leftover from an install that was cut short is removed first, with a line.
     """
     now = (now or datetime.now(UTC)).astimezone(UTC)
-    results = []
-    for t, outcome in plan(root, enable_schedules=enable_schedules, now=now):
-        if dry_run or outcome.action != "installed":
-            results.append(outcome)
-            continue
+    if dry_run:
+        return [o for _, o in plan(root, enable_schedules=enable_schedules, now=now, names=names)]
+    if not names and not shipped(root):
+        return []  # nothing ships: the home is not touched
+    with contextlib.ExitStack() as stack:
         try:
-            _copy(t, enable_schedules=enable_schedules, now=now)
-        except (OSError, routines.RoutineError) as exc:
-            outcome = Outcome(t.name, "not_installed", f"{t.name}: not installed; {exc}")
-        results.append(outcome)
-    return results
+            stack.enter_context(_locked())
+        except OSError as exc:
+            why = f"the routines folder cannot be used ({_plain(exc)})"
+            targets = names or [t.name for t in shipped(root)]
+            return [Outcome(n, "blocked", f"{n}: not installed; {why}.") for n in targets]
+        try:
+            ledger()
+            readable = True
+        except LedgerUnreadable:
+            readable = False  # plan() says so on every line; nothing may change
+        results: list[Outcome] = []
+        if readable:
+            results += _clean_leftovers()
+        for t, outcome in plan(root, enable_schedules=enable_schedules, now=now, names=names):
+            try:
+                if outcome.action == "installed":
+                    _copy(t, enable_schedules=enable_schedules, now=now)
+                elif outcome.record is not None:
+                    done = ledger()
+                    done[t.name] = outcome.record
+                    _write_ledger(done)
+            except (OSError, routines.RoutineError) as exc:
+                text = str(exc) if isinstance(exc, OSError) else _plain(exc)
+                outcome = Outcome(t.name, "not_installed", f"{t.name}: not installed; {text}")
+            results.append(outcome)
+        return results
+
+
+def _clean_leftovers() -> list[Outcome]:
+    """Remove what an install cut short left beside the routines; one line each."""
+    out = []
+    for path in _leftovers():
+        name = path.name.split(".")[1]
+        try:
+            shutil.rmtree(path)
+            line = f"{name}: removed {path.name}, left by an install that was cut short."
+        except OSError as exc:
+            line = f"{name}: could not remove {path.name}, left by an install ({_plain(exc)})."
+        out.append(Outcome(name, "cleaned", line))
+    return out
 
 
 def _copy(t: Template, *, enable_schedules: bool, now: datetime) -> None:
+    """Record the intent, put the folder in place, complete the record.
+
+    A failure at any step takes the folder back out and restores the entry, so no
+    routine is live that the ledger does not hold.
+    """
     folder = routines.routines_dir() / t.name
     staging = folder.with_name(f".{t.name}.{secrets.token_hex(4)}.installing")
+    at = now.isoformat(timespec="seconds")
+    done = ledger()
+    previous = done.get(t.name)
+
+    def restore() -> None:
+        entries = dict(done)
+        if previous is None:
+            entries.pop(t.name, None)
+        else:
+            entries[t.name] = previous
+        with contextlib.suppress(OSError):
+            _write_ledger(entries)
+
+    done[t.name] = {"state": INSTALLING, "digest": t.digest, "at": at}
+    _write_ledger(done)  # 1. the intent; a failure here leaves nothing on disk
+    placed = False
     try:
         for rel, path in _files(t.folder):
             if not is_template_file(rel):
@@ -295,7 +572,6 @@ def _copy(t: Template, *, enable_schedules: bool, now: datetime) -> None:
             shutil.copy2(path, dest)
         for sub in ("scripts", "state", "runs"):
             (staging / sub).mkdir(parents=True, exist_ok=True)
-        at = now.isoformat(timespec="seconds")
         _write_json(
             staging / "state" / MARKER,
             {"template": t.name, "digest": t.digest, "installed_at": at},
@@ -305,12 +581,19 @@ def _copy(t: Template, *, enable_schedules: bool, now: datetime) -> None:
                 staging / "state" / routines.SCHEDULE_STATE,
                 {"paused": True, "changed_at": at, "changed_by": "install"},
             )
-        if folder.exists():
+        if folder.exists() or folder.is_symlink():
             raise routines.RoutineError(f"a routine {t.name!r} appeared while installing")
-        os.rename(staging, folder)
+        os.rename(staging, folder)  # 2. the folder
+        placed = True
+        done[t.name] = {"state": INSTALLED, "digest": t.digest, "at": at}
+        _write_ledger(done)  # 3. the record, complete
     except BaseException:
+        if placed:
+            # Take it back out: a routine the ledger does not hold must not be live.
+            aside = folder.with_name(f".{t.name}.{secrets.token_hex(4)}.removing")
+            with contextlib.suppress(OSError):
+                os.rename(folder, aside)
+                shutil.rmtree(aside, ignore_errors=True)
         shutil.rmtree(staging, ignore_errors=True)
+        restore()
         raise
-    done = ledger()
-    done[t.name] = {"digest": t.digest, "installed_at": now.isoformat(timespec="seconds")}
-    _write_json(_ledger_path(), {"installed": done})

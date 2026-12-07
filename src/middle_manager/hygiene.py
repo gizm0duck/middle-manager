@@ -24,10 +24,11 @@ the installation that made them. The routines Middle Manager ships are templates
 under ``src/middle_manager/routine_templates/<name>/`` (see
 :mod:`middle_manager.command_center.routine_templates`), and there only a
 template's own files pass: ``routine.json``, ``SKILL.md``, ``view.html`` and
-``scripts/``. A ``state/`` or ``runs/`` folder, or any other file, is what a
-routine copied out of a home carries, and is refused. A template's added lines
-are also refused a link to any host that is not a public forge, a reserved
-example domain or this machine.
+``scripts/``. A ``state/`` or ``runs/`` folder (at the top or under ``scripts/``),
+a database file, or any other file is what a routine copied out of a home
+carries, and is refused. A template's added lines
+are also refused a host name (in a link, after ``user@``, or a dotted name on its
+own) that is not a public forge, a reserved example domain or this machine.
 
 Only added lines are read, so existing text never blocks a commit. Text that
 leaves the installation another way, such as an issue's title and body or a
@@ -321,8 +322,8 @@ def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Findi
                     0,
                     path,
                     "a shipped routine template holds only routine.json, SKILL.md, view.html "
-                    "and scripts/; state/, runs/ and the rest belong to a user's copy, never "
-                    "committed",
+                    "and scripts/; state/, runs/, databases and the rest belong to a user's "
+                    "copy, never committed",
                 )
             )
             continue
@@ -341,26 +342,42 @@ def local_state_findings(paths: list[str], cwd: str | None = None) -> list[Findi
     return findings
 
 
-_LINK_HOST = re.compile(r"\b[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?(?P<host>[A-Za-z0-9.-]+)")
+#: Where a host name shows up: after any scheme (``HTTPS://`` too), after ``user@``
+#: (``ssh deploy@build.example``), or on its own with three or more labels and a
+#: common top-level domain (``"wiki.corp.com"`` in a script). A two-label name on
+#: its own is too like a file name (``routine.json``) to tell apart.
+_HOST_PATTERNS = (
+    re.compile(r"\b[a-z][a-z0-9+.-]*://(?:[^@/\s]+@)?(?P<host>[a-z0-9.-]+)", re.IGNORECASE),
+    re.compile(r"(?<![/\w])[\w.+-]+@(?P<host>[a-z0-9-]+(?:\.[a-z0-9-]+)+)", re.IGNORECASE),
+    re.compile(
+        r"(?<![\w.@/-])(?P<host>(?:[a-z0-9-]+\.){2,}"
+        r"(?:com|net|org|io|dev|co|app|cloud|ai|internal|corp|local|lan|intranet))(?![\w.-])",
+        re.IGNORECASE,
+    ),
+)
 
 
 def host_findings(lines: list[tuple[str, int, str]]) -> list[Finding]:
-    """Links to a host that is not a public forge, a reserved example domain or this machine."""
-    findings = []
+    """Hosts that are not a public forge, a reserved example domain or this machine."""
+    findings: dict[tuple[str, int, str], Finding] = {}
     for where, number, text in lines:
         if ALLOW_MARKER in text:
             continue
-        for match in _LINK_HOST.finditer(text):
-            host = match.group("host").lower().rstrip(".")
-            if (
-                _is_public_host(host)
-                or host in ("localhost", "127.0.0.1")
-                or host.rsplit(".", 1)[-1] in RESERVED_TLDS
-                or any(host == d or host.endswith("." + d) for d in ALLOWED_EMAIL_DOMAINS)
-            ):
-                continue
-            findings.append(Finding(where, number, host, "a host in a shipped routine template"))
-    return findings
+        for pattern in _HOST_PATTERNS:
+            for match in pattern.finditer(text):
+                host = match.group("host").lower().rstrip(".")
+                if (
+                    _is_public_host(host)
+                    or host in ("localhost", "127.0.0.1")
+                    or host.rsplit(".", 1)[-1] in RESERVED_TLDS
+                    or any(host == d or host.endswith("." + d) for d in ALLOWED_EMAIL_DOMAINS)
+                ):
+                    continue
+                findings.setdefault(
+                    (where, number, host),
+                    Finding(where, number, host, "a host in a shipped routine template"),
+                )
+    return list(findings.values())
 
 
 def messages_for(revision_range: str, cwd: str | None) -> list[tuple[str, int, str]]:
