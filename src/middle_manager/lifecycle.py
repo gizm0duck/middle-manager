@@ -14,6 +14,7 @@ that worker first.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -314,6 +315,12 @@ def close_task(task_id: int, reason: str, *, not_the_worker: int | None = None) 
         conn, task_id, f"task closed: {reason.strip()}", not_the_worker=not_the_worker
     )
     store.set_task_status(conn, task_id, "closed")
+    # Its worker is stopped: the git configuration written for it goes, before the
+    # worktree it names mm's forge ref in.
+    from middle_manager import worker_push
+
+    with contextlib.suppress(Exception):
+        worker_push.forget(conn, task_id)
     lease_note = None
     try:
         lease_note = release_task_lease(task_id, reason=f"task closed: {reason.strip()}")

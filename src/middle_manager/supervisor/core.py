@@ -2615,10 +2615,18 @@ class Supervisor:
             row_status="failed",
             sole=True,
         ):
+            from middle_manager import worker_push
+
+            # A launch refused for a reason of its own says that reason, plainly.
+            said = (
+                str(exc)
+                if isinstance(exc, worker_push.GuardNotWritten)
+                else f"runner crashed: {exc!r}"
+            )
             store.append_event(
                 conn,
                 kind="error",
-                payload={"task_id": spec.task_id, "summary": f"runner crashed: {exc!r}"},
+                payload={"task_id": spec.task_id, "summary": said},
                 run_id=spec.run_id,
                 task_id=spec.task_id,
             )
@@ -3072,6 +3080,20 @@ class Supervisor:
             )
             marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
         return marked
+
+    def guard_stamps(self) -> dict[str, dict]:
+        """What each runner's launch wrote to its worker's git configuration, by task.
+
+        Held in the runner's memory for the turn, so `mm health` compares a task's
+        file with it rather than with a record the worker could rewrite.
+        """
+        with self._lock:
+            runners = dict(self._runners)
+        return {
+            str(task_id): stamp.payload()
+            for task_id, runner in runners.items()
+            if (stamp := getattr(runner, "guard_stamp", None)) is not None
+        }
 
     def reconcile(self) -> dict:
         """Find half-alive runners and mark them for recovery (fail-closed)."""

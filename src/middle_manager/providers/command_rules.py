@@ -55,8 +55,8 @@ These are not style preferences — anything else is denied before it runs.
   command is killed when your turn ends, so a suite you left running in the
   background never finished and its result is worthless.
 {push_rule}
-- **Do not try to open a pull request.** You have no `gh` and no forge
-  credentials. Commit and stop; the manager opens the PR from your branch.
+- **Do not try to open a pull request.** You have no `gh`, and your git refuses a
+  push. Commit and stop; the manager opens the PR from your branch.
 - Your `--phase plan` note ends with **Claims:** — each load-bearing fact the plan
   rests on, with its source (`path:line`, or the command you ran and its result).
   The manager checks every one before approving. A question asking the manager to

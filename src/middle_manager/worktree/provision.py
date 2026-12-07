@@ -198,7 +198,9 @@ def provision_worktree(
         if command:
             from middle_manager.supervisor.runner import worker_env
 
-            result.hook = run_hook(command, worktree_path, env=env or worker_env())
+            result.hook = run_hook(
+                command, worktree_path, env=env or worker_env(worktree=worktree_path)
+            )
         if not result.configured:
             return result
         conn = conn or init_db()

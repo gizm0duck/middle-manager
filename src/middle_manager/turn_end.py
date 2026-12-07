@@ -576,7 +576,13 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
             branch=branch,
             stderr=f"the lease worktree {worktree} is gone, so there is nothing left to push",
         )
-    remote = stacks.push_remote(conn, task)
+    from middle_manager import worker_push
+
+    # The slot's own configuration can send the forge remote anywhere: a route that
+    # is not the recorded forge is not followed, and nothing is pushed.
+    remote, off_route = worker_push.remote_for(conn, task)
+    if remote is None:
+        return PushResult(task_id=task_id, pushed=False, branch=branch, stderr=off_route or "")
     try:
         head = git_door.run(["rev-parse", "HEAD"], cwd=worktree, timeout=stacks.GIT_TIMEOUT_SECONDS)
         sha = head.stdout.strip() if head.returncode == 0 else None
@@ -635,6 +641,14 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
         )
     if (stop := over()) is not None:
         return stop
+    # A forge read that failed at a turn's end left a check owed: it is made before
+    # this push moves the branch, or what was there would never be compared. One
+    # still owed afterwards holds the push.
+    early = worker_push.before_push(conn, task)
+    if early is not None and early.stops_turn:
+        return PushResult(
+            task_id=task_id, pushed=False, branch=branch, remote=remote, sha=sha, stderr=early.line
+        )
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     repos.prepare_shallow_push(
         worktree, remote, [default_branch, branch], timeout=stacks.GIT_TIMEOUT_SECONDS
@@ -642,6 +656,9 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     limit = push_time_limit(conn, task)
     if (stop := over()) is not None:
         return stop
+    # Recorded before the push: a crash or a cut push that landed all the same never
+    # leaves mm's own commit to be read as a move outside mm.
+    worker_push.intend_tip(conn, task, sha, by="mm", remote=remote)
     proc = _run_push(worktree, ["push", remote, f"{sha}:refs/heads/{branch}"], limit)
     if proc is None:
         # Cut at the limit: the remote may have taken it all the same (a slow
@@ -686,7 +703,7 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
             "remote": remote,
             "head_sha": sha,
             "summary": (
-                f"the worker left {(sha or '')[:8]} on {branch} without pushing it; the harness "
+                f"the worker left {(sha or '')[:8]} on {branch}, committed; the harness "
                 f"pushed that branch to {remote} itself"
             ),
         },
@@ -697,7 +714,7 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
 
 
 def rescue_unpushed(
-    conn, task_id: int, verdict: StopVerdict, *, turn_over=None
+    conn, task_id: int, verdict: StopVerdict, *, turn_over=None, gated: bool = False
 ) -> tuple[StopVerdict, PushResult | None]:
     """Push for a worker that said it finished, and judge the turn again.
 
@@ -706,8 +723,9 @@ def rescue_unpushed(
     push, so its verdict is left exactly as it was and nothing is pushed.
 
     Call it after the supervisor's auto-commit. The commits are counted again
-    here, so a safety commit made after the worker pushed goes up too, instead of
-    leaving a ``worker_done`` task holding a commit no remote has.
+    here, so the safety commit goes up with the worker's own commits (and on top of
+    a branch the worker pushed itself), instead of leaving a ``worker_done`` task
+    holding a commit no remote has.
 
     Returns the verdict to act on. After a successful push the turn is re-judged
     from scratch — the push may have been the only thing wrong, or a backgrounded
@@ -717,6 +735,13 @@ def rescue_unpushed(
     A push held back because the branch backs an open pull request is not a stop:
     the commits are meant to wait for review, so the unpushed reason is taken back
     and the turn stands or falls on whatever else is wrong with it.
+
+    With nothing left to push, the forge already holds the branch, whoever put it
+    there, and the secret and size gate reads the forge's tip of it (fetched when
+    the worktree does not have it; HEAD only when the forge cannot be read): a
+    refused file stops the turn, in the gate's own words (it is on the forge;
+    rotate it). ``gated`` says the end of the turn already gated the forge's tip
+    (:func:`middle_manager.worker_push.check`), so it is not read twice.
     """
     from middle_manager import stacks
 
@@ -725,6 +750,10 @@ def rescue_unpushed(
     task = store.get_task(conn, task_id)
     unpushed = stacks.unpushed_commits(conn, task) if task is not None else 0
     if unpushed <= 0:
+        refused = None if gated or task is None else _gate_published(conn, task)
+        if refused:
+            verdict.stopped = True
+            verdict.reasons.append(refused)
         return verdict, None
     pushed = push_lease_branch(conn, task_id, turn_over=turn_over)
     if pushed.over is not None:
@@ -745,6 +774,32 @@ def rescue_unpushed(
         f"{'did not finish' if pushed.timed_out else 'was refused too'}:\n{pushed.stderr}"
     )
     return verdict, pushed
+
+
+def _gate_published(conn, task) -> str | None:
+    """The gate's refusal for a branch with nothing left to push, or None.
+
+    Only a refusal over a caught file counts: a range that cannot be read here is
+    read again by delivery, which refuses then.
+    """
+    from middle_manager import file_gate, worker_push
+
+    worktree = task["worktree_path"]
+    if not worktree or not task["branch"] or not Path(worktree).is_dir():
+        return None
+    remote, off_route = worker_push.remote_for(conn, task)
+    if remote is None:
+        return off_route
+    published = worker_push.forge_head(conn, task)
+    check = file_gate.check_task_push(
+        conn, task, worktree=worktree, remote=remote, head=published or None
+    )
+    if check.refusal and check.caught:
+        return (
+            f"nothing was left to push, and the branch as the forge holds it carries what "
+            f"the secret and size gate refuses:\n{check.refusal}"
+        )
+    return None
 
 
 def latest_stop_verdict(conn, task_id: int) -> StopVerdict | None:

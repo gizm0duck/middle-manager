@@ -151,8 +151,15 @@ short (except after a plan note: a worker that stopped to wait for its plan revi
 hears only that review) — the unfinished gate, the unpushed commits, and the instruction to run the
 suite in the foreground, commit, and file the done note. Workers do not push: mm
 pushes the branch when the turn ends (below) and at delivery, through the
-secret-file gate. Claude workers are told the same thing up front in the injected
-command rules.
+secret-file gate, and a worker's git refuses a push (its launch gets a git
+configuration that sends every push to a refusing helper). At the end of every
+turn a tip of the task's branch on the forge that mm did not push is fetched and
+gated at once, whoever pushed it: a `worker_pushed` event when the commits are the
+worker's own, `branch_moved_outside_mm` otherwise. A tip the gate cannot read is
+not recorded: the check is owed, and mm's own push and delivery wait for it. A
+push to another branch name, a tag or another repository is not seen there, nor
+is a secret pushed and then covered by a clean force-push inside one turn. Claude
+workers are told the same thing up front in the injected command rules.
 
 For repeatable proof, `mm receipt <task> -- <command>` runs in that task's clean,
 resolved process environment, writes combined output to the task evidence directory
@@ -169,8 +176,8 @@ pushed each lease branch by hand. A lease branch is named after its task and
 nothing else writes to it, so that push is always safe and the harness makes it.
 
 When a completed turn's *newest* note is `done` and the branch still has commits
-(counted after the auto-commit, so a safety commit made after the worker pushed is
-included), the supervisor pushes the lease worktree's head to that branch itself (no force,
+(counted after the auto-commit, so the safety commit is included, on top of a
+branch the worker pushed itself if it did), the supervisor pushes the lease worktree's head to that branch itself (no force,
 after the auto-commit so the safety commit goes up too), records it as a
 `pushed_by_manager` event naming the branch and the SHA, judges the turn again on
 what is true afterwards, and only then lands on `worker_done`. A turn that stopped

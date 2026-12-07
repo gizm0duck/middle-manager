@@ -1,9 +1,11 @@
-"""The fake provider writes a stub, so it may only push to a local path.
+"""The fake provider writes a stub, so it never pushes, and may only try a local path.
 
 On 2026-09-04 a dispatch that fell back to the fake provider pushed a stub branch
 to github.com within seconds and the branch had to be deleted by hand (issue
 #49). The default is fixed elsewhere; this pins the second lock — the worker
-itself refuses the push, whatever sent it.
+itself refuses the push, whatever sent it. A worker does not push at all now (mm
+pushes its branch when the turn ends); only the ``SELFPUSH`` and ``BYPASSPUSH``
+markers make the fake one try, and the same lock holds for them.
 """
 
 from __future__ import annotations
@@ -39,17 +41,26 @@ def worktree(tmp_path):
 def git_spy(monkeypatch):
     """Every git command the worker runs, so "pushed nothing" is provable."""
     calls: list[list[str]] = []
-    real = fake_worker._git
+    real, real_push = fake_worker._git, fake_worker._push
 
     def spy(args: list[str], cwd: str) -> str:
         calls.append(list(args))
         return real(args, cwd)
 
+    def push_spy(args: list[str], cwd: str):
+        calls.append(list(args))
+        return real_push(args, cwd)
+
     monkeypatch.setattr(fake_worker, "_git", spy)
+    monkeypatch.setattr(fake_worker, "_push", push_spy)
     return calls
 
 
-def _run(worktree: str, instructions: str = "NODONE") -> int:
+def _pushed(calls: list[list[str]]) -> bool:
+    return any("push" in call for call in calls)
+
+
+def _run(worktree: str, instructions: str = "NODONE BYPASSPUSH") -> int:
     spec = {
         "task_id": 1,
         "title": "stub work",
@@ -69,7 +80,7 @@ def test_fake_worker_refuses_to_push_to_a_remote_and_names_it(
     rc = _run(worktree)
 
     assert rc != 0
-    assert not any(call[0] == "push" for call in git_spy), "the stub must never reach a remote"
+    assert not _pushed(git_spy), "the stub must never reach a remote"
     emitted = capsys.readouterr().out
     assert REMOTE_URL in emitted
     assert "refuses to push" in emitted
@@ -86,9 +97,22 @@ def test_fake_worker_still_pushes_to_a_local_bare_repo(
     rc = _run(worktree)
 
     assert rc == 0
-    assert any(call[0] == "push" for call in git_spy)
+    assert _pushed(git_spy)
     # The branch is really there: a local remote is what this worker is for.
     assert _git(bare, "rev-parse", "--verify", BRANCH)
+
+
+def test_the_fake_worker_pushes_nothing_by_default(
+    worktree, git_spy, tmp_path, monkeypatch
+) -> None:
+    """A worker never pushes: the default path commits and leaves the push to mm."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    _git(worktree, "remote", "add", "origin", str(bare))
+
+    assert _run(worktree, "NODONE") == 0
+    assert not _pushed(git_spy)
+    assert not _git(bare, "for-each-ref")
 
 
 def test_the_escape_hatch_allows_a_deliberate_push_to_a_url(
@@ -105,12 +129,12 @@ def test_the_escape_hatch_allows_a_deliberate_push_to_a_url(
 
     monkeypatch.delenv(fake_worker.ALLOW_REMOTE_PUSH_ENV, raising=False)
     assert _run(worktree) != 0
-    assert not any(call[0] == "push" for call in git_spy)
+    assert not _pushed(git_spy)
     assert "refuses to push" in capsys.readouterr().out
 
     monkeypatch.setenv(fake_worker.ALLOW_REMOTE_PUSH_ENV, "1")
     assert _run(worktree) == 0
-    assert any(call[0] == "push" for call in git_spy)
+    assert _pushed(git_spy)
     assert _git(bare, "rev-parse", "--verify", BRANCH)
 
 
