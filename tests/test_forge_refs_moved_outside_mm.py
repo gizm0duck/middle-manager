@@ -293,7 +293,9 @@ def test_a_default_branch_merge_is_not_reported_even_once_fetched(server, source
     assert not [t for t in board.open_todos() if t["text"].startswith("ROTATE:")]
 
 
-def test_a_tag_made_elsewhere_is_gated_from_the_forge_and_stops_no_turn(server, source_repo, tmp_path):
+def test_a_tag_made_elsewhere_is_gated_from_the_forge_and_stops_no_turn(
+    server, source_repo, tmp_path
+):
     _srv, client = server
 
     def act(worktree):
@@ -438,3 +440,442 @@ def test_an_unread_ref_holds_no_delivery_stays_in_view_and_is_read_again(
     [moved] = _events(task_id, worker_push.REF_MOVED)
     assert moved["gate"] == "refused" and moved["tip"] == leaked
     assert again.stopping() and not worker_push.unread_refs(conn)
+
+
+# ---- verdict 43: what moved in a turn is judged from the forge -------------- #
+
+
+def _start_held(client, source_repo, tmp_path, *, repo_name=None):
+    release = tmp_path / f"release-{time.monotonic_ns()}"
+    name = repo_name or repos.add_repo(source_repo).name
+    task_id = client.dispatch_task(repo=name, title="t", instructions=f"UNTIL:{release}")["task_id"]
+    deadline = time.monotonic() + 40
+    while client.task_status(task_id)["task"]["status"] != "in_progress":
+        assert time.monotonic() < deadline, "the worker never started"
+        time.sleep(0.02)
+    return task_id, release, store.get_task(init_db(), task_id)
+
+
+def _common_dir(worktree) -> Path:
+    out = _git(worktree, "rev-parse", "--git-common-dir").stdout.strip()
+    return (Path(worktree) / out).resolve()
+
+
+def _rotations():
+    return [t for t in board.open_todos() if t["text"].startswith("ROTATE:")]
+
+
+def _teammate_branch(source_repo, name, filename, text, base="main"):
+    """A teammate pushes a branch to the forge from their own machine."""
+    _git(source_repo, "checkout", "-q", "-b", name, base)
+    Path(source_repo, filename).write_text(text)
+    _git(source_repo, "add", "-f", filename)
+    _git(source_repo, *ME, "commit", "-q", "-m", f"a teammate's {filename}")
+    sha = _git(source_repo, "rev-parse", "HEAD").stdout.strip()
+    _git(source_repo, "checkout", "-q", "main")
+    return sha
+
+
+@pytest.mark.parametrize("prune", ["gc", "loose-object"])
+def test_a_secret_pushed_then_pruned_from_the_slot_is_fetched_from_the_forge_and_gated(
+    server, source_repo, tmp_path, prune
+):
+    _srv, client = server
+
+    def act(worktree):
+        leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+        _bypass(worktree, source_repo, f"{leaked}:refs/tags/leaked")
+        _git(worktree, "reset", "-q", "--hard", "HEAD~1")
+        _git(worktree, "reflog", "expire", "--expire=now", "--all")
+        if prune == "gc":
+            _git(worktree, "gc", "-q", "--prune=now")
+        else:
+            (_common_dir(worktree) / "objects" / leaked[:2] / leaked[2:]).unlink()
+        assert not worker_push._present(worktree, leaked)
+        act.leaked = leaked
+
+    task_id, status, task = _during_a_turn(client, source_repo, tmp_path, act)
+
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["tip"] == act.leaked and moved["gate"] == "refused"
+    assert len(_rotations()) == 1
+    # Fetched into mm's own refs to be read, and those refs are gone again.
+    assert not _git(task["worktree_path"], "for-each-ref", "refs/mm/forge-refs").stdout.strip()
+
+
+@pytest.mark.parametrize("what", ["blob", "tree"])
+def test_a_tag_on_a_blob_or_a_tree_is_gated_as_that_object(server, source_repo, tmp_path, what):
+    _srv, client = server
+
+    def act(worktree):
+        Path(worktree, ".env").write_text(KEY if what == "blob" else "TOKEN=abc\n")
+        if what == "blob":
+            sha = _git(worktree, "hash-object", "-w", ".env").stdout.strip()
+        else:
+            _git(worktree, "add", "-f", ".env")
+            sha = _git(worktree, "write-tree").stdout.strip()
+            _git(worktree, "rm", "-q", "--cached", ".env")
+        Path(worktree, ".env").unlink()
+        _bypass(worktree, source_repo, f"{sha}:refs/tags/leaked")
+        act.sha = sha
+
+    _task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act)
+
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["object_kind"] == what and moved["tip"] == act.sha
+    assert moved["gate"] == "refused" and status == "worker_done"
+
+
+KEY = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n"
+
+
+def test_a_ref_under_refs_pull_is_judged_on_a_forge_that_does_not_reserve_it(
+    server, source_repo, tmp_path
+):
+    _srv, client = server
+
+    def act(worktree):
+        leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+        _bypass(worktree, source_repo, f"{leaked}:refs/pull/7/head")
+        _git(worktree, "reset", "-q", "--hard", "HEAD~1")
+
+    task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act)
+
+    [moved] = _events(task_id, worker_push.REF_MOVED)
+    assert moved["ref"] == "refs/pull/7/head" and moved["gate"] == "refused"
+    assert status == turn_end.WORKER_STOPPED
+
+
+def test_only_a_forge_known_to_make_them_has_its_pull_and_merge_request_refs_skipped():
+    assert worker_push.reserved_prefixes("https://github.com/acme/widget.git") == ("refs/pull/",)
+    assert worker_push.reserved_prefixes("git@github.com:acme/widget.git") == ("refs/pull/",)
+    assert worker_push.reserved_prefixes("ssh://git@gitlab.com/acme/w.git") == (
+        "refs/merge-requests/",
+    )
+    assert worker_push.reserved_prefixes("ssh://git@git.example.test/acme/widget.git") == ()
+    assert worker_push.reserved_prefixes(None) == ()
+
+
+def test_a_private_key_whose_blob_was_deleted_from_the_slot_is_read_not_called_clean(
+    server, source_repo, tmp_path
+):
+    _srv, client = server
+
+    def act(worktree):
+        leaked = _commit(worktree, "notes.txt", KEY)
+        blob = _git(worktree, "rev-parse", f"{leaked}:notes.txt").stdout.strip()
+        _bypass(worktree, source_repo, f"{leaked}:refs/heads/somewhere-else")
+        _git(worktree, "reset", "-q", "--hard", "HEAD~1")
+        (_common_dir(worktree) / "objects" / blob[:2] / blob[2:]).unlink()
+
+    task_id, _status, _task = _during_a_turn(client, source_repo, tmp_path, act)
+
+    [moved] = _events(task_id, worker_push.REF_MOVED)
+    assert moved["gate"] == "refused" and "private key" in moved["refusal"]
+
+
+def test_the_gate_never_calls_a_content_it_could_not_read_clean(source_repo):
+    from middle_manager import file_gate
+
+    missing = file_gate.Added(path="notes.txt", blob="0" * 40)
+    with pytest.raises(file_gate.Unread) as unread:
+        file_gate.check_added([missing], str(source_repo), file_gate.rules_for(None))
+    assert unread.value.missing == ["0" * 40]
+
+
+def test_a_force_push_over_a_default_branch_the_slot_lacks_is_not_gated_against_itself(
+    server, source_repo, tmp_path
+):
+    _srv, client = server
+    _git(source_repo, "config", "receive.denyCurrentBranch", "ignore")
+    task_id, _status, task = _first_turn(client, source_repo)
+    worktree = task["worktree_path"]
+    Path(source_repo, "teammate.txt").write_text("x\n")
+    _git(source_repo, "add", "teammate.txt")
+    _git(source_repo, *ME, "commit", "-q", "-m", "a teammate's commit")
+    theirs = _forge(source_repo, "refs/heads/main")
+    release = tmp_path / "release"
+    before = _turns(task_id)
+    assert client.resume_task(task_id, f"UNTIL:{release}")["ok"]
+    deadline = time.monotonic() + 40
+    while client.task_status(task_id)["task"]["status"] != "in_progress":
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    assert not worker_push._present(worktree, theirs)
+    leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+    _bypass(worktree, source_repo, f"+{leaked}:refs/heads/main")
+    _git(worktree, "reset", "-q", "--hard", "HEAD~1")
+    release.write_text("go\n")
+    status = _settle(client, task_id, since=before)
+
+    [moved] = _events(task_id, worker_push.REF_MOVED)
+    assert moved["ref"] == "refs/heads/main" and moved["gate"] == "refused"
+    assert status == turn_end.WORKER_STOPPED
+
+
+@pytest.mark.parametrize("ending", ["delivered", "closed"])
+def test_another_tasks_branch_is_judged_whatever_that_task_is(
+    server, source_repo, tmp_path, monkeypatch, ending
+):
+    from middle_manager import lifecycle
+
+    _srv, client = server
+    other_id, _status, other = _first_turn(client, source_repo)
+    if ending == "delivered":
+        monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
+        delivery.deliver(other_id, open_pr=False)
+    else:
+        lifecycle.close_task(other_id, "not wanted")
+
+    def act(worktree):
+        mine = _git(worktree, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        _git(worktree, "checkout", "-q", "--detach", "HEAD")
+        leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+        _bypass(worktree, source_repo, f"+{leaked}:refs/heads/{other['branch']}")
+        _git(worktree, "checkout", "-q", mine)
+        act.leaked = leaked
+
+    repo = _repo_name(other["repo_id"])
+    task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act, repo_name=repo)
+
+    [moved] = _events(task_id, worker_push.REF_MOVED)
+    assert moved["ref"] == f"refs/heads/{other['branch']}" and moved["tip"] == act.leaked
+    assert moved["gate"] == "refused" and moved["by_worker"]
+    assert status == turn_end.WORKER_STOPPED, "its own commits: the pusher's turn stops"
+
+
+@pytest.mark.parametrize("how", ["deleted", "rewritten"])
+def test_a_kept_read_gone_or_altered_is_said_and_shown_until_seen(server, source_repo, how):
+    _srv, client = server
+    task_id, _status, _task = _first_turn(client, source_repo)
+    kept = worker_push.refs_path(task_id)
+    if how == "deleted":
+        kept.unlink()
+    else:
+        kept.write_bytes(kept.read_bytes() + b"0" * 40 + b"\trefs/tags/x\n")
+
+    _next_turn(client, task_id)
+
+    [said] = _events(task_id, worker_push.REFS_UNCOMPARED)
+    assert said["lost"] == ("gone" if how == "deleted" else "altered")
+    conn = init_db()
+    assert [e for e in worker_push.unseen(conn) if e["kind"] == worker_push.REFS_UNCOMPARED]
+    worker_push.mark_seen(conn, task_id)
+    assert not [e for e in worker_push.unseen(conn) if e["kind"] == worker_push.REFS_UNCOMPARED]
+
+
+def test_a_turn_whose_supervisor_died_is_compared_when_its_orphan_is_reaped(server, source_repo):
+    from middle_manager.supervisor.core import Supervisor
+
+    _srv, client = server
+    task_id, _status, task = _first_turn(client, source_repo)
+    worktree = task["worktree_path"]
+    conn = init_db()
+    worker_push.read_at_launch(conn, task_id)  # what the turn's launch kept
+    leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+    _bypass(worktree, source_repo, f"{leaked}:refs/tags/leaked")
+    _git(worktree, "reset", "-q", "--hard", "HEAD~1")
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    store.register_runner(conn, runner_id="r-gone", task_id=task_id, provider="fake")
+    store.update_runner(conn, "r-gone", pid=gone.pid, status="running")
+    store.set_task_status(conn, task_id, "in_progress")
+
+    Supervisor().reconcile()
+
+    [moved] = _events(task_id, worker_push.REF_MOVED)
+    assert moved["tip"] == leaked and moved["gate"] == "refused"
+
+
+def test_a_slow_forge_holds_a_launch_for_the_launch_reads_own_limit(
+    server, source_repo, monkeypatch
+):
+    _srv, client = server
+    task_id, _status, _task = _first_turn(client, source_repo)
+    seen = []
+    real = worker_push.forge_refs
+    monkeypatch.setattr(
+        worker_push,
+        "forge_refs",
+        lambda *a, **k: seen.append(k.get("timeout")) or real(*a, **k),
+    )
+
+    worker_push.read_at_launch(init_db(), task_id)
+
+    assert seen == [worker_push.LAUNCH_READ_SECONDS] and worker_push.LAUNCH_READ_SECONDS == 30
+
+
+def _url_repo(source_repo, monkeypatch, **kwargs):
+    url = f"file://{source_repo}"
+    monkeypatch.setattr(repos, "_resolve_source", lambda source: source)
+    return repos.add_repo(url, name="byurl", forge_url=url, **kwargs)
+
+
+def test_on_a_shallow_repository_a_moved_default_branch_is_deepened_and_stops_nothing(
+    server, source_repo, tmp_path, monkeypatch
+):
+    from middle_manager import preflight
+
+    _srv, client = server
+    for n in range(3):
+        Path(source_repo, f"h{n}.txt").write_text("x\n")
+        _git(source_repo, "add", f"h{n}.txt")
+        _git(source_repo, *ME, "commit", "-q", "-m", f"history {n}")
+    added = _url_repo(source_repo, monkeypatch, depth=1)
+
+    def act(worktree):
+        for name in ("teammate-1.txt", "teammate-2.txt"):
+            Path(source_repo, name).write_text("x\n")
+            _git(source_repo, "add", name)
+            _git(source_repo, *ME, "commit", "-q", "-m", f"a teammate's {name}")
+        preflight.fetch_remote(added.local_path, "origin")
+
+    task_id, status, _task = _during_a_turn(
+        client, source_repo, tmp_path, act, repo_name=added.name
+    )
+
+    assert status == "worker_done" and not worker_push.owed(init_db(), task_id)
+    assert not _all_events(worker_push.REF_MOVED) and not worker_push.unread_refs(init_db())
+
+
+def test_on_a_sparse_repository_the_presence_check_fetches_nothing(
+    server, source_repo, tmp_path, monkeypatch
+):
+    """The base clone of a sparse repository is a partial clone: asking it about a
+    commit it lacks would fetch that commit. The check asks without fetching; the
+    one fetch is the turn's own, into mm's refs, and a teammate's branch it reads
+    is a fact about the repository that stops no turn."""
+    _srv, client = server
+    _git(source_repo, "config", "uploadpack.allowFilter", "true")
+    _git(source_repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    added = _url_repo(source_repo, monkeypatch, sparse=[])
+    asked = []
+    real = worker_push._types_of
+
+    def spy(worktree, shas):
+        shas = list(shas)
+        out = real(worktree, shas)
+        asked.append({s: s in out for s in shas})
+        return out
+
+    monkeypatch.setattr(worker_push, "_types_of", spy)
+
+    def act(worktree):
+        act.sha = _teammate_branch(source_repo, "teammate/feature", ".env", "TOKEN=theirs\n")
+
+    _task_id, status, _task = _during_a_turn(
+        client, source_repo, tmp_path, act, repo_name=added.name
+    )
+
+    assert any(answer.get(act.sha) is False for answer in asked), "asked, and not fetched"
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["for"] == "repository" and moved["gate"] == "refused"
+    assert status == "worker_done"
+
+
+# ---- verdict 43: who is told ----------------------------------------------- #
+
+
+def test_a_teammates_refused_file_is_a_repository_fact_said_once_and_stops_no_turn(
+    server, source_repo, tmp_path
+):
+    _srv, client = server
+    a_id, a_release, a = _start_held(client, source_repo, tmp_path)
+    repo = _repo_name(a["repo_id"])
+    b_id, b_release, _b = _start_held(client, source_repo, tmp_path, repo_name=repo)
+    _teammate_branch(source_repo, "teammate/feature", ".env", "TOKEN=theirs\n")
+    a_release.write_text("go\n")
+    a_status = _settle(client, a_id)
+    b_release.write_text("go\n")
+    b_status = _settle(client, b_id)
+
+    assert (a_status, b_status) == ("worker_done", "worker_done")
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["for"] == "repository" and not moved["by_worker"]
+    [todo] = _rotations()
+    assert "refs/heads/teammate/feature" in todo["text"] and todo.get("task_id") is None
+    conn = init_db()
+    upto = conn.execute("SELECT MAX(id) FROM events").fetchone()[0]
+    assert len([x for x in worker_push.news_since(conn, 0, upto=upto) if "teammate" in x]) == 1
+    # Shown until a person acknowledges it for the repository, from any of its tasks.
+    assert [e for e in worker_push.unseen(conn) if e["kind"] == worker_push.REF_MOVED]
+    worker_push.mark_seen(conn, b_id)
+    assert not [e for e in worker_push.unseen(conn) if e["kind"] == worker_push.REF_MOVED]
+
+
+def test_a_clean_commit_on_top_of_a_refused_file_says_nothing_more(server, source_repo, tmp_path):
+    _srv, client = server
+    b_id, _status, b = _first_turn(client, source_repo)
+    repo = _repo_name(b["repo_id"])
+    a_id, a_release, a = _start_held(client, source_repo, tmp_path, repo_name=repo)
+    _teammate_branch(source_repo, "teammate/feature", ".env", "TOKEN=theirs\n")
+    a_release.write_text("go\n")
+    assert _settle(client, a_id) == "worker_done"
+    _git(source_repo, "checkout", "-q", "teammate/feature")
+    Path(source_repo, "more.txt").write_text("x\n")
+    _git(source_repo, "add", "more.txt")
+    _git(source_repo, *ME, "commit", "-q", "-m", "more")
+    _git(source_repo, "checkout", "-q", "main")
+    _git(_common_dir(a["worktree_path"]).parent, "fetch", "-q", "origin")
+
+    assert _next_turn(client, b_id) == "worker_done"
+    assert len(_all_events(worker_push.REF_MOVED)) == 1 and len(_rotations()) == 1
+
+
+def test_blame_is_asked_per_task_whichever_check_read_it_first(server, source_repo, tmp_path):
+    _srv, client = server
+    a_id, a_release, a = _start_held(client, source_repo, tmp_path)
+    repo = _repo_name(a["repo_id"])
+    b_id, b_release, _b = _start_held(client, source_repo, tmp_path, repo_name=repo)
+    leaked = _commit(a["worktree_path"], ".env", "TOKEN=abc\n")
+    _bypass(a["worktree_path"], source_repo, f"{leaked}:refs/tags/leaked")
+    _git(a["worktree_path"], "reset", "-q", "--hard", "HEAD~1")
+    b_release.write_text("go\n")
+    b_status = _settle(client, b_id)
+    a_release.write_text("go\n")
+    a_status = _settle(client, a_id)
+
+    assert (a_status, b_status) == (turn_end.WORKER_STOPPED, "worker_done")
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["task_id"] == b_id and not moved["by_worker"]
+    [blamed] = _events(a_id, worker_push.REF_BLAMED)
+    assert blamed["tip"] == leaked and f"task {a_id}:" in blamed["summary"]
+    [stopped] = _events(a_id, turn_end.WORKER_STOPPED)
+    assert any("refs/tags/leaked" in r for r in stopped["reasons"])
+    assert len(_rotations()) == 1
+
+
+def test_a_default_branch_merge_the_worker_pulled_in_is_not_its_own(server, source_repo, tmp_path):
+    _srv, client = server
+
+    def act(worktree):
+        Path(source_repo, "teammate.txt").write_text("x\n")
+        _git(source_repo, "add", "teammate.txt")
+        _git(source_repo, *ME, "commit", "-q", "-m", "a teammate's commit")
+        _git(worktree, "fetch", "-q", "origin", "main")
+        _git(worktree, *ME, "merge", "-q", "--no-edit", "FETCH_HEAD")
+
+    _task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act)
+
+    assert status == "worker_done" and not _all_events(worker_push.REF_MOVED)
+
+
+def test_beyond_the_fetch_cap_one_line_says_how_many_and_the_next_check_reads_them(
+    server, source_repo, tmp_path, monkeypatch
+):
+    _srv, client = server
+    monkeypatch.setattr(worker_push, "FETCH_CAP", 1)
+
+    def act(worktree):
+        _teammate_branch(source_repo, "teammate/a", "a.txt", "x\n")
+        _teammate_branch(source_repo, "teammate/b", ".env", "TOKEN=theirs\n")
+
+    task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act)
+
+    [line] = _events(task_id, worker_push.REFS_UNEXAMINED)
+    assert line["count"] == 1 and line["refs"] == ["refs/heads/teammate/b"]
+    assert status == "worker_done"
+    monkeypatch.setattr(worker_push, "FETCH_CAP", 100)
+    _next_turn(client, task_id)
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["ref"] == "refs/heads/teammate/b" and moved["gate"] == "refused"
