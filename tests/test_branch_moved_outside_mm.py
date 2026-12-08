@@ -636,6 +636,80 @@ def test_a_push_rewrite_in_the_slot_is_not_followed_either(server, source_repo, 
     assert not pushed.pushed and "its push URL resolves to" in pushed.stderr
 
 
+def _slot(tmp_path, url, name="slot"):
+    slot = tmp_path / name
+    _git(tmp_path, "init", "-q", str(slot))
+    _git(slot, "remote", "add", "origin", url)
+    return slot
+
+
+def _user_config(tmp_path, monkeypatch, text):
+    mine = tmp_path / "user.gitconfig"
+    mine.write_text(text)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(mine))
+    repos._routes.clear()
+    return mine
+
+
+_URL = "https://example.test/acme/widget.git"
+_TO_SSH = '[url "ssh://git@example.test/"]\n\tinsteadOf = https://example.test/\n'
+
+
+def test_a_users_own_rewrite_of_the_forge_url_is_theirs_not_a_changed_route(
+    mm_home, tmp_path, monkeypatch
+):
+    """The route mm expects is read in a scratch repository under the user's own
+    rewrites. It was a bare one, where `remote add` is refused, so the answer was
+    always empty and a user's global https-to-ssh rewrite read as a change."""
+    _user_config(tmp_path, monkeypatch, _TO_SSH)
+    slot = _slot(tmp_path, _URL)
+
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+    _git(slot, "config", "url.ssh://git@elsewhere.test/.insteadOf", "https://example.test/acme/")
+    assert "no longer reaches the forge" in (
+        repos.forge_route_problem(str(slot), "origin", _URL) or ""
+    )
+
+
+def test_a_users_rewrite_included_for_some_folders_is_theirs_too(mm_home, tmp_path, monkeypatch):
+    """`includeIf "gitdir:..."` in the user's own file applies in the slot and in no
+    scratch repository: it is read where it applies, and it is the user's."""
+    work = tmp_path / "work"
+    work.mkdir()
+    extra = tmp_path / "work.gitconfig"
+    extra.write_text(_TO_SSH)
+    _user_config(tmp_path, monkeypatch, f'[includeIf "gitdir:{work}/"]\n\tpath = {extra}\n')
+    slot = _slot(work, _URL)
+    assert _git(slot, "remote", "get-url", "origin").stdout.startswith("ssh://")
+
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+
+
+def test_a_rewrite_the_slots_own_configuration_includes_is_refused(mm_home, tmp_path, monkeypatch):
+    """Only the user's scopes are followed: a file the slot's own configuration
+    includes is the slot's, whatever it holds."""
+    _user_config(tmp_path, monkeypatch, "")
+    slot = _slot(tmp_path, _URL)
+    extra = tmp_path / "slot-extra.gitconfig"
+    extra.write_text('[url "ssh://git@decoy.test/"]\n\tpushInsteadOf = https://example.test/\n')
+    _git(slot, "config", "include.path", str(extra))
+
+    assert "its push URL resolves to ssh://git@decoy.test/" in (
+        repos.forge_route_problem(str(slot), "origin", _URL) or ""
+    )
+
+
+def test_a_rewrite_the_user_just_added_is_followed_at_once(mm_home, tmp_path, monkeypatch):
+    """The expected route is kept a minute, and a mismatch is worked out again before
+    it counts: a user's edit inside that minute is not a changed route."""
+    mine = _user_config(tmp_path, monkeypatch, "")
+    slot = _slot(tmp_path, _URL)
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+    mine.write_text(_TO_SSH)
+
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+
+
 # ---- the forge's own answer, read exactly -------------------------------------- #
 
 

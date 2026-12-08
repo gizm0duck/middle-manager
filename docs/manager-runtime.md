@@ -1041,9 +1041,13 @@ that see one slice with no context.
   fails; `mm status` and `mm health` name it, and the heartbeat says it once,
   then daily. Before every forge read and push mm compares the slot's resolved
   fetch and push URL with the forge it recorded: a rewrite in the slot's own
-  configuration (`url.<x>.insteadOf`, `pushInsteadOf`, `pushurl`) is not
-  followed; one `forge_route_changed` event, the turn stops, and health names
-  it until seen. What the end of the turn does not see: a push to **another
+  configuration (the base clone's and the worktree's, and the files they
+  include: `url.<x>.insteadOf`, `pushInsteadOf`, `pushurl`) is not followed;
+  one `forge_route_changed` event, the turn stops, and health names it until
+  seen. A rewrite from the user's own configuration (global or system, by
+  whatever include, `includeIf "gitdir:..."` too) is theirs and is followed,
+  as git reads it in that slot; a mismatch is worked out again from scratch
+  before it counts, so a rewrite the user just added is not a changed route. What the end of the turn does not see: a push to **another
   branch name or a tag**, a push to **another repository** (a second clone
   pushing the task's own branch is seen, as a move outside mm), and a secret
   pushed and then **covered by a clean force-push inside one turn**: the forge

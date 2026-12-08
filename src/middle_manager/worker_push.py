@@ -57,7 +57,9 @@ Two layers stand in the way.
 
    Every forge read and push first compares the slot's resolved fetch and push
    URL with the forge mm recorded (:func:`repos.forge_route_problem`); a rewrite in
-   the slot's own configuration is not followed: one event, and the turn stops.
+   the slot's own configuration (the base clone's and the worktree's, and what
+   they include) is not followed: one event, and the turn stops. A rewrite from
+   the user's own configuration, by whatever include, is followed.
 
    What it does not see: a push to another branch name or a tag, a push to
    another repository, and a secret pushed and then covered by a clean force-push
