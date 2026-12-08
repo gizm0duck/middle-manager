@@ -196,7 +196,7 @@ test('every step connect reports has words for the starting window', async () =>
 });
 
 test('a step that fails is followed by no other step', async () => {
-  const { run } = runner(['http://127.0.0.1:7717/\nthe Command Center is turned off\n']);
+  const { run } = runner(['http://127.0.0.1:7717/\nthe Command Center is off: turned off in config\n']);
   const steps = [];
   await assert.rejects(launch.connect({
     bin: '/x/mm', env: {}, run, start: () => null, onStep: (s) => steps.push(s),
