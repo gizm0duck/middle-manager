@@ -1303,3 +1303,22 @@ def test_an_empty_default_survives_being_written_back(mm_home) -> None:
     routine = routines.scaffold("blank", "Blank", "Blank.", spec)
     assert routines.load("blank").manifest["inputs"][0]["default"] == ""
     assert json.loads((routine.folder / "routine.json").read_text())["inputs"][0]["default"] == ""
+
+
+def test_an_older_database_gains_the_week_and_the_slot_of_a_run(mm_home) -> None:
+    from middle_manager.state import db
+
+    conn = init_db()
+    conn.execute("DROP INDEX routine_runs_slot")
+    conn.execute("ALTER TABLE routine_runs DROP COLUMN slot")
+    conn.execute("ALTER TABLE routine_runs DROP COLUMN period")
+    conn.execute("PRAGMA user_version = 35")
+    conn.commit()
+    conn.close()
+    migrated = init_db()
+    cols = {r[1] for r in migrated.execute("PRAGMA table_info(routine_runs)")}
+    assert {"period", "slot"} <= cols and db.schema_version(migrated) == db.SCHEMA_VERSION
+    index = migrated.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'routine_runs_slot'"
+    ).fetchone()
+    assert "UNIQUE" in index[0] and "slot IS NOT NULL" in index[0]
