@@ -1309,15 +1309,33 @@ def test_an_older_database_gains_the_week_and_the_slot_of_a_run(mm_home) -> None
     from middle_manager.state import db
 
     conn = init_db()
-    conn.execute("DROP INDEX routine_runs_slot")
-    conn.execute("ALTER TABLE routine_runs DROP COLUMN slot")
-    conn.execute("ALTER TABLE routine_runs DROP COLUMN period")
-    conn.execute("PRAGMA user_version = 35")
-    conn.commit()
+    # Schema 35's routine_runs, as main wrote it, holding one finished run.
+    conn.executescript(
+        """
+        DROP TABLE routine_runs;
+        CREATE TABLE routine_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, routine TEXT NOT NULL,
+            run_id TEXT NOT NULL UNIQUE, started_by TEXT NOT NULL DEFAULT 'cli',
+            started_at TEXT NOT NULL, finished_at TEXT, updated_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'running', duration_s REAL,
+            steps TEXT NOT NULL DEFAULT '[]', current_step INTEGER NOT NULL DEFAULT 0,
+            inputs TEXT NOT NULL DEFAULT '{}', tokens INTEGER, cost REAL, model TEXT,
+            summary TEXT, output_path TEXT, run_dir TEXT NOT NULL, error TEXT,
+            request_id INTEGER
+        );
+        CREATE INDEX routine_runs_by_routine ON routine_runs (routine, started_at);
+        INSERT INTO routine_runs (routine, run_id, started_at, updated_at, status, run_dir)
+        VALUES ('hello', '20261130-070000-abcd', '2026-11-30T15:00:00+00:00',
+                '2026-11-30T15:00:01+00:00', 'succeeded', '/runs/x');
+        PRAGMA user_version = 35;
+        """
+    )
     conn.close()
     migrated = init_db()
     cols = {r[1] for r in migrated.execute("PRAGMA table_info(routine_runs)")}
     assert {"period", "slot"} <= cols and db.schema_version(migrated) == db.SCHEMA_VERSION
+    kept = migrated.execute("SELECT run_id, status, period, slot FROM routine_runs").fetchall()
+    assert [tuple(r) for r in kept] == [("20261130-070000-abcd", "succeeded", None, None)]
     index = migrated.execute(
         "SELECT sql FROM sqlite_master WHERE name = 'routine_runs_slot'"
     ).fetchone()

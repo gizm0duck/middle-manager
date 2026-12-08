@@ -605,6 +605,11 @@ CREATE TABLE IF NOT EXISTS map_comments (
 -- routine itself is a folder under <MM_HOME>/routines/; the run's files are in
 -- ``run_dir``. ``steps`` is a JSON list of {id, type, status, started_at,
 -- seconds, exit_code}; ``current_step`` is where a waiting run resumes.
+-- ``period`` is the week a weekly routine's run built (its first day), so the
+-- schedule never builds it twice; ``slot`` is what a scheduled start claimed
+-- (unique per routine, see the index made in _migrate), so two heartbeats start
+-- it once. (No comment inside the column list: SQLite keeps it in the stored
+-- table text, and 3.46 then fails a later ALTER TABLE ... DROP COLUMN.)
 CREATE TABLE IF NOT EXISTS routine_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     routine TEXT NOT NULL,
@@ -626,9 +631,6 @@ CREATE TABLE IF NOT EXISTS routine_runs (
     run_dir TEXT NOT NULL,
     error TEXT,
     request_id INTEGER,
-    -- The week a weekly routine's run built (its first day), so the schedule never
-    -- builds it twice; and the slot a scheduled start claimed (unique per routine,
-    -- see the index made in _migrate), so two heartbeats start it once.
     period TEXT,
     slot TEXT
 );
