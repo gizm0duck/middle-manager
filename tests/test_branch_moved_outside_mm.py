@@ -634,3 +634,183 @@ def test_a_push_rewrite_in_the_slot_is_not_followed_either(server, source_repo, 
     pushed = turn_end.push_lease_branch(init_db(), task_id)
 
     assert not pushed.pushed and "its push URL resolves to" in pushed.stderr
+
+
+def _slot(tmp_path, url, name="slot"):
+    slot = tmp_path / name
+    _git(tmp_path, "init", "-q", str(slot))
+    _git(slot, "remote", "add", "origin", url)
+    return slot
+
+
+def _user_config(tmp_path, monkeypatch, text):
+    mine = tmp_path / "user.gitconfig"
+    mine.write_text(text)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(mine))
+    repos._routes.clear()
+    return mine
+
+
+_URL = "https://example.test/acme/widget.git"
+_TO_SSH = '[url "ssh://git@example.test/"]\n\tinsteadOf = https://example.test/\n'
+
+
+def test_a_users_own_rewrite_of_the_forge_url_is_theirs_not_a_changed_route(
+    mm_home, tmp_path, monkeypatch
+):
+    """The route mm expects is read in a scratch repository under the user's own
+    rewrites. It was a bare one, where `remote add` is refused, so the answer was
+    always empty and a user's global https-to-ssh rewrite read as a change."""
+    _user_config(tmp_path, monkeypatch, _TO_SSH)
+    slot = _slot(tmp_path, _URL)
+
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+    _git(slot, "config", "url.ssh://git@elsewhere.test/.insteadOf", "https://example.test/acme/")
+    assert "no longer reaches the forge" in (
+        repos.forge_route_problem(str(slot), "origin", _URL) or ""
+    )
+
+
+def test_a_users_rewrite_included_for_some_folders_is_theirs_too(mm_home, tmp_path, monkeypatch):
+    """`includeIf "gitdir:..."` in the user's own file applies in the slot and in no
+    scratch repository: it is read where it applies, and it is the user's."""
+    work = tmp_path / "work"
+    work.mkdir()
+    extra = tmp_path / "work.gitconfig"
+    extra.write_text(_TO_SSH)
+    _user_config(tmp_path, monkeypatch, f'[includeIf "gitdir:{work}/"]\n\tpath = {extra}\n')
+    slot = _slot(work, _URL)
+    assert _git(slot, "remote", "get-url", "origin").stdout.startswith("ssh://")
+
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+
+
+def test_a_rewrite_the_slots_own_configuration_includes_is_refused(mm_home, tmp_path, monkeypatch):
+    """Only the user's scopes are followed: a file the slot's own configuration
+    includes is the slot's, whatever it holds."""
+    _user_config(tmp_path, monkeypatch, "")
+    slot = _slot(tmp_path, _URL)
+    extra = tmp_path / "slot-extra.gitconfig"
+    extra.write_text('[url "ssh://git@decoy.test/"]\n\tpushInsteadOf = https://example.test/\n')
+    _git(slot, "config", "include.path", str(extra))
+
+    assert "its push URL resolves to ssh://git@decoy.test/" in (
+        repos.forge_route_problem(str(slot), "origin", _URL) or ""
+    )
+
+
+def test_a_rewrite_the_user_just_added_is_followed_at_once(mm_home, tmp_path, monkeypatch):
+    """The expected route is kept a minute, and a mismatch is worked out again before
+    it counts: a user's edit inside that minute is not a changed route."""
+    mine = _user_config(tmp_path, monkeypatch, "")
+    slot = _slot(tmp_path, _URL)
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+    mine.write_text(_TO_SSH)
+
+    assert repos.forge_route_problem(str(slot), "origin", _URL) is None
+
+
+# ---- the forge's own answer, read exactly -------------------------------------- #
+
+
+def test_a_ref_whose_name_ends_in_the_tasks_branch_does_not_hide_its_tip(server, source_repo):
+    """`ls-remote origin refs/heads/<b>` lists every ref ending in that name, and
+    `refs/heads/a/refs/heads/<b>` sorts first: at a tip mm knows, it hid a secret."""
+    _srv, client = server
+    task_id, task = _first_turn(client, source_repo)
+    worktree, branch = task["worktree_path"], task["branch"]
+    known = _forge_tip(source_repo, branch)
+    leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+    _bypass(worktree, source_repo, f"{leaked}:refs/heads/{branch}")
+    _bypass(worktree, source_repo, f"{known}:refs/heads/a/refs/heads/{branch}")
+
+    assert turn_end._remote_tip(worktree, "origin", branch) == leaked
+    noticed = worker_push.check(init_db(), task_id)
+    assert noticed is not None and noticed.tip == leaked and noticed.gate == "refused"
+
+
+def _packed_ref(repo, name: bytes, sha: str) -> None:
+    """A ref whose name is not UTF-8, written the way a forge on another system holds
+    it (a filesystem that refuses the name as a file still reads it packed)."""
+    _git(repo, "pack-refs", "--all")
+    packed = Path(repo, ".git", "packed-refs")
+    packed.write_bytes(packed.read_bytes() + sha.encode() + b" " + name + b"\n")
+
+
+@pytest.mark.parametrize("where", ["forge ref", "worktree reflog"])
+def test_a_name_that_is_not_utf8_does_not_make_the_check_raise(server, source_repo, where):
+    """git holds ref names as bytes. A Latin-1 one, listed by the forge read or left
+    in the worktree's reflog by a checkout, made the check raise and the turn fail."""
+    _srv, client = server
+    task_id, task = _first_turn(client, source_repo)
+    worktree, branch = task["worktree_path"], task["branch"]
+    mine = _commit(worktree, "mine.txt")
+    if where == "forge ref":
+        known = _forge_tip(source_repo, branch)
+        _packed_ref(source_repo, b"refs/heads/caf\xe9/refs/heads/" + branch.encode(), known)
+        listed = subprocess.run(
+            ["git", "-C", str(source_repo), "ls-remote", str(source_repo)],
+            capture_output=True,
+            check=True,
+        ).stdout
+        assert b"caf\xe9" in listed
+    else:
+        subprocess.run(
+            ["git", "-C", worktree, "update-ref", "-m", b"checkout: moving from caf\xe9 to x"]
+            + ["HEAD", mine],
+            check=True,
+        )
+        assert (
+            b"caf\xe9"
+            in subprocess.run(
+                ["git", "-C", worktree, "reflog", "show", "--format=%gs", "HEAD"],
+                capture_output=True,
+                check=True,
+            ).stdout
+        )
+    _bypass(worktree, source_repo, f"{mine}:refs/heads/{branch}")
+
+    noticed = worker_push.check(init_db(), task_id)
+
+    assert noticed is not None and noticed.tip == mine and noticed.gate == "clean"
+    assert not worker_push.owed(init_db(), task_id)
+
+
+def test_the_commits_named_are_counted_from_the_forges_default_branch(server, source_repo):
+    """Not from the local tracking ref, which the worker can move onto its own tip."""
+    _srv, client = server
+    task_id, task = _first_turn(client, source_repo)
+    worktree, branch = task["worktree_path"], task["branch"]
+    mine = _commit(worktree, "mine.txt", message="the worker's own")
+    _bypass(worktree, source_repo, f"{mine}:refs/heads/{branch}")
+    _git(worktree, "update-ref", "refs/remotes/origin/main", mine)
+
+    noticed = worker_push.check(init_db(), task_id)
+
+    assert noticed is not None
+    assert noticed.commits == [{"sha": mine, "subject": "the worker's own"}]
+    assert "(1 commit(s) mm did not push)" in noticed.line
+
+
+def test_the_forges_default_branch_is_fetched_to_count_from_when_the_slot_lacks_it(
+    server, source_repo
+):
+    """A teammate moved the default branch and no slot fetched it: the count still
+    starts at the forge's default branch, fetched with the tip, not at nothing."""
+    _srv, client = server
+    task_id, task = _first_turn(client, source_repo)
+    worktree, branch = task["worktree_path"], task["branch"]
+    Path(source_repo, "teammate.txt").write_text("x\n")
+    _git(source_repo, "add", "teammate.txt")
+    _git(source_repo, *ME, "commit", "-q", "-m", "a teammate's commit")
+    theirs = _forge_tip(source_repo, "main")
+    assert not worker_push._present(worktree, theirs)
+    mine = _commit(worktree, "mine.txt", message="the worker's own")
+    _bypass(worktree, source_repo, f"{mine}:refs/heads/{branch}")
+    _git(worktree, "update-ref", "refs/remotes/origin/main", mine)
+
+    noticed = worker_push.check(init_db(), task_id)
+
+    assert noticed is not None
+    assert noticed.commits == [{"sha": mine, "subject": "the worker's own"}]
+    assert worker_push._present(worktree, theirs)
