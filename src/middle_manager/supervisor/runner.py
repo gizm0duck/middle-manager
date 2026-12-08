@@ -444,7 +444,7 @@ class RunnerGuardian:
         #: Every ref of the forge, read as the worker launched (None: not read):
         #: the end of the turn compares with this, never with a file the worker
         #: could rewrite.
-        self.launch_refs: dict[str, str] | None = None
+        self.launch_refs: worker_push.RefsRead | None = None
         #: What the launch's read found moved since the last read kept (between
         #: turns): it stops this turn as the end's own findings do.
         self.launch_found: list[worker_push.Noticed] = []
@@ -1321,7 +1321,7 @@ def _reason(over: TurnOver | None) -> str | None:
 def _check_forge(
     conn,
     spec: TaskSpec,
-    launch_refs: dict[str, str] | None = None,
+    launch_refs: worker_push.RefsRead | None = None,
     launch_found: list | None = None,
 ):
     """:func:`worker_push.check_all` for a turn's end, with what the launch's read found.
@@ -1330,7 +1330,9 @@ def _check_forge(
     """
     found = list(launch_found or [])
     try:
-        checked = worker_push.check_all(conn, spec.task_id, launch_refs=launch_refs)
+        checked = worker_push.check_all(
+            conn, spec.task_id, launch_refs=launch_refs, during_turn=True
+        )
         checked.refs[:0] = found
         return checked
     except Exception as exc:  # noqa: BLE001 - the turn is still recorded

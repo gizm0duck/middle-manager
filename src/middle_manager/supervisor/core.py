@@ -3078,6 +3078,7 @@ class Supervisor:
                 run_id=task["run_id"] if task else None,
                 task_id=task_id,
             )
+            _forge_after_orphan(conn, task_id)
             marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
         return marked
 
@@ -3142,6 +3143,7 @@ class Supervisor:
                         run_id=task["run_id"] if task else None,
                         task_id=row["task_id"],
                     )
+                    _forge_after_orphan(conn, int(row["task_id"]))
                 findings.append(
                     {
                         "runner": row["id"],
@@ -3631,6 +3633,20 @@ def _is_over(conn, task_id: int) -> bool:
     """True when the task was ended by the manager: closed, cancelled or delivered."""
     task = store.get_task(conn, task_id)
     return task is None or task["status"] in lifecycle.TERMINAL_STATUSES
+
+
+def _forge_after_orphan(conn, task_id: int) -> None:
+    """A turn nobody recorded still had its forge compared: now, as the orphan is reaped.
+
+    The read kept at the turn's launch is the baseline, and the compare spans that
+    turn (what moved may be fetched to be read), so a push the worker made before
+    its supervisor died is judged now, not at a next launch that may never come.
+    Best effort: a check that fails leaves it to the next launch's compare.
+    """
+    from middle_manager import worker_push
+
+    with contextlib.suppress(Exception):
+        worker_push.check_all(conn, task_id, during_turn=True)
 
 
 def _still_the_worker(orphan: dict) -> bool:

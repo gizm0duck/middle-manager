@@ -293,7 +293,7 @@ def test_a_default_branch_merge_is_not_reported_even_once_fetched(server, source
     assert not [t for t in board.open_todos() if t["text"].startswith("ROTATE:")]
 
 
-def test_a_tag_made_elsewhere_is_not_reported(server, source_repo, tmp_path):
+def test_a_tag_made_elsewhere_is_gated_from_the_forge_and_stops_no_turn(server, source_repo, tmp_path):
     _srv, client = server
 
     def act(worktree):
@@ -309,8 +309,13 @@ def test_a_tag_made_elsewhere_is_not_reported(server, source_repo, tmp_path):
 
     task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act)
 
+    # The tag on the default branch adds nothing. The other is fetched from the
+    # forge and gated: a fact about the repository, which stops no one's turn.
     assert status == "worker_done"
-    assert not _all_events(worker_push.REF_MOVED)
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["ref"] == "refs/tags/theirs-1" and moved["gate"] == "refused"
+    assert moved["for"] == "repository" and not moved["by_worker"]
+    assert [t for t in board.open_todos() if "refs/tags/theirs-1" in t["text"]]
 
 
 # ---- a read that fails ------------------------------------------------------ #
@@ -395,7 +400,13 @@ def test_the_commits_named_are_counted_from_the_forges_default_branch(server, so
     assert noticed.commits == [{"sha": mine, "subject": "the worker's own"}]
 
 
-def test_delivery_refuses_while_a_refs_check_is_owed(server, source_repo, monkeypatch):
+def test_an_unread_ref_holds_no_delivery_stays_in_view_and_is_read_again(
+    server, source_repo, monkeypatch
+):
+    """Verdict 43, item 6: a ref that is not the task's branch and that the gate
+    cannot read does not hold the task's push or delivery; it is in `mm status` and
+    `mm health` until a check reads it, the line says what clears it, and every
+    check reads it again."""
     _srv, client = server
     task_id, _status, task = _first_turn(client, source_repo)
     worktree = task["worktree_path"]
@@ -414,12 +425,16 @@ def test_delivery_refuses_while_a_refs_check_is_owed(server, source_repo, monkey
     )
     checked = worker_push.check_all(conn, task_id, launch_refs=launch)
     [unread] = checked.stopping()
-    assert unread.gate == "unchecked" and worker_push.owed(conn, task_id)
-    monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
-    with pytest.raises(delivery.DeliveryError):
-        delivery.deliver(task_id, open_pr=False)
+    assert unread.gate == "unchecked" and unread.by_worker, "the worker's own: its turn stops"
+    assert not worker_push.owed(conn, task_id)
+    [entry] = [e for e in worker_push.owed_checks(conn) if e["task_id"] == task_id]
+    shown = worker_push.describe_owed(entry)
+    assert "forge ref unread" in shown and "refs/heads/somewhere-else" in shown
+    assert "--refetch" in shown and "deleted from the forge" in shown
+    assert worker_push.before_push(conn, store.get_task(conn, task_id)) is None, "holds nothing"
+
     monkeypatch.setattr(file_gate, "added_by", real)
-    with pytest.raises(delivery.DeliveryError, match="rotate"):
-        delivery.deliver(task_id, open_pr=False)
+    again = worker_push.check_all(conn, task_id)
     [moved] = _events(task_id, worker_push.REF_MOVED)
     assert moved["gate"] == "refused" and moved["tip"] == leaked
+    assert again.stopping() and not worker_push.unread_refs(conn)
