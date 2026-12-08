@@ -107,7 +107,8 @@ are the record of *why* each change was made and what it changes for you.
 
 Every step is idempotent; run all of them, in order:
 
-1. `./bin/install` — new or changed dependencies (`uv sync`).
+1. `./bin/install` — new or changed dependencies (`uv sync`), then the routines
+   Middle Manager now ships (step 5 says what its `routine` lines mean).
 2. `mm doctor` — validates `.mm/config.toml` against the new schema. A setting the
    update added takes its default; one it renamed or removed is named as skipped.
    Fix an invalid value with the `mm config …` command that owns it, never by
@@ -115,12 +116,17 @@ Every step is idempotent; run all of them, in order:
 3. `mm tools install` — companions at the versions the new `tools.lock` pins.
 4. `mm status` — any `mm` command migrates `.mm/state.db` forward; this is the one
    that shows you the result.
-5. `mm routine install` — copies in any routine Middle Manager now ships that the
-   home lacks and was never offered. It never overwrites one, never brings back one
-   the user removed, and installs a scheduled one paused. Tell the user each
-   `installed` line, and that a paused one starts with `mm routine resume NAME`;
-   switching it on is their call. If its lines say `shipped.json` cannot be read,
-   nothing changed: show the user and repair the file, never delete it.
+5. Read the `routine` lines `./bin/install` printed. It ran the step `mm setup`
+   runs, after migrating `.mm/state.db`: it copied in any routine Middle Manager
+   now ships that the home lacks and was never offered, one line each. It never
+   overwrites one (`left alone`), never brings back one the user removed
+   (`skipped`), and installs a scheduled one paused; a problem is one line and the
+   install carried on. Tell the user each `installed` line, and that a paused one
+   starts with `mm routine resume NAME`: resuming it is the user's call, never
+   yours. `mm doctor`'s `Shipped routines` line says how many this home has been
+   offered and names `mm routine install NAME` for any never offered. If the lines
+   say `shipped.json` cannot be read, nothing changed: show the user and repair the
+   file, never delete it, then run `mm routine install`.
 6. Reread [`docs/manager-runtime.md`](../../../docs/manager-runtime.md) — it is your
    contract and the update may have changed a command, a flag, a default, or a rule.
    Then any skill the commit messages name. If the runtime now says what one of

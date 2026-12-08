@@ -340,9 +340,10 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
   each one's manifest, scripts, skill, state and every run. Local to this machine
   and never committed (`mm hygiene check` refuses them even under `git add -f`).
   Routines Middle Manager ships are templates in `src/middle_manager/routine_templates/`;
-  `mm setup` copies each one in once, never over one you have and never back after
-  you remove it (`shipped.json` remembers what was offered; `mm routine install
-  NAME` adds one on purpose). The first is `weekly-brief`: each Monday, one page
+  `mm setup`, and `./bin/install` when it updates a home in use, copy each one in
+  once (a scheduled one paused on an update), never over one you have and never
+  back after you remove it (`shipped.json` remembers what was offered; `mm routine
+  install NAME` adds one on purpose). The first is `weekly-brief`: each Monday, one page
   with your priorities and focus areas for the week, built from your work and the
   sources you connect, every item with its source and why it is there. I do its
   two judgment steps in my own session with no ceiling on their time or tokens;
