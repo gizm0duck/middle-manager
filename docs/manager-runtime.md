@@ -1022,10 +1022,13 @@ that see one slice with no context.
   follows the forge: every push mm makes records the commit in the database,
   first as intended and then as put there (end of turn, `mm task push`,
   delivery, a confirmed branch update), and any other tip of the task's branch
-  (as `ls-remote` reads it, never a ref in the slot) is fetched and gated,
-  whoever put it there. Once the gate has read it, one event says the branch
-  moved on the forge outside mm, and says the commits are in this worker's
-  history only when they are (`worker_pushed`; otherwise
+  (as `ls-remote` reads it, by its exact name, never a ref in the slot; a ref
+  name that is not UTF-8 is read as the bytes it is and never fails the read)
+  is fetched and gated, whoever put it there. Once the gate has read it, one
+  event says the branch moved on the forge outside mm, names the commits it
+  adds over the forge's own default branch (not the slot's tracking ref, which
+  the worker can move), and says the commits are in this worker's history only
+  when they are (`worker_pushed`; otherwise
   `branch_moved_outside_mm`, which is also what a person's push the worker
   fetched is). `mm status` and `mm health` name it until `mm task seen-push
   <id>`, except a clean move of commits not in the worker's history (a cascade,
