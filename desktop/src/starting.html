@@ -5,20 +5,104 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>Middle Manager</title>
 <style>
-  :root { color-scheme: light dark; }
+  /* The window while the app starts: the app's mark writing itself and a soft shimmer
+     under the step it is on. main.js sets the words and, when a step fails, puts
+     data-state="failed" on the body, which stops everything and shows a warning. */
+  :root { color-scheme: light dark; --accent: #E4502B; --ink: #44546f; --strong: #172b4d;
+    --track: rgba(9, 30, 66, 0.10); --warn: #E2B203; }
   html, body { margin: 0; height: 100%; background: transparent; }
   body { display: grid; place-items: center; -webkit-app-region: drag; cursor: default;
-    font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; color: #44546f;
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; color: var(--ink);
     -webkit-user-select: none; user-select: none; }
-  main { max-width: 34em; padding: 0 32px; }
-  h1 { margin: 0; font-size: 13px; font-weight: 600; }
-  main:has(> p:empty) h1 { text-align: center; }
+  main { max-width: 34em; padding: 0 32px; display: flex; flex-direction: column;
+    align-items: center; text-align: center; }
+  h1 { margin: 20px 0 0; font-size: 13px; font-weight: 600; }
   /* What to run can be selected and copied. */
-  p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left;
     -webkit-app-region: no-drag; -webkit-user-select: text; user-select: text; cursor: text; }
   p:empty { display: none; }
-  @media (prefers-color-scheme: dark) { body { color: #9fadbc; } }
+
+  .mark { position: relative; width: 72px; height: 72px; border-radius: 16px;
+    background: #16171A; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+    animation: glow 2.8s ease-in-out infinite; }
+  .mark svg { display: block; width: 100%; height: 100%; }
+  .stroke { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round;
+    stroke-dasharray: 100; stroke-dashoffset: 100; animation: write 2.8s ease-in-out infinite; }
+  .stroke.second { stroke: var(--accent); animation-delay: 0.25s; }
+  .mark .badge { display: none; position: absolute; right: -7px; bottom: -7px; width: 24px;
+    height: 24px; }
+
+  .bar { position: relative; width: 148px; height: 3px; margin-top: 14px;
+    border-radius: 3px; background: var(--track); overflow: hidden; }
+  .bar::after { content: ""; position: absolute; inset: 0; width: 40%; border-radius: 3px;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    animation: shimmer 1.6s cubic-bezier(0.45, 0, 0.55, 1) infinite; }
+
+  /* Write the M on, hold it, then let it run off the end, and again. */
+  @keyframes write {
+    0% { stroke-dashoffset: 100; }
+    40%, 75% { stroke-dashoffset: 0; }
+    100% { stroke-dashoffset: -100; }
+  }
+  @keyframes glow {
+    0%, 100% { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18), 0 0 0 0 rgba(228, 80, 43, 0); }
+    50% { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18), 0 0 26px 2px rgba(228, 80, 43, 0.28); }
+  }
+  @keyframes shimmer {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(250%); }
+  }
+  @keyframes breathe {
+    0%, 100% { opacity: 0.35; }
+    50% { opacity: 0.9; }
+  }
+
+  /* Asked for less motion: the mark sits drawn and still, and the bar only brightens
+     and dims, slowly, in place. */
+  @media (prefers-reduced-motion: reduce) {
+    .mark { animation: none; }
+    .stroke { animation: none; stroke-dashoffset: 0; }
+    .bar::after { animation: none; display: none; }
+    .bar { background: var(--accent); opacity: 0.5; animation: breathe 3s ease-in-out infinite; }
+  }
+
+  /* A step failed: nothing moves, the mark is drawn and marked, and the bar is gone, so
+     the window never looks like it is still loading behind the alert. */
+  body[data-state="failed"] .mark,
+  body[data-state="failed"] .stroke,
+  body[data-state="failed"] .bar { animation: none; }
+  body[data-state="failed"] .stroke { stroke-dashoffset: 0; }
+  body[data-state="failed"] .mark { opacity: 0.85; }
+  body[data-state="failed"] .mark .badge { display: block; }
+  body[data-state="failed"] .bar { display: none; }
+  body[data-state="failed"] h1 { color: var(--strong); }
+
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #9fadbc; --strong: #dee4ea; --track: rgba(255, 255, 255, 0.10); }
+    .mark { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(255, 255, 255, 0.08); }
+    @keyframes glow {
+      0%, 100% { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+        0 0 0 0 rgba(228, 80, 43, 0); }
+      50% { box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+        0 0 30px 3px rgba(228, 80, 43, 0.35); }
+    }
+  }
 </style>
 </head>
-<body><main role="status"><h1 data-title>Opening the Command Center…</h1><p data-detail></p></main></body>
+<body><main role="status">
+  <div class="mark" aria-hidden="true">
+    <svg viewBox="0 0 48 48">
+      <path class="stroke" pathLength="100" stroke="#FFFFFF" d="M9 34V14l7 10 7-10v20"/>
+      <path class="stroke second" pathLength="100" d="M25 34V14l7 10 7-10v20"/>
+    </svg>
+    <svg class="badge" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="11" fill="var(--warn)" stroke="#16171A" stroke-width="2"/>
+      <path d="M12 6.5v7" stroke="#16171A" stroke-width="2.4" stroke-linecap="round"/>
+      <circle cx="12" cy="17.25" r="1.4" fill="#16171A"/>
+    </svg>
+  </div>
+  <h1 data-title>Opening the Command Center…</h1>
+  <div class="bar" aria-hidden="true"></div>
+  <p data-detail></p>
+</main></body>
 </html>
