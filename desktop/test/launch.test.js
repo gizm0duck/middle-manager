@@ -83,18 +83,17 @@ test('MM_HOME comes from the app, then the settings file, then the login shell',
   assert.equal('MM_HOME' in launch.mmEnv({ env: {}, settings: {}, shell: {} }), false);
 });
 
-test('the output of mm app link says whether the Command Center is up, down or off', () => {
-  const up = launch.parseLink('http://127.0.0.1:7717/\nsign in (works once, for 2 minutes):\n' +
-    'http://127.0.0.1:7717/login?code=abc_DEF-123\n');
-  assert.deepEqual(up, {
-    url: 'http://127.0.0.1:7717/', link: 'http://127.0.0.1:7717/login?code=abc_DEF-123', state: 'up',
+test('the output of mm app --no-open says whether the Command Center is up, down or off', () => {
+  assert.deepEqual(launch.parseStatus('http://127.0.0.1:7717/\n'), {
+    url: 'http://127.0.0.1:7717/', state: 'up',
   });
-  const down = launch.parseLink('http://127.0.0.1:7717/\nnot running: start the supervisor ...\n');
+  const down = launch.parseStatus('http://127.0.0.1:7717/\nnot running: start the supervisor ...\n');
   assert.equal(down.state, 'down');
   assert.equal(down.url, 'http://127.0.0.1:7717/');
-  const off = launch.parseLink('http://127.0.0.1:7717/\nthe Command Center is turned off (...)\n');
+  const off = launch.parseStatus(
+    'http://127.0.0.1:7717/\nthe Command Center is off: turned off in config\n');
   assert.equal(off.state, 'off');
-  assert.equal(launch.parseLink('http://evil.test/login?code=abc').link, null);
+  assert.equal(launch.parseStatus('http://evil.test/\n').url, null);
 });
 
 test('the window stays on the Command Center and only web and mail links leave it', () => {
@@ -136,15 +135,18 @@ function runner(outputs) {
 }
 
 test('a Command Center that is up is used as it is, and nothing is started', async () => {
-  const { run, calls } = runner(['http://127.0.0.1:7717/\nsign in:\nhttp://127.0.0.1:7717/login?code=abcdefghijklmnopqrstuv\n']);
+  const { run, calls } = runner(['http://127.0.0.1:7717/\n']);
   const start = () => { throw new Error('must not start anything'); };
-  const got = await launch.connect({ bin: '/x/mm', env: {}, run, start });
+  const steps = [];
+  const got = await launch.connect({ bin: '/x/mm', env: {}, run, start, onStep: (s) => steps.push(s) });
+  assert.deepEqual(steps, ['reach'], 'never says it is starting one, nor signing in');
   assert.equal(got.child, null);
   assert.equal(got.origin, 'http://127.0.0.1:7717');
-  assert.deepEqual(calls, ['app link']);
+  assert.equal(got.url, 'http://127.0.0.1:7717/', 'the plain address: there is no sign-in step');
+  assert.deepEqual(calls, ['app --no-open']);
 });
 
-test('a Command Center that is down is started as a child, then signed in to', async () => {
+test('a Command Center that is down is started as a child, then opened', async () => {
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify({ app: 'middle-manager-command-center' }));
@@ -153,7 +155,6 @@ test('a Command Center that is down is started as a child, then signed in to', a
   const port = server.address().port;
   const { run, calls } = runner([
     `http://127.0.0.1:${port}/\nnot running: start the supervisor\n`,
-    `http://127.0.0.1:${port}/\nsign in:\nhttp://127.0.0.1:${port}/login?code=abcdefghijklmnopqrstuv\n`,
   ]);
   const started = [];
   let detached = null;
@@ -168,16 +169,38 @@ test('a Command Center that is down is started as a child, then signed in to', a
   };
   try {
     let held = null;
-    const got = await launch.connect({ bin: '/x/mm', env: {}, run, start, onChild: (c) => { held = c; } });
+    const steps = [];
+    const got = await launch.connect({
+      bin: '/x/mm', env: {}, run, start, onChild: (c) => { held = c; }, onStep: (s) => steps.push(s),
+    });
+    assert.deepEqual(steps, ['reach', 'start'], 'and no sign-in step');
     assert.deepEqual(started, ['app serve'], 'never the supervisor');
     assert.equal(detached, true, 'in a process group of its own, so quitting reaches all of it');
     assert.equal(held, got.child, 'the app holds it from the moment it starts');
-    assert.deepEqual(calls, ['app link', 'app link']);
+    assert.deepEqual(calls, ['app --no-open']);
     assert.ok(got.child);
-    assert.equal(got.link, `http://127.0.0.1:${port}/login?code=abcdefghijklmnopqrstuv`);
+    assert.equal(got.url, `http://127.0.0.1:${port}/`);
   } finally {
     server.close();
   }
+});
+
+test('every step connect reports has words for the starting window', async () => {
+  const { run } = runner(['http://127.0.0.1:7717/\n']);
+  const steps = [];
+  await launch.connect({ bin: '/x/mm', env: {}, run, start: () => null, onStep: (s) => steps.push(s) });
+  for (const step of [...steps, 'find', 'start']) {
+    assert.match(launch.STEPS[step], /^[A-Z][^.]*…$/, step);
+  }
+});
+
+test('a step that fails is followed by no other step', async () => {
+  const { run } = runner(['http://127.0.0.1:7717/\nthe Command Center is off: turned off in config\n']);
+  const steps = [];
+  await assert.rejects(launch.connect({
+    bin: '/x/mm', env: {}, run, start: () => null, onStep: (s) => steps.push(s),
+  }));
+  assert.deepEqual(steps, ['reach']);
 });
 
 test('a serve that dies says what to run, with what it printed', async () => {
@@ -203,7 +226,9 @@ test('a serve that dies says what to run, with what it printed', async () => {
 });
 
 test('a Command Center turned off in config is an error that says how to turn it on', async () => {
-  const { run } = runner(['http://127.0.0.1:7717/\nthe Command Center is turned off ([app] enabled = false)\n']);
+  const { run } = runner([
+    'http://127.0.0.1:7717/\nthe Command Center is off: turned off in config ([app] enabled = false)\n',
+  ]);
   await assert.rejects(launch.connect({ bin: '/x/mm', env: {}, run, start: () => null }),
     (err) => /turned off/.test(err.title) && /enabled = true/.test(err.detail));
 });

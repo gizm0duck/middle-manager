@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any
 from urllib.parse import quote, urlencode
 
-from middle_manager import deck, deck_page, merge_card
+from middle_manager import deck, deck_page, markdown_render, merge_card
 from middle_manager.command_center import (
     annotate,
     answered,
@@ -628,7 +628,8 @@ def _frame(body: str, styles: str = "") -> str:
     own = f"<style>{styles}</style>" if styles else ""
     doc = (
         '<!doctype html><html><head><meta charset="utf-8"><base target="_top">'
-        f"<style>{deck_page.stylesheet()}\nbody{{margin:0;background:transparent}}"
+        f"<style>{deck_page.stylesheet()}\n{markdown_render.CSS}"
+        "body{margin:0;background:transparent}"
         "\nbody>.cc-section-body{display:flow-root}</style>"
         f'{own}</head><body><div class="cc-section-body">{body}</div></body></html>'
     )
@@ -1177,7 +1178,7 @@ def _ping(req: Request) -> Response:
     return json_response({"ok": True, "app": "middle-manager-command-center"})
 
 
-register_route("GET", "/api/ping", _ping, public=True)
+register_route("GET", "/api/ping", _ping)
 
 
 def _changes(req: Request) -> Response:

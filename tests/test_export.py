@@ -339,3 +339,20 @@ def test_the_export_skill_is_general_and_names_the_commands() -> None:
         assert text in skill
     link = ROOT / ".claude" / "skills" / "export-proposals"
     assert link.is_symlink() and (link / "SKILL.md").is_file()
+
+
+def test_an_exported_markdown_proposal_keeps_its_formatting(conn) -> None:
+    text = (
+        "## Options\n| Option | Notes |\n|---|:-:|\n| [old](/proposals/old) | *fine* |\n\n"
+        "- [design](https://example.test/d)\n- [bad](javascript:alert(1))\n\n"
+        "```\n<script>x</script>\n```\n> quoted\n"
+    )
+    _doc(conn, text=text)
+    page = export.export_doc(conn, "plan", now=NOW)
+    assert '<table class="ads-table">' in page and "<em>fine</em>" in page
+    # The export's own link rule still applies inside a table and a list.
+    assert 'href="/proposals/old"' not in page and "(in Middle Manager)" in page
+    assert '<a href="https://example.test/d" target="_blank"' in page
+    assert "javascript:alert(1)" in page and 'href="javascript' not in page
+    assert '<pre class="ads-code"><code>&lt;script&gt;' in page
+    assert "<blockquote><p>quoted</p></blockquote>" in page

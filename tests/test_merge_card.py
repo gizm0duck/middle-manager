@@ -312,6 +312,18 @@ def test_everything_the_worker_wrote_is_escaped(mm_home, tmp_path) -> None:
     assert "&quot;&gt;&lt;img src=x onerror=alert(2)&gt;" in page
 
 
+def test_report_text_renders_as_markdown_with_its_headings_under_the_cards() -> None:
+    out = merge_card.text_html(
+        "## Detail\n1. one\n2. two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+        "See [PR](https://example.test/pr/1) and [x](javascript:alert(1)).\n"
+        "![After: shot](shots/after.png)"
+    )
+    assert out.startswith("<h4>Detail</h4>")
+    assert "<ol><li>one</li><li>two</li></ol>" in out and "<td>1</td>" in out
+    assert '<a href="https://example.test/pr/1" rel="noreferrer">PR</a>' in out
+    assert 'href="javascript' not in out and "shots/after.png" not in out
+
+
 def test_a_delivery_without_a_report_still_gets_a_card_that_says_so(mm_home, tmp_path) -> None:
     conn = init_db()
     _delivered(conn, tmp_path, report=None)

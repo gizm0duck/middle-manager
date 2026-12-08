@@ -54,13 +54,12 @@ def app(conn):
 
 
 def _get(app, path):
-    headers = Headers(Host="127.0.0.1:7717", Cookie=f"{server.COOKIE}={TOKEN}")
+    headers = Headers(Host="127.0.0.1:7717")
     return app.handle("GET", path, headers, b"")
 
 
 def _post(app, path, data):
     headers = Headers(Host="127.0.0.1:7717", Origin="http://127.0.0.1:7717")
-    headers["Cookie"] = f"{server.COOKIE}={TOKEN}"
     headers[server.TOKEN_HEADER] = TOKEN
     headers["Content-Type"] = "application/x-www-form-urlencoded"
     return app.handle("POST", path, headers, urlencode(data).encode())
@@ -448,3 +447,56 @@ def test_the_docs_table_defaults_kind_to_proposal(conn) -> None:
     )
     assert conn.execute("SELECT kind FROM docs WHERE key = 'raw'").fetchone()[0] == "proposal"
     assert isinstance(conn, sqlite3.Connection)
+
+
+# --------------------------------------------------------------------------- Markdown
+
+RICH = """# Search intent
+
+## Options
+| Option | Cost | Fit |
+|:-------|-----:|:---:|
+| **Keep** | 0 | ok |
+| [Rewrite](/proposals/old) | 3 | best |
+
+1. First
+   - a nested point
+2. Second with `code`
+
+> A quoted *finding*.
+
+```
+<script>alert(1)</script>
+```
+
+---
+"""
+
+
+def _rich_marks(html_text: str) -> None:
+    assert '<table class="ads-table">' in html_text
+    assert 'style="text-align: right"' in html_text and 'style="text-align: center"' in html_text
+    assert "<strong>Keep</strong>" in html_text
+    assert '<a href="/proposals/old" rel="noreferrer">Rewrite</a>' in html_text
+    assert "<ol" in html_text and "<ul" in html_text and "nested point" in html_text
+    assert "<code>code</code>" in html_text
+    assert "<blockquote" in html_text and "<em>finding</em>" in html_text
+    assert 'class="ads-code"><code>&lt;script&gt;' in html_text
+    assert "<hr" in html_text
+    assert "<script>alert" not in html_text and "| Option |" not in html_text
+
+
+def test_a_markdown_document_renders_tables_lists_quotes_and_code(app, conn) -> None:
+    docs.add(conn, key="rich", title="Rich", text=RICH, fmt="markdown", kind="document")
+    (frame,) = _frames(_get(app, "/documents/rich").body)
+    _rich_marks(frame)
+    # Comments anchor to the rendered parts: a table row, a list item, the quote.
+    anchors = docs.page_of(docs.get(conn, "rich"))[1].values()
+    assert "Keep 0 ok" in anchors and "First" in " ".join(anchors)
+
+
+def test_a_markdown_proposal_renders_each_section_and_keeps_its_sections(app, conn) -> None:
+    docs.add(conn, key="rich", title="Rich", text=RICH, fmt="markdown")
+    body = _get(app, "/proposals/rich").body
+    assert body.count('<section class="ads-card') == 1  # one ## heading, one part
+    _rich_marks(body)

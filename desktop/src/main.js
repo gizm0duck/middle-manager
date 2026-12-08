@@ -2,8 +2,7 @@
 // Middle Manager for macOS: a window onto the Command Center that mm already serves.
 //
 // On launch it finds mm, uses the Command Center if it is up or starts `mm app serve`
-// as its own child (stopped again on quit), signs in with a one-time `mm app link`,
-// and shows the page. It never starts or stops the supervisor. When a step fails it
+// as its own child (stopped again on quit), and shows the page. It never starts or stops the supervisor. When a step fails it
 // says, in a native dialog, what to run.
 
 const {
@@ -156,13 +155,17 @@ function showWindow() {
   win.focus();
 }
 
-/** Put a line (and what to do) on the starting page, if the window still shows it. */
-function showStatus(title, detail) {
+/**
+ * Put a line (and what to do) on the starting page, if the window still shows it.
+ * ``failed`` stops the page's animation and shows its warning instead.
+ */
+function showStatus(title, detail = '', { failed = false } = {}) {
   if (!win || win.isDestroyed() || !win.webContents.getURL().startsWith('file:')) {
     return Promise.resolve();
   }
   const set = `document.querySelector('[data-title]').textContent = ${JSON.stringify(title)};` +
-    `document.querySelector('[data-detail]').textContent = ${JSON.stringify(detail)};`;
+    `document.querySelector('[data-detail]').textContent = ${JSON.stringify(detail)};` +
+    `document.body.dataset.state = ${JSON.stringify(failed ? 'failed' : 'loading')};`;
   return win.webContents.executeJavaScript(set).catch(() => {});
 }
 
@@ -262,6 +265,7 @@ ipcMain.on('mm:sections', (event, raw) => {
 async function start() {
   for (;;) {
     try {
+      showStatus(launch.STEPS.find);
       const settings = launch.readSettings(settingsFile());
       const loginShell = await launch.loginShellEnv(process.env.SHELL);
       const found = launch.findMm({
@@ -273,6 +277,7 @@ async function start() {
       const reached = await launch.connect({
         bin: found.bin,
         env,
+        onStep: (step) => showStatus(launch.STEPS[step]),
         // Held from the moment it starts, so a Quit while it is still starting stops it.
         onChild: (started) => {
           child = started;
@@ -280,7 +285,7 @@ async function start() {
         },
       });
       origin = reached.origin;
-      await win.webContents.loadURL(reached.link);
+      await win.webContents.loadURL(reached.url);
       return;
     } catch (err) {
       const known = err instanceof launch.LaunchError;
@@ -295,8 +300,9 @@ async function start() {
       // up, is app-modal and keeps the window from ever appearing behind it.
       await shown;
       if (!win.isVisible()) win.show();
-      // The window says what went wrong too, so it never sits on "Opening..." behind it.
-      await showStatus(title, more ? `${detail}\n\n${more}` : detail);
+      // The window says what went wrong too, and stops moving, so it never looks like it
+      // is still loading behind the alert.
+      await showStatus(title, more ? `${detail}\n\n${more}` : detail, { failed: true });
       const { response } = await dialog.showMessageBox(win, options);
       if (response === 1) {
         quitting = true;
@@ -304,7 +310,7 @@ async function start() {
         return;
       }
       if (response === 2) await locateMm();
-      showStatus('Opening the Command Center…', '');
+      // Try Again starts over at the top, which puts the page back on its first step.
     }
   }
 }

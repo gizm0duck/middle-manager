@@ -297,6 +297,15 @@ pre.ads-code {
   margin: 0;
 }
 pre.ads-code code { background: none; padding: 0; }
+blockquote {
+  margin: 0;
+  padding: var(--ads-space-100) var(--ads-space-200);
+  background: var(--ads-surface-sunken);
+  border-radius: var(--ads-radius-medium);
+  color: var(--ads-color-text-subtle);
+}
+:where(blockquote, li) > * + * { margin-top: var(--ads-space-100); }
+:where(li) > :is(ul, ol) { margin-top: var(--ads-space-050); }
 kbd {
   border: 1px solid var(--ads-border-bold);
   border-bottom-width: 2px;

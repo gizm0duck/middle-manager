@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from middle_manager import deck_page
+from middle_manager import deck_page, markdown_render
 from middle_manager.command_center import maps, maps_page, paging, routines, shell, wake
 from middle_manager.command_center.web import (
     NavItem,
@@ -1057,25 +1057,8 @@ _FRONT = re.compile(r"\A---\n.*?\n---\n", re.S)
 
 
 def skill_html(text: str) -> str:
-    """A ``SKILL.md`` as safe HTML: its frontmatter dropped, headings kept."""
-    text = _FRONT.sub("", text)
-    out, chunk = [], []
-
-    def flush() -> None:
-        if chunk:
-            out.append(_markdown("\n".join(chunk)))
-            chunk.clear()
-
-    for line in text.splitlines():
-        m = re.match(r"^(#{1,4})\s+(.*)$", line)
-        if m:
-            flush()
-            level = min(3, max(2, len(m.group(1))))
-            out.append(f"<h{level}>{esc(m.group(2))}</h{level}>")
-        else:
-            chunk.append(line)
-    flush()
-    return "".join(out)
+    """A ``SKILL.md`` as safe HTML: its frontmatter dropped, headings kept under the page's."""
+    return markdown_render.render(_FRONT.sub("", text), levels=(2, 3))
 
 
 def _skill_page(req: Request) -> Response:
