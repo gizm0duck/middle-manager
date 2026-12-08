@@ -157,19 +157,17 @@ turn a tip of the task's branch on the forge that mm did not push is fetched and
 gated at once, whoever pushed it: a `worker_pushed` event when the commits are the
 worker's own, `branch_moved_outside_mm` otherwise. A tip the gate cannot read is
 not recorded: the check is owed, and mm's own push and delivery wait for it.
-Every other ref of the forge is read in the same `ls-remote`, once as the worker
-launches (compared with the last read mm kept, so a move between turns is judged
-too) and once at the end of the turn: another branch or a tag that is new or
-moved, whose commit is in the slot and has commits nothing mm pushed and nothing
-the forge held before has, is gated. A refused file is a
-`forge_ref_moved_outside_mm` event that stops the turn and opens the rotation
-to-do, whoever made it; a clean one is reported only when the commits are the
-worker's own. Other tasks' branches, the default branch moved by a merge, and a
-tag whose commit the slot never had are not reported. A push to another
-repository is not seen, nor is a clean push to another ref of commits the worker
-did not make in its worktree (`commit-tree`, a second worktree), nor a secret
-pushed and then covered by a clean force-push inside one turn. Claude workers are
-told the same thing up front in the injected command rules.
+Every other ref of the forge is read in the same `ls-remote`, as the worker
+launches and at the end of the turn. What moved during the turn and whose tip mm
+did not push is judged from the forge (what the slot lacks is fetched into mm's
+own refs); what moved between turns, from what the slot holds. A refused file is
+a fact about the repository, said once by its content (`forge_ref_moved_outside_mm`
+and one rotation to-do), shown until acknowledged for the repository; it stops a
+turn only when the commits were made in that worker's worktree. A ref the gate
+cannot read (`forge_ref_unread`) holds nothing and is read again at every check.
+A push to another repository is not seen, nor a push between turns of commits
+the slot does not hold, nor a secret pushed and then covered by a clean
+force-push inside one turn. Claude workers are told the same thing up front in the injected command rules.
 
 For repeatable proof, `mm receipt <task> -- <command>` runs in that task's clean,
 resolved process environment, writes combined output to the task evidence directory

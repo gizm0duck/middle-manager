@@ -62,20 +62,27 @@ Two layers stand in the way.
    the user's own configuration, by whatever include, is followed.
 
    Every other ref is read in the same ``ls-remote``, which reads all of them,
-   once as the worker launches and once at the end of the turn
-   (:func:`check_all`). A ref that is new or moved, is not a task's branch, and
-   whose commit is in the slot's object store with commits nothing mm pushed and
-   nothing the forge held at launch has, is gated: a refused file is reported
-   (``forge_ref_moved_outside_mm``) and opens the rotation to-do whoever made it;
-   a clean one is reported only when the commits are this worker's. Other people's
-   and mm's refs (other tasks' branches, the default branch moved by a merge, a
-   tag whose commit the slot never had) are neither fetched nor reported.
+   once as the worker launches (:data:`LAUNCH_READ_SECONDS`) and once at the end
+   of the turn (:func:`check_all`). What moved during the turn and whose tip mm
+   did not push is judged from the forge: what the slot's store lacks is fetched
+   into ``refs/mm/forge-refs/`` (by name, at most :data:`FETCH_CAP` refs; then by
+   id what is still missing; a shallow range is deepened), and clean means every
+   added content was read. Between turns only what the store holds is read.
+   Nothing is skipped by name but ``refs/pull/`` and ``refs/merge-requests/`` on
+   the forges that make them. A ref is gated once per repository, and a refused
+   file said once by its content: one ``forge_ref_moved_outside_mm`` fact about
+   the repository, one to-do, shown until a person acknowledges it. It stops a
+   turn only when the commits were made in that worker's worktree (blame is
+   asked per task, best effort). A ref still unread is a ``forge_ref_unread``
+   fact that holds nothing and is read again at every check.
 
    What it does not see: a push to another repository (nothing of it is on this
-   forge), a clean push of commits the worker did not make in its worktree (built
-   with ``commit-tree``, or made in a second worktree) to another ref, and a
-   secret pushed and then covered by a clean force-push inside one turn (the
-   forge is read at launch and at the turn's end, not between).
+   forge); a push between turns of commits the store does not hold (judged only
+   when the store holds them); a ref pushed and deleted, or a secret pushed and
+   then covered by a clean force-push, inside one turn (the forge is read at
+   launch and at the turn's end, not between); more than :data:`FETCH_CAP` refs
+   moved at once (the rest wait for the next check); and a worker that writes
+   mm's database, which can record any commit as mm's own.
 """
 
 from __future__ import annotations

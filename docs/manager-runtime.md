@@ -1048,24 +1048,38 @@ that see one slice with no context.
   whatever include, `includeIf "gitdir:..."` too) is theirs and is followed,
   as git reads it in that slot; a mismatch is worked out again from scratch
   before it counts, so a rewrite the user just added is not a changed route.
-  **Every other ref** of the forge is read in the same
-  `ls-remote`, as the worker launches (compared with the last read mm kept, so
-  a move between turns is judged too) and at the end of the turn: another branch
-  or a tag that is new or moved, whose commit is in the slot and has commits
-  nothing mm pushed and nothing the forge held before has, is gated. A refused
-  file is one `forge_ref_moved_outside_mm` event naming the ref: the turn stops
-  and the rotation to-do opens, whoever made it; a clean push is reported once,
-  and only when the commits are the worker's own. Other tasks' branches, the
-  default branch moved by a merge, and a tag whose commit the slot never had are
-  not reported. With no earlier read to compare with (the first launch's read
-  failed), one `forge_refs_uncompared` event says a push before then cannot be
-  seen. What the end of the turn does not see: a push to **another repository**
-  (nothing of it is on this forge; a second clone pushing the task's own branch
-  is seen, as a move outside mm), a clean push to another ref of commits the
-  worker did not make in its worktree (`commit-tree`, a second worktree), and a
-  secret pushed and then **covered by a clean force-push inside one turn**: the
-  forge is read at launch and at the turn's end, and sees only the clean tip,
-  while the leaked commit stays in the forge's object store, seen by nothing.
+  **Every other ref** of the forge is read in the same `ls-remote`, as the
+  worker launches (its own 30-second limit; compared with the last read mm
+  kept) and at the end of the turn (compared with the launch read). What moved
+  **during the turn**, whose tip mm did not push, is judged from the forge:
+  what the slot's object store lacks is fetched into `refs/mm/forge-refs/`
+  (one fetch by name for up to 100 refs, then by id what is still missing; a
+  shallow range is deepened), and the gate says clean only when it read every
+  content. In a sparse (partial) clone that fetch brings the commits, trees and
+  added contents of the moved refs, nothing else. What moved **between turns**
+  is judged from what the store holds; nothing is fetched for it. Another
+  task's branch is judged like any ref; `refs/pull/` and `refs/merge-requests/`
+  are skipped only on GitHub and GitLab, which make them. A ref is gated once
+  per repository. A refused file is said once, by its content: one
+  `forge_ref_moved_outside_mm` fact about the repository, one rotation to-do
+  worded for the ref, one heartbeat line, shown in status and health until
+  `mm task seen-push` on any task of that repository. It stops a turn only
+  when the commits were made in that worker's worktree, asked per task, so the
+  worker who pushed it is named even when another task's check read it first;
+  a teammate's branch or a default-branch merge the worker pulled stops no one.
+  A clean push is reported once, only when the commits are the worker's. A ref
+  the gate still cannot read is one `forge_ref_unread` line: it holds no push
+  or delivery, every check reads it again, and it says what clears it. A kept
+  read that is gone or altered is one `forge_refs_uncompared` event, shown
+  until seen; a turn whose supervisor died is compared when its orphan is
+  reaped. **Limits**: a push to **another repository**; a push between turns
+  of commits the store does not hold; a ref pushed and deleted, or a secret
+  pushed and then **covered by a clean force-push**, inside one turn (the
+  leaked commit stays in the forge's object store, seen by nothing); more than
+  100 refs moved at once (one line says how many; the next check reads them);
+  blame is best effort (a commit built with `commit-tree`, or made in another
+  clone, is not the worker's); and a worker that writes mm's database can make
+  any commit look like mm's own.
   When the file is **already on the forge**, the refusal says so: treat the
   secret as leaked and rotate it, because removing the file from the branch does
   not unpublish it.
