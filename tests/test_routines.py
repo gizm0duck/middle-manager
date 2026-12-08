@@ -703,6 +703,16 @@ def test_the_pages_render_the_demo(app, conn, mm_home) -> None:
     assert [r["kind"] for r in wake.pending(conn)] == ["app_routine_run"]
 
 
+def test_a_routine_skill_page_renders_its_markdown() -> None:
+    text = (
+        "---\nname: x\n---\n# Title\n#### Deep\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n"
+    )
+    out = routines_page.skill_html(text)
+    assert "name: x" not in out
+    assert "<h2>Title</h2>" in out and "<h3>Deep</h3>" in out
+    assert "<ul><li>one</li><li>two</li></ul>" in out and "<td>1</td>" in out
+
+
 # --------------------------------------------------------------------------- the skill
 
 

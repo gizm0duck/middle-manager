@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
-from middle_manager import deck_page
+from middle_manager import deck_page, markdown_render
 from middle_manager.command_center import docs, wake
 from middle_manager.command_center.web import esc, time_tag
 
@@ -340,7 +340,7 @@ SCRIPT = (
 )
 
 
-def _frame(body: str, styles: str) -> str:
+def _frame(body: str, styles: str, *, markdown: bool = False) -> str:
     """The whole page in one frame that runs no scripts.
 
     A page with its own stylesheet gets that, after the installation's own colors (which
@@ -352,10 +352,14 @@ def _frame(body: str, styles: str) -> str:
         if not styles
         else f"<style>{deck_page.local_css()}</style>"
     )
+    # A Markdown document is laid out as a section body: room between its blocks.
+    prose = ' class="cc-section-body"' if markdown and not styles else ""
+    if prose:
+        house += f"<style>{markdown_render.CSS}</style>"
     own = f"<style>{styles}</style>" if styles else ""
     doc = (
         '<!doctype html><html><head><meta charset="utf-8"><base target="_top">'
-        f"{house}{own}</head><body>{body}</body></html>"
+        f"{house}{own}</head><body{prose}>{body}</body></html>"
     )
     return (
         '<iframe class="cc-doc-frame" sandbox="allow-same-origin '
@@ -461,7 +465,7 @@ def document_body(
 {_drawer(items, rows, now)}
 <div class="cc-docwrap" data-annot data-url="/api/{area}/{quote(key)}/comment"
   data-comments="{data}" data-frame-css="{esc(FRAME_CSS)}">
-{_frame(body, docs.styles_of(row))}
+{_frame(body, docs.styles_of(row), markdown=row["format"] == "markdown")}
 <div class="cc-annot-layer"></div>
 <button type="button" class="ads-btn ads-btn--primary ads-btn--sm cc-annot-add"
   data-annot-add hidden>Comment</button>

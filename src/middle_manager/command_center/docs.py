@@ -49,7 +49,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
-from middle_manager import merge_card
+from middle_manager import markdown_render
 from middle_manager.command_center import wake
 
 FORMATS = ("markdown", "html")
@@ -59,8 +59,6 @@ KINDS = (PROPOSAL, DOCUMENT)
 AREAS = {PROPOSAL: "proposals", DOCUMENT: "documents"}
 _KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MD_HEADING = re.compile(r"^##(?!#)\s*(.*?)\s*#*\s*$")
-_MD_ANY_HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-_MD_LINK = re.compile(r"\[([^\]\n]{1,200})\]\((/[^)\s]*|https://[^)\s]+)\)")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _SECTION = re.compile(r"<section\b[^>]*>(.*?)</section\s*>", re.I | re.S)
 _H2 = re.compile(r"<h2\b[^>]*>(.*?)</h2\s*>", re.I | re.S)
@@ -237,33 +235,12 @@ def page_parts(text: str) -> tuple[str, str]:
 
 def markdown_html(text: str) -> str:
     """Markdown as safe HTML: escaped, with links to the app or to https pages."""
-    out = merge_card.text_html(text)
-    return _MD_LINK.sub(r'<a href="\2" rel="noreferrer">\1</a>', out)
+    return markdown_render.render(text)
 
 
 def markdown_page(text: str) -> str:
     """A whole Markdown document as safe HTML, its ``#`` headings kept as headings."""
-    blocks: list[str] = []
-    chunk: list[str] = []
-    fenced = False
-
-    def flush() -> None:
-        if "\n".join(chunk).strip():
-            blocks.append(markdown_html("\n".join(chunk)))
-        chunk.clear()
-
-    for line in text.splitlines():
-        if _FENCE.match(line):
-            fenced = not fenced
-        match = None if fenced else _MD_ANY_HEADING.match(line)
-        if match:
-            flush()
-            level = len(match.group(1))
-            blocks.append(f"<h{level}>{html.escape(match.group(2))}</h{level}>")
-        else:
-            chunk.append(line)
-    flush()
-    return "\n".join(blocks)
+    return markdown_render.render(text)
 
 
 # --------------------------------------------------------------------------- anchors
