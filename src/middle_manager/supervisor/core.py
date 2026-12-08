@@ -2151,12 +2151,11 @@ class Supervisor:
         own = runner.runner_id if runner is not None else None
         if own in runner_ids and thread is not None and thread.is_alive():
             thread.join(timeout=self.STOP_KILL_SECONDS)
-            # A worker that has exited leaves its thread recording the retired
-            # turn, the forge compare included: what it did on the forge is read
-            # before the next turn starts, however slow the machine is.
-            deadline = time.monotonic() + self.RETIRED_RECORD_SECONDS
-            while thread.is_alive() and time.monotonic() < deadline and _exited(runner):
-                thread.join(timeout=0.5)
+            # The interrupted worker is gone (the drain waited for it, or killed
+            # it); its thread is recording the retired turn, the forge compare
+            # included. What it did on the forge is read before the next turn
+            # starts, however slow the machine is.
+            thread.join(timeout=self.RETIRED_RECORD_SECONDS)
         for runner_id in runner_ids:
             if runner_id == own:
                 continue
@@ -3647,17 +3646,6 @@ def _is_over(conn, task_id: int) -> bool:
     """True when the task was ended by the manager: closed, cancelled or delivered."""
     task = store.get_task(conn, task_id)
     return task is None or task["status"] in lifecycle.TERMINAL_STATUSES
-
-
-def _exited(runner) -> bool:
-    """Whether a runner's worker process has ended (its thread may still be recording)."""
-    proc = getattr(runner, "_proc", None)
-    if proc is None:
-        return True
-    try:
-        return proc.poll() is not None
-    except Exception:  # noqa: BLE001 - not a Popen: say it is still running
-        return False
 
 
 def _forge_after_orphan(conn, task_id: int) -> None:
