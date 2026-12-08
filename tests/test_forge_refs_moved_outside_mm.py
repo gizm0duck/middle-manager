@@ -1182,8 +1182,15 @@ def test_the_same_refused_content_on_a_second_ref_is_not_said_again(server, sour
     _srv, client = server
 
     def act(worktree):
-        _teammate_branch(source_repo, "teammate/one", ".env", "TOKEN=same\n")
-        _teammate_branch(source_repo, "teammate/two", ".env", "TOKEN=same\n", base="main")
+        one = _teammate_branch(source_repo, "teammate/one", ".env", "TOKEN=same\n")
+        # The same .env in another commit: another tip, the same content.
+        _teammate_branch(source_repo, "teammate/two", "notes.txt", "x\n")
+        _git(source_repo, "checkout", "-q", "teammate/two")
+        Path(source_repo, ".env").write_text("TOKEN=same\n")
+        _git(source_repo, "add", "-f", ".env")
+        _git(source_repo, *ME, "commit", "-q", "-m", "the same file again")
+        _git(source_repo, "checkout", "-q", "main")
+        assert _forge(source_repo, "refs/heads/teammate/two") != one
 
     _during_a_turn(client, source_repo, tmp_path, act)
 
