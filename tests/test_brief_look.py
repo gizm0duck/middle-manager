@@ -60,3 +60,16 @@ def test_a_brief_takes_the_installations_colors_and_keeps_its_own_styles(mm_home
     assert frame.index("--ads-surface") < frame.index("body { margin: 0; }")
     assert "ads-lozenge" not in frame, "the house rules stay out of a page with its own"
     assert "var(--ads-surface," in demo.BRIEF_TEMPLATE.read_text(encoding="utf-8")
+
+
+def test_the_weekly_brief_page_wears_the_same_look() -> None:
+    """The weekly brief routine renders from its own template; the house rules hold there too."""
+    from middle_manager.command_center import routine_templates
+
+    page = routine_templates.templates_root() / "weekly-brief" / "scripts" / "page.html"
+    text = page.read_text(encoding="utf-8")
+    assert not STRIPE.search(text)
+    assert "text-transform: uppercase" not in text
+    assert not re.search(r'class="(?:tile|tiles|chip|hero|big|tag|box)[ "]', text)
+    assert "<script" not in text and "linear-gradient" not in text
+    assert "var(--ads-surface," in text
