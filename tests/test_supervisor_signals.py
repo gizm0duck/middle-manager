@@ -275,6 +275,14 @@ def test_ctrl_c_on_supervisor_serve_drains_once_and_reaches_workers_only_through
     assert f"interrupted: task {task_id}" in out and "supervisor stopped" in out
 
 
+def _past_the_reset(pid: int) -> bool:
+    """Whether ``pid`` has exec'd past :data:`runner._DEFAULT_SIGINT` into the worker."""
+    shown = subprocess.run(
+        ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout
+    return bool(shown.strip()) and "SIG_DFL" not in shown
+
+
 def _ping_ok() -> bool:
     try:
         return bool(SupervisorClient().ping(timeout=1.0).get("ok"))
@@ -296,6 +304,10 @@ def test_a_supervisor_with_sigint_ignored_still_interrupts_its_workers(
         )["task_id"]
         _wait_for(lambda: _live_worker_pid(task_id) is not None, what="the worker to start")
         worker = _live_worker_pid(task_id)
+        # The launch's step that resets SIGINT runs for a few milliseconds after the
+        # pid is recorded; an interrupt sent before it is ignored like the
+        # supervisor's own, so the test interrupts what the step started.
+        _wait_for(lambda: _past_the_reset(worker), what="the worker past its SIGINT reset")
         started = time.monotonic()
         drained = supervisor.shutdown()
         took = time.monotonic() - started
