@@ -383,6 +383,7 @@ def test_a_run_on_the_demo_data_publishes_one_document(mm_home, monkeypatch) -> 
     assert row["status"] == "succeeded", (run_dir / "logs" / "publish.stderr.txt").read_text()
     out = routines.output_of(row)
     assert out["doc_key"] == "weekly-brief-2026-12-07"
+    assert out["focus"] == ["Answer the vendor.", "Send the plan.", "Unblock the suite."]
     assert out["url"].endswith("/documents/weekly-brief-2026-12-07")
     assert all(i["url"].startswith(("https://", "http://")) for i in out["items"])
     doc = docs.get(conn, out["doc_key"])
@@ -395,9 +396,32 @@ def test_a_run_on_the_demo_data_publishes_one_document(mm_home, monkeypatch) -> 
     ).fetchone()
     assert mark["watermark"].startswith("2026-12-07T06:00:00")
 
-    # Run again the same week: the same document, revised; last week's brief is read.
+    # Built again the same week: the same document, revised, and that week's own first
+    # brief is never read as last week's (it would count every item as carried over).
     again = routines.advance(conn, routines.start_run(conn, routine, {"week_of": MONDAY})["run_id"])
-    assert json.loads((Path(again["run_dir"]) / "collect.json").read_text())["last_brief"]
+    assert json.loads((Path(again["run_dir"]) / "collect.json").read_text())["last_brief"] is None
+    _stub_read_sources(Path(again["run_dir"]))
+    again = routines.continue_run(conn, again["run_id"], tokens=1, cost=0.0, model="stub")
+    (Path(again["run_dir"]) / "writing.json").write_text(json.dumps(WRITING))
+    again = routines.continue_run(conn, again["run_id"], tokens=1, cost=0.0, model="stub")
+    assert again["status"] == "succeeded", again["error"]
+    assert docs.get(conn, out["doc_key"])["revision"] == 2
+    assert [d["key"] for d in docs.list_docs(conn) if d["key"].startswith("weekly-brief-")] == [
+        out["doc_key"]
+    ]
+
+    # The next week reads last week's brief, and each source only from its cursor.
+    nxt = routines.advance(
+        conn, routines.start_run(conn, routine, {"week_of": "2026-12-16"})["run_id"]
+    )
+    collected = json.loads((Path(nxt["run_dir"]) / "collect.json").read_text())
+    assert collected["doc_key"] == "weekly-brief-2026-12-14"
+    assert collected["last_brief"]["doc_key"] == out["doc_key"]
+    assert collected["last_brief"]["run_id"] == again["run_id"], "the newest run of that week"
+    email = next(s for s in collected["sources"] if s["id"] == "email")
+    assert email["read_since"] == mark["watermark"]
+    calendar = next(s for s in collected["sources"] if s["id"] == "calendar")
+    assert calendar["read_since"] == collected["since"] == collected["last_brief"]["started_at"]
 
 
 def test_the_shipped_template_holds_nothing_personal_and_the_recipe_stays_general() -> None:

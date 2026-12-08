@@ -17,6 +17,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import weekly
@@ -72,16 +73,10 @@ def _day(stamp: str | None, tz: str) -> str:
     return f"{local.day} {weekly.MONTHS[local.month - 1][:3]}"
 
 
-def _since(conn, now: datetime) -> str:
-    """When the last brief was built (its run started), else a week ago."""
-    row = _rows(
-        conn,
-        "SELECT started_at FROM routine_runs WHERE routine = ? AND status = 'succeeded' "
-        "ORDER BY started_at DESC LIMIT 1",
-        os.environ.get("MM_ROUTINE", "weekly-brief"),
-    )
-    if row:
-        return row[0]["started_at"]
+def _since(last: dict[str, Any] | None, now: datetime) -> str:
+    """When the last brief of an earlier week was built (its run started), else a week ago."""
+    if last and last.get("started_at"):
+        return str(last["started_at"])
     return (now - timedelta(days=7)).isoformat(timespec="seconds")
 
 
@@ -231,33 +226,44 @@ def _mentions(conn, tz: str) -> list[dict[str, Any]]:
     return out
 
 
-def _last_brief(conn) -> dict[str, Any] | None:
-    """Last week's brief, from the routine's newest finished run that published one."""
+def _last_brief(conn, this_week: str) -> dict[str, Any] | None:
+    """The brief of the newest earlier week, from the routine's finished runs.
+
+    A run of this same week (a brief built again) is never last week's: it would
+    count this week's own items as carried over. Of several runs for one week, the
+    newest counts, and the two weeks before it give ``earlier_urls`` (for
+    "recurring").
+    """
     rows = _rows(
         conn,
         "SELECT run_id, started_at, output_path FROM routine_runs WHERE routine = ? "
-        "AND status = 'succeeded' ORDER BY started_at DESC LIMIT 3",
+        "AND status = 'succeeded' ORDER BY started_at DESC LIMIT 30",
         os.environ.get("MM_ROUTINE", "weekly-brief"),
     )
-    briefs = []
+    briefs: dict[str, dict[str, Any]] = {}
     for row in rows:
         try:
             data = json.loads(Path(row["output_path"]).read_text(encoding="utf-8"))
         except (OSError, TypeError, ValueError):
             continue
-        briefs.append(
-            {
-                "run_id": row["run_id"],
-                "doc_key": data.get("doc_key"),
-                "title": data.get("title"),
-                "focus": data.get("focus") or [],
-                "items": data.get("items") or [],
-            }
-        )
+        key = data.get("doc_key") if isinstance(data, dict) else None
+        if not isinstance(key, str) or key >= this_week or key in briefs:
+            continue
+        briefs[key] = {
+            "run_id": row["run_id"],
+            "started_at": row["started_at"],
+            "doc_key": key,
+            "title": data.get("title"),
+            "focus": data.get("focus") or [],
+            "items": data.get("items") or [],
+        }
+        if len(briefs) == 3:
+            break
     if not briefs:
         return None
-    last = dict(briefs[0])
-    last["earlier_urls"] = [[i.get("url") for i in b["items"]] for b in briefs[1:]]
+    newest = sorted(briefs.values(), key=lambda b: b["doc_key"], reverse=True)
+    last = dict(newest[0])
+    last["earlier_urls"] = [[i.get("url") for i in b["items"]] for b in newest[1:]]
     return last
 
 
@@ -274,7 +280,9 @@ def main() -> None:
 
     conn = _connect(home)
     base = _base_url()
-    since = _since(conn, now)
+    this_key = weekly.doc_key(the_week["monday"])
+    last = _last_brief(conn, this_key)
+    since = _since(last, now)
     mm: dict[str, Any] = _tasks(conn, base, since, tz)
     mm["pull_requests"] = [
         {"task_id": t["task_id"], "title": t["title"], "url": t["pr_url"]}
@@ -286,7 +294,7 @@ def main() -> None:
             "key": r["key"],
             "title": r["title"],
             "created_at": r["created_at"],
-            "url": f"{base}#card={r['key']}",
+            "url": f"{base}#card={quote(r['key'], safe='')}",
         }
         for r in _rows(conn, "SELECT key, title, created_at FROM cards WHERE status = 'open'")
     ]
@@ -321,13 +329,13 @@ def main() -> None:
             ),
             "week": the_week,
             "since": since,
-            "doc_key": weekly.doc_key(the_week["monday"]),
+            "doc_key": this_key,
             "recipe": recipe,
             "recipe_path": str(recipe_path),
             "sources": sources,
             "mm": mm,
             "candidates": candidates,
-            "last_brief": _last_brief(conn),
+            "last_brief": last,
         },
     )
 

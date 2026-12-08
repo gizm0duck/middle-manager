@@ -300,6 +300,12 @@ def footer(rank: dict[str, Any], run: dict[str, Any], built: datetime) -> str:
 # --------------------------------------------------------------------------- the page
 
 
+def shown_focus(rank: dict[str, Any], writing: dict[str, Any]) -> list[dict[str, Any]]:
+    """The focus areas the page shows: those with a head, at most the recipe's limit."""
+    focus = [f for f in writing.get("focus", []) if isinstance(f, dict) and f.get("head")]
+    return focus[: rank.get("limits", {}).get("focus", 3)]
+
+
 def render(
     rank: dict[str, Any],
     writing: dict[str, Any],
@@ -333,8 +339,7 @@ def render(
     )
     parts = [f"<h1>{esc(title)}</h1>", f'<p class="sub">{esc(sub)}</p>']
 
-    focus = [f for f in writing.get("focus", []) if isinstance(f, dict) and f.get("head")]
-    focus = focus[: limits.get("focus", 3)]
+    focus = shown_focus(rank, writing)
     if focus:
         lis = "".join(
             f"<li><strong>{linkify(f['head'], numbers)}</strong> "
@@ -493,7 +498,7 @@ def main() -> None:
             "url": url,
             "count": len(items),
             "items": items,
-            "focus": [f.get("head") for f in writing.get("focus", []) if isinstance(f, dict)],
+            "focus": [f["head"] for f in shown_focus(rank, writing)],
             "sources": [
                 {"source": s["label"], "read": s["read"], "used": s["used"], "reach": s["reach"]}
                 for s in rank["sources"]
