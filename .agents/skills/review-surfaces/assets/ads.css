@@ -299,8 +299,9 @@ pre.ads-code {
 pre.ads-code code { background: none; padding: 0; }
 blockquote {
   margin: 0;
-  padding: 0 0 0 var(--ads-space-200);
-  border-left: 3px solid var(--ads-border-bold);
+  padding: var(--ads-space-100) var(--ads-space-200);
+  background: var(--ads-surface-sunken);
+  border-radius: var(--ads-radius-medium);
   color: var(--ads-color-text-subtle);
 }
 :where(blockquote, li) > * + * { margin-top: var(--ads-space-100); }

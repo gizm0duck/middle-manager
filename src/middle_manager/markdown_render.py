@@ -376,7 +376,7 @@ class _Renderer:
             url = m.group("auto")[1:-1] if m.group("auto") else m.group("bare")
             return hold(self.link(url, html.escape(url)))
 
-        out = html.escape(_INLINE.sub(one, text), quote=False)
+        out = html.escape(_INLINE.sub(one, text))
         out = _STRONG.sub(lambda m: f"<strong>{m.group(1) or m.group(2)}</strong>", out)
         out = _EM.sub(lambda m: f"<em>{m.group(1) or m.group(2)}</em>", out)
         out = _DEL.sub(r"<del>\1</del>", out)
