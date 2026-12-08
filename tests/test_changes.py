@@ -39,7 +39,7 @@ def app(conn):
     return server.App(port=7717, token=TOKEN, supervisor_up=lambda: True)
 
 
-def _changes(app, since=None, *, mine=None, cookie=TOKEN, host="127.0.0.1:7717"):
+def _changes(app, since=None, *, mine=None, host="127.0.0.1:7717"):
     path = "/api/changes"
     query = []
     if since is not None:
@@ -48,10 +48,7 @@ def _changes(app, since=None, *, mine=None, cookie=TOKEN, host="127.0.0.1:7717")
         query.append("mine=" + quote(",".join(mine)))
     if query:
         path += "?" + "&".join(query)
-    headers = Headers(Host=host)
-    if cookie is not None:
-        headers["Cookie"] = f"{server.COOKIE}={cookie}"
-    return app.handle("GET", path, headers, b"")
+    return app.handle("GET", path, Headers(Host=host), b"")
 
 
 def _poll(app, since, **kw) -> dict:
@@ -83,14 +80,10 @@ def _run_row(conn, run_id, *, status, at, routine="check"):
 # --------------------------------------------------------------------------- who may read it
 
 
-def test_the_feed_needs_the_loopback_host_and_the_session_cookie(app) -> None:
-    assert _changes(app).status == 200
-    assert _changes(app, cookie=None).status == 403
-    assert _changes(app, cookie="wrong" * 9).status == 403
+def test_the_feed_needs_only_the_loopback_host(app) -> None:
+    assert _changes(app).status == 200, "no cookie: there is no sign-in"
     assert _changes(app, host="evil.test:7717").status == 421
     assert _changes(app, host="127.0.0.1:9999").status == 421
-    route, _, _ = web.find_route("GET", "/api/changes")
-    assert route is not None and not route.public
 
 
 def test_the_content_security_policy_allows_only_the_pages_own_scripts() -> None:

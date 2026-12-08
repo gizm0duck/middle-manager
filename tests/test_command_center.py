@@ -9,12 +9,12 @@ import re
 import stat
 import webbrowser
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 import pytest
 
 from middle_manager import board, cli, deck, deck_page, hooks, watch, worker_process
-from middle_manager.command_center import docs, history, inbox, server, shell, signin, wake, web
+from middle_manager.command_center import docs, history, inbox, server, shell, wake, web
 from middle_manager.config import AppPolicy
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.runner import worker_env
@@ -41,19 +41,15 @@ def app(conn):
     return server.App(port=7717, token=TOKEN, supervisor_up=lambda: True)
 
 
-def _get(app, path, host="127.0.0.1:7717", cookie=TOKEN):
+def _get(app, path, host="127.0.0.1:7717"):
     headers = Headers(Host=host)
-    if cookie is not None:
-        headers["Cookie"] = f"{server.COOKIE}={cookie}"
     return app.handle("GET", path, headers, b"")
 
 
-def _post(app, path, data, *, token=TOKEN, cookie=TOKEN, origin="http://127.0.0.1:7717", host=None):
+def _post(app, path, data, *, token=TOKEN, origin="http://127.0.0.1:7717", host=None):
     headers = Headers(Host=host or "127.0.0.1:7717")
     if origin is not None:
         headers["Origin"] = origin
-    if cookie is not None:
-        headers["Cookie"] = f"{server.COOKIE}={cookie}"
     if token is not None:
         headers[server.TOKEN_HEADER] = token
     headers["Content-Type"] = "application/x-www-form-urlencoded"
@@ -97,12 +93,12 @@ def test_a_post_without_the_token_or_from_another_origin_changes_nothing(app, co
     cases = [
         {"token": None},
         {"token": "wrong"},
-        {"cookie": None},
-        {"cookie": "wrong"},
+        {"token": ""},
         {"origin": None},
         {"origin": "http://evil.test"},
         {"origin": "http://127.0.0.1:7717.evil.test"},
         {"host": "evil.test:7717"},
+        {"host": "127.0.0.1.evil.test:7717"},
     ]
     for case in cases:
         response = _post(app, "/api/deck/answer", data, **case)
@@ -129,33 +125,27 @@ def test_the_token_is_owner_only_and_stable(mm_home) -> None:
     assert server.load_token() == first
 
 
-def test_the_real_server_binds_loopback_and_shows_pages_only_after_sign_in(conn) -> None:
+def test_a_post_with_the_token_in_the_form_needs_no_cookie(app, conn) -> None:
+    _card(conn)
+    data = {"key": "limit", "action": "answer", "value": "fifty", "token": TOKEN}
+    assert _post(app, "/api/deck/answer", data, token=None).status in (200, 303)
+    assert deck.find(conn, "limit") is None
+
+
+def test_the_real_server_binds_loopback_and_opens_without_signing_in(conn) -> None:
     app = server.App(port=0, token=TOKEN, supervisor_up=lambda: False)
     httpd, _thread = server.start_background(app)
     try:
         host, port = httpd.server_address
         assert host == "127.0.0.1" and port == app.port
         c = http.client.HTTPConnection(host, port, timeout=5)
-        me = {"Host": f"127.0.0.1:{port}"}
-        c.request("GET", "/", headers=me)
-        r = c.getresponse()
-        assert r.status == 401 and r.getheader("Set-Cookie") is None
-        assert TOKEN not in r.read().decode()
-        c.request("GET", urlsplit(signin.link(server.url(port))).path + "?code=wrong", headers=me)
-        r = c.getresponse()
-        assert r.status == 401 and r.getheader("Set-Cookie") is None
-        r.read()
-        c.request("GET", signin.link(server.url(port))[len(server.url(port)) - 1 :], headers=me)
-        r = c.getresponse()
-        r.read()
-        cookie = r.getheader("Set-Cookie")
-        assert r.status == 303 and r.getheader("Location") == "/"
-        assert f"{server.COOKIE}={TOKEN}" in cookie
-        assert "SameSite=Strict" in cookie and "HttpOnly" in cookie
-        c.request("GET", "/", headers={**me, "Cookie": cookie.split(";")[0]})
+        c.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})  # no cookie at all
         r = c.getresponse()
         body = r.read().decode()
-        assert r.status == 200
+        assert r.status == 200 and r.getheader("Set-Cookie") is None
+        assert "Sign in" not in body
+        assert f'<meta name="mm-token" content="{TOKEN}">' in body, "the page carries the token"
+        assert r.getheader("Access-Control-Allow-Origin") is None, "no other site may read it"
         policy = r.getheader("Content-Security-Policy")
         nonce = re.search(r"script-src 'nonce-([^']+)'", policy).group(1)
         assert "script-src 'unsafe-inline'" not in policy
@@ -164,55 +154,29 @@ def test_the_real_server_binds_loopback_and_shows_pages_only_after_sign_in(conn)
         assert "frame-ancestors 'none'" in r.getheader("Content-Security-Policy")
         assert "Supervisor not running" in body
         c.request("GET", "/", headers={"Host": "evil.test"})
-        assert c.getresponse().status == 421
+        r = c.getresponse()
+        assert r.status == 421 and TOKEN not in r.read().decode()
         assert server.is_running(port)
     finally:
         httpd.shutdown()
         httpd.server_close()
 
 
-def test_every_page_and_read_needs_a_signed_in_browser(app, conn) -> None:
+def test_every_page_and_read_opens_without_a_cookie(app, conn) -> None:
     _card(conn)
     paths = ["/", "/answered", "/replies", "/proposals", "/documents", "/maps", "/routines"]
-    for path in [*paths, "/history", "/history/decisions", "/nowhere"]:
-        for cookie in (None, "wrong", "é"):
-            response = _get(app, path, cookie=cookie)
-            assert response.status == 401, (path, cookie)
-            assert TOKEN not in response.body and "Cap saved searches?" not in response.body
-            assert "Set-Cookie" not in response.headers
-    for path in ("/api/changes", "/api/replies/m1", "/api/routines/r/runs/20260101-000000-abcd"):
-        assert _get(app, path, cookie=None).status == 403, path
-    ping = _get(app, "/api/ping", cookie=None)
+    for path in [*paths, "/history", "/history/decisions"]:
+        response = _get(app, path)
+        assert response.status == 200, path
+        assert "Sign in" not in response.body and "Set-Cookie" not in response.headers
+    assert "Cap saved searches?" in _get(app, "/").body
+    assert _get(app, "/api/changes").status == 200
+    assert _get(app, "/login?code=anything").status == 404, "there is no sign-in step"
+    ping = _get(app, "/api/ping")
     assert ping.status == 200 and TOKEN not in ping.body
 
 
-def test_a_sign_in_code_works_once_and_expires(app, mm_home) -> None:
-    code = signin.issue()
-    stored = list((mm_home / "command-center" / "logins").iterdir())
-    assert [stat.S_IMODE(f.stat().st_mode) for f in stored] == [0o600]
-    assert code not in stored[0].name, "only a hash is kept"
-    first = _get(app, f"/login?code={code}", cookie=None)
-    assert first.status == 303 and TOKEN in first.headers["Set-Cookie"]
-    again = _get(app, f"/login?code={code}", cookie=None)
-    assert again.status == 401 and "already used or has expired" in again.body
-    late = signin.issue()
-    old = datetime.now().timestamp() - signin.LIFETIME_SECONDS - 5
-    for f in (mm_home / "command-center" / "logins").iterdir():
-        os.utime(f, (old, old))
-    assert _get(app, f"/login?code={late}", cookie=None).status == 401
-    for bad in ("", "../token", "a/b", "x" * 500):
-        assert _get(app, f"/login?code={bad}", cookie=None).status == 401, bad
-
-
-def test_the_sign_in_page_links_only_to_this_server(app) -> None:
-    assert 'href="/maps/launch?a=1"' in _get(app, "/maps/launch?a=1", cookie=None).body
-    for path in ("//evil.test/", "/\\evil.test/"):
-        body = _get(app, path, cookie=None).body
-        assert "evil.test" not in body and 'href="/"' in body, path
-    assert '"><script>' not in _get(app, '/"><script>alert(1)</script>', cookie=None).body
-
-
-def test_mm_app_opens_a_one_time_link_and_prints_no_secret(app, conn, monkeypatch, capsys) -> None:
+def test_mm_app_opens_the_plain_address(app, mm_home, monkeypatch, capsys) -> None:
     from middle_manager import config
 
     monkeypatch.delenv(config.APP_SWITCH_ENV)  # a test of the app opts in; nothing binds here
@@ -220,21 +184,35 @@ def test_mm_app_opens_a_one_time_link_and_prints_no_secret(app, conn, monkeypatc
     monkeypatch.setattr(server, "is_running", lambda port: True)
     monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
     assert cli.main(["app"]) == 0
-    out = capsys.readouterr().out
-    assert out.strip() == server.url(7717)
-    assert _get(app, opened[0][len(server.url(7717)) - 1 :], cookie=None).status == 303
-    assert cli.main(["app", "link"]) == 0
-    link = capsys.readouterr().out.strip().splitlines()[-1]
-    assert _get(app, link[len(server.url(7717)) - 1 :], cookie=None).status == 303
+    assert capsys.readouterr().out.strip() == server.url(7717)
+    assert opened == [server.url(7717)]
+    assert cli.main(["app", "--no-open"]) == 0
+    assert capsys.readouterr().out.strip() == server.url(7717)
+    assert opened == [server.url(7717)], "--no-open opens nothing"
+    with pytest.raises(SystemExit):
+        cli.main(["app", "link"])
+    capsys.readouterr()
+    assert not (mm_home / "command-center" / "logins").exists()
 
 
-def test_a_worker_can_not_sign_in_or_answer_for_the_user(app, conn, monkeypatch, capsys) -> None:
+def test_mm_app_no_open_says_when_it_is_down(conn, monkeypatch, capsys) -> None:
+    from middle_manager import config
+
+    monkeypatch.delenv(config.APP_SWITCH_ENV)
+    monkeypatch.setattr(server, "is_running", lambda port: False)
+    monkeypatch.setattr(webbrowser, "open", lambda url: pytest.fail("opened a browser"))
+    assert cli.main(["app", "--no-open"]) == 0
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert lines[0] == server.url(7717) and lines[1].startswith("not running")
+
+
+def test_a_worker_can_not_open_or_answer_for_the_user(app, conn, monkeypatch, capsys) -> None:
     _card(conn)
     monkeypatch.setenv(worker_process.ENV, "1")
     monkeypatch.setattr(webbrowser, "open", lambda url: pytest.fail("opened a browser"))
     for argv in (
         ["app"],
-        ["app", "link"],
+        ["app", "--no-open"],
         ["app", "serve"],
         ["deck", "answer", "limit", "--answer", "fifty"],
     ):
@@ -242,7 +220,6 @@ def test_a_worker_can_not_sign_in_or_answer_for_the_user(app, conn, monkeypatch,
         assert cli.main(argv) == 2, argv
         assert "is not a worker command" in capsys.readouterr().err
     assert deck.find(conn, "limit") is not None
-    assert not (signin._folder()).exists()
 
 
 def test_the_runner_marks_every_worker_process(mm_home) -> None:

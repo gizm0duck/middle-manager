@@ -239,8 +239,7 @@ mm deliver <task_id> --merged <sha>    # PR merged on GitHub by hand: record it,
 mm task close <task_id> --reason "superseded"   # end it, free the worktree slot
 mm task set-status <task_id> in_progress --note "status was stale"
 mm lease release <task_id>             # hand a stuck worktree slot back
-mm app                                 # open the Command Center, signed in (the supervisor runs it)
-mm app link                            # a one-time sign-in link, when no browser opens by itself
+mm app                                 # open the Command Center, no sign-in (the supervisor runs it)
 mm app serve                           # or run it in the foreground
 mm app pending                         # what you did in the browser that I still owe you
 mm app ack <id> --note "…"             # done with one of those, and what I did
@@ -309,7 +308,7 @@ your login shell's PATH. `MM_HOME` comes from the app's environment, then `mmHom
 that settings file, then your login shell, else mm's own default. If the Command
 Center is already up (the supervisor runs it), the app uses it. Otherwise it starts
 `mm app serve` itself and stops it when you quit. It never starts or stops the
-supervisor. It signs in with `mm app link`. If any step fails, an alert on the window
+supervisor. It loads the plain address: there is no sign-in step. If any step fails, an alert on the window
 tells you what to run, with Try Again; when it can't find `mm`, Locate mm lets you pick
 your checkout's `bin/mm` and remembers it.
 

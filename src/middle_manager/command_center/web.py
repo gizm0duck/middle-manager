@@ -135,8 +135,6 @@ class Route:
     method: str
     pattern: re.Pattern[str]
     handler: Callable[[Request], Response]
-    #: A ``GET`` anyone on this machine may make; every other one needs the session cookie.
-    public: bool = False
 
 
 NAV: list[NavItem] = []
@@ -152,12 +150,10 @@ def register_route(
     method: str,
     pattern: str,
     handler: Callable[[Request], Response],
-    *,
-    public: bool = False,
 ) -> None:
     compiled = re.compile(f"^{pattern}$")
     ROUTES[:] = [r for r in ROUTES if not (r.method == method and r.pattern == compiled)]
-    ROUTES.append(Route(method, compiled, handler, public))
+    ROUTES.append(Route(method, compiled, handler))
 
 
 def find_route(method: str, path: str) -> tuple[Route | None, re.Match[str] | None, bool]:

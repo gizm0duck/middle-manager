@@ -132,13 +132,13 @@ def test_a_steer_carried_by_a_resume_is_said_once(conn) -> None:
     ]
 
 
-def test_tasks_need_a_signed_in_browser(app, conn) -> None:
+def test_tasks_open_on_the_loopback_host_only(app, conn) -> None:
     task_id = _task(conn, "Saved searches", "in_progress")
     for path in ("/tasks", f"/tasks/{task_id}"):
-        for cookie in (None, "wrong"):
-            response = _get(app, path, cookie=cookie)
-            assert response.status == 401, (path, cookie)
-            assert "Saved searches" not in response.body
+        response = _get(app, path, host="evil.test:7717")
+        assert response.status == 421, path
+        assert "Saved searches" not in response.body
+        assert "Saved searches" in _get(app, path).body, path
     ok = _get(app, "/tasks")
     assert ok.status == 200 and 'href="/tasks" data-nav="tasks" aria-current="page"' in ok.body
     assert _get(app, "/tasks/999").status == 404

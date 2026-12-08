@@ -198,20 +198,26 @@ def test_nul_characters_cannot_forge_a_held_fragment() -> None:
 
 
 def test_render_time_is_bounded_on_hostile_input() -> None:
-    # Each took 19 to 55 seconds before: an unclosed ``**`` or ``~~`` rescanned the
-    # rest of the text from every opener, and each level of a list re-sliced every
-    # deeper line. The last input is about a gigabyte, so it is shown unformatted.
+    # The first two took about 20 seconds at 32,000 repeats before: an unclosed ``**``
+    # or ``~~`` rescanned the rest of the text from every opener. A list one step
+    # deeper on every line re-sliced every deeper line at each level; it is timed
+    # just under the size limit (formatted) and just over it (shown as written).
+    def staircase(lines: int) -> str:
+        return "".join(" " * (2 * i) + "- x\n" for i in range(lines))
+
+    under, over = staircase(445), staircase(448)
+    assert len(under) < MAX_CHARS < len(over)
     hostile = {
         "unclosed bold": "**a " * 32_000,
         "unclosed strikethrough": "~~a " * 32_000,
-        "a list one step deeper on every line": "".join(
-            " " * (2 * i) + "- x\n" for i in range(32_000)
-        ),
+        "a list one step deeper on every line, under the limit": under,
+        "the same list, over the limit": over,
     }
     for name, source in hostile.items():
         started = time.perf_counter()
-        render(source)
+        out = render(source)
         assert time.perf_counter() - started < 1.0, name
+        assert ("without formatting" in out) == (source is over), name
 
 
 def test_bounded_spans_still_close_where_they_should() -> None:

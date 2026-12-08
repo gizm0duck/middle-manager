@@ -185,7 +185,7 @@ def test_the_page_sends_the_revision_and_reloads_on_a_changed_card() -> None:
 def test_the_batch_has_the_same_checks_as_one_answer(app, conn) -> None:
     _card(conn)
     answers = [{"key": "limit", "action": "answer", "value": "fifty"}]
-    for case in ({"token": None}, {"cookie": None}, {"origin": "http://evil.test"}):
+    for case in ({"token": None}, {"token": "wrong"}, {"origin": "http://evil.test"}):
         status, _ = _batch(app, answers, **case)
         assert status == 403, case
     assert deck.find(conn, "limit") is not None and wake.pending(conn) == []

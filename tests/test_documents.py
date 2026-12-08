@@ -54,13 +54,12 @@ def app(conn):
 
 
 def _get(app, path):
-    headers = Headers(Host="127.0.0.1:7717", Cookie=f"{server.COOKIE}={TOKEN}")
+    headers = Headers(Host="127.0.0.1:7717")
     return app.handle("GET", path, headers, b"")
 
 
 def _post(app, path, data):
     headers = Headers(Host="127.0.0.1:7717", Origin="http://127.0.0.1:7717")
-    headers["Cookie"] = f"{server.COOKIE}={TOKEN}"
     headers[server.TOKEN_HEADER] = TOKEN
     headers["Content-Type"] = "application/x-www-form-urlencoded"
     return app.handle("POST", path, headers, urlencode(data).encode())
