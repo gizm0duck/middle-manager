@@ -41,7 +41,10 @@ The manifest
 - ``schedule`` (optional): ``every`` (an interval like ``10m``, ``1h`` or ``1d``, at
   least a minute), ``between`` (a daily window ``{"start": "07:00", "end": "22:00",
   "tz": "America/Los_Angeles"}`` in an IANA timezone, never the process's own
-  clock) and ``inputs`` (the values a scheduled run uses). See :func:`due_status`.
+  clock, and optionally ``"days": ["mon", "tue"]``, the weekdays it opens on) and
+  ``inputs`` (the values a scheduled run uses). See :func:`due_status`. A shipped
+  routine cannot know its user's timezone, so its window may say ``"tz":
+  "local"``: this machine's zone (:func:`local_zone`), resolved when it loads.
 
 Running
 -------
@@ -53,8 +56,13 @@ timeout:
 ``MM_ROUTINE``, ``MM_ROUTINE_DIR``, ``MM_RUN_ID``, ``MM_RUN_DIR``, ``MM_STATE_DIR``,
 ``MM_INPUTS`` (the inputs file), ``MM_INPUT_<NAME>`` (each input's value),
 ``MM_PREV_OUTPUT`` (the previous step's output file, empty for the first step),
-``MM_STEP_OUTPUT`` (where this step writes its JSON) and ``MM_OUTPUT`` (the run's
-``output.json``).
+``MM_STEP_OUTPUT`` (where this step writes its JSON), ``MM_OUTPUT`` (the run's
+``output.json``) and, for a weekly schedule, ``MM_PERIOD`` (the week the run
+builds, :func:`week_start`). A shipped routine's steps (``"shipped": true``) also
+get ``MM_HOME`` (the home the routine belongs to) and a ``PYTHONPATH`` naming the
+Middle Manager that started the run, so ``python -m middle_manager`` in such a
+step is that same Middle Manager, on that same home. A run's folder is private
+to the user: folders 0700, files 0600, whatever the umask.
 
 An input's value only ever reaches a script as an environment variable and in the
 inputs file: never in its argument list, never through a shell.
@@ -132,6 +140,8 @@ INTERPRETERS = {
     "bash": "bash",
     "node": "node",
 }
+#: Where the running Middle Manager's package is: a step's ``PYTHONPATH``.
+_MM_SOURCE = str(Path(__file__).resolve().parents[2])
 #: The only variables a script inherits from the process that starts it.
 PASSED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")
 
@@ -156,14 +166,25 @@ MAX_VIEW_HTML = 200_000
 NOT_NOW_DAYS = 14
 LIMITS = {"title": 80, "goal": 400, "label": 60, "help": 200, "prompt": 2000, "section_title": 80}
 
-_TOP = {"name", "title", "goal", "inputs", "steps", "outputs", "view", "efficiency", "schedule"}
+_TOP = {
+    "name",
+    "title",
+    "goal",
+    "inputs",
+    "steps",
+    "outputs",
+    "view",
+    "efficiency",
+    "schedule",
+    "shipped",
+}
 _FIELDS = {
     "input": {"name", "type", "default", "choices", "label", "help"},
     "script": {"id", "type", "run", "timeout"},
     "judgment": {"id", "type", "prompt", "input", "output"},
     "efficiency": {"expected_seconds", "model_tier"},
     "schedule": {"every", "between", "inputs"},
-    "between": {"start", "end", "tz"},
+    "between": {"start", "end", "tz", "days"},
     "view": {"sections"},
     "stats": {"type", "title", "items"},
     "stat": {"label", "path", "tone", "unit"},
@@ -578,6 +599,9 @@ def _between(c: _Checker, value: Any) -> dict[str, str] | None:
         else:
             out[end] = c.match(raw, f"schedule.between.{end}", CLOCK, 'a 24-hour time like "07:00"')
     tz = b.get("tz")
+    local = tz == LOCAL_ZONE
+    if local:
+        tz = local_zone()
     if tz is None:
         c.fail(
             'schedule.between.tz is required, an IANA timezone like "America/Los_Angeles": '
@@ -586,9 +610,54 @@ def _between(c: _Checker, value: Any) -> dict[str, str] | None:
     elif _zone(tz) is None:
         c.fail(f'schedule.between.tz {tz!r} is not an IANA timezone like "Europe/Berlin"')
     out["tz"] = tz if isinstance(tz, str) else ""
+    if local:
+        out["local"] = True
+    if "days" in b:
+        out["days"] = _days(c, b["days"])
     if out.get("start") and out.get("start") == out.get("end"):
         c.fail("schedule.between.start and end are the same time; the window would be empty")
     return out
+
+
+#: The weekdays a window may open on, Monday first (``date.weekday()`` order).
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+#: ``between.tz`` for "this machine's zone": a shipped routine cannot know its user's.
+LOCAL_ZONE = "local"
+
+
+def _days(c: _Checker, value: Any) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(d, str) and d in WEEKDAYS for d in value)
+    ):
+        c.fail(
+            f"schedule.between.days must be a list of weekdays from {', '.join(WEEKDAYS)}, "
+            'like ["mon", "tue"]'
+        )
+        return []
+    if len(set(value)) != len(value):
+        c.fail("schedule.between.days names a day more than once")
+    return [d for d in WEEKDAYS if d in value]
+
+
+def local_zone() -> str:
+    """This machine's IANA timezone: ``TZ`` when it names one, else ``/etc/localtime``, else UTC.
+
+    Only a window that says ``"tz": "local"`` uses it (a shipped routine, written
+    for everyone); the user's own routines name their zone.
+    """
+    given = os.environ.get("TZ", "").lstrip(":")
+    if given and _zone(given) is not None:
+        return given
+    with contextlib.suppress(OSError):
+        target = os.readlink("/etc/localtime")
+        if "zoneinfo/" in target:
+            name = target.split("zoneinfo/", 1)[1]
+            if _zone(name) is not None:
+                return name
+    return "UTC"
 
 
 def _schedule(c: _Checker, value: Any, inputs: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -684,6 +753,10 @@ def validate(spec: Any, folder: Path | None = None) -> dict[str, Any]:
         "efficiency": _efficiency(c, spec.get("efficiency")),
     }
     out["schedule"] = _schedule(c, spec.get("schedule"), out["inputs"])
+    shipped = spec.get("shipped", False)
+    if not isinstance(shipped, bool):
+        c.fail('shipped is true or false; only a routine Middle Manager ships says "shipped": true')
+    out["shipped"] = shipped is True
     if folder is not None:
         if name and folder.name != name:
             c.fail(f"the folder is {folder.name!r} but the routine is named {name!r}")
@@ -722,9 +795,13 @@ def to_spec(manifest: dict[str, Any]) -> dict[str, Any]:
     inputs = []
     for i in manifest["inputs"]:
         entry = {"name": i["name"], "type": i["type"], "label": i["label"]}
-        for k in ("help", "choices", "default"):
+        for k in ("help", "choices"):
             if i.get(k) not in (None, ""):
                 entry[k] = i[k]
+        if i.get("default") is not None:
+            # An empty default is still a default: dropping it would make the input
+            # required when the routine is read back.
+            entry["default"] = i["default"]
         inputs.append(entry)
     out = {
         "name": manifest["name"],
@@ -740,9 +817,16 @@ def to_spec(manifest: dict[str, Any]) -> dict[str, Any]:
     if schedule:
         out["schedule"] = {"every": schedule["every"]}
         if schedule["between"]:
-            out["schedule"]["between"] = dict(schedule["between"])
+            between = dict(schedule["between"])
+            if between.pop("local", False):
+                between["tz"] = LOCAL_ZONE
+            if not between.get("days"):
+                between.pop("days", None)
+            out["schedule"]["between"] = between
         if schedule["inputs"]:
             out["schedule"]["inputs"] = dict(schedule["inputs"])
+    if manifest.get("shipped"):
+        out["shipped"] = True
     return out
 
 
@@ -1018,6 +1102,7 @@ def scaffold(name: str, title: str, goal: str, spec: dict[str, Any] | None = Non
         raise RoutineError(f"a routine {name!r} already exists at {folder}")
     drafted = spec is not None
     spec = dict(spec) if drafted else default_manifest(name, title, goal)
+    spec.pop("shipped", None)  # a routine made here is the user's own, never a shipped one
     spec.update(name=name, title=title or spec.get("title"), goal=goal or spec.get("goal"))
     manifest = validate(spec)  # refuse a bad draft before anything is written
     folder.mkdir(parents=True)
@@ -1207,14 +1292,25 @@ def running_run(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
+class SlotTaken(RoutineBusy):
+    """Another heartbeat already started this scheduled run (its slot is claimed)."""
+
+
 def start_run(
     conn: sqlite3.Connection,
     routine: Routine,
     given: dict[str, Any] | None = None,
     *,
     started_by: str = "cli",
+    slot: str | None = None,
 ) -> sqlite3.Row:
-    """Record a new run and write its inputs. Refuses while another run is running."""
+    """Record a new run and write its inputs. Refuses while another run is running.
+
+    A scheduled start passes the ``slot`` it is due for (:func:`due_status`). The
+    run's row claims it in the same write that records the run, under a unique
+    index, so two heartbeats that both found it due start it once: the second
+    gets :class:`SlotTaken` and starts nothing.
+    """
     if started_by not in STARTERS:
         raise RoutineError(f"started_by must be one of {STARTERS}")
     inputs = coerce_inputs(routine.manifest, given or {})
@@ -1226,9 +1322,6 @@ def start_run(
         )
     run_id = _new_run_id()
     folder = routine.run_dir(run_id)
-    (folder / "logs").mkdir(parents=True)
-    routine.state_dir.mkdir(exist_ok=True)
-    (folder / "inputs.json").write_text(json.dumps(inputs, indent=2), encoding="utf-8")
     steps = [
         {
             "id": s["id"],
@@ -1241,22 +1334,63 @@ def start_run(
         for s in routine.manifest["steps"]
     ]
     now = now_iso()
-    conn.execute(
-        "INSERT INTO routine_runs (routine, run_id, started_by, started_at, updated_at, status, "
-        "steps, current_step, inputs, run_dir) VALUES (?, ?, ?, ?, ?, 'running', ?, 0, ?, ?)",
-        (
-            routine.name,
-            run_id,
-            started_by,
-            now,
-            now,
-            json.dumps(steps),
-            json.dumps(inputs),
-            str(folder),
-        ),
-    )
-    conn.commit()
+    try:
+        conn.execute(
+            "INSERT INTO routine_runs (routine, run_id, started_by, started_at, updated_at, "
+            "status, steps, current_step, inputs, run_dir, period, slot) "
+            "VALUES (?, ?, ?, ?, ?, 'running', ?, 0, ?, ?, ?, ?)",
+            (
+                routine.name,
+                run_id,
+                started_by,
+                now,
+                now,
+                json.dumps(steps),
+                json.dumps(inputs),
+                str(folder),
+                period_of(routine.manifest.get("schedule"), wake.parse_time(now)),
+                slot,
+            ),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        if slot is None:
+            raise
+        raise SlotTaken(f"{routine.name}: another heartbeat already started it ({slot})") from exc
+    try:
+        (folder / "logs").mkdir(parents=True)
+        routine.state_dir.mkdir(exist_ok=True)
+        _write_private(folder / "inputs.json", json.dumps(inputs, indent=2))
+        _make_private(folder)
+    except OSError as exc:
+        row = get_run(conn, run_id)
+        _fail(conn, row, steps, f"its run folder could not be made: {exc}")
+        raise RoutineError(f"{routine.name}: its run folder could not be made: {exc}") from exc
     return get_run(conn, run_id)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write a run file only its owner can read, whatever the umask."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.chmod(path, 0o600)
+
+
+def _make_private(run_dir: Path) -> None:
+    """A run folder holds what its steps collected: folders 0700, files 0600."""
+    with contextlib.suppress(OSError):
+        os.chmod(run_dir, 0o700)
+    for root, dirs, files in os.walk(run_dir):
+        for name in dirs:
+            with contextlib.suppress(OSError):
+                os.chmod(os.path.join(root, name), 0o700)
+        for name in files:
+            path = os.path.join(root, name)
+            if not os.path.islink(path):
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o600)
 
 
 def _env(routine: Routine, row: sqlite3.Row, step: dict[str, Any], previous: str) -> dict[str, str]:
@@ -1275,6 +1409,12 @@ def _env(routine: Routine, row: sqlite3.Row, step: dict[str, Any], previous: str
         MM_STEP_OUTPUT=str(run_dir / step["writes"]),
         MM_OUTPUT=str(run_dir / "output.json"),
     )
+    if row["period"]:
+        env["MM_PERIOD"] = row["period"]
+    if routine.manifest.get("shipped"):
+        # Only a routine Middle Manager ships runs `python -m middle_manager` from a
+        # step; a user's own routine keeps the small environment it always had.
+        env.update(MM_HOME=str(mm_home()), PYTHONPATH=_MM_SOURCE)
     for name, value in json.loads(row["inputs"] or "{}").items():
         text = ("true" if value else "false") if isinstance(value, bool) else str(value)
         env[f"MM_INPUT_{name.upper()}"] = text
@@ -1296,8 +1436,8 @@ def _run_script(
     started = time.monotonic()
     result: dict[str, Any] = {"started_at": now_iso(), "exit_code": None, "status": "failed"}
     with (
-        open(logs / f"{step['id']}.stdout.txt", "wb") as out,
-        open(logs / f"{step['id']}.stderr.txt", "wb") as err,
+        open(logs / f"{step['id']}.stdout.txt", "wb", opener=_private_opener) as out,
+        open(logs / f"{step['id']}.stderr.txt", "wb", opener=_private_opener) as err,
     ):
         try:
             proc = subprocess.Popen(  # noqa: S603 - argv from the manifest on disk, no shell
@@ -1309,6 +1449,7 @@ def _run_script(
                 stderr=err,
                 shell=False,
                 start_new_session=True,
+                umask=0o077,
             )
         except OSError as exc:
             err.write(f"could not start {step['run'][0]!r}: {exc}\n".encode())
@@ -1335,6 +1476,10 @@ def _run_script(
     return result
 
 
+def _private_opener(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)
+
+
 def _update(conn: sqlite3.Connection, run_id: str, **fields: Any) -> None:
     fields["updated_at"] = now_iso()
     if "steps" in fields and not isinstance(fields["steps"], str):
@@ -1350,6 +1495,7 @@ def _duration(row: sqlite3.Row) -> float:
 
 
 def _fail(conn: sqlite3.Connection, row: sqlite3.Row, steps: list, error: str) -> sqlite3.Row:
+    _make_private(Path(row["run_dir"]))
     _update(
         conn,
         row["run_id"],
@@ -1430,7 +1576,8 @@ def _complete(
     if problems:
         return _fail(conn, row, steps, "; ".join(problems))
     text = _summary_for(row, data, summary)
-    (run_dir / "summary.txt").write_text(text + "\n", encoding="utf-8")
+    _write_private(run_dir / "summary.txt", text + "\n")
+    _make_private(run_dir)
     _update(
         conn,
         row["run_id"],
@@ -1481,9 +1628,30 @@ def advance(conn: sqlite3.Connection, run_id: str) -> sqlite3.Row:
             for later in steps[i + 1 :]:
                 later["status"] = "skipped"
             return _fail(conn, row, steps, result.get("error") or "the step failed")
+        _make_private(run_dir)
+        period = _period_named(run_dir / step["writes"])
         i += 1
-        _update(conn, run_id, steps=steps, current_step=i)
+        if period:
+            _update(conn, run_id, steps=steps, current_step=i, period=period)
+        else:
+            _update(conn, run_id, steps=steps, current_step=i)
     return _complete(conn, routine, get_run(conn, run_id), steps)
+
+
+def _period_named(path: Path) -> str | None:
+    """The period a script says its run built (``"period": "YYYY-MM-DD"`` in its output).
+
+    A weekly routine run by hand for another week records that week, so the
+    schedule never builds it again; see :func:`due_status`.
+    """
+    data = _read_json(path)
+    value = data.get("period")
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
 
 
 def judgment_brief(routine: Routine, row: sqlite3.Row) -> dict[str, Any]:
@@ -1613,6 +1781,7 @@ def continue_run(
             json.loads(output.read_text(encoding="utf-8"))
         except ValueError as exc:
             raise RoutineError(f"{output} is not valid JSON: {exc}") from exc
+    _make_private(Path(row["run_dir"]))
     _add_usage(conn, row, tokens, cost, model)
     steps = steps_of(row)
     i = int(row["current_step"])
@@ -1743,9 +1912,59 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def schedule_state(routine: Routine) -> dict[str, Any]:
-    """``{"paused": bool, "changed_at": iso | None}`` from the routine's state folder."""
+    """``{"paused": bool, "changed_at": iso | None, "lost": bool}`` from the state folder.
+
+    A user's own routine is active unless its state file says ``"paused": true``.
+    A shipped one (``"shipped": true`` in its manifest) is the other way round: it
+    is active only when its state file says ``"paused": false`` in so many words,
+    which only a new home's install or ``mm routine resume`` writes. Nothing
+    readable on disk means paused (``lost``): the first look writes that down, so
+    it is said once (:func:`lost_state_words`), and every later look is an
+    ordinary pause.
+    """
     data = _read_json(routine.state_dir / SCHEDULE_STATE)
-    return {"paused": data.get("paused") is True, "changed_at": data.get("changed_at")}
+    paused = data.get("paused")
+    if not routine.manifest.get("shipped"):
+        return {"paused": paused is True, "changed_at": data.get("changed_at"), "lost": False}
+    if isinstance(paused, bool):
+        return {"paused": paused, "changed_at": data.get("changed_at"), "lost": False}
+    at = now_iso()
+    with contextlib.suppress(OSError):
+        routine.state_dir.mkdir(exist_ok=True)
+        _write_json(
+            routine.state_dir / SCHEDULE_STATE,
+            {"paused": True, "changed_at": at, "changed_by": LOST, "said": False},
+        )
+    return {"paused": True, "changed_at": None, "lost": True}
+
+
+#: ``changed_by`` of a shipped routine's state written because its state was lost.
+LOST = "lost"
+
+
+def lost_state_words(name: str) -> str:
+    """What is said, once, when a shipped routine's schedule state was lost."""
+    return (
+        f"{name}: its schedule state was lost (state/{SCHEDULE_STATE} missing or unreadable), "
+        f"so it is paused; `mm routine resume {name}` switches it back on"
+    )
+
+
+def unsaid_losses() -> list[str]:
+    """Say each shipped routine whose schedule state was lost, once (``mm routine due``)."""
+    out = []
+    for routine in scheduled():
+        if not routine.manifest.get("shipped"):
+            continue
+        state = schedule_state(routine)  # a lost state is written down here
+        path = routine.state_dir / SCHEDULE_STATE
+        data = _read_json(path)
+        if state["lost"] or (data.get("changed_by") == LOST and data.get("said") is False):
+            out.append(lost_state_words(routine.name))
+            if data.get("changed_by") == LOST:
+                with contextlib.suppress(OSError):
+                    _write_json(path, {**data, "said": True})
+    return out
 
 
 def set_paused(routine: Routine, paused: bool, *, by: str = "cli") -> bool:
@@ -1759,6 +1978,7 @@ def set_paused(routine: Routine, paused: bool, *, by: str = "cli") -> bool:
         )
     if schedule_state(routine)["paused"] == paused:
         return False
+    routine.state_dir.mkdir(exist_ok=True)
     _write_json(
         routine.state_dir / SCHEDULE_STATE,
         {"paused": paused, "changed_at": now_iso(), "changed_by": by},
@@ -1796,31 +2016,46 @@ def _clock(text: str) -> dtime:
     return dtime(int(hours), int(minutes))
 
 
-def in_window(between: dict[str, str] | None, at: datetime) -> bool:
+def _opens_on(between: dict[str, str], day: date) -> bool:
+    """Does the window open on ``day`` (in its own timezone)? Every day without ``days``."""
+    days = between.get("days")
+    return not days or WEEKDAYS[day.weekday()] in days
+
+
+def in_window(between: dict[str, Any] | None, at: datetime) -> bool:
     """Is ``at`` inside the daily window, on the window's own clock? Start counts, end doesn't.
 
-    A window whose end is before its start runs overnight (22:00 to 06:00).
+    A window whose end is before its start runs overnight (22:00 to 06:00), and
+    belongs to the day it opened on: with ``days``, only those days' windows count.
     """
     if not between:
         return True
-    local = at.astimezone(ZoneInfo(between["tz"])).time().replace(tzinfo=None)
+    moment = at.astimezone(ZoneInfo(between["tz"]))
+    local = moment.time().replace(tzinfo=None)
     start, end = _clock(between["start"]), _clock(between["end"])
     if start < end:
-        return start <= local < end
-    return local >= start or local < end
+        return start <= local < end and _opens_on(between, moment.date())
+    if local >= start:
+        return _opens_on(between, moment.date())
+    return local < end and _opens_on(between, moment.date() - timedelta(days=1))
 
 
-def next_open(between: dict[str, str] | None, at: datetime) -> datetime:
+def next_open(between: dict[str, Any] | None, at: datetime) -> datetime:
     """The earliest moment at or after ``at`` inside the window, in UTC."""
     if not between or in_window(between, at):
         return at
     tz = ZoneInfo(between["tz"])
     local = at.astimezone(tz)
     start = _clock(between["start"])
-    day: date = local.date()
-    candidate = datetime.combine(day, start, tzinfo=tz)
-    if candidate <= local:
-        candidate = datetime.combine(day + timedelta(days=1), start, tzinfo=tz)
+    candidate = None
+    for ahead in range(9):
+        day: date = local.date() + timedelta(days=ahead)
+        if not _opens_on(between, day):
+            continue
+        candidate = datetime.combine(day, start, tzinfo=tz)
+        if candidate > local:
+            break
+    assert candidate is not None  # a window opens on at least one day of every week
     opens = candidate.astimezone(UTC)
     # A start inside the hour the clocks skip does not exist; the window opens when the
     # clocks jump past it, which is up to that much earlier than the naive reading.
@@ -1832,16 +2067,106 @@ def next_open(between: dict[str, str] | None, at: datetime) -> datetime:
     return opens
 
 
-def window_opened(between: dict[str, str], at: datetime) -> datetime:
-    """When the window last opened at or before ``at``, in UTC."""
+def window_opened(between: dict[str, Any], at: datetime, *, weekly: bool = False) -> datetime:
+    """When the window last opened at or before ``at``, in UTC.
+
+    With ``days`` and ``weekly`` (a schedule of whole weeks), the opening that
+    counts is the first of its days in the week: a brief due Monday that runs on
+    Tuesday belongs to Monday, so the next one is still due on a Monday.
+    """
     tz = ZoneInfo(between["tz"])
     local = at.astimezone(tz)
-    opened = datetime.combine(local.date(), _clock(between["start"]), tzinfo=tz)
-    if opened > local:
-        opened = datetime.combine(
-            local.date() - timedelta(days=1), _clock(between["start"]), tzinfo=tz
-        )
-    return opened.astimezone(UTC)
+    start = _clock(between["start"])
+    days = between.get("days")
+    first = days[0] if days and weekly else None
+    for back in range(8):
+        day = local.date() - timedelta(days=back)
+        if first is not None and WEEKDAYS[day.weekday()] != first:
+            continue
+        if first is None and not _opens_on(between, day):
+            continue
+        opened = datetime.combine(day, start, tzinfo=tz)
+        if opened <= local:
+            return opened.astimezone(UTC)
+    # Nothing opened in the week before (a by-hand run before the first opening).
+    return (local - timedelta(days=7)).astimezone(UTC)
+
+
+WEEK_SECONDS = 7 * 86400
+
+
+def week_start(days: list[str], day: date) -> date:
+    """The first day of the week ``day`` belongs to, for a window open on ``days``.
+
+    The week starts on the first of ``days``. A day after the last of them (the
+    weekend, for Monday to Friday) belongs to the week ahead: a weekly brief built
+    on a Saturday is next week's. This is the one definition of "the week a run
+    built": the schedule uses it (:func:`period_of`), and a step reads it as
+    ``MM_PERIOD``.
+    """
+    first = WEEKDAYS.index(days[0])
+    offset = (day.weekday() - first) % 7
+    last = max((WEEKDAYS.index(d) - first) % 7 for d in days)
+    start = day - timedelta(days=offset)
+    return start + timedelta(days=7) if offset > last else start
+
+
+def is_weekly(schedule: dict[str, Any] | None) -> bool:
+    """A schedule of whole weeks on some weekdays: it runs once per week, not per interval."""
+    return bool(
+        schedule
+        and schedule.get("between")
+        and schedule["between"].get("days")
+        and schedule["seconds"] % WEEK_SECONDS == 0
+    )
+
+
+def period_of(schedule: dict[str, Any] | None, at: datetime | None) -> str | None:
+    """The week a run started at ``at`` builds (its first day), for a weekly schedule; else None."""
+    if not is_weekly(schedule) or at is None:
+        return None
+    between = schedule["between"]
+    local = at.astimezone(ZoneInfo(between["tz"])).date()
+    return week_start(between["days"], local).isoformat()
+
+
+def _weekly_due(
+    conn: sqlite3.Connection, routine: Routine, schedule: dict[str, Any], now: datetime
+) -> tuple[bool, datetime, str]:
+    """Is a weekly schedule's week unbuilt? With when it is next due and the slot it claims.
+
+    Due for a week only when no run has built it (any run, by hand or scheduled,
+    whatever its outcome, counted by the week it recorded) and no run started
+    after now (the clock went back).
+    """
+    weeks = schedule["seconds"] // WEEK_SECONDS
+    current = date.fromisoformat(period_of(schedule, now) or now.date().isoformat())
+    oldest = current - timedelta(days=7 * (weeks - 1))
+    built: list[date] = []
+    ahead: list[datetime] = []
+    for row in conn.execute(
+        "SELECT period, started_at FROM routine_runs WHERE routine = ?", (routine.name,)
+    ).fetchall():
+        started = wake.parse_time(row["started_at"])
+        if started is not None and started > now:
+            ahead.append(started)
+        given = row["period"] or period_of(schedule, started)
+        try:
+            week = date.fromisoformat(given) if given else None
+        except ValueError:
+            week = None
+        if week is not None and oldest <= week <= current:
+            built.append(week)
+    tz = ZoneInfo(schedule["between"]["tz"])
+    if ahead:
+        start = date.fromisoformat(period_of(schedule, max(ahead)) or current.isoformat())
+        nxt = start + timedelta(days=7 * weeks)
+    elif built:
+        nxt = max(built) + timedelta(days=7 * weeks)
+    else:
+        return True, now, f"week:{current.isoformat()}"
+    target = datetime.combine(nxt, dtime(0, 0), tzinfo=tz).astimezone(UTC)
+    return False, max(target, now), f"week:{current.isoformat()}"
 
 
 def _slack(seconds: int) -> timedelta:
@@ -1858,7 +2183,10 @@ def due_status(
     since the last run started, scheduled or by hand (a tenth of the interval
     early, at most :data:`MAX_SLACK_SECONDS`, so a heartbeat on the same interval
     doesn't skip every other beat). A daily or longer schedule with a window counts
-    from when the window opened for the last run. ``next_at`` is when it will next
+    from when the window opened for the last run. A schedule of whole weeks on some
+    weekdays (:func:`is_weekly`) is due for a week only when no run has built that
+    week (:func:`_weekly_due`). ``slot`` names what a start claims (the week, or the
+    run it comes after), so two heartbeats start it once. ``next_at`` is when it will next
     be due (None while paused or a run is in progress). A run left waiting past its
     next scheduled run is closed as missed before this is asked (see
     :func:`_abandon_missed`).
@@ -1902,14 +2230,19 @@ def due_status(
         out["in_progress"] = {"run_id": busy["run_id"], "status": busy["status"]}
     every = timedelta(seconds=schedule["seconds"])
     started = wake.parse_time(last_row["started_at"]) if last_row is not None else None
-    if started is not None and schedule["between"] and every >= timedelta(days=1):
-        # A daily (or longer) windowed routine counts from the window its last run
-        # belonged to, so a late or by-hand run never pushes the next one out of
-        # tomorrow's window and skips a day.
-        started = window_opened(schedule["between"], started)
-    ready = started is None or now >= started + every - _slack(schedule["seconds"])
-    target = now if ready or started is None else started + every
+    if is_weekly(schedule):
+        ready, target, slot = _weekly_due(conn, routine, schedule, now)
+    else:
+        if started is not None and schedule["between"] and every >= timedelta(days=1):
+            # A daily (or longer) windowed routine counts from the window its last run
+            # belonged to, so a late or by-hand run never pushes the next one out of
+            # tomorrow's window and skips a day.
+            started = window_opened(schedule["between"], started)
+        ready = started is None or now >= started + every - _slack(schedule["seconds"])
+        target = now if ready or started is None else started + every
+        slot = f"after:{last_row['run_id'] if last_row is not None else 'none'}"
     target = next_open(schedule["between"], target)
+    out["slot"] = slot
     open_now = in_window(schedule["between"], now)
     if paused:
         out["reason"] = "paused"
@@ -1954,8 +2287,10 @@ def start_due(conn: sqlite3.Connection, now: datetime | None = None) -> list[dic
         try:
             routine = load(status["name"])
             given = routine.manifest["schedule"]["inputs"]
-            row = start_run(conn, routine, given, started_by="schedule")
+            row = start_run(conn, routine, given, started_by="schedule", slot=status.get("slot"))
             item["row"] = advance(conn, row["run_id"])
+        except SlotTaken:
+            continue  # another heartbeat started this one; it is not started twice
         except RoutineError as exc:
             item["error"] = str(exc)
         except Exception as exc:  # noqa: BLE001 - one broken routine never stops the others
@@ -2024,8 +2359,22 @@ def describe_schedule(schedule: dict[str, Any]) -> str:
     words = every_words(schedule["seconds"])
     b = schedule.get("between")
     if b:
-        words += f", {clock_words(b['start'])} to {clock_words(b['end'])} {zone_words(b['tz'])}"
+        if b.get("days"):
+            words += f", {days_words(b['days'])}"
+        zone = zone_words(b["tz"]) + (" (this machine's time)" if b.get("local") else "")
+        words += f", {clock_words(b['start'])} to {clock_words(b['end'])} {zone}"
     return words[0].upper() + words[1:]
+
+
+def days_words(days: list[str]) -> str:
+    """``["mon", ..., "fri"]`` as "Monday to Friday"; ``["mon", "thu"]``, "Monday and Thursday"."""
+    at = [WEEKDAYS.index(d) for d in days]
+    names = [_DAY_NAMES[i] for i in at]
+    if len(at) >= 3 and at == list(range(at[0], at[0] + len(at))):
+        return f"{names[0]} to {names[-1]}"
+    if len(names) == 1:
+        return f"{names[0]}s only"
+    return ", ".join(names[:-1]) + f" and {names[-1]}"
 
 
 def schedule_zone(schedule: dict[str, Any] | None) -> str | None:
@@ -2036,14 +2385,17 @@ def schedule_zone(schedule: dict[str, Any] | None) -> str | None:
 
 
 def relative_words(at: datetime, now: datetime | None = None) -> str:
-    """ "in 14 minutes", "3 hours ago", "in under a minute", "just now"."""
+    """ "in 14 minutes", "45 hours ago", "in 3 days", "in under a minute", "just now".
+
+    Hours up to two days, so 45 hours is never "1 day".
+    """
     now = now or datetime.now(UTC)
     seconds = int((at - now).total_seconds())
     future, span = seconds > 0, abs(seconds)
     if span < 60:
         return "in under a minute" if future else "just now"
-    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
-        if span >= size:
+    for unit, size, least in (("day", 86400, 2 * 86400), ("hour", 3600, 3600), ("minute", 60, 60)):
+        if span >= least:
             n = span // size
             text = f"{n} {unit}{'s' if n != 1 else ''}"
             return f"in {text}" if future else f"{text} ago"

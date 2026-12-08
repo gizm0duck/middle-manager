@@ -31,8 +31,12 @@ template:
 The record of what was offered is the ledger, :data:`LEDGER` in
 ``<MM_HOME>/routines/``. It is read strictly: a ledger that exists but cannot be
 read or is malformed installs nothing and changes nothing, and every line names
-it. It is replaced whole (a temporary file and a rename), under an exclusive lock
-on the routines folder that the whole install holds. An install records its
+it. Every write is copied into the state database too (``app_meta``,
+:data:`MIRROR_KEY`), so a ledger file that is deleted, or replaced by an older
+one, never brings a removed routine back: what the database remembers is read
+under the file, and the next install writes the file whole again. It is replaced
+whole (a temporary file and a rename), under an exclusive lock on the routines
+folder that the whole install holds. An install records its
 intent first, then puts the folder in place, then completes the record; a failure
 at any step takes the folder back out, so no routine is live that the record does
 not hold. A process killed between the folder and the record leaves an intent and
@@ -47,7 +51,16 @@ A template with a ``schedule`` runs unattended. In a new home (``mm setup`` in a
 home that held no configuration, no database and no routines folder) it is
 installed active and its line says when it first runs; in every other case,
 ``mm routine install`` included, it is installed with its schedule paused, so an
-update never switches a routine on without the user.
+update never switches a routine on without the user. Every template says
+``"shipped": true`` in its ``routine.json``, and a shipped copy runs only on a
+recorded "on": its ``state/`` must say ``"paused": false`` in so many words, which
+only a new home's install and ``mm routine resume`` write. With nothing readable
+there it is paused, and ``mm routine due`` says so once
+(:func:`routines.schedule_state`).
+
+:func:`remove` (``mm routine remove NAME``) takes any routine out of the home: its
+folder is moved aside to ``<MM_HOME>/removed-routines/``, its run history stays,
+and a shipped one stays removed.
 """
 
 from __future__ import annotations
@@ -66,6 +79,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from middle_manager.command_center import routines
 from middle_manager.paths import db_path
@@ -87,6 +101,10 @@ MARKER = "mm-template.json"
 LEDGER = "shipped.json"
 #: A ledger entry's ``state``.
 INSTALLING, INSTALLED, OFFERED = "installing", "installed", "offered"
+#: Where the ledger is copied in the state database's ``app_meta``.
+MIRROR_KEY = "routines.shipped"
+#: Where ``mm routine remove`` puts a routine's folder, in the home.
+REMOVED = "removed-routines"
 #: The folder an install stages a copy in, beside the routines.
 _STAGING = re.compile(r"^\.[a-z0-9][a-z0-9-]{0,47}\.[0-9a-f]{8}\.(installing|removing)$")
 
@@ -171,7 +189,13 @@ def _load_template(folder: Path) -> Template:
                 f"{', '.join(TEMPLATE_FILES)} and scripts/ (no state/, runs/ or database)"
             )
         spec = json.loads((folder / "routine.json").read_text(encoding="utf-8"))
-        manifest = routines.validate(spec, folder)
+        checked = routines.validate(spec, folder)
+        if not checked.get("shipped"):
+            raise routines.RoutineError(
+                'its routine.json does not say "shipped": true, which every template says '
+                "so that its copy runs only on a recorded resume"
+            )
+        manifest = checked
         sha = digest(folder)
     except ValueError as exc:
         problem = f"routine.json is not valid JSON: {exc}"
@@ -214,11 +238,17 @@ def ledger() -> dict[str, Any]:
     """Every template this home was offered: name to its entry.
 
     An entry is ``{"state", "digest", "at"}`` with ``state`` one of
-    :data:`INSTALLING`, :data:`INSTALLED` and :data:`OFFERED`; an entry that is not
-    an object still records that the template was offered. A missing ledger is
-    empty; one that exists but cannot be read, or is not ``{"installed": {...}}``,
-    raises :class:`LedgerUnreadable`.
+    :data:`INSTALLING`, :data:`INSTALLED` and :data:`OFFERED`; an entry that is
+    not an object still records that
+    the template was offered. The file's entries are laid over the copy in the
+    database, so a missing ledger is what the database remembers (nothing, in a
+    home that never had one); one that exists but cannot be read, or is not
+    ``{"installed": {...}}``, raises :class:`LedgerUnreadable`.
     """
+    return {**(_mirror_read() or {}), **_file_ledger()}
+
+
+def _file_ledger() -> dict[str, Any]:
     path = _ledger_path()
     try:
         text = path.read_text(encoding="utf-8")
@@ -249,7 +279,45 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def _write_ledger(entries: dict[str, Any]) -> None:
+    """Replace the ledger whole, then its copy in the database; either failing raises OSError."""
     _write_json(_ledger_path(), {"installed": entries})
+    _mirror_write(entries)
+
+
+def _mirror_read() -> dict[str, Any] | None:
+    """The ledger's copy in the database, read-only; None when there is none or it can't be read."""
+    path = db_path()
+    if not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (MIRROR_KEY,)).fetchone()
+        finally:
+            conn.close()
+        data = json.loads(row[0]) if row and row[0] else None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _mirror_write(entries: dict[str, Any]) -> None:
+    from middle_manager.state import init_db
+
+    try:
+        conn = init_db()
+        try:
+            conn.execute(
+                "INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                "updated_at = excluded.updated_at",
+                (MIRROR_KEY, json.dumps(entries), routines.now_iso()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise OSError(f"the copy of {LEDGER} in {db_path()} could not be written ({exc})") from exc
 
 
 def _state(entry: Any) -> str:
@@ -303,14 +371,17 @@ def _plain(exc: BaseException) -> str:
 
 
 def _schedule_words(manifest: dict[str, Any], active: bool, now: datetime) -> str:
+    """What an installed line says: when it runs (or that it is paused), and how to stop it."""
     schedule = manifest.get("schedule")
     name = manifest["name"]
+    remove = f"`mm routine remove {name}` takes it out."
     if not schedule:
-        return f"It has no schedule: it runs only when started (`mm routine run {name}`)."
+        return f"It has no schedule: it runs only when started (`mm routine run {name}`). {remove}"
     words = routines.describe_schedule(schedule)
     if not active:
         return (
-            f"Its schedule ({words}) is paused, so nothing runs until `mm routine resume {name}`."
+            f"Its schedule ({words}) is paused, so nothing runs until "
+            f"`mm routine resume {name}`. {remove}"
         )
     tz = routines.schedule_zone(schedule)
     first = routines.next_open(schedule["between"], now)
@@ -322,7 +393,8 @@ def _schedule_words(manifest: dict[str, Any], active: bool, now: datetime) -> st
         when = "at the next heartbeat"
     return (
         f"It runs on a schedule, {words[0].lower() + words[1:]}; the first run is {when}, "
-        f"while a manager session's heartbeat runs. `mm routine pause {name}` stops it."
+        f"while a manager session's heartbeat runs. What it does: {manifest['goal']} "
+        f"`mm routine pause {name}` stops it; {remove}"
     )
 
 
@@ -342,6 +414,15 @@ def _ran_before(name: str) -> bool:
     except sqlite3.Error:
         return False
     return row is not None
+
+
+def _was_removed(name: str) -> bool:
+    """Did ``mm routine remove`` move a routine of this name aside in this home?"""
+    pattern = re.compile(rf"^{re.escape(name)}-\d{{8}}T\d{{6}}Z(-[0-9a-f]{{4}})?$")
+    try:
+        return any(p.is_dir() and pattern.match(p.name) for p in removed_dir().iterdir())
+    except OSError:
+        return False
 
 
 def _add(name: str) -> str:
@@ -402,6 +483,15 @@ def _decide(
             )
             return Outcome(t.name, "skipped", line)
         return Outcome(t.name, "skipped", f"{t.name}: skipped; not installed: {why}.")
+    if entry is None and not explicit and _was_removed(t.name):
+        # The record is gone from the file and the database, but `mm routine remove`
+        # left the folder aside: the user removed it, so it stays removed.
+        line = (
+            f"{t.name}: skipped; you removed it (it is in {removed_dir()}), so it stays "
+            f"removed ({_add(t.name)} back)."
+        )
+        record = {"state": INSTALLED, "digest": "", "at": at}
+        return Outcome(t.name, "skipped", line, record)
     if not explicit and _ran_before(t.name):
         why = (
             f"a routine named {t.name} ran here before and its history is kept, so the "
@@ -510,6 +600,11 @@ def install(
         results: list[Outcome] = []
         if readable:
             results += _clean_leftovers()
+            kept = _mirror_read()
+            if kept and not _ledger_path().exists():
+                # The file was deleted; the database still knows what was offered.
+                with contextlib.suppress(OSError):
+                    _write_ledger(ledger())
         for t, outcome in plan(root, enable_schedules=enable_schedules, now=now, names=names):
             try:
                 if outcome.action == "installed":
@@ -560,6 +655,7 @@ def _copy(t: Template, *, enable_schedules: bool, now: datetime) -> None:
         with contextlib.suppress(OSError):
             _write_ledger(entries)
 
+    scheduled = bool(t.manifest and t.manifest.get("schedule"))
     done[t.name] = {"state": INSTALLING, "digest": t.digest, "at": at}
     _write_ledger(done)  # 1. the intent; a failure here leaves nothing on disk
     placed = False
@@ -576,10 +672,12 @@ def _copy(t: Template, *, enable_schedules: bool, now: datetime) -> None:
             staging / "state" / MARKER,
             {"template": t.name, "digest": t.digest, "installed_at": at},
         )
-        if t.manifest and t.manifest.get("schedule") and not enable_schedules:
+        if scheduled:
+            # A shipped routine runs only on a recorded "on": a new home's install
+            # writes it, every other install writes the pause (routines.schedule_state).
             _write_json(
                 staging / "state" / routines.SCHEDULE_STATE,
-                {"paused": True, "changed_at": at, "changed_by": "install"},
+                {"paused": not enable_schedules, "changed_at": at, "changed_by": "install"},
             )
         if folder.exists() or folder.is_symlink():
             raise routines.RoutineError(f"a routine {t.name!r} appeared while installing")
@@ -597,3 +695,90 @@ def _copy(t: Template, *, enable_schedules: bool, now: datetime) -> None:
         shutil.rmtree(staging, ignore_errors=True)
         restore()
         raise
+
+
+# --------------------------------------------------------------------------- removing
+
+
+def removed_dir() -> Path:
+    """Where ``mm routine remove`` moves a routine's folder: beside the routines, in the home."""
+    return routines.routines_dir().parent / REMOVED
+
+
+def _says_shipped(folder: Path) -> bool:
+    """Does the copy's own ``routine.json`` say it is a shipped routine (state/ may be gone)?"""
+    try:
+        spec = json.loads((folder / "routine.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(spec, dict) and spec.get("shipped") is True
+
+
+def remove(conn: sqlite3.Connection, name: str, *, now: datetime | None = None) -> list[str]:
+    """Take a routine out of this home; the lines that say what happened.
+
+    Its folder is moved to :func:`removed_dir` (``<name>-<UTC time>``), so nothing
+    is deleted (deleting it is the user's); its run history stays in the database;
+    once the folder has moved, a run waiting on the manager is closed as set aside.
+    A shipped routine's ledger entry stays, so no install brings it back
+    (``mm routine install NAME`` does, on purpose). Everything is checked and done
+    under the routines lock: refused while a run of it is running its scripts (a
+    run left "running" by a process that went away is closed first).
+    """
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    if not isinstance(name, str) or not routines.NAME.match(name):
+        raise routines.RoutineError(f"no routine {name!r} (see `mm routine list`)")
+    folder = routines.routines_dir() / name
+    if folder.is_symlink():
+        raise routines.RoutineError(
+            f"{name} is a link to {os.readlink(folder)}, not a routine folder of this home; "
+            "remove the link yourself if you mean to (its target is left alone)"
+        )
+    if not folder.is_dir():
+        raise routines.RoutineError(f"no routine {name!r} (see `mm routine list`)")
+    lines: list[str] = []
+    with _locked():
+        if not folder.is_dir() or folder.is_symlink():
+            raise routines.RoutineError(f"no routine {name!r} (see `mm routine list`)")
+        with contextlib.suppress(routines.RoutineError):
+            routines._abandon_stale(conn, routines.load(name))
+        busy = routines.running_run(conn, name)
+        if busy is not None:
+            raise routines.RoutineBusy(
+                f"{name} is running its scripts (run {busy['run_id']}); remove it when that ends"
+            )
+        came = origin(folder)
+        if came is None and _says_shipped(folder) and name in {t.name for t in shipped()}:
+            came = {"template": name}
+        entries = ledger()
+        dest = removed_dir() / f"{name}-{now.strftime('%Y%m%dT%H%M%SZ')}"
+        if dest.exists():
+            dest = dest.with_name(f"{dest.name}-{secrets.token_hex(2)}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(folder, dest)
+        if came and came.get("template") == name:
+            entry = entries.get(name)
+            if not isinstance(entry, dict) or _state(entry) != INSTALLED:
+                entries[name] = {
+                    "state": INSTALLED,
+                    "digest": came.get("digest", ""),
+                    "at": came.get("installed_at", now.isoformat(timespec="seconds")),
+                }
+                _write_ledger(entries)
+            lines.append(
+                f"{name} was shipped with Middle Manager; it stays removed through updates "
+                f"(`mm routine install {name}` adds it back)"
+            )
+        waiting = conn.execute(
+            "SELECT run_id FROM routine_runs WHERE routine = ? AND status = 'waiting'", (name,)
+        ).fetchall()
+        for row in waiting:
+            routines.set_aside(conn, row["run_id"], "the routine was removed")
+            lines.append(f"run {row['run_id']} was waiting on you; it is closed as set aside")
+    runs = routines.run_count(conn, name)
+    kept = f"; its {runs} run(s) stay in the history" if runs else ""
+    return [
+        f"{name} removed: its folder was moved to {dest}{kept}. Nothing was deleted; "
+        "delete that folder yourself when you no longer want it",
+        *lines,
+    ]
