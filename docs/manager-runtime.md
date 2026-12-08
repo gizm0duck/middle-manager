@@ -1022,10 +1022,13 @@ that see one slice with no context.
   follows the forge: every push mm makes records the commit in the database,
   first as intended and then as put there (end of turn, `mm task push`,
   delivery, a confirmed branch update), and any other tip of the task's branch
-  (as `ls-remote` reads it, never a ref in the slot) is fetched and gated,
-  whoever put it there. Once the gate has read it, one event says the branch
-  moved on the forge outside mm, and says the commits are in this worker's
-  history only when they are (`worker_pushed`; otherwise
+  (as `ls-remote` reads it, by its exact name, never a ref in the slot; a ref
+  name that is not UTF-8 is read as the bytes it is and never fails the read)
+  is fetched and gated, whoever put it there. Once the gate has read it, one
+  event says the branch moved on the forge outside mm, names the commits it
+  adds over the forge's own default branch (not the slot's tracking ref, which
+  the worker can move), and says the commits are in this worker's history only
+  when they are (`worker_pushed`; otherwise
   `branch_moved_outside_mm`, which is also what a person's push the worker
   fetched is). `mm status` and `mm health` name it until `mm task seen-push
   <id>`, except a clean move of commits not in the worker's history (a cascade,
@@ -1038,9 +1041,13 @@ that see one slice with no context.
   fails; `mm status` and `mm health` name it, and the heartbeat says it once,
   then daily. Before every forge read and push mm compares the slot's resolved
   fetch and push URL with the forge it recorded: a rewrite in the slot's own
-  configuration (`url.<x>.insteadOf`, `pushInsteadOf`, `pushurl`) is not
-  followed; one `forge_route_changed` event, the turn stops, and health names
-  it until seen. What the end of the turn does not see: a push to **another
+  configuration (the base clone's and the worktree's, and the files they
+  include: `url.<x>.insteadOf`, `pushInsteadOf`, `pushurl`) is not followed;
+  one `forge_route_changed` event, the turn stops, and health names it until
+  seen. A rewrite from the user's own configuration (global or system, by
+  whatever include, `includeIf "gitdir:..."` too) is theirs and is followed,
+  as git reads it in that slot; a mismatch is worked out again from scratch
+  before it counts, so a rewrite the user just added is not a changed route. What the end of the turn does not see: a push to **another
   branch name or a tag**, a push to **another repository** (a second clone
   pushing the task's own branch is seen, as a move outside mm), and a secret
   pushed and then **covered by a clean force-push inside one turn**: the forge

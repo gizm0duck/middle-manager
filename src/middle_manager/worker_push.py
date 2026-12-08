@@ -38,23 +38,28 @@ Two layers stand in the way.
 2. **The gate follows the forge; blame follows the history** (:func:`check`).
    Every push mm makes records the commit first as intended, then as put on the
    forge; the records are in the database, never in a ref. At the end of every
-   turn, a tip of the task's branch on the forge (``ls-remote``) that mm did not
-   record is fetched and the secret and size gate runs over it, whoever put it
-   there. Once the gate has read it, one event says the branch moved on the forge
-   outside mm, and adds that the commits are in this worker's history only when
-   they are (``worker_pushed``; otherwise ``branch_moved_outside_mm``). A secret
-   found there is already on the forge: the turn stops, the line says to rotate
-   it, and a to-do is opened. ``mm status`` and ``mm health`` show the event
-   until a person runs ``mm task seen-push``; a clean move of commits not in the
-   worker's history (a cascade, a person's push) is one event and one heartbeat
-   line. A forge that cannot be read, or a tip the gate cannot read, leaves the
-   check owed: the tip is not recorded, mm's own push and delivery of the branch
-   wait for as long as it is owed (:func:`before_push`), and the heartbeat says so
-   once, then daily.
+   turn, a tip of the task's branch on the forge (``ls-remote``, the exact ref
+   name only) that mm did not record is fetched and the secret and size gate runs
+   over it, whoever put it there. Once the gate has read it, one event says the
+   branch moved on the forge outside mm, and adds that the commits are in this
+   worker's history only when they are (``worker_pushed``; otherwise
+   ``branch_moved_outside_mm``). A secret found there is already on the forge:
+   the turn stops, the line says to rotate it, and a to-do is opened.
+   ``mm status`` and ``mm health`` show the event until a person runs
+   ``mm task seen-push``; a clean move of commits not in the worker's history (a
+   cascade, a person's push) is one event and one heartbeat line. A forge that
+   cannot be read, or a tip the gate cannot read, leaves the check owed: the tip
+   is not recorded, mm's own push and delivery of the branch wait for as long as
+   it is owed (:func:`before_push`), and the heartbeat says so once, then daily.
+
+   The commits an event names are those the tip adds over the forge's default
+   branch, read from the forge too (a worker can move the slot's tracking ref).
 
    Every forge read and push first compares the slot's resolved fetch and push
    URL with the forge mm recorded (:func:`repos.forge_route_problem`); a rewrite in
-   the slot's own configuration is not followed: one event, and the turn stops.
+   the slot's own configuration (the base clone's and the worktree's, and what
+   they include) is not followed: one event, and the turn stops. A rewrite from
+   the user's own configuration, by whatever include, is followed.
 
    What it does not see: a push to another branch name or a tag, a push to
    another repository, and a secret pushed and then covered by a clean force-push
@@ -452,7 +457,8 @@ def forget(conn, task_id: int) -> None:
     worktree = task["worktree_path"] if task is not None else None
     if worktree and os.path.isdir(worktree):
         with contextlib.suppress(Exception):
-            _git(worktree, "update-ref", "-d", _forge_ref(task_id))
+            for ref in (_forge_ref(task_id), f"{_forge_ref(task_id)}-default"):
+                _git(worktree, "update-ref", "-d", ref)
 
 
 def _watched_tasks(conn) -> tuple[set[int], set[int]]:
@@ -853,8 +859,10 @@ def _settle(conn, task, tip: str) -> None:
 
 
 def _git(worktree: str, *args: str) -> subprocess.CompletedProcess | None:
+    # A ref name or reflog message need not be UTF-8 (git holds bytes): one that
+    # is not reads with a replacement character, and never makes the check raise.
     try:
-        return git_door.run([*args], cwd=worktree, timeout=_GIT_SECONDS)
+        return git_door.run([*args], cwd=worktree, timeout=_GIT_SECONDS, errors="replace")
     except subprocess.TimeoutExpired:
         return None
 
@@ -868,14 +876,18 @@ def _present(worktree: str, sha: str) -> bool:
     return proc is not None and proc.returncode == 0
 
 
-def _fetch(worktree: str, remote: str, branch: str, task_id: int) -> str | None:
+def _fetch(
+    worktree: str, remote: str, branch: str, task_id: int, *, default: str | None = None
+) -> str | None:
     """Fetch the forge's tip of ``branch``; what landed in mm's ref, or None.
 
     The ref is only where the fetch lands: what the forge holds is the tip
     ``ls-remote`` read, and the caller uses that (a hook in the slot's repository
-    can move this ref).
+    can move this ref). ``default`` names the default branch to bring in by the
+    same fetch, for the commits an event names to be counted from it.
     """
     ref = _forge_ref(task_id)
+    also = [f"+refs/heads/{default}:{ref}-default"] if default and default != branch else []
     proc = _git(
         worktree,
         "fetch",
@@ -884,6 +896,7 @@ def _fetch(worktree: str, remote: str, branch: str, task_id: int) -> str | None:
         "--no-write-fetch-head",
         remote,
         f"+refs/heads/{branch}:{ref}",
+        *also,
     )
     if proc is None or proc.returncode != 0:
         return None
@@ -949,7 +962,7 @@ def _fetched(worktree: str, tip: str) -> bool:
         return False
     path = Path(worktree, where.stdout.strip())
     try:
-        heads = [line.split("\t", 1)[0] for line in path.read_text().splitlines()]
+        heads = [line.split("\t", 1)[0] for line in path.read_text(errors="replace").splitlines()]
     except OSError:
         return False
     for sha in heads:
@@ -961,18 +974,19 @@ def _fetched(worktree: str, tip: str) -> bool:
 
 
 def _commits(
-    worktree: str, tip: str, known: set[str], remote: str, default: str
+    worktree: str, tip: str, known: set[str], default_tip: str | None
 ) -> tuple[list[dict], bool]:
-    """The commits ``tip`` has that no known tip and the default branch have.
+    """The commits ``tip`` has that no known tip and the forge's default branch have.
 
-    The second value is False when there are none to name and the tip itself is
-    named instead (a push of a commit the default branch already holds).
+    ``default_tip`` is the default branch as the forge holds it (``ls-remote``),
+    never the local tracking ref, which a worker can move onto its own tip to
+    shrink the count. The second value is False when there are none to name and
+    the tip itself is named instead (a push of a commit the default branch
+    already holds).
     """
     exclude = [sha for sha in sorted(known) if _present(worktree, sha)]
-    tracking = f"refs/remotes/{remote}/{default}"
-    has = _git(worktree, "rev-parse", "--verify", "--quiet", tracking)
-    if has is not None and has.returncode == 0:
-        exclude.append(tracking)
+    if default_tip and _present(worktree, default_tip):
+        exclude.append(default_tip)
     proc = _git(
         worktree,
         "log",
@@ -1027,15 +1041,18 @@ def check(conn, task_id: int) -> Noticed | None:
         return None
     was_owed = owed(conn, task_id)
     known = known_tips(conn, task_id)
-    if tip and tip not in known:
-        # Fetched so the gate can read it; the tip stays what ls-remote said.
-        _fetch(worktree, remote, branch, task_id)
     if not tip or tip in known:
         if was_owed:
             _settle(conn, task, tip)
         return None
+    # The commits named are counted from the forge's default branch, read here
+    # (only when the branch moved) and fetched with the tip when the slot lacks it.
     default = repos.recorded_default_branch(conn, task["repo_id"])
-    commits, own = _commits(worktree, tip, known, remote, default)
+    default_tip = turn_end._remote_tip(worktree, remote, default) if default else None
+    missing = bool(default_tip) and not _present(worktree, default_tip or "")
+    # Fetched so the gate can read it; the tip stays what ls-remote said.
+    _fetch(worktree, remote, branch, task_id, default=default if missing else None)
+    commits, own = _commits(worktree, tip, known, default_tip)
     in_history = _from_this_worktree(worktree, tip)
     pulled = (
         in_history
