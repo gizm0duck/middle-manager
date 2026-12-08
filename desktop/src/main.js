@@ -2,8 +2,7 @@
 // Middle Manager for macOS: a window onto the Command Center that mm already serves.
 //
 // On launch it finds mm, uses the Command Center if it is up or starts `mm app serve`
-// as its own child (stopped again on quit), signs in with a one-time `mm app link`,
-// and shows the page. It never starts or stops the supervisor. When a step fails it
+// as its own child (stopped again on quit), and shows the page. It never starts or stops the supervisor. When a step fails it
 // says, in a native dialog, what to run.
 
 const {
@@ -286,7 +285,7 @@ async function start() {
         },
       });
       origin = reached.origin;
-      await win.webContents.loadURL(reached.link);
+      await win.webContents.loadURL(reached.url);
       return;
     } catch (err) {
       const known = err instanceof launch.LaunchError;

@@ -1,5 +1,5 @@
 'use strict';
-// How the desktop app finds mm, reaches the Command Center and signs in. Nothing here
+// How the desktop app finds mm and reaches the Command Center. Nothing here
 // touches Electron, so `npm test` runs it with plain Node.
 
 const { execFile, spawn } = require('node:child_process');
@@ -173,18 +173,16 @@ function loginShellEnv(shellBin, run = execFile) {
 }
 
 /**
- * What ``mm app link`` said: its first line is always the Command Center's URL; a
- * ``/login?code=`` line means it is up and signed a link; otherwise it is off or down.
+ * What ``mm app --no-open`` said: its first line is always the Command Center's URL,
+ * then a line when it is off or not running; the URL alone means it is up.
  */
-function parseLink(stdout) {
+function parseStatus(stdout) {
   const lines = String(stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
   const url = lines.find((l) => /^http:\/\/(127\.0\.0\.1|localhost):\d+\/$/.test(l)) || null;
-  const link = lines.find((l) => /^http:\/\/(127\.0\.0\.1|localhost):\d+\/login\?code=[\w-]+$/.test(l)) ||
-    null;
-  let state = 'down';
-  if (link) state = 'up';
-  else if (lines.some((l) => l.includes('turned off'))) state = 'off';
-  return { url, link, state };
+  let state = 'up';
+  if (lines.some((l) => l.startsWith('the Command Center is off'))) state = 'off';
+  else if (!url || lines.some((l) => l.startsWith('not running'))) state = 'down';
+  return { url, state };
 }
 
 /** The Command Center's origin, which is all the window may show. */
@@ -259,8 +257,8 @@ function tail(text, n = 6) {
 }
 
 /**
- * Reach a signed-in Command Center: use the one that is up, or start ``mm app serve``
- * as a child of the app. Resolves ``{origin, link, child}`` (``child`` is null when the
+ * Reach the Command Center: use the one that is up, or start ``mm app serve`` as a
+ * child of the app. Resolves ``{origin, url, child}`` (``child`` is null when the
  * Command Center was already up) or rejects with a :class:`LaunchError`. ``onStep`` hears
  * each step as it begins, by its key in :data:`STEPS`.
  */
@@ -269,20 +267,20 @@ async function connect({
   onStep = () => {},
 }) {
   onStep('reach');
-  const first = await runMm(bin, ['app', 'link'], env, run);
+  const first = await runMm(bin, ['app', '--no-open'], env, run);
   if (!first.ok && !first.stdout) {
     throw new LaunchError('mm didn\'t run',
-      `${bin} app link failed:\n${tail(first.stderr) || `exit ${first.code}`}\n\n` +
-      'Run `mm app link` in a terminal to see why.');
+      `${bin} app --no-open failed:\n${tail(first.stderr) || `exit ${first.code}`}\n\n` +
+      'Run `mm app --no-open` in a terminal to see why.');
   }
-  let said = parseLink(first.stdout);
+  const said = parseStatus(first.stdout);
   if (said.state === 'off') {
     throw new LaunchError('The Command Center is turned off',
       'Set [app] enabled = true in config.toml under your MM_HOME, then try again.');
   }
   if (!said.url) {
     throw new LaunchError('mm didn\'t say where the Command Center is',
-      `\`mm app link\` printed:\n${tail(first.stdout + first.stderr)}\n\nRun it in a terminal to see why.`);
+      `\`mm app --no-open\` printed:\n${tail(first.stdout + first.stderr)}\n\nRun it in a terminal to see why.`);
   }
   const origin = originOf(said.url);
   let child = null;
@@ -309,15 +307,8 @@ async function connect({
       }
       await new Promise((r) => setTimeout(r, 250));
     }
-    const again = await runMm(bin, ['app', 'link'], env, run);
-    said = parseLink(again.stdout);
   }
-  if (!said.link || originOf(said.link) !== origin) {
-    if (child) signal(child, 'SIGTERM');
-    throw new LaunchError('Couldn\'t sign in to the Command Center',
-      'Run `mm app link` in a terminal; it should print a one-time sign-in link.');
-  }
-  return { origin, link: said.link, child };
+  return { origin, url: said.url, child };
 }
 
 /** Send ``sig`` to the child's whole process group, else to the child alone. */
@@ -368,5 +359,5 @@ function stopChild(child, graceMs = 3000) {
 module.exports = {
   LaunchError, MM_BIN_ENV, STEPS, cleanSections, connect, findMm, isExternal, isLocal, menuTitle,
   notFound, withMmPath,
-  loginShellEnv, mmEnv, onPath, originOf, parseLink, readSettings, repoAround, signal, stopChild,
+  loginShellEnv, mmEnv, onPath, originOf, parseStatus, readSettings, repoAround, signal, stopChild,
 };
