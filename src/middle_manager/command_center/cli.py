@@ -120,6 +120,20 @@ def add_parsers(sub) -> None:
     rsub = rt.add_subparsers(dest="routine_cmd", required=True)
     rlist = rsub.add_parser("list", help="every routine on this machine")
     rlist.add_argument("--json", action="store_true")
+    rinst = rsub.add_parser(
+        "install",
+        help="install the routines Middle Manager ships that this home lacks and never had "
+        "(never overwrites; a scheduled one is installed paused)",
+    )
+    rinst.add_argument(
+        "names",
+        nargs="*",
+        help="install only these, on purpose: one offered before (removed, or left out for "
+        "a routine of your own) is installed again if its folder is absent",
+    )
+    rinst.add_argument(
+        "--dry-run", action="store_true", help="print the same lines and write nothing"
+    )
     rshow = rsub.add_parser("show", help="one routine: its steps, inputs, view and last runs")
     rshow.add_argument("name")
     rshow.add_argument("--json", action="store_true")
@@ -768,16 +782,37 @@ def _print_run(row, routine, as_json: bool) -> None:
         print(f"logs: {Path(row['run_dir']) / 'logs'}")
 
 
+def _cmd_routine_install(args: argparse.Namespace) -> int:
+    """`mm routine install`: never switches a schedule on, and a dry run creates nothing."""
+    from middle_manager.command_center import routine_templates
+
+    outcomes = routine_templates.install(dry_run=args.dry_run, names=args.names or None)
+    if not outcomes:
+        print("Middle Manager ships no routines yet")
+    for outcome in outcomes:
+        print(f"{'dry run: ' if args.dry_run else ''}routine {outcome.line}")
+    # A template that did not install is its line; the home being in the way is a failure.
+    return 1 if any(o.action == "blocked" for o in outcomes) else 0
+
+
 def _cmd_routine(args: argparse.Namespace) -> int:
     from middle_manager.command_center import routines, server
     from middle_manager.config import app_policy
     from middle_manager.state import init_db
 
+    if args.routine_cmd == "install":
+        try:
+            return _cmd_routine_install(args)
+        except routines.RoutineError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
     conn = init_db()
     base = server.url(app_policy().port).rstrip("/")
     try:
         cmd = args.routine_cmd
         if cmd == "list":
+            from middle_manager.command_center import routine_templates
+
             found = routines.list_routines()
             if args.json:
                 out = []
@@ -790,6 +825,7 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                             "problem": problem,
                             "last_run": _run_dict(last[0]) if last else None,
                             "schedule": _schedule_dict(conn, routine) if routine else None,
+                            "shipped": routine_templates.origin(routines.routines_dir() / name),
                         }
                     )
                 print(json.dumps(out, indent=2))
@@ -805,6 +841,13 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                     f"last run {last[0]['status']} {last[0]['started_at']}" if last else "never run"
                 )
                 print(f"{name}: {routine.title} ({tail})")
+                came = routine_templates.origin(routine.folder)
+                if came:
+                    since = str(came.get("installed_at", ""))[:10]
+                    print(
+                        f"  shipped with Middle Manager (template {came['template']}, "
+                        f"version {str(came.get('digest', ''))[:12]}, installed {since})"
+                    )
                 words = _schedule_text(conn, routine)
                 if words:
                     print(f"  {words}")

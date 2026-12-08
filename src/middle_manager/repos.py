@@ -369,46 +369,118 @@ class ForgeRouteChanged(RepoError):
 
 #: How long what the user's own configuration makes of a forge URL is kept.
 _ROUTE_SECONDS = 60.0
-_routes: dict[str, tuple[float, str | None, str | None]] = {}
+_routes: dict[tuple, tuple[float, str | None, str | None]] = {}
+
+#: The scopes of a slot's own configuration: the base clone's ``config`` and the
+#: worktree's ``config.worktree``, with every file they include. Anything else
+#: git reads (the user's global and system files, and whatever they include, by
+#: ``includeIf`` too) is the user's.
+_SLOT_SCOPES = frozenset({"local", "worktree"})
+
+#: The keys that rewrite a URL: ``url.<base>.insteadOf`` and ``.pushInsteadOf``.
+_REWRITES = r"^url\..*\.(insteadof|pushinsteadof)$"
 
 
-def _resolved(cwd: str, remote: str) -> tuple[str | None, str | None]:
+def _resolved(
+    cwd: str, remote: str, env: dict[str, str] | None = None
+) -> tuple[str | None, str | None]:
     """The fetch and push URL git resolves for ``remote`` in ``cwd``, rewrites applied."""
     found: list[str | None] = []
     for extra in ([], ["--push"]):
-        rc, out, _err = _git_ok(
-            ["remote", "get-url", *extra, remote], cwd=cwd, timeout=REMOTE_READ_SECONDS
-        )
-        found.append(out or None if rc == 0 else None)
+        try:
+            proc = git_door.run(
+                ["remote", "get-url", *extra, remote],
+                cwd=cwd,
+                env=env,
+                timeout=REMOTE_READ_SECONDS,
+                errors="replace",
+            )
+        except subprocess.TimeoutExpired:
+            found.append(None)
+            continue
+        found.append(proc.stdout.strip() or None if proc.returncode == 0 else None)
     return found[0], found[1]
 
 
-def _expected_route(forge_url: str) -> tuple[str | None, str | None]:
-    """What git makes of ``forge_url`` under the user's own configuration and no repository's.
+def _users_rewrites(cwd: str) -> tuple[tuple[str, str], ...] | None:
+    """The URL rewrites git applies in ``cwd`` from the user's own configuration.
 
-    A user's global ``insteadOf`` or ``pushInsteadOf`` (https to ssh, a mirror) is
-    theirs, and applies to mm's git too; only a rewrite in the slot is compared.
-    Read in an empty repository made for it, and kept a minute.
+    Asked in the slot itself, so a rewrite the user's global file includes only
+    for some folders (``includeIf "gitdir:..."``) is read exactly as it applies
+    there. Each comes with its scope, and a rewrite from the slot's own scopes is
+    left out. ``()`` for none; None when git cannot say.
+    """
+    try:
+        proc = git_door.run(
+            ["config", "--show-scope", "-z", "--get-regexp", _REWRITES],
+            cwd=cwd,
+            timeout=REMOTE_READ_SECONDS,
+            errors="surrogateescape",
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if proc.returncode == 1:  # no such key anywhere
+        return ()
+    if proc.returncode != 0:
+        return None
+    fields = proc.stdout.split("\0")
+    found = []
+    for scope, entry in zip(fields[0::2], fields[1::2], strict=False):
+        key, _, value = entry.partition("\n")
+        if scope not in _SLOT_SCOPES and key:
+            found.append((key, value))
+    return tuple(found)
+
+
+def _quoted(text: str) -> str:
+    """``text`` as a quoted git configuration string."""
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    return f'"{escaped}"'
+
+
+def _expected_route(
+    forge_url: str, rewrites: tuple[tuple[str, str], ...], *, fresh: bool = False
+) -> tuple[str | None, str | None]:
+    """What git makes of ``forge_url`` under ``rewrites`` (the user's own) and nothing else.
+
+    A user's ``insteadOf`` or ``pushInsteadOf`` (https to ssh, a mirror) is theirs,
+    and applies to mm's git too; only a rewrite in the slot is compared. Read in
+    an empty repository made for it, with the user's rewrites as its only
+    configuration, and kept a minute unless ``fresh``.
     """
     import tempfile
     import time
 
     now = time.monotonic()
-    kept = _routes.get(forge_url)
-    if kept is not None and 0 <= now - kept[0] < _ROUTE_SECONDS:
+    key = (forge_url, rewrites)
+    kept = _routes.get(key)
+    if not fresh and kept is not None and 0 <= now - kept[0] < _ROUTE_SECONDS:
         return kept[1], kept[2]
     with tempfile.TemporaryDirectory(prefix="mm-route-") as scratch:
+        mine = os.path.join(scratch, "rewrites.gitconfig")
+        lines = []
+        for name, value in rewrites:
+            base, _, verb = name[len("url.") :].rpartition(".")
+            lines.append(f"[url {_quoted(base)}]\n\t{verb} = {_quoted(value)}\n")
+        with open(mine, "w", encoding="utf-8", errors="surrogateescape") as out:
+            out.write("".join(lines))
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": mine, "GIT_CONFIG_NOSYSTEM": "1"}
         # A work tree: git_door proves a write like `remote add` against one, and
         # refuses it in a bare repository (which left this answer always empty).
         probe = os.path.join(scratch, "probe")
-        rc, _out, _err = _git_ok(["init", "--quiet", probe], cwd=scratch)
-        if rc != 0:
-            return None, None
-        rc, _out, _err = _git_ok(["remote", "add", "forge", forge_url], cwd=probe)
-        if rc != 0:
-            return None, None
-        fetch, push = _resolved(probe, "forge")
-    _routes[forge_url] = (now, fetch, push)
+        steps = (
+            (["init", "--quiet", probe], scratch),
+            (["remote", "add", "forge", forge_url], probe),
+        )
+        for args, cwd in steps:
+            try:
+                proc = git_door.run(args, cwd=cwd, env=env, timeout=REMOTE_READ_SECONDS)
+            except subprocess.TimeoutExpired:
+                return None, None
+            if proc.returncode != 0:
+                return None, None
+        fetch, push = _resolved(probe, "forge", env)
+    _routes[key] = (now, fetch, push)
     return fetch, push
 
 
@@ -418,18 +490,32 @@ def forge_route_problem(worktree: str, remote: str, forge_url: str) -> str | Non
     git resolves a remote's fetch and push URL through the repository's own
     configuration (``url.<x>.insteadOf``, ``pushInsteadOf``, ``pushurl``, the URL
     itself), which a worker can write. Every forge read and push of mm's compares
-    both with what the recorded forge URL resolves to without that configuration.
+    both with what the recorded forge URL resolves to under the user's own
+    rewrites alone, as git reads them in the slot (an ``includeIf`` of theirs
+    included). A mismatch is worked out once more from scratch before it counts,
+    so a change the user just made is not read as the slot's.
     """
-    want_fetch, want_push = _expected_route(forge_url)
     got_fetch, got_push = _resolved(worktree, remote)
-    wrong = []
-    for what, got, want in (("fetch", got_fetch, want_fetch), ("push", got_push, want_push)):
-        # A remote the slot does not have leads nowhere: git refuses the read or the
-        # push itself, so only a URL that resolves elsewhere is a route to refuse.
-        if got is not None and not _same_remote(got, want or forge_url):
-            wrong.append(f"its {what} URL resolves to {got}")
-    if not wrong:
-        return None
+    rewrites = _users_rewrites(worktree)
+    wrong: list[str] = []
+    for fresh in (False, True):
+        if rewrites is None:
+            want_fetch = want_push = None
+        else:
+            want_fetch, want_push = _expected_route(forge_url, rewrites, fresh=fresh)
+        wrong = []
+        for what, got, want in (("fetch", got_fetch, want_fetch), ("push", got_push, want_push)):
+            # A remote the slot does not have leads nowhere: git refuses the read or
+            # the push itself, so only a URL that resolves elsewhere is a route to
+            # refuse.
+            if got is not None and not _same_remote(got, want or forge_url):
+                wrong.append(f"its {what} URL resolves to {got}")
+        if not wrong:
+            return None
+        if fresh:
+            break
+        got_fetch, got_push = _resolved(worktree, remote)
+        rewrites = _users_rewrites(worktree)
     return (
         f"the slot's remote {remote!r} no longer reaches the forge mm recorded ({forge_url}): "
         + "; ".join(wrong)

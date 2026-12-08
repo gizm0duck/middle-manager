@@ -2,7 +2,9 @@
 
 A routine is a folder on this machine, ``<MM_HOME>/routines/<name>/``. ``.mm/`` is
 gitignored and ``mm hygiene check`` refuses to commit a routine even when the
-ignore is bypassed, so a routine never leaves the installation. The folder holds:
+ignore is bypassed, so a user's routine never leaves the installation. Routines
+Middle Manager ships are templates in the repository, copied into a home once
+(see :mod:`routine_templates`). The folder holds:
 
 - ``routine.json``, the manifest, validated like a map spec (every problem at
   once, unknown fields refused). See :func:`validate`.
@@ -884,7 +886,11 @@ def list_routines() -> list[tuple[str, Routine | None, str | None]]:
     root = routines_dir()
     if not root.is_dir():
         return out
-    for folder in sorted(p for p in root.iterdir() if (p / "routine.json").is_file()):
+    for folder in sorted(
+        p for p in root.iterdir() if not p.name.startswith(".") and (p / "routine.json").is_file()
+    ):
+        # A dot folder is never a routine (no name starts with one): it is an install
+        # being staged, or left by one that was cut short.
         try:
             out.append((folder.name, load(folder.name), None))
         except RoutineError as exc:
@@ -1815,7 +1821,15 @@ def next_open(between: dict[str, str] | None, at: datetime) -> datetime:
     candidate = datetime.combine(day, start, tzinfo=tz)
     if candidate <= local:
         candidate = datetime.combine(day + timedelta(days=1), start, tzinfo=tz)
-    return candidate.astimezone(UTC)
+    opens = candidate.astimezone(UTC)
+    # A start inside the hour the clocks skip does not exist; the window opens when the
+    # clocks jump past it, which is up to that much earlier than the naive reading.
+    earliest = max(at.astimezone(UTC), opens - timedelta(hours=3))
+    while opens - timedelta(minutes=1) >= earliest and in_window(
+        between, opens - timedelta(minutes=1)
+    ):
+        opens -= timedelta(minutes=1)
+    return opens
 
 
 def window_opened(between: dict[str, str], at: datetime) -> datetime:

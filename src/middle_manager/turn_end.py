@@ -497,31 +497,42 @@ def _run_push(worktree: str, args: list[str], limit: float) -> subprocess.Comple
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
-def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
-    """The commit ``remote`` has for ``branch``; "" for no such branch; None if unreadable.
+def forge_tips(worktree: str, remote: str, branches: list[str]) -> dict[str, str] | None:
+    """The commit ``remote`` has for each of ``branches``; "" for none; None if unreadable.
 
-    Only the line naming exactly ``refs/heads/<branch>`` counts: ``ls-remote``
+    Only a line naming exactly ``refs/heads/<branch>`` counts: ``ls-remote``
     matches a pattern against the end of every ref, so ``refs/heads/x/refs/heads/
-    <branch>`` is listed too, and sorts first.
+    <branch>`` is listed too, and sorts first. Ref names are bytes to git: one that
+    is not UTF-8 is kept as it came (never equal to a branch name mm holds), and
+    never makes the read raise. Lines are split on a newline only, the one byte a
+    ref name cannot hold.
     """
     from middle_manager import stacks
 
-    want = f"refs/heads/{branch}"
+    wanted = {f"refs/heads/{branch}": branch for branch in branches}
     try:
         proc = git_door.run(
-            ["ls-remote", remote, want],
+            ["ls-remote", remote, *wanted],
             cwd=worktree,
             timeout=stacks.GIT_TIMEOUT_SECONDS,
+            errors="surrogateescape",
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return None
     if proc.returncode != 0:
         return None
-    for line in proc.stdout.splitlines():
+    tips = dict.fromkeys(branches, "")
+    for line in proc.stdout.split("\n"):
         sha, _, ref = line.partition("\t")
-        if ref.strip() == want:
-            return sha.strip()
-    return ""
+        if ref in wanted and sha:
+            tips[wanted[ref]] = sha
+    return tips
+
+
+def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
+    """The commit ``remote`` has for ``branch``; "" for no such branch; None if unreadable."""
+    tips = forge_tips(worktree, remote, [branch])
+    return None if tips is None else tips[branch]
 
 
 def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
