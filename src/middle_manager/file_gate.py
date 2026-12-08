@@ -262,8 +262,18 @@ def _git(
             input=stdin,
             timeout=GIT_TIMEOUT_SECONDS,
             # A credential prompt would wait out the timeout inside the supervisor.
-            # ``env`` adds to it (a caller that must not fetch says so).
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
+            # ``env`` adds to it (a caller that must not fetch says so, or switches
+            # the slot's graft and shallow files off: kept, as a read may).
+            env={
+                **git_door.without_git_env(os.environ),
+                "GIT_TERMINAL_PROMPT": "0",
+                # A graft file in the slot would change the parents git reports, and
+                # hide a commit from every range: never read (replace refs are off
+                # already, :func:`git_door.without_git_env`).
+                "GIT_GRAFT_FILE": os.path.join(os.devnull, "mm-none"),
+                **(env or {}),
+            },
+            keep_git_env=True,
             text=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:

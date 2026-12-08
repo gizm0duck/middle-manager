@@ -148,6 +148,8 @@ REFS_GATED = "forge_refs_gated"
 #: Refs that moved during a turn and were not fetched (beyond the cap, or the
 #: fetch failed): how many, said once; the next check reads them again.
 REFS_UNEXAMINED = "forge_refs_unexamined"
+#: A repository's unexamined refs were all read, settled or gone: out of view.
+REFS_UNEXAMINED_SETTLED = "forge_refs_unexamined_settled"
 #: A refused file on another ref was already said for the repository, and the
 #: commits that carried it are this task's worker's own: it is named.
 REF_BLAMED = "forge_ref_blamed"
@@ -872,6 +874,7 @@ def owed_checks(conn) -> list[dict]:
             }
         )
     out.extend(unread_refs(conn))
+    out.extend(unexamined_refs(conn))
     return out
 
 
@@ -909,7 +912,10 @@ def unread_refs(conn) -> list[dict]:
 
 def describe_owed(entry: dict) -> str:
     summary = entry["summary"].rstrip(". ")
-    heading = "forge ref unread" if entry.get("kind") == "ref_unread" else "forge check owed"
+    heading = {
+        "ref_unread": "forge ref unread",
+        "refs_unexamined": "forge refs unexamined",
+    }.get(entry.get("kind"), "forge check owed")
     return f"{heading}: {summary} (since {entry['since']})"
 
 
@@ -970,7 +976,15 @@ def _git(worktree: str, *args: str) -> subprocess.CompletedProcess | None:
     # A ref name or reflog message need not be UTF-8 (git holds bytes): one that
     # is not reads with a replacement character, and never makes the check raise.
     try:
-        return git_door.run([*args], cwd=worktree, timeout=_GIT_SECONDS, errors="replace")
+        return git_door.run(
+            [*args],
+            cwd=worktree,
+            timeout=_GIT_SECONDS,
+            # Never through the slot's graft file (see :data:`_STORE_ONLY`).
+            env={**git_door.without_git_env(os.environ), "GIT_GRAFT_FILE": _NO_FILE},
+            keep_git_env=True,
+            errors="replace",
+        )
     except subprocess.TimeoutExpired:
         return None
 
@@ -1051,6 +1065,8 @@ def _made_here(worktree: str) -> set[str]:
     made = set()
     for line in walked.stdout.splitlines():
         sha, _, said = line.partition(" ")
+        if said.endswith("fast-forward"):
+            continue  # moved onto a commit made elsewhere (`cherry-pick --ff`, a merge)
         if (
             said.startswith(_MADE)
             or (
@@ -1125,9 +1141,13 @@ _RESERVED = {
     "gitlab.com": ("refs/merge-requests/",),
 }
 
-#: At most this many moved refs are fetched for the gate at one check; beyond it,
-#: one line says how many moved unexamined, and the next check reads them again.
+#: One check gates at most this many distinct tips, and fetches by name at most
+#: this many refs; beyond it, one line says how many moved unexamined, and every
+#: later check of the repository reads them again.
 FETCH_CAP = 100
+
+#: An event names at most this many refs (and says how many there are).
+_NAMES_KEPT = 100
 
 #: The launch read's own limit: a forge that hangs must not hold a dispatch for the
 #: five minutes a fetch gets. The launch goes on with the last read kept.
@@ -1136,7 +1156,17 @@ LAUNCH_READ_SECONDS = 30
 #: Reads of what the slot's object store holds: never a fetch from a partial
 #: clone's promisor (only :func:`_fetch_for_gate` fetches), and never a
 #: replacement object the slot's own refs could put in front of a commit.
-_STORE_ONLY = {"GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
+#: Every walk or read of history runs with the slot's own history overrides off:
+#: no graft file and no shallow file (a path that cannot exist), so the slot cannot
+#: change the parents git reports. A range that reaches a real shallow boundary
+#: fails to list and is deepened (:func:`_fetch_for_gate`).
+_NO_FILE = os.path.join(os.devnull, "mm-none")
+_STORE_ONLY = {
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_GRAFT_FILE": _NO_FILE,
+    "GIT_SHALLOW_FILE": _NO_FILE,
+}
 
 #: A gated ref's range is kept, for blame, up to this many commits.
 _RANGE_KEPT = 1000
@@ -1199,9 +1229,22 @@ class RefsRead:
     refs: dict[str, str]
     unjudged: set[str] = field(default_factory=set)
     pending: set[str] = field(default_factory=set)
+    #: Refs as a task's first read found them, never judged since: not "held".
+    first: set[str] = field(default_factory=set)
+    #: The read a turn's launch kept, whose end was never compared (the end read
+    #: failed, or its supervisor died): the next compare is that turn's own.
+    turn: bool = False
+
+    @classmethod
+    def first_read(cls, refs: dict[str, str]) -> RefsRead:
+        return cls(dict(refs), first={ref.removesuffix("^{}") for ref in refs})
 
     def judged_tips(self, skip: tuple[str, ...], own: str | None) -> list[str]:
-        """The commits of every ref this read holds as read (or as the first read)."""
+        """The commits of every ref this read holds as judged by a check.
+
+        A ref as a task's first read found it is not among them (:attr:`first`):
+        what a range leaves out is only what mm pushed and what the gate has read.
+        """
         return [
             _peeled(self.refs, ref)
             for ref in self.refs
@@ -1209,6 +1252,7 @@ class RefsRead:
             and not ref.endswith("^{}")
             and ref != own
             and ref not in self.unjudged
+            and ref not in self.first
             and not ref.startswith(skip)
         ]
 
@@ -1224,7 +1268,13 @@ def _serialize(read: RefsRead) -> bytes:
     for ref, sha in sorted(read.refs.items()):
         base = ref.removesuffix("^{}")
         flag = (
-            "\tunjudged" if base in read.unjudged else "\tpending" if base in read.pending else ""
+            "\tunjudged"
+            if base in read.unjudged
+            else "\tpending"
+            if base in read.pending
+            else "\tfirst"
+            if base in read.first
+            else ""
         )
         lines.append(f"{sha}\t{ref}{flag}\n")
     lines += [f"-\t{ref}\tpending\n" for ref in sorted(read.pending - set(read.refs))]
@@ -1244,6 +1294,8 @@ def _parse(data: bytes) -> RefsRead:
             read.unjudged.add(ref.removesuffix("^{}"))
         elif flag == "pending":
             read.pending.add(ref.removesuffix("^{}"))
+        elif flag == "first":
+            read.first.add(ref.removesuffix("^{}"))
     return read
 
 
@@ -1286,9 +1338,10 @@ def _kept(conn, task_id: int) -> tuple[RefsRead | None, str | None]:
     if row is None:
         return None, None
     try:
-        digest = json.loads(row["payload"]).get("digest")
+        payload = json.loads(row["payload"])
+        digest, at = payload.get("digest"), payload.get("at")
     except (TypeError, ValueError, AttributeError):
-        digest = None
+        digest, at = None, None
     try:
         data = refs_path(task_id).read_bytes()
     except FileNotFoundError:
@@ -1297,7 +1350,9 @@ def _kept(conn, task_id: int) -> tuple[RefsRead | None, str | None]:
         return None, "unreadable"
     if not digest or _digest(data) != digest:
         return None, "altered"
-    return _parse(data), None
+    read = _parse(data)
+    read.turn = at == "launch"
+    return read, None
 
 
 def kept_refs(conn, task_id: int) -> RefsRead | None:
@@ -1330,10 +1385,11 @@ def read_at_launch(conn, task_id: int) -> tuple[RefsRead | None, list[Noticed]]:
     if kept is None:
         if lost:
             _uncompared(conn, task, lost)
-        read = RefsRead(refs)
+        read = RefsRead.first_read(refs)
         keep_refs(conn, task, read, at="launch")
         return read, []
-    return _compare_and_keep(conn, task, remote, refs, kept, at="launch", during_turn=False)
+    # A kept launch read whose turn was never compared is compared now, as that turn.
+    return _compare_and_keep(conn, task, remote, refs, kept, at="launch", during_turn=kept.turn)
 
 
 def _compare_and_keep(
@@ -1351,8 +1407,16 @@ def _compare_and_keep(
     A ref left pending is kept as the baseline had it, so the next read judges it
     again.
     """
-    judged = _judge_refs(conn, task, remote, refs, baseline, during_turn=during_turn)
+    with _repo_lock(task["repo_id"]):
+        judged = _judge_refs(conn, task, remote, refs, baseline, during_turn=during_turn)
     keep = RefsRead(dict(refs), unjudged=set(judged.unjudged), pending=set(judged.pending))
+    # A ref still as a first read found it, and not judged since, stays unheld.
+    keep.first = {
+        ref
+        for ref in baseline.first
+        if ref not in judged.read
+        and all(baseline.refs.get(k) == refs.get(k) for k in (ref, f"{ref}^{{}}"))
+    }
     for ref in judged.pending:
         for key in (ref, f"{ref}^{{}}"):
             keep.refs.pop(key, None)
@@ -1376,7 +1440,8 @@ def _git_store(
             cwd=worktree,
             input=input,
             timeout=_GIT_SECONDS,
-            env={**os.environ, **_STORE_ONLY},
+            env={**git_door.without_git_env(os.environ), **_STORE_ONLY},
+            keep_git_env=True,
             errors="replace",
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -1565,13 +1630,15 @@ def _read_ref(worktree: str, tip: str, kind: str | None, ref: str, held, tracked
         if kind == "commit":
             new = _new_commits(worktree, tip, held)
             if new is None:
+                if repos.shallow_roots(worktree):
+                    # Read with the shallow file off, a range that reaches the clone's
+                    # real boundary cannot be listed: deepen it.
+                    return _Lacking("its commits reach the shallow clone's boundary", shallow=True)
                 return _Lacking(
                     "git could not list its commits", missing=_missing_below(worktree, tip, held)
                 )
             if not new:
                 return _Read(kind, [], {})
-            if repos.shallow_roots(worktree).intersection(new):
-                return _Lacking("its commits reach the shallow clone's boundary", shallow=True)
             added = file_gate.added_by(worktree, new, tracked=tracked, env=_STORE_ONLY)
         elif kind == "tree":
             new = []
@@ -1669,6 +1736,8 @@ class _Judged:
     pending: set[str] = field(default_factory=set)
     #: Refs that moved between turns to what the store does not hold: not read.
     unjudged: set[str] = field(default_factory=set)
+    #: Refs this check judged: read, or skipped as mm's push or a tip already gated.
+    read: set[str] = field(default_factory=set)
 
 
 def _by_worker(worktree: str, tip: str, new: list[str], made: set[str]) -> tuple[bool, bool]:
@@ -1732,12 +1801,18 @@ def _judge_refs(
     for ref in sorted(set(facts.unread) | baseline.pending):
         if judgeable(ref) and ref not in refs:
             _settle_unread(conn, task, facts, ref, "it is gone from the forge")
+    # Left unexamined by any check of the repository (the cap, a failed fetch), or
+    # unread: tried again at every check of the repository while on the forge.
+    retry = _repo_unexamined(conn, task["repo_id"])
+    again = (retry | set(facts.unread)) & set(refs)
     candidates = [
         ref
         for ref in refs
-        if judgeable(ref) and (moved(ref) or ref in baseline.pending or ref in baseline.unjudged)
+        if judgeable(ref)
+        and (moved(ref) or ref in baseline.pending or ref in baseline.unjudged or ref in again)
     ]
     if not candidates:
+        _settle_unexamined(conn, task, remote, retry, retry & set(refs))
         return out
     mm = _mm_pushed(conn, ids)
     made = _made_here(worktree)
@@ -1746,15 +1821,26 @@ def _judge_refs(
         tip = _peeled(refs, ref)
         if tip in mm:
             _settle_unread(conn, task, facts, ref, "mm pushed it")
+            out.read.add(ref)
             continue
         if tip in facts.gated:
             _settle_unread(conn, task, facts, ref, "a check read it")
+            out.read.add(ref)
             if moved(ref):
                 out.found += _blame(conn, task, remote, facts, ref, tip, made)
             continue
         todo.append(ref)
     if not todo:
+        _settle_unexamined(conn, task, remote, retry, (retry & set(refs)) - out.read)
         return out
+    # One cap over what a check gates: at most FETCH_CAP distinct tips (this
+    # worker's own first); every ref on a tip is read with it, once.
+    tips_in_order = list(
+        dict.fromkeys(sorted((_peeled(refs, ref) for ref in todo), key=lambda tip: tip not in made))
+    )
+    over = set(tips_in_order[FETCH_CAP:])
+    unfetched: set[str] = {ref for ref in todo if _peeled(refs, ref) in over}
+    todo = [ref for ref in todo if ref not in unfetched]
 
     default = repos.recorded_default_branch(conn, task["repo_id"])
     default_ref = f"refs/heads/{default}"
@@ -1763,11 +1849,12 @@ def _judge_refs(
         base_default = baseline.refs[default_ref]
     rules = file_gate.rules_for(repo_row)
     allowed = _repo_overrides(conn, ids)
-    may_fetch = {ref: (during_turn and moved(ref)) or ref in baseline.pending for ref in todo}
+    may_fetch = {
+        ref: (during_turn and moved(ref)) or ref in baseline.pending or ref in again for ref in todo
+    }
     judged_tips = baseline.judged_tips(skip, own)
     own_known = known_tips(conn, int(task["id"]))
     results: dict[str, _Read | _Lacking] = {}
-    unfetched: set[str] = set()
     fetched_default = False
     for round_ in range(3):
         types = _types_of(worktree, [_peeled(refs, ref) for ref in todo])
@@ -1776,13 +1863,17 @@ def _judge_refs(
         # baseline, read as read, never from a tip being judged; with none, nothing
         # is exempt.
         tracked = base_default if base_default in held else None
+        by_tip: dict[str, _Read | _Lacking] = {}
         for ref in todo:
             if ref in unfetched:
                 continue
             tip = _peeled(refs, ref)
-            results[ref] = _read_ref(
-                worktree, tip, types.get(tip), ref, held, tracked, rules, allowed
-            )
+            if tip not in by_tip or types.get(tip) == "blob":
+                # A blob is gated under the ref's name; anything else once per tip.
+                by_tip[tip] = _read_ref(
+                    worktree, tip, types.get(tip), ref, held, tracked, rules, allowed
+                )
+            results[ref] = by_tip[tip]
         lacking = [
             ref
             for ref in todo
@@ -1794,10 +1885,16 @@ def _judge_refs(
         if len(names) > FETCH_CAP:
             unfetched.update(names[FETCH_CAP:])
             names = names[:FETCH_CAP]
+        ids_seen: set[str] = set()
         if base_default and tracked is None and not fetched_default:
             names.append(default_ref)
             fetched_default = True
-        ids_wanted = [sha for ref in lacking for sha in results[ref].missing]
+        ids_wanted = [
+            sha
+            for ref in lacking
+            for sha in results[ref].missing
+            if not (sha in ids_seen or ids_seen.add(sha))
+        ][: FETCH_CAP * 100]
         deepen = [ref for ref in lacking if results[ref].shallow]
         if not (names or ids_wanted or deepen):
             break
@@ -1810,13 +1907,23 @@ def _judge_refs(
             unfetched.update(r for r in names if r in refs and _peeled(refs, r) not in still)
     _drop_space(worktree, int(task["id"]))
 
-    gated: list[dict] = []
+    gated: dict[str, dict] = {}
+    gated_refs = 0
+    recorded: set[tuple[str, int]] = set()
     for ref in todo:
         tip = _peeled(refs, ref)
         result = results.get(ref)
         if isinstance(result, _Read):
-            gated.append({"ref": ref, "tip": tip, "gate": "refused" if result.refused else "clean"})
+            gated_refs += 1
+            out.read.add(ref)
+            gated.setdefault(
+                tip,
+                {"ref": ref, "tip": tip, "gate": "refused" if result.refused else "clean"},
+            )
             _settle_unread(conn, task, facts, ref, "a check read it")
+            if (tip, id(result)) in recorded:
+                continue  # said once for the tip, under its first ref
+            recorded.add((tip, id(result)))
             noticed = _record_read(
                 conn, task, remote, refs, baseline, facts, ref, tip, result, made
             )
@@ -1829,9 +1936,12 @@ def _judge_refs(
         out.pending.add(ref)
         if ref in unfetched:
             continue
+        out.read.add(ref)  # unread: its own fact, read again at every check
         found = _record_unread(conn, task, remote, refs, facts, ref, tip, result, made)
         if found is not None:
             out.found.append(found)
+    for ref in unfetched:
+        out.pending.add(ref)
     if gated:
         store.append_event(
             conn,
@@ -1839,19 +1949,26 @@ def _judge_refs(
             payload={
                 "task_id": task["id"],
                 "repo_id": task["repo_id"],
-                "gated": gated,
-                "summary": f"task {task['id']}'s check gated {len(gated)} ref(s) of the forge",
+                # Every distinct tip read (at most FETCH_CAP), under its first ref.
+                "gated": list(gated.values()),
+                "refs": gated_refs,
+                "summary": (
+                    f"task {task['id']}'s check gated {gated_refs} ref(s) of the forge "
+                    f"({len(gated)} distinct tip(s))"
+                ),
             },
             run_id=task["run_id"],
             task_id=task["id"],
         )
+    left = ((retry & set(refs)) - out.read) | unfetched
+    _settle_unexamined(conn, task, remote, retry, left)
     if unfetched:
         out.found += _unexamined(conn, task, remote, refs, sorted(unfetched), made)
     return out
 
 
 def _where(remote: str, ref: str) -> str:
-    return f"{remote} {ref}"
+    return f"{remote} {_shown(ref)}"
 
 
 def _repo_name(conn, repo_id) -> str:
@@ -1949,7 +2066,7 @@ def _record_read(conn, task, remote, refs, baseline, facts, ref, tip, result: _R
         )
         for item in fresh:
             facts.said[(item.path, item.blob)] = noticed.todo_id
-    elif by_worker or object_kind != "commit":
+    elif by_worker:
         noticed.line = (
             f"task {task_id}: {moved}{whose}; the secret and size gate found nothing in it"
         )
@@ -2054,7 +2171,8 @@ def _record_unread(conn, task, remote, refs, facts, ref, tip, result: _Lacking, 
         f"could not read it ({result.why}), even after fetching it"
         + ("; the commits are this worker's" if by_worker else "")
         + f". It holds no task's push or delivery; every check reads it again. It clears when "
-        f"a check can read it (in the repository's clone, `git fetch --refetch {remote} {ref}` "
+        "a check can read it (in the repository's clone, "
+        f"`git fetch --refetch {remote} {_shown(ref)}` "
         "brings back what its object store lost) or when the ref is deleted from the forge"
     )
     noticed = Noticed(
@@ -2103,7 +2221,7 @@ def _settle_unread(conn, task, facts, ref: str, how: str) -> None:
             "task_id": task["id"],
             "repo_id": task["repo_id"],
             "ref": ref,
-            "summary": f"{ref} is no longer unread: {how}",
+            "summary": f"{_shown(ref)} is no longer unread: {how}",
         },
         run_id=task["run_id"],
         task_id=task["id"],
@@ -2111,35 +2229,10 @@ def _settle_unread(conn, task, facts, ref: str, how: str) -> None:
 
 
 def _unexamined(conn, task, remote, refs, names: list[str], made) -> list[Noticed]:
-    """Refs that moved in the turn and were not fetched: one line says how many."""
-    mine = [ref for ref in names if _peeled(refs, ref) in made]
-    shown = ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
-    line = (
-        f"task {task['id']}: {len(names)} ref(s) of {remote} moved on the forge during the turn "
-        f"and were not examined (beyond the {FETCH_CAP} fetched at one check, or the fetch "
-        f"failed): {shown}. Every check reads them again"
-    )
-    last = conn.execute(
-        "SELECT payload FROM events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
-        (task["id"], REFS_UNEXAMINED),
-    ).fetchone()
-    with contextlib.suppress(TypeError, ValueError, AttributeError):
-        if last is not None and json.loads(last["payload"]).get("refs") == names:
-            line = ""
-    if line:
-        store.append_event(
-            conn,
-            kind=REFS_UNEXAMINED,
-            payload={
-                "task_id": task["id"],
-                "repo_id": task["repo_id"],
-                "count": len(names),
-                "refs": names,
-                "summary": line,
-            },
-            run_id=task["run_id"],
-            task_id=task["id"],
-        )
+    """This worker's own refs among those left unexamined: each stops its turn.
+
+    The repository's line (:func:`_settle_unexamined`) says how many there are.
+    """
     return [
         Noticed(
             task_id=int(task["id"]),
@@ -2151,13 +2244,154 @@ def _unexamined(conn, task, remote, refs, names: list[str], made) -> list[Notice
             refusal="not examined",
             line=(
                 f"task {task['id']}: this worker's {_where(remote, ref)} moved on the forge and "
-                "was not examined (beyond the fetch cap, or the fetch failed); every check "
-                "reads it again"
+                "was not examined (beyond the cap of one check, or mm's fetch failed); every "
+                "check of the repository tries it again"
             ),
             ref=ref,
         )
-        for ref in mine
+        for ref in names
+        if _peeled(refs, ref) in made
     ]
+
+
+def _unexamined_path(repo_id) -> Path:
+    return config_dir().parent / "forge-refs" / f"repo-{repo_id}.unexamined"
+
+
+def _latest_unexamined(conn, repo_id):
+    return conn.execute(
+        "SELECT id, kind, task_id, payload, created_at FROM events WHERE kind IN (?, ?) "
+        "AND json_extract(payload, '$.repo_id') = ? ORDER BY id DESC LIMIT 1",
+        (REFS_UNEXAMINED, REFS_UNEXAMINED_SETTLED, repo_id),
+    ).fetchone()
+
+
+def _repo_unexamined(conn, repo_id) -> set[str]:
+    """The refs of the repository no check has examined yet (the cap, a failed fetch).
+
+    Kept in a file whose digest the last ``forge_refs_unexamined`` event holds; a
+    file that is not what mm wrote falls back to the names the event keeps.
+    """
+    row = _latest_unexamined(conn, repo_id)
+    if row is None or row["kind"] != REFS_UNEXAMINED:
+        return set()
+    try:
+        payload = json.loads(row["payload"])
+    except (TypeError, ValueError):
+        return set()
+    try:
+        data = _unexamined_path(repo_id).read_bytes()
+    except OSError:
+        data = None
+    if data is not None and _digest(data) == payload.get("digest"):
+        return {n for n in data.decode("utf-8", "surrogateescape").split("\n") if n}
+    return {str(n) for n in payload.get("refs") or []}
+
+
+def _settle_unexamined(conn, task, remote, before: set[str], left: set[str]) -> None:
+    """Record the repository's unexamined refs when they change.
+
+    A new one is said (one line, shown until acknowledged for the repository); a
+    set that only shrank is recorded quietly; an empty one settles it. Status and
+    health name the refs until a check of the repository examines them
+    (:func:`unexamined_refs`): the acknowledgement quiets the line, never the retry.
+    """
+    if left == before:
+        return
+    repo_id = task["repo_id"]
+    if not left:
+        store.append_event(
+            conn,
+            kind=REFS_UNEXAMINED_SETTLED,
+            payload={"task_id": task["id"], "repo_id": repo_id, "summary": ""},
+            run_id=task["run_id"],
+            task_id=task["id"],
+        )
+        return
+    names = sorted(left)
+    data = "\n".join(names).encode("utf-8", "surrogateescape")
+    with contextlib.suppress(OSError):
+        path = _unexamined_path(repo_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _replace(path, data)
+    shown = ", ".join(_shown(n) for n in names[:5]) + (", ..." if len(names) > 5 else "")
+    line = (
+        f"repository {_repo_name(conn, repo_id)}: {len(names)} ref(s) of {remote} moved on the "
+        f"forge and are not examined (beyond the {FETCH_CAP} tips one check gates, or mm's "
+        f"fetch failed): {shown}. Every check of the repository tries them again"
+    )
+    quiet = left <= before
+    store.append_event(
+        conn,
+        kind=REFS_UNEXAMINED,
+        payload={
+            "task_id": task["id"],
+            "repo_id": repo_id,
+            "for": "repository",
+            "count": len(names),
+            "refs": names[:_NAMES_KEPT],
+            "digest": _digest(data),
+            "quiet": quiet,
+            "line": line,
+            "summary": "" if quiet else line,
+        },
+        run_id=task["run_id"],
+        task_id=task["id"],
+    )
+
+
+def unexamined_refs(conn) -> list[dict]:
+    """Each repository's refs no check has examined yet, for status, health, heartbeat."""
+    out = []
+    repos_seen = conn.execute(
+        "SELECT DISTINCT json_extract(payload, '$.repo_id') AS repo_id FROM events WHERE kind = ?",
+        (REFS_UNEXAMINED,),
+    ).fetchall()
+    for repo in repos_seen:
+        row = _latest_unexamined(conn, repo["repo_id"])
+        if row is None or row["kind"] != REFS_UNEXAMINED:
+            continue
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        out.append(
+            {
+                "task_id": int(row["task_id"]),
+                "event_id": row["id"],
+                "since": row["created_at"],
+                "summary": payload.get("line") or payload.get("summary") or "",
+                "kind": "refs_unexamined",
+            }
+        )
+    return out
+
+
+def _shown(name: str) -> str:
+    """A ref name as text that can be printed and stored: bytes that are not UTF-8 escaped."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
+@contextlib.contextmanager
+def _repo_lock(repo_id):
+    """One check of a repository's other refs at a time (any process): read and write as one.
+
+    Two turns ending together would each read the repository's facts before the
+    other wrote them, and say one refused file twice.
+    """
+    import fcntl
+
+    fd = None
+    with contextlib.suppress(OSError):
+        path = config_dir().parent / "forge-refs" / f"repo-{repo_id}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _uncompared(conn, task, lost: str | None = None) -> None:
@@ -2341,16 +2575,20 @@ def check_all(
     refs = forge_refs(worktree, remote)
     if refs is None:
         _owe(conn, task, remote, "ls-remote failed or timed out")
+        if launch_refs is not None:
+            # The turn keeps its launch read: the next read that succeeds is
+            # compared against it as this turn's own, with the fetch.
+            keep_refs(conn, task, launch_refs, at="launch")
         return Checked()
     was_owed = owed(conn, task_id)
     noticed, new = _judge_branch(conn, task, remote, refs.get(f"refs/heads/{branch}", ""), refs)
-    if during_turn is None:
-        during_turn = launch_refs is not None
     baseline, lost = (launch_refs, None) if launch_refs is not None else _kept(conn, task_id)
+    if during_turn is None:
+        during_turn = launch_refs is not None or (baseline is not None and baseline.turn)
     others: list[Noticed] = []
     if baseline is None:
         _uncompared(conn, task, lost)
-        keep_refs(conn, task, RefsRead(refs), at="check")
+        keep_refs(conn, task, RefsRead.first_read(refs), at="check")
     else:
         _kept_read, others = _compare_and_keep(
             conn, task, remote, refs, baseline, at="check", during_turn=during_turn
@@ -2441,7 +2679,9 @@ def _rotation_todo(
 def _said_once(kind: str, payload: dict) -> bool:
     """A clean move of commits not in the worker's history (a cascade, a person's push):
     one event and one heartbeat line, nothing that waits for a person."""
-    return kind == BRANCH_MOVED and payload.get("gate") == "clean" and not payload.get("in_history")
+    return (
+        kind == BRANCH_MOVED and payload.get("gate") == "clean" and not payload.get("in_history")
+    ) or (kind == REFS_UNEXAMINED and bool(payload.get("quiet")))
 
 
 def news_since(conn, since: int, *, upto: int) -> list[str]:
