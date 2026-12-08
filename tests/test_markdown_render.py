@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
-from middle_manager.markdown_render import inline, render
+from middle_manager.markdown_render import MAX_CHARS, inline, render
 
 
 def test_headings_atx_and_setext_with_inline_markup() -> None:
@@ -190,3 +192,52 @@ def test_hostile_nesting_does_not_crash() -> None:
 
 def test_nul_characters_cannot_forge_a_held_fragment() -> None:
     assert render("\x000\x00 `<b>`") == "<p>0 <code>&lt;b&gt;</code></p>"
+
+
+# --------------------------------------------------------------------------- speed
+
+
+def test_render_time_is_bounded_on_hostile_input() -> None:
+    # Each took 19 to 55 seconds before: an unclosed ``**`` or ``~~`` rescanned the
+    # rest of the text from every opener, and each level of a list re-sliced every
+    # deeper line. The last input is about a gigabyte, so it is shown unformatted.
+    hostile = {
+        "unclosed bold": "**a " * 32_000,
+        "unclosed strikethrough": "~~a " * 32_000,
+        "a list one step deeper on every line": "".join(
+            " " * (2 * i) + "- x\n" for i in range(32_000)
+        ),
+    }
+    for name, source in hostile.items():
+        started = time.perf_counter()
+        render(source)
+        assert time.perf_counter() - started < 1.0, name
+
+
+def test_bounded_spans_still_close_where_they_should() -> None:
+    assert inline("**a *b* c** ~~d `**` e~~ __f__") == (
+        "<strong>a <em>b</em> c</strong> <del>d <code>**</code> e</del> <strong>f</strong>"
+    )
+    assert inline("**open **closed**") == "**open <strong>closed</strong>"
+    assert inline("~~~~~") == "~~~~~"
+
+
+def test_a_deep_list_under_the_size_limit_is_still_formatted() -> None:
+    source = "".join(" " * (2 * i) + f"- level {i}\n" for i in range(30))
+    out = render(source)
+    assert len(source) < MAX_CHARS
+    assert out.count("<ul>") == 25  # nesting stops at its cap; the rest is text
+    assert "level 29" in out
+
+
+def test_text_over_the_size_limit_shows_escaped_and_unformatted() -> None:
+    source = "**bold** <script>x</script>\n" * (MAX_CHARS // 20)
+    out = render(source)
+    note, _, body = out.partition("\n")
+    assert note == (
+        f"<p>This text is longer than {MAX_CHARS:,} characters, so it is shown as "
+        "written, without formatting.</p>"
+    )
+    assert body.startswith('<pre class="ads-code"><code>**bold** &lt;script&gt;x&lt;/script&gt;\n')
+    assert "<strong>" not in out and "<script" not in out
+    assert render("**bold**" + " " * (MAX_CHARS - 8)).startswith("<p><strong>bold</strong>")
