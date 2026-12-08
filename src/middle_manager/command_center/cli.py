@@ -134,6 +134,12 @@ def add_parsers(sub) -> None:
     rinst.add_argument(
         "--dry-run", action="store_true", help="print the same lines and write nothing"
     )
+    rrm = rsub.add_parser(
+        "remove",
+        help="take a routine out of this home: its folder is moved aside, its history kept, "
+        "and a shipped one stays removed",
+    )
+    rrm.add_argument("name")
     rshow = rsub.add_parser("show", help="one routine: its steps, inputs, view and last runs")
     rshow.add_argument("name")
     rshow.add_argument("--json", action="store_true")
@@ -710,10 +716,14 @@ def _cmd_due(conn, args: argparse.Namespace, base: str) -> int:
     from middle_manager.command_center import routines
 
     routines.record_heartbeat()
+    notes = routines.unsaid_losses()
+    if not args.json:
+        for note in notes:
+            print(note)
     if not args.start:
         due = routines.due_now(conn)
         if args.json:
-            print(json.dumps({"due": due}, indent=2))
+            print(json.dumps({"due": due, **({"notes": notes} if notes else {})}, indent=2))
             return 0
         if not due:
             print("nothing is due")
@@ -731,7 +741,7 @@ def _cmd_due(conn, args: argparse.Namespace, base: str) -> int:
                 if row["status"] == "waiting":
                     entry["judgment"] = routines.judgment_brief(routines.load(row["routine"]), row)
             out.append(entry)
-        print(json.dumps({"started": out}, indent=2))
+        print(json.dumps({"started": out, **({"notes": notes} if notes else {})}, indent=2))
         return 0
     if not results:
         print("nothing is due")
@@ -854,6 +864,12 @@ def _cmd_routine(args: argparse.Namespace) -> int:
             return 0
         if cmd == "due":
             return _cmd_due(conn, args, base)
+        if cmd == "remove":
+            from middle_manager.command_center import routine_templates
+
+            for line in routine_templates.remove(conn, args.name):
+                print(line)
+            return 0
         if cmd in ("pause", "resume"):
             routine = routines.load(args.name)
             paused = cmd == "pause"
