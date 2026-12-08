@@ -37,7 +37,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
-from middle_manager import deck_page
+from middle_manager import deck_page, markdown_render
 from middle_manager.command_center import changes, shell, wake
 
 esc = html.escape
@@ -999,6 +999,7 @@ def page(
 <style>
 {deck_page.house_css()}
 {APP_CSS}
+{markdown_render.CSS}
 {shell.SHELL_CSS}
 {css}
 {deck_page.local_css()}

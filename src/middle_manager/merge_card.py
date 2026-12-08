@@ -34,7 +34,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from middle_manager import deck, final_report
+from middle_manager import deck, final_report, markdown_render
 from middle_manager.paths import mm_home
 from middle_manager.state import store
 
@@ -330,53 +330,13 @@ def radar_svg(ratings: list[dict[str, Any]]) -> str:
 # The body
 # --------------------------------------------------------------------------- #
 
-_STRONG = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
-_EM = re.compile(r"(?<![*\w])\*(?=\S)([^*]+?)(?<=\S)\*(?![*\w])")
-
 
 def text_html(text: str) -> str:
-    """Untrusted Markdown-ish text as safe HTML: paragraphs, bullet lists, inline code."""
-    text = final_report._FIGURE.sub("", text or "")
-    blocks: list[str] = []
-    para: list[str] = []
-    items: list[str] = []
+    """Untrusted Markdown as safe HTML, its figures left out and its headings kept small.
 
-    def inline(s: str) -> str:
-        # Escape first, then mark up: only tags this function writes reach the page.
-        out = []
-        for n, piece in enumerate(re.split(r"(`[^`]+`)", s)):
-            if n % 2:
-                out.append(f"<code>{_e(piece[1:-1])}</code>")
-                continue
-            piece = _STRONG.sub(r"<strong>\1</strong>", _e(piece))
-            out.append(_EM.sub(r"<em>\1</em>", piece))
-        return "".join(out)
-
-    def flush() -> None:
-        if para:
-            blocks.append(f"<p>{inline(' '.join(para))}</p>")
-            para.clear()
-        if items:
-            blocks.append("<ul>" + "".join(f"<li>{inline(i)}</li>" for i in items) + "</ul>")
-            items.clear()
-
-    for line in text.splitlines():
-        stripped = line.strip()
-        bullet = re.match(r"^[-*+]\s+(.*)$", stripped)
-        if not stripped or stripped.startswith("```") or stripped.startswith("~~~"):
-            flush()
-        elif bullet:
-            if para:
-                flush()
-            items.append(bullet.group(1))
-        elif items and line.startswith((" ", "\t")):
-            items[-1] += " " + stripped
-        else:
-            if items:
-                flush()
-            para.append(stripped.lstrip("#").strip())
-    flush()
-    return "\n".join(blocks)
+    A report's or a note's own headings sit under the card's: they start at ``<h4>``.
+    """
+    return markdown_render.render(final_report._FIGURE.sub("", text or ""), levels=(4, 6))
 
 
 def _figure_html(fig: dict[str, Any]) -> str:

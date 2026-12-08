@@ -46,7 +46,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from middle_manager import deck_page, merge_card
+from middle_manager import deck_page, markdown_render
 from middle_manager.command_center import docs, maps, wake
 from middle_manager.command_center.maps_page import (
     _MAP_SCRIPT,
@@ -128,7 +128,6 @@ _REPORT_HEIGHT = r"""
 })();
 """
 
-_MD_LINK = re.compile(r"\[([^\]\n]{1,200})\]\((/[^)\s]*|https://[^)\s]+)\)")
 _ANCHOR = re.compile(
     r"<a\b([^>]*?)\bhref\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))([^>]*)>(.*?)</a\s*>",
     re.I | re.S,
@@ -171,6 +170,7 @@ def _document(title: str, body: str, *, css: str = "", script: str = "") -> str:
 <style>
 {deck_page.stylesheet()}
 {EXPORT_CSS}
+{markdown_render.CSS}
 {css}
 </style>
 </head>
@@ -251,9 +251,8 @@ class _Links:
 
     def markdown(self, text: str) -> str:
         """A Markdown section: escaped by mm, with its links rewritten."""
-        out = merge_card.text_html(text)
-        return _MD_LINK.sub(
-            lambda m: self.rewrite(html.unescape(m.group(2)), m.group(1), framed=False), out
+        return markdown_render.render(
+            text, link=lambda url, label: self.rewrite(url, label, framed=False)
         )
 
     def anchors(self, fragment: str, *, framed: bool) -> str:
@@ -531,17 +530,21 @@ def export_doc(
     return _document(row["title"], body, script=_PAGE_SCRIPT)
 
 
-def _page_frame(body: str, styles: str) -> str:
+def _page_frame(body: str, styles: str, *, markdown: bool = False) -> str:
     """A document's whole page in one frame that runs no scripts, as the app shows it."""
     house = (
         f"<style>{deck_page.stylesheet()}\nbody{{margin:0;padding:var(--ads-space-300)}}</style>"
         if not styles
         else ""
     )
+    # A Markdown document is laid out as a section body: room between its blocks.
+    prose = ' class="cc-section-body"' if markdown and not styles else ""
+    if prose:
+        house += f"<style>{markdown_render.CSS}</style>"
     own = f"<style>{styles}</style>" if styles else ""
     doc = (
         '<!doctype html><html><head><meta charset="utf-8">'
-        f"{house}{own}</head><body>{body}</body></html>"
+        f"{house}{own}</head><body{prose}>{body}</body></html>"
     )
     return (
         '<iframe class="ex-frame ex-page" sandbox="allow-same-origin allow-popups '
@@ -583,7 +586,11 @@ def _export_page(
 ) -> str:
     """A document as it reads in the app, without the app: the page, then what it links to."""
     body, _anchors = docs.page_of(row)
-    content = _page_frame(links.anchors(docs.strip_anchors(body), framed=True), docs.styles_of(row))
+    content = _page_frame(
+        links.anchors(docs.strip_anchors(body), framed=True),
+        docs.styles_of(row),
+        markdown=row["format"] == "markdown",
+    )
     render_map = _map_frame if embed_maps else _map_table
     embeds = "".join(render_map(conn, links.map_row(k), links) for k in list(links.maps_seen))
     said = docs.comments(conn, row["key"]) if comments else []
