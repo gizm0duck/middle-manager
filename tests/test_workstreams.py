@@ -64,7 +64,7 @@ def test_an_older_database_gains_the_workstream_tables_and_nothing_else_changes(
     before = _schema(conn)
     repos = [tuple(r) for r in conn.execute("SELECT * FROM repos")]
     migrated = db.init_db()
-    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 35
+    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 36  # 36: routine_runs period, slot
     after = _schema(migrated)
     # Purely additive: every table and index of 34 is there, unchanged, and the only
     # new ones are the two workstream tables and their indexes.

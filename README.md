@@ -144,7 +144,9 @@ works end to end right now:
   write when you ask and send only when you click Send; maps of how many pieces
   connect, to explore and comment on piece by piece; routines, the things you ask
   for again and again made repeatable, each with a view of its latest run, a Run
-  button and every past run; my proposals to comment
+  button and every past run (the first ships with me: a weekly brief each Monday
+  that sets your priorities for the week and says where every item came from and
+  why it is there); my proposals to comment
   on, section by section, and briefs to read as one page, commenting on any part you
   click; and the history of every run, task and decision. Answer
   there and I pick it up on my next check. You don't have to tell me in the chat.
@@ -260,6 +262,7 @@ mm routine suggest --title T --why W --draft draft.json  # offer to make a recur
 mm routine run NAME                    # run a routine's scripts; I do any judgment step after
 mm routine finish <run> --output out.json --summary "..."  # close a run after its judgment step
 mm routine runs NAME                   # every run, with its time, cost and summary
+mm routine remove NAME                 # take a routine out; a shipped one stays out
 mm inbox sync --file mentions.json     # Slack mentions waiting on your reply (I fetch, mm stores)
 mm inbox status --state needs_auth     # whether I could reach Slack
 mm inbox pending                       # drafts and sends you asked for
@@ -336,7 +339,13 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
   Routines Middle Manager ships are templates in `src/middle_manager/routine_templates/`;
   `mm setup` copies each one in once, never over one you have and never back after
   you remove it (`shipped.json` remembers what was offered; `mm routine install
-  NAME` adds one on purpose).
+  NAME` adds one on purpose). The first is `weekly-brief`: each Monday, one page
+  with your priorities and focus areas for the week, built from your work and the
+  sources you connect, every item with its source and why it is there. I do its
+  two judgment steps in my own session with no ceiling on their time or tokens;
+  each run's folder (kept, private to you) holds what it collected. A shipped
+  routine runs only while its state says it is on: lose that and it stays
+  paused until you resume it.
 - `memory/`: human-readable files beside the state, namely the generated work board
   (`tasks.md`), the latest handoff snapshot (`handoff.md`), the curated history of
   performance reviews (`improvements.md`), and the per-repo shared worker workspace
