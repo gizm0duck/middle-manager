@@ -14,8 +14,8 @@ const START_TIMEOUT_MS = 30000;
 /**
  * What the starting window says while each step runs, in plain words. ``connect`` reports
  * ``reach`` and ``start`` (only when it starts ``mm app serve`` itself) through its
- * ``onStep``; the app shows ``find`` before it looks for mm. Signing in gets no step
- * of its own.
+ * ``onStep``; the app shows ``find`` before it looks for mm. There is no sign-in step:
+ * the Command Center opens without one.
  */
 const STEPS = Object.freeze({
   find: 'Finding mm…',
