@@ -33,24 +33,43 @@ NEEDS_YOU = {
 IN_FLIGHT = ("requested", "in_progress")
 DONE = ("delivered", "closed")
 WATERMARK = "weekly-brief:{}"
+#: How many of an earlier brief's items are carried forward (for "recurring").
+MAX_LAST_ITEMS = 40
 MENTION = re.compile(r"<@([A-Z0-9]+)>")
+
+
+#: Why the state database could not be read, as the brief says it; empty when it was.
+PROBLEMS: list[str] = []
+
+
+def _problem(text: str) -> None:
+    if text not in PROBLEMS:
+        PROBLEMS.append(text)
 
 
 def _connect(home: Path) -> sqlite3.Connection | None:
     path = home / "state.db"
     if not path.is_file():
+        _problem("there is no state database in this home")
         return None
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-    conn.row_factory = sqlite3.Row
+    try:
+        conn = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+    except sqlite3.Error as exc:
+        _problem(f"the state database could not be read ({exc})")
+        return None
     return conn
 
 
 def _rows(conn: sqlite3.Connection | None, sql: str, *args: Any) -> list[sqlite3.Row]:
+    """Rows of a read-only query; a failure is recorded, so the brief says it read less."""
     if conn is None:
         return []
     try:
         return list(conn.execute(sql, args).fetchall())
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        _problem(f"part of the state database could not be read ({exc})")
         return []
 
 
@@ -89,7 +108,7 @@ def _pr_urls(conn) -> dict[int, str]:
             url = json.loads(row["payload"] or "{}").get("pr_url")
         except ValueError:
             continue
-        if isinstance(url, str) and weekly.LINK.match(url):
+        if isinstance(url, str) and weekly.is_link(url):
             out[int(row["task_id"])] = url
     return out
 
@@ -105,7 +124,7 @@ def _tasks(conn, base: str, since: str, tz: str) -> dict[str, list[dict[str, Any
     for row in rows:
         task = {
             "task_id": row["id"],
-            "title": row["title"],
+            "title": weekly.cap(row["title"], "title"),
             "repo": row["repo"],
             "status": row["status"],
             "updated_at": row["updated_at"],
@@ -217,8 +236,8 @@ def _mentions(conn, tz: str) -> list[dict[str, Any]]:
         out.append(
             {
                 "id": row["id"],
-                "sender": row["sender"] or "someone",
-                "text": " ".join(text.split())[:300],
+                "sender": weekly.cap(row["sender"] or "someone", "label"),
+                "text": weekly.cap(text, "body"),
                 "permalink": row["permalink"],
                 "label": f"{where}, {_day(row['first_seen_at'], tz)}",
             }
@@ -249,13 +268,23 @@ def _last_brief(conn, this_week: str) -> dict[str, Any] | None:
         key = data.get("doc_key") if isinstance(data, dict) else None
         if not isinstance(key, str) or key >= this_week or key in briefs:
             continue
+        focus = data.get("focus") if isinstance(data.get("focus"), list) else []
+        items = data.get("items") if isinstance(data.get("items"), list) else []
         briefs[key] = {
             "run_id": row["run_id"],
             "started_at": row["started_at"],
             "doc_key": key,
-            "title": data.get("title"),
-            "focus": data.get("focus") or [],
-            "items": data.get("items") or [],
+            "title": weekly.cap(data.get("title"), "title"),
+            # What an earlier brief brings forward is capped: it is collected text too.
+            "focus": [weekly.cap(f, "line") for f in focus[:3]],
+            "items": [
+                {
+                    "title": weekly.cap(i.get("title"), "title"),
+                    "url": i.get("url") if weekly.is_link(i.get("url")) else None,
+                }
+                for i in items[:MAX_LAST_ITEMS]
+                if isinstance(i, dict)
+            ],
         }
         if len(briefs) == 3:
             break
@@ -274,7 +303,8 @@ def main() -> None:
     tz = weekly.zone()
     now = datetime.now(UTC)
     today = now.astimezone(ZoneInfo(tz)).date()
-    monday = weekly.monday_of(str(inputs.get("week_of") or ""), today)
+    given = str(inputs.get("week_of") or "")
+    monday = weekly.monday_of(given, today, os.environ.get("MM_PERIOD", ""))
     the_week = weekly.week(monday, tz)
     recipe, recipe_path = weekly.recipe(state)
 
@@ -292,20 +322,25 @@ def main() -> None:
     mm["deck"] = [
         {
             "key": r["key"],
-            "title": r["title"],
+            "title": weekly.cap(r["title"], "title"),
             "created_at": r["created_at"],
             "url": f"{base}#card={quote(r['key'], safe='')}",
         }
         for r in _rows(conn, "SELECT key, title, created_at FROM cards WHERE status = 'open'")
     ]
     mm["todos"] = [
-        {"id": r["id"], "text": r["text"], "blocked_on": r["blocked_on"]}
+        {
+            "id": r["id"],
+            "text": weekly.cap(r["text"], "line"),
+            "blocked_on": weekly.cap(r["blocked_on"], "label") if r["blocked_on"] else None,
+        }
         for r in _rows(
             conn, "SELECT id, text, blocked_on FROM todos WHERE status = 'open' ORDER BY position"
         )
     ]
     mm["mentions"] = _mentions(conn, tz)
     mm["base_url"] = base
+    mm["problem"] = "; ".join(PROBLEMS) or None
 
     marks = {r["key"]: r["watermark"] for r in _rows(conn, "SELECT key, watermark FROM watermarks")}
     sources = []
@@ -336,6 +371,9 @@ def main() -> None:
             "mm": mm,
             "candidates": candidates,
             "last_brief": last,
+            # A week asked for by name is the week this run built; the schedule
+            # counts it (routines.due_status). Otherwise the run's own week stands.
+            **({"period": the_week["monday"]} if given.strip() else {}),
         },
     )
 

@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import weekly
@@ -53,6 +54,7 @@ def ext(url: str, text: str) -> str:
 
 def ref(n: int, text: str | None = None) -> str:
     """A link to item ``n`` on this page; ``_self``, since the frame's base target is the top."""
+    n = int(n)
     return f'<a href="#i{n}" target="_self">{esc(text or f"item {n}")}</a>'
 
 
@@ -67,25 +69,49 @@ def hours(value: float) -> str:
 # --------------------------------------------------------------------------- checks
 
 
+def _is_number(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def check(rank: dict[str, Any], writing: dict[str, Any]) -> list[str]:
-    """Every reason the page may not render. Empty means it may."""
+    """Every reason the page may not render. Empty means it may.
+
+    ``rank.json`` is checked again here, not trusted: it sits in the run folder
+    while the write step runs. Every item has a source link and one listed
+    reason; its number is a whole number, once; the sections are the seven, by
+    id; and every focus area cites at least one ranked item as ``{N}``.
+    """
     problems = []
-    numbers = set()
+    numbers: set[int] = set()
     for item in rank.get("items", []):
         n = item.get("n")
+        if not _is_number(n) or n in numbers:
+            problems.append(f"an item's number {n!r} is not a new whole number")
+        else:
+            numbers.add(n)
         for p in weekly.problems_with(item):
             problems.append(f"item {n} ({item.get('title')!r}): {p}")
-        numbers.add(n)
-    if not str(writing.get("title") or "").strip():
+    ids = [c.get("id") for c in rank.get("categories", []) if isinstance(c, dict)]
+    if ids != list(weekly.CATEGORIES):
+        problems.append(f"the sections are not the seven, in order: {ids!r}")
+    for day, pinned in (rank.get("by_day") or {}).items():
+        if not isinstance(pinned, list) or not all(p in numbers for p in pinned):
+            problems.append(f"the week pins something that is not a ranked item on {day!r}")
+    if not weekly.visible(writing.get("title")):
         problems.append("the writing has no title: the week's takeaway in one sentence")
-    texts = [f.get("evidence", "") for f in writing.get("focus", []) if isinstance(f, dict)]
-    texts += [f.get("head", "") for f in writing.get("focus", []) if isinstance(f, dict)]
-    for text in texts:
-        for m in _REF.finditer(str(text)):
-            if int(m.group(1)) not in numbers:
-                problems.append(
-                    f"a focus area points at item {m.group(1)}, which is not in the ranked list"
-                )
+    for f in writing.get("focus", []):
+        if not isinstance(f, dict):
+            continue
+        text = f"{f.get('head', '')} {f.get('evidence', '')}"
+        cited = [int(m.group(1)) for m in _REF.finditer(text)]
+        if not cited:
+            problems.append(
+                f"a focus area cites no item ({weekly.cap(f.get('head'), 'short')!r}): "
+                "each one names its evidence as {N}"
+            )
+        for n in cited:
+            if n not in numbers:
+                problems.append(f"a focus area points at item {n}, which is not in the ranked list")
     return problems
 
 
@@ -119,7 +145,7 @@ def when(item: dict[str, Any], days: dict[str, dict[str, Any]]) -> str:
 
 
 def item_html(item: dict[str, Any], days: dict, numbers: set[int], body: str | None) -> str:
-    n = item["n"]
+    n = int(item["n"])
     num = (
         f'<a class="num" href="#d{n}" target="_self">{n}</a>'
         if item.get("day") in days
@@ -131,9 +157,7 @@ def item_html(item: dict[str, Any], days: dict, numbers: set[int], body: str | N
     also = "".join(
         f" Also in {ext(a['url'], a.get('label') or a['url'])}."
         for a in item.get("also", [])
-        if isinstance(a, dict)
-        and weekly.LINK.match(str(a.get("url") or ""))
-        and a.get("url") != src["url"]
+        if isinstance(a, dict) and weekly.is_link(a.get("url")) and a.get("url") != src["url"]
     )
     unverified = " Not verified at its source." if not item.get("verified", True) else ""
     return (
@@ -161,6 +185,7 @@ def strip_html(rank: dict[str, Any], by_n: dict[int, dict], cats: dict, today: s
         pins = []
         for n in rank["by_day"].get(day["date"], []):
             item = by_n[n]
+            n = int(n)
             pins.append(
                 f'<li id="d{n}"><span class="time">{esc(item.get("time") or "Any time")}</span>'
                 f'<span class="num">{n}</span> {ref(n, item.get("short") or item["title"])}'
@@ -242,11 +267,17 @@ def left_out_line(rank: dict[str, Any]) -> str:
     counts: dict[str, int] = {}
     for d in dropped:
         w = d["why"]
-        key = (
-            "same" if w.startswith("the same as") else "limit" if w.startswith("over ") else "rule"
-        )
+        if w.startswith("the same as"):
+            key = "same"
+        elif w.startswith("over the budget"):
+            key = "budget"
+        elif w.startswith("over "):
+            key = "limit"
+        else:
+            key = "rule"
         counts[key] = counts.get(key, 0) + 1
     words = {
+        "budget": ("was over the recipe's budget", "were over the recipe's budget"),
         "rule": ("had no source link or no reason from the list",) * 2,
         "same": ("was the same as another item", "were the same as another item"),
         "limit": ("was over a limit of the recipe", "were over a limit of the recipe"),
@@ -357,7 +388,7 @@ def render(
             f'<ol class="items">{lis}</ol>' if mine else '<p class="none">Nothing this week.</p>'
         )
         parts.append(
-            f'<h2 id="c-{c["id"]}">{esc(c["title"])}</h2>\n'
+            f'<h2 id="c-{esc(c["id"])}">{esc(c["title"])}</h2>\n'
             f'<p class="cat-intro">{esc(c["intro"])}</p>\n{listing}'
         )
 
@@ -403,7 +434,7 @@ def render(
 def _run_record(home: Path, run_id: str) -> dict[str, Any]:
     path = home / "state.db"
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=10)
         try:
             row = conn.execute(
                 "SELECT started_at, tokens, cost FROM routine_runs WHERE run_id = ?", (run_id,)
@@ -438,6 +469,40 @@ def _mm(*args: str) -> str:
     return proc.stdout
 
 
+def cursors_to_move(rank: dict[str, Any]) -> tuple[list[tuple[str, str]], list[str]]:
+    """The cursors to record (a listed source's key and a timestamp), and why others are not.
+
+    Only a source this run listed moves, and only to a real timestamp: anything
+    else (text, or a value that starts with a dash) is said and skipped, never a
+    failure after the page is stored.
+    """
+    allowed = {s.get("id") for s in rank.get("sources", []) if isinstance(s, dict)}
+    move, skipped = [], []
+    for mark, stamp in (rank.get("cursors") or {}).items():
+        if not (isinstance(mark, str) and mark.startswith("weekly-brief:")):
+            skipped.append(f"{mark!r} is not one of this brief's cursors")
+            continue
+        if mark.split(":", 1)[1] not in allowed:
+            skipped.append(f"{mark} names a source this run did not list")
+            continue
+        try:
+            datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        except ValueError:
+            skipped.append(f"{mark}: {str(stamp)[:40]!r} is not a timestamp")
+            continue
+        move.append((mark, str(stamp)))
+    return move, skipped
+
+
+def move_cursors(rank: dict[str, Any], key: str) -> tuple[int, list[str]]:
+    move, skipped = cursors_to_move(rank)
+    for mark, stamp in move:
+        _mm("watermark", "set", f"--note=weekly brief {key}", "--", mark, stamp)
+    for line in skipped:
+        print(f"cursor not moved: {line}")
+    return len(move), skipped
+
+
 def main() -> None:
     run_dir = weekly.env_path("MM_RUN_DIR")
     rank = weekly.read_json(run_dir / "rank.json")
@@ -454,8 +519,10 @@ def main() -> None:
     path.write_text(page, encoding="utf-8")
     title = " ".join(str(writing["title"]).split())
     key = rank["doc_key"]
+    # Every value rides in its option (``--title=...``), so text starting with a dash
+    # is never read as an option of its own.
     said = _mm(
-        "doc", "add", "--key", key, "--title", title, "--file", str(path), "--kind", "document"
+        "doc", "add", f"--key={key}", f"--title={title}", f"--file={path}", "--kind=document"
     )
     url = next(
         (
@@ -465,15 +532,7 @@ def main() -> None:
         ),
         "",
     )
-    allowed = {s.get("id") for s in rank.get("sources", [])}
-    moved = 0
-    for mark, stamp in (rank.get("cursors") or {}).items():
-        if not (isinstance(mark, str) and mark.startswith("weekly-brief:")):
-            continue
-        if mark.split(":", 1)[1] not in allowed or not isinstance(stamp, str):
-            continue
-        _mm("watermark", "set", mark, stamp, "--note", f"weekly brief {key}")
-        moved += 1
+    moved, skipped = move_cursors(rank, key)
     cats = {c["id"]: c["title"] for c in rank["categories"]}
     items = [
         {
@@ -504,6 +563,7 @@ def main() -> None:
                 for s in rank["sources"]
             ],
             "cursors_moved": moved,
+            "cursors_skipped": skipped,
         },
     )
 

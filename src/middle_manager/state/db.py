@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -625,7 +625,12 @@ CREATE TABLE IF NOT EXISTS routine_runs (
     output_path TEXT,
     run_dir TEXT NOT NULL,
     error TEXT,
-    request_id INTEGER
+    request_id INTEGER,
+    -- The week a weekly routine's run built (its first day), so the schedule never
+    -- builds it twice; and the slot a scheduled start claimed (unique per routine,
+    -- see the index made in _migrate), so two heartbeats start it once.
+    period TEXT,
+    slot TEXT
 );
 CREATE INDEX IF NOT EXISTS routine_runs_by_routine ON routine_runs (routine, started_at);
 
@@ -885,6 +890,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
         for col in ("observation", "likely_cause", "measurement"):
             if col not in action_cols:
                 _add_column(conn, f"ALTER TABLE improvement_actions ADD COLUMN {col} TEXT")
+    run_cols = _column_names(conn, "routine_runs")
+    for col in ("period", "slot"):
+        if col not in run_cols:
+            _add_column(conn, f"ALTER TABLE routine_runs ADD COLUMN {col} TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS routine_runs_slot ON routine_runs (routine, slot) "
+        "WHERE slot IS NOT NULL"
+    )
     if 0 < schema_version(conn) < 29:
         # Nothing used to change a run's status once it started, so every run read
         # "running" for good. Correct them once; from here each task change does it.

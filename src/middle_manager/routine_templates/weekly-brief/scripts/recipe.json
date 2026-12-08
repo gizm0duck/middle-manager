@@ -13,42 +13,42 @@
       "label": "Code forge",
       "read": "judgment",
       "what": "pull requests that wait on your review, failing checks on the main branch, releases",
-      "budget": {"minutes": 3, "items": 100}
+      "budget": {"minutes": 3, "items": 100, "candidates": 10}
     },
     {
       "id": "tickets",
       "label": "Ticket tracker",
       "read": "judgment",
       "what": "tickets assigned to you or waiting on you, due dates this week, items marked blocked",
-      "budget": {"minutes": 3, "items": 100}
+      "budget": {"minutes": 3, "items": 100, "candidates": 10}
     },
     {
       "id": "email",
       "label": "Email",
       "read": "judgment",
       "what": "threads that wait on your answer, dates and deadlines, decisions asked of you; never newsletters or automatic notifications",
-      "budget": {"minutes": 4, "items": 200}
+      "budget": {"minutes": 4, "items": 200, "candidates": 10}
     },
     {
       "id": "calendar",
       "label": "Calendar",
       "read": "judgment",
       "what": "every meeting Monday to Friday (for the week's shape), and the ones that need you to read or bring something",
-      "budget": {"minutes": 2, "items": 80}
+      "budget": {"minutes": 2, "items": 80, "candidates": 10}
     },
     {
       "id": "chat",
       "label": "Chat",
       "read": "judgment",
       "what": "questions to you still unanswered, decisions made in your channels, news about your team",
-      "budget": {"minutes": 4, "items": 300}
+      "budget": {"minutes": 4, "items": 300, "candidates": 10}
     },
     {
       "id": "documents",
       "label": "Documents",
       "read": "judgment",
       "what": "documents shared with you or changed this week that ask for your review or decision",
-      "budget": {"minutes": 2, "items": 50}
+      "budget": {"minutes": 2, "items": 50, "candidates": 10}
     }
   ],
   "reasons": {

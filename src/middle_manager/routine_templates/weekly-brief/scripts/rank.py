@@ -27,6 +27,11 @@ DEFAULT_CATEGORY = {
     "know": ("Know about", "Team and project news. Nothing to do."),
 }
 CONNECTED = "connected"
+UNREADABLE = "could not be read"
+#: A source's candidates when the recipe gives it no ``budget.candidates``.
+DEFAULT_SOURCE_CANDIDATES = 10
+#: Meetings carried to the page (the week's shape); more are left out.
+MAX_MEETINGS = 200
 
 
 def categories(recipe: dict[str, Any]) -> list[dict[str, Any]]:
@@ -57,9 +62,18 @@ def _clean(item: dict[str, Any], days: set[str]) -> dict[str, Any]:
         out[key] = value if isinstance(value, str) and weekly.CLOCK.match(value) else None
     if out["day"] is None:
         out["time"] = out["end"] = None
-    out["title"] = " ".join(str(out.get("title") or "").split())
-    out["short"] = " ".join(str(out.get("short") or out["title"]).split())[:60]
-    out["body"] = " ".join(str(out.get("body") or "").split())
+    # Collected text is capped where the scripts carry it: the write step reads only this.
+    out["title"] = weekly.cap(out.get("title"), "title")
+    out["short"] = weekly.cap(out.get("short") or out["title"], "short")
+    out["body"] = weekly.cap(out.get("body"), "body")
+    source = dict(out["source"])
+    out["source"] = {
+        "kind": weekly.cap(source.get("kind"), "label"),
+        "label": weekly.cap(source.get("label"), "label"),
+        "url": source["url"],
+    }
+    out["from"] = weekly.cap(out.get("from"), "label")
+    out["same_as"] = weekly.cap(out.get("same_as"), "label")
     out["verified"] = out.get("verified") is not False
     return out
 
@@ -148,23 +162,26 @@ def _source_rows(
                 f"{len(mm.get('in_flight', []))} in flight, {len(mm.get('deck', []))} "
                 f"card(s) on the deck, {len(mm.get('todos', []))} open to-do(s)"
             )
+            problem = mm.get("problem")
+            if problem:
+                what = weekly.cap(f"Not all of it was read: {problem}", "read")
             rows.append(
                 {
                     "id": sid,
                     "label": source["label"],
                     "read": what,
                     "used": used,
-                    "reach": CONNECTED,
+                    "reach": UNREADABLE if problem else CONNECTED,
                 }
             )
             continue
         said = told.get(sid, {})
-        reach = str(said.get("reach") or "not read").strip().lower()
+        reach = weekly.cap(said.get("reach") or "not read", "label").lower()
         rows.append(
             {
                 "id": sid,
-                "label": said.get("label") or source["label"],
-                "read": said.get("read") or "Not read",
+                "label": weekly.cap(said.get("label") or source["label"], "label"),
+                "read": weekly.cap(said.get("read") or "Not read", "read"),
                 "used": used,
                 "reach": reach,
                 "considered": said.get("considered"),
@@ -176,11 +193,11 @@ def _source_rows(
             continue
         rows.append(
             {
-                "id": sid,
-                "label": said.get("label") or sid,
-                "read": said.get("read") or "Not read",
+                "id": weekly.cap(sid, "label"),
+                "label": weekly.cap(said.get("label") or sid, "label"),
+                "read": weekly.cap(said.get("read") or "Not read", "read"),
                 "used": sum(1 for i in items if i.get("from") == sid),
-                "reach": str(said.get("reach") or "not read").strip().lower(),
+                "reach": weekly.cap(said.get("reach") or "not read", "label").lower(),
                 "considered": said.get("considered"),
             }
         )
@@ -191,7 +208,9 @@ def suggestions(rows: list[dict[str, Any]], limit: int) -> list[str]:
     """From what this run saw: connect a source it could not reach, drop one that gave nothing."""
     out = []
     for row in rows:
-        if row["reach"] in ("needs sign-in", "needs auth"):
+        if row["reach"] == UNREADABLE:
+            out.append(f"{row['label']} could not be read this week: {row['read']}")
+        elif row["reach"] in ("needs sign-in", "needs auth"):
             out.append(f"Sign in to {row['label'].lower()}: this week's brief could not read it.")
         elif row["reach"] != CONNECTED:
             out.append(f"Connect {row['label'].lower()}: nothing in this brief could come from it.")
@@ -199,6 +218,44 @@ def suggestions(rows: list[dict[str, Any]], limit: int) -> list[str]:
         if row["reach"] == CONNECTED and row["used"] == 0 and row["id"] != "middle-manager":
             out.append(f"Drop {row['label'].lower()}: it was read and nothing from it was used.")
     return out[:limit]
+
+
+def _within_budget(
+    collect: dict[str, Any],
+    read: dict[str, Any],
+    recipe: dict[str, Any],
+    dropped: list[dict[str, str]],
+) -> list[dict[str, Any]]:
+    """The read step's candidates inside the recipe's budget; the rest are left out and counted.
+
+    Each source keeps at most its ``budget.candidates`` (else
+    :data:`DEFAULT_SOURCE_CANDIDATES`), in the order they were written, and the read
+    step as a whole at most ``limits.candidates``.
+    """
+    budgets = {}
+    for source in recipe.get("sources", []):
+        if isinstance(source, dict) and source.get("id"):
+            budget = source.get("budget") if isinstance(source.get("budget"), dict) else {}
+            budgets[source["id"]] = int(budget.get("candidates", DEFAULT_SOURCE_CANDIDATES))
+    total = int(recipe.get("limits", {}).get("candidates", 80))
+    raw = read.get("candidates", [])
+    kept: list[dict[str, Any]] = []
+    per: dict[str, int] = {}
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("from") or "")
+        title = weekly.cap(item.get("title") or "(untitled)", "title")
+        limit = budgets.get(sid, DEFAULT_SOURCE_CANDIDATES)
+        if per.get(sid, 0) >= limit:
+            dropped.append({"title": title, "why": f"over the budget of {limit} from one source"})
+            continue
+        if len(kept) >= total:
+            dropped.append({"title": title, "why": f"over the budget of {total} candidates"})
+            continue
+        per[sid] = per.get(sid, 0) + 1
+        kept.append(item)
+    return kept
 
 
 def rank(collect: dict[str, Any], read: dict[str, Any]) -> dict[str, Any]:
@@ -214,16 +271,18 @@ def rank(collect: dict[str, Any], read: dict[str, Any]) -> dict[str, Any]:
         for urls in [[i.get("url") for i in last.get("items", [])], *last.get("earlier_urls", [])]
     ]
 
-    given = [c for c in collect.get("candidates", []) if isinstance(c, dict)]
-    given += [c for c in read.get("candidates", []) if isinstance(c, dict)]
-    given = given[: int(limits.get("candidates", 80)) + len(collect.get("candidates", []))]
     dropped: list[dict[str, str]] = []
+    given = [c for c in collect.get("candidates", []) if isinstance(c, dict)]
+    given += _within_budget(collect, read, recipe, dropped)
     kept: dict[str, dict[str, Any]] = {}
     for raw in given:
         problems = weekly.problems_with(raw)
         if problems:
             dropped.append(
-                {"title": str(raw.get("title") or "(untitled)"), "why": "; ".join(problems)}
+                {
+                    "title": weekly.cap(raw.get("title") or "(untitled)", "title"),
+                    "why": "; ".join(problems),
+                }
             )
             continue
         item = _clean(raw, days)
@@ -279,7 +338,16 @@ def rank(collect: dict[str, Any], read: dict[str, Any]) -> dict[str, Any]:
         ]
         for d in week["days"]
     }
-    meetings = [m for m in read.get("meetings", []) if isinstance(m, dict)]
+    meetings = [
+        {
+            "day": m.get("day"),
+            "start": m.get("start"),
+            "end": m.get("end"),
+            "title": weekly.cap(m.get("title"), "label"),
+        }
+        for m in (read.get("meetings") if isinstance(read.get("meetings"), list) else [])
+        if isinstance(m, dict)
+    ][:MAX_MEETINGS]
     rows = _source_rows(collect, read, ordered)
     calendar = next((r for r in rows if r["id"] == "calendar"), None)
     carried = [
@@ -299,7 +367,7 @@ def rank(collect: dict[str, Any], read: dict[str, Any]) -> dict[str, Any]:
         "calendar_read": bool(calendar and calendar["reach"] == CONNECTED),
         "shape": shape(week, meetings, recipe),
         "sources": rows,
-        "left_out": str(read.get("left_out") or "").strip(),
+        "left_out": weekly.cap(read.get("left_out"), "line"),
         "dropped": dropped,
         "suggested": suggestions(rows, int(limits.get("suggestions", 2))),
         "limits": {

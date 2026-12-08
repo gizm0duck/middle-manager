@@ -342,7 +342,11 @@ All my working state lives under `.mm/` (gitignored — it's my desk, not the re
   you remove it (`shipped.json` remembers what was offered; `mm routine install
   NAME` adds one on purpose). The first is `weekly-brief`: each Monday, one page
   with your priorities and focus areas for the week, built from your work and the
-  sources you connect, every item with its source and why it is there.
+  sources you connect, every item with its source and why it is there. I do its
+  two judgment steps in my own session with no ceiling on their time or tokens;
+  each run's folder (kept, private to you) holds what it collected. A shipped
+  routine runs only while its state says it is on: lose that and it stays
+  paused until you resume it.
 - `memory/`: human-readable files beside the state, namely the generated work board
   (`tasks.md`), the latest handoff snapshot (`handoff.md`), the curated history of
   performance reviews (`improvements.md`), and the per-repo shared worker workspace

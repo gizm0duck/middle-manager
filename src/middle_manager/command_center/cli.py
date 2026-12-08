@@ -716,10 +716,14 @@ def _cmd_due(conn, args: argparse.Namespace, base: str) -> int:
     from middle_manager.command_center import routines
 
     routines.record_heartbeat()
+    notes = routines.unsaid_losses()
+    if not args.json:
+        for note in notes:
+            print(note)
     if not args.start:
         due = routines.due_now(conn)
         if args.json:
-            print(json.dumps({"due": due}, indent=2))
+            print(json.dumps({"due": due, **({"notes": notes} if notes else {})}, indent=2))
             return 0
         if not due:
             print("nothing is due")
@@ -737,7 +741,7 @@ def _cmd_due(conn, args: argparse.Namespace, base: str) -> int:
                 if row["status"] == "waiting":
                     entry["judgment"] = routines.judgment_brief(routines.load(row["routine"]), row)
             out.append(entry)
-        print(json.dumps({"started": out}, indent=2))
+        print(json.dumps({"started": out, **({"notes": notes} if notes else {})}, indent=2))
         return 0
     if not results:
         print("nothing is due")

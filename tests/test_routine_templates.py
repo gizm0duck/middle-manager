@@ -37,6 +37,7 @@ _SCRIPT = (
 def _spec(name: str, *, schedule: dict | None = None) -> dict:
     spec = {
         "name": name,
+        "shipped": True,
         "title": f"The {name} routine",
         "goal": "Say what changed this week.",
         "inputs": [],
@@ -176,7 +177,8 @@ def test_an_update_installs_a_scheduled_routine_paused(root) -> None:
 
     assert outcome.line == (
         "nightly: installed (The nightly routine). Its schedule (Every 7 days, 9am to 5pm "
-        "Pacific) is paused, so nothing runs until `mm routine resume nightly`."
+        "Pacific) is paused, so nothing runs until `mm routine resume nightly`. "
+        "`mm routine remove nightly` takes it out."
     )
     routine = routines.load("nightly")
     assert routines.schedule_state(routine)["paused"] is True
@@ -191,7 +193,8 @@ def test_a_new_home_says_when_a_scheduled_routine_first_runs(root) -> None:
     assert outcome.line == (
         "nightly: installed (The nightly routine). It runs on a schedule, every 7 days, 9am "
         "to 5pm Pacific; the first run is at 9am Pacific, in 2 hours, while a manager "
-        "session's heartbeat runs. `mm routine pause nightly` stops it."
+        "session's heartbeat runs. What it does: Say what changed this week. "
+        "`mm routine pause nightly` stops it; `mm routine remove nightly` takes it out."
     )
     routine = routines.load("nightly")
     assert routines.schedule_state(routine)["paused"] is False
@@ -631,13 +634,71 @@ def test_emptying_a_paused_copys_state_never_switches_it_on(root) -> None:
 
     assert routines.schedule_state(routine)["paused"] is True
     assert routines.due_status(init_db(), routine, NOW)["reason"] == "paused"
-    # Resumed on purpose, it stays on through the same; paused again, it stays paused.
-    assert routines.set_paused(routine, False) is True
+
+
+@pytest.mark.parametrize(
+    "lose",
+    [
+        "state emptied",
+        "older record and state emptied",
+        "record and database gone and state emptied",
+        "pause made while the record could not be read, then state emptied",
+    ],
+)
+def test_a_shipped_copy_runs_only_on_a_recorded_on(root, lose, capsys) -> None:
+    """One rule: a shipped copy is active only when its state says "paused": false in so
+    many words. Nothing readable means paused, said once by `mm routine due`."""
+    _template(root, "nightly", schedule=WEEKLY)
+    routine_templates.install(enable_schedules=True, now=NOW)
+    routine = routines.load("nightly")
+    assert routines.schedule_state(routine)["paused"] is False, "a new home's recorded on"
+    ledger = routines.routines_dir() / routine_templates.LEDGER
+    if lose.startswith("older record"):
+        entry = json.loads(ledger.read_text())["installed"]["nightly"]
+        older = {k: entry[k] for k in ("state", "digest", "at")}
+        ledger.write_text(json.dumps({"installed": {"nightly": older}}))
+    if lose.startswith("record and database"):
+        ledger.unlink()
+        for path in (db_path(), Path(f"{db_path()}-wal"), Path(f"{db_path()}-shm")):
+            path.unlink(missing_ok=True)
+    if lose.startswith("pause made"):
+        good = ledger.read_text()
+        ledger.write_text("{not json")
+        assert routines.set_paused(routine, True) is True
+        ledger.write_text(good)
     shutil.rmtree(routine.folder / "state")
-    assert routines.schedule_state(routine)["paused"] is False
-    assert routines.set_paused(routine, True) is True
-    (routine.folder / "state" / routines.SCHEDULE_STATE).unlink()
+
+    assert routines.due_status(init_db(), routine, NOW)["reason"] == "paused"
+    capsys.readouterr()
+    assert cli.main(["routine", "due"]) == 0
+    first = capsys.readouterr().out
+    assert "nightly: its schedule state was lost" in first
+    assert "`mm routine resume nightly` switches it back on" in first
+    assert cli.main(["routine", "due"]) == 0
+    assert "state was lost" not in capsys.readouterr().out, "said once"
     assert routines.schedule_state(routine)["paused"] is True
+
+
+def test_a_users_own_routine_keeps_no_file_means_on(root) -> None:
+    """Only a manifest that says "shipped": true is read the other way round; a routine
+    made in the home never says it, even when copied from a template's manifest."""
+    spec = _spec("mine", schedule=WEEKLY)
+    mine = routines.scaffold("mine", "Mine", "My own.", spec)
+    assert "shipped" not in json.loads((mine.folder / "routine.json").read_text())
+    shutil.rmtree(mine.folder / "state")
+    assert routines.schedule_state(routines.load("mine"))["paused"] is False
+
+
+def test_a_template_must_say_it_is_shipped(root) -> None:
+    folder = _template(root, "nightly", schedule=WEEKLY)
+    spec = json.loads((folder / "routine.json").read_text())
+    del spec["shipped"]
+    (folder / "routine.json").write_text(json.dumps(spec))
+
+    [outcome] = routine_templates.install(now=NOW)
+
+    assert outcome.action == "not_installed" and '"shipped": true' in outcome.line
+    assert not (routines.routines_dir() / "nightly").exists()
 
 
 def test_a_deleted_record_never_brings_a_removed_routine_back(root) -> None:
@@ -670,7 +731,11 @@ def test_mm_routine_remove_takes_a_routine_out_and_a_shipped_one_stays_out(root,
     assert cli.main(["routine", "remove", "weekly"]) == 0
 
     out = capsys.readouterr().out
-    assert "weekly removed: its folder is now" in out and "1 run(s) stay in the history" in out
+    assert (
+        "weekly removed: its folder was moved to" in out
+        and "Nothing was deleted" in out
+        and "1 run(s) stay in the history" in out
+    )
     assert "stays removed through updates" in out
     assert not (routines.routines_dir() / "weekly").exists()
     [moved] = list(routine_templates.removed_dir().iterdir())
@@ -726,3 +791,65 @@ def test_installs_at_the_same_time_lose_no_record(root) -> None:
     assert sorted(routine_templates.ledger()) == names
     on_disk = json.loads((routines.routines_dir() / routine_templates.LEDGER).read_text())
     assert sorted(on_disk["installed"]) == names
+
+
+def test_removing_a_shipped_routine_that_never_ran_is_remembered(root) -> None:
+    """Without a run, only the record keeps it out: the "ran here before" rule cannot."""
+    _template(root, "weekly")
+    routine_templates.install(now=NOW)
+    conn = init_db()
+    assert routines.run_count(conn, "weekly") == 0
+    shutil.rmtree(routines.load("weekly").folder / "state")  # the marker is gone too
+    routine_templates._write_ledger({})  # and the record, in the file and the database
+
+    routine_templates.remove(conn, "weekly", now=NOW)
+
+    assert routine_templates.ledger()["weekly"]["state"] == routine_templates.INSTALLED
+    assert routine_templates.install(now=NOW)[0].action == "skipped"
+    # Record gone from the file and the database: the folder moved aside still says so.
+    (routines.routines_dir() / routine_templates.LEDGER).unlink()
+    for path in (db_path(), Path(f"{db_path()}-wal"), Path(f"{db_path()}-shm")):
+        path.unlink(missing_ok=True)
+    [outcome] = routine_templates.install(now=NOW)
+    assert outcome.action == "skipped" and "you removed it" in outcome.line
+    assert not (routines.routines_dir() / "weekly").exists()
+
+
+@pytest.mark.parametrize("name", ["..", "../x", "a/b", "/etc", "", ".", "Weekly", "a b", "x\n"])
+def test_mm_routine_remove_refuses_a_name_that_is_no_routine(root, name) -> None:
+    _template(root, "weekly")
+    routine_templates.install(now=NOW)
+    with pytest.raises(routines.RoutineError, match="no routine"):
+        routine_templates.remove(init_db(), name, now=NOW)
+    assert (routines.routines_dir() / "weekly").is_dir()
+    assert not routine_templates.removed_dir().exists()
+
+
+def test_mm_routine_remove_calls_a_link_a_link_and_leaves_its_target(root, tmp_path) -> None:
+    real = routines.scaffold("mine", "Mine", "My own.").folder
+    elsewhere = tmp_path / "elsewhere"
+    real.rename(elsewhere)
+    (routines.routines_dir() / "mine").symlink_to(elsewhere)
+    with pytest.raises(routines.RoutineError, match="mine is a link to"):
+        routine_templates.remove(init_db(), "mine", now=NOW)
+    assert (elsewhere / "routine.json").is_file()
+    assert (routines.routines_dir() / "mine").is_symlink()
+
+
+def test_a_remove_that_cannot_move_the_folder_leaves_the_waiting_run_alone(root, capsys) -> None:
+    conn = init_db()
+    spec = _spec("judged")
+    spec["steps"].append(
+        {"id": "judge", "type": "judgment", "input": "collect.json", "output": "j.json",
+         "prompt": "Judge it."}
+    )  # fmt: skip
+    mine = routines.scaffold("judged", "Judged", "Mine.", spec)
+    (mine.folder / "scripts" / "collect.py").write_text(_SCRIPT)
+    row = routines.advance(conn, routines.start_run(conn, routines.load("judged"))["run_id"])
+    assert row["status"] == "waiting", row["error"]
+    routine_templates.removed_dir().write_text("in the way")
+
+    assert cli.main(["routine", "remove", "judged"]) == 1
+
+    assert (routines.routines_dir() / "judged").is_dir()
+    assert routines.get_run(conn, row["run_id"])["status"] == "waiting"
