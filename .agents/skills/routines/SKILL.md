@@ -115,9 +115,16 @@ Detecting repetition is your judgment. mm gives you only the mechanics.
   with no shell, in the routine folder, killed at `timeout` seconds. It gets a
   small fixed environment plus `MM_ROUTINE_DIR`, `MM_RUN_ID`, `MM_RUN_DIR`,
   `MM_STATE_DIR`, `MM_INPUTS`, `MM_INPUT_<NAME>`, `MM_PREV_OUTPUT`,
-  `MM_STEP_OUTPUT` (write the step's JSON here) and `MM_OUTPUT` (the run's
-  `output.json`). Tokens and other secrets in your own environment are not passed
-  on.
+  `MM_STEP_OUTPUT` (write the step's JSON here), `MM_OUTPUT` (the run's
+  `output.json`) and, for a weekly schedule, `MM_PERIOD` (the week the run builds).
+  Only a shipped routine's steps also get `MM_HOME` and a `PYTHONPATH` that makes
+  `python -m middle_manager` the same Middle Manager on the same home (so its
+  step can `mm doc add` or `mm watermark set`); your own routines keep the small
+  environment. Tokens and other secrets in your own environment are not passed
+  on, so a script never reaches the user's connected tools: reading those is a
+  judgment step, in your session. A step that writes `"period": "YYYY-MM-DD"` in
+  its output records the week its run built. A run's folder is private: folders
+  0700, files 0600, whatever the umask.
 - A judgment step's `input` is a file an earlier step wrote (the previous step's
   output by default); `output` is the file you write.
 - `outputs` names the top-level fields of `output.json` with their types. The run
@@ -183,7 +190,18 @@ makes sense on request. Add to `routine.json`:
 - `between` (optional) is a daily window on the user's clock, in an IANA
   timezone. Always give the user's own timezone: the harness may run with a TZ
   that isn't theirs, so the process's local time is never used. The start counts
-  and the end doesn't. A window like 22:00 to 06:00 runs overnight.
+  and the end doesn't. A window like 22:00 to 06:00 runs overnight. `"days":
+  ["mon", "tue", "wed", "thu", "fri"]` opens it only on those weekdays. With an
+  `every` of whole weeks it runs once a week: each run records the week it built
+  (the days from the first listed one; a day after the last listed one, a weekend
+  for Monday to Friday, builds the week ahead), and the schedule is due for a
+  week only when no run has built it. So a weekly routine missed on Monday runs
+  on the first weekday after, and one run by hand on the weekend or early Monday
+  is not run again at Monday's opening. Only a shipped routine, which cannot know
+  its user's zone, says `"tz": "local"`: this machine's zone.
+- Two heartbeats that both find a routine due start it once: a scheduled start
+  claims its slot (the week, or the run it comes after) in the same write that
+  records the run.
 - `inputs` (optional) are the values a scheduled run uses. Every required input
   needs one here.
 
@@ -281,8 +299,16 @@ installation.
   user's own keeps the shipped one out even after they delete it. Every *skipped*
   line names `mm routine install NAME`, which adds it on purpose; never run that
   without the user asking. A record that cannot be read installs nothing and
-  changes nothing, and the lines name the file: repair it, don't delete it, since
-  deleting it lets removed routines back in.
+  changes nothing, and the lines name the file: repair it, don't delete it. Every
+  write is copied into the state database as well, so a deleted record never lets
+  a removed routine back in.
+- **`mm routine remove NAME`** takes any routine out of the home: its folder moves
+  to `<MM_HOME>/removed-routines/NAME-<time>/`, its run history stays, a run
+  waiting on you is closed as set aside, and a shipped one stays removed through
+  every update. It is checked and done under the routines lock, refuses while a
+  run is running its scripts, closes a waiting run only once the folder has
+  moved, and calls a link a link (its target is left alone). Nothing is deleted:
+  the moved folder is the user's to delete. Run it only when the user asks.
 - **The user's copy is theirs.** Nothing is ever overwritten or merged into it, and
   a newer template is never applied by itself: the *left alone* line says when the
   template has changed since it was installed. Edit the copy like any routine.
@@ -291,12 +317,23 @@ installation.
   routines folder) is it installed active, and its line says the schedule and when
   it first runs. Everywhere else (`mm setup` again, `--reset`, an update,
   `mm routine install`) it is installed paused. Tell the user, and leave
-  `mm routine resume NAME` to them.
+  `mm routine resume NAME` to them. Every installed line names pause or resume
+  and `mm routine remove NAME`; a new home's line also says when the first run
+  starts and what the routine does.
+- **A shipped routine runs only on a recorded "on".** Every template says
+  `"shipped": true` in its `routine.json`, and its copy is active only when its
+  `state/mm-schedule.json` says `"paused": false`, which only a new home's
+  install and `mm routine resume` write. With nothing readable there it is paused,
+  and `mm routine due` says once that its state was lost and names resume. Your
+  own routines keep the other meaning (no file is active), and a routine made in
+  the home never says `"shipped"`.
 - **Nothing in this step ends `mm setup`.** A problem (a folder that can't be
   read, a broken template) is one plain line, and setup carries on. A leftover
   from an install that was cut short is removed with a line.
 - **Where a copy came from** is in its `state/mm-template.json` (the template and
   the digest of its files when installed); `mm routine list` shows it.
+- **What ships:** `weekly-brief`, the weekly priorities brief. Its judgment is the
+  `weekly-brief` skill.
 
 ## Your routines are never committed
 

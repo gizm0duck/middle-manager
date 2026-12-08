@@ -1035,6 +1035,8 @@ def test_the_history_marks_scheduled_and_manual_runs(app, conn) -> None:
 
 
 CRON_OR_RAW = re.compile(r"\*/\d|(^|\s)\*(\s|$)|\b\d+[smhd]\b")
+#: A run id (``20261208-175758-290d``): its random hex suffix can end in "d" after digits.
+RUN_ID = re.compile(r"\b\d{8}-\d{6}-[0-9a-f]{4}\b")
 
 
 def test_no_cron_or_raw_interval_ever_renders(app, conn, capsys) -> None:
@@ -1051,6 +1053,300 @@ def test_no_cron_or_raw_interval_ever_renders(app, conn, capsys) -> None:
     texts.append(_get(app, "/routines/check").body)
     for text in texts:
         visible = re.sub(r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", text, flags=re.S)
-        found = CRON_OR_RAW.search(visible)
+        found = CRON_OR_RAW.search(RUN_ID.sub(" ", visible))
         assert found is None, f"cron-like or raw schedule text {found.group(0)!r} rendered"
         assert '"every"' not in visible
+    # A run id whose random suffix ends in "d" after digits is a run id, not "290d".
+    assert CRON_OR_RAW.search(RUN_ID.sub(" ", "run 20261208-175758-290d failed")) is None
+
+
+# --------------------------------------------------------------------------- weekdays and "local"
+
+WEEKDAYS = {
+    "start": "07:00",
+    "end": "20:00",
+    "tz": "America/Los_Angeles",
+    "days": ["mon", "tue", "wed", "thu", "fri"],
+}
+
+
+def test_a_window_on_some_weekdays_is_validated_and_written_back(mm_home) -> None:
+    given = {"every": "7d", "between": {**WEEKDAYS, "days": ["fri", "mon"]}}
+    m = routines.validate(_manifest(schedule=given))
+    assert m["schedule"]["between"]["days"] == ["mon", "fri"], "kept in weekday order"
+    assert routines.to_spec(m)["schedule"]["between"]["days"] == ["mon", "fri"]
+    for bad in ([], ["monday"], "mon", ["mon", "mon"]):
+        text = _refused(_manifest(schedule={"every": "1d", "between": {**WEEKDAYS, "days": bad}}))
+        assert "schedule.between.days" in text, bad
+    assert routines.describe_schedule(m["schedule"]) == (
+        "Every 7 days, Monday and Friday, 7am to 8pm Pacific"
+    )
+    weekdays = routines.validate(_manifest(schedule={"every": "7d", "between": WEEKDAYS}))
+    assert routines.describe_schedule(weekdays["schedule"]).startswith(
+        "Every 7 days, Monday to Friday, 7am to 8pm"
+    )
+
+
+def test_a_local_window_takes_this_machines_zone_and_stays_local_on_disk(
+    mm_home, monkeypatch
+) -> None:
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    given = {"every": "1d", "between": {"start": "07:00", "end": "09:00", "tz": "local"}}
+    m = routines.validate(_manifest(schedule=given))
+    assert m["schedule"]["between"]["tz"] == "Europe/Berlin"
+    assert routines.to_spec(m)["schedule"] == given, "never frozen to one machine's zone"
+    assert "Berlin time (this machine's time)" in routines.describe_schedule(m["schedule"])
+    monkeypatch.setenv("TZ", "Not/AZone")
+    assert routines.local_zone() != "Not/AZone"
+
+
+def test_a_weekday_window_is_shut_at_the_weekend() -> None:
+    pacific = WEEKDAYS
+    saturday_8am = dt(2026, 12, 12, 16, 0, tzinfo=UTC)
+    assert not routines.in_window(pacific, saturday_8am)
+    assert routines.in_window(pacific, dt(2026, 12, 11, 16, 0, tzinfo=UTC)), "Friday 8am"
+    # From Saturday morning the window next opens on Monday at 7am Pacific.
+    assert routines.next_open(pacific, saturday_8am) == dt(2026, 12, 14, 15, 0, tzinfo=UTC)
+    night = {"start": "22:00", "end": "06:00", "tz": "UTC", "days": ["fri"]}
+    assert routines.in_window(night, dt(2026, 12, 12, 3, 0, tzinfo=UTC)), "Friday's night"
+    assert not routines.in_window(night, dt(2026, 12, 13, 3, 0, tzinfo=UTC)), "Saturday's"
+
+
+def test_a_weekly_routine_missed_on_monday_runs_later_and_is_due_again_on_monday(conn) -> None:
+    routine = _scheduled(every="7d", between=WEEKDAYS)
+    monday_7am = dt(2026, 12, 7, 15, 0, tzinfo=UTC)
+    tuesday_10am = dt(2026, 12, 8, 18, 0, tzinfo=UTC)
+    assert routines.due_status(conn, routine, monday_7am)["due"]
+    # No session ran on Monday: the first heartbeat on Tuesday builds it.
+    assert routines.due_status(conn, routine, tuesday_10am)["due"]
+    _ran(conn, tuesday_10am, by="schedule")
+    status = routines.due_status(conn, routine, tuesday_10am + td(days=1))
+    assert not status["due"]
+    assert status["next_at"] == "2026-12-14T15:00:00+00:00", "next Monday, not next Tuesday"
+    assert routines.due_status(conn, routine, dt(2026, 12, 14, 15, 1, tzinfo=UTC))["due"]
+    assert not routines.due_status(conn, routine, dt(2026, 12, 13, 18, 0, tzinfo=UTC))["due"]
+
+
+def test_a_step_can_run_this_same_middle_manager_on_this_same_home(conn) -> None:
+    probe = (
+        "import json, os, pathlib, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'middle_manager', 'watermark', 'set',"
+        " 'probe', '2026-12-07T00:00:00Z'], capture_output=True, text=True)\n"
+        "pathlib.Path(os.environ['MM_STEP_OUTPUT']).write_text(json.dumps({'summary': "
+        "out.stdout + out.stderr, 'items': [], 'home': os.environ['MM_HOME']}))\n"
+    )
+    routine = _make(_manifest(shipped=True), {"scripts/collect.py": probe})
+    row = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
+    assert row["status"] == "succeeded", row["error"]
+    out = routines.output_of(row)
+    assert out["home"] == str(routines.routines_dir().parent)
+    assert conn.execute("SELECT watermark FROM watermarks WHERE key = 'probe'").fetchone()
+
+
+def test_a_users_own_routine_keeps_the_environment_it_always_had(conn) -> None:
+    """Only a shipped routine's steps get MM_HOME and a PYTHONPATH naming this Middle Manager."""
+    probe = (
+        "import json, os, pathlib\n"
+        "pathlib.Path(os.environ['MM_STEP_OUTPUT']).write_text(json.dumps({'summary': 'ok', "
+        "'items': [], 'env': sorted(k for k in os.environ if k in ('MM_HOME', 'PYTHONPATH'))}))\n"
+    )
+    routine = _make(_manifest(), {"scripts/collect.py": probe})
+    row = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
+    assert row["status"] == "succeeded", row["error"]
+    assert routines.output_of(row)["env"] == []
+
+
+# --------------------------------------------------------------------------- one week, built once
+
+
+def _la(y, mo, d, h=0, mi=0):
+    from zoneinfo import ZoneInfo
+
+    return dt(y, mo, d, h, mi, tzinfo=ZoneInfo("America/Los_Angeles")).astimezone(UTC)
+
+
+def _weekly(conn):
+    return _make(_manifest(schedule={"every": "7d", "between": WEEKDAYS}))
+
+
+def _ran_at(conn, at, *, period=None, name="check"):
+    stamp = at.isoformat(timespec="seconds")
+    conn.execute(
+        "INSERT INTO routine_runs (routine, run_id, started_by, started_at, updated_at, status, "
+        "steps, inputs, run_dir, period) VALUES (?, ?, 'cli', ?, ?, 'succeeded', '[]', '{}', "
+        "'/x', ?)",
+        (name, at.strftime("%Y%m%d-%H%M%S") + "-abce", stamp, stamp, period),
+    )
+    conn.commit()
+
+
+def test_the_week_a_run_builds_has_one_definition() -> None:
+    from datetime import date
+
+    days = WEEKDAYS["days"]
+    for today, week in [
+        (date(2026, 12, 7), "2026-12-07"),  # Monday
+        (date(2026, 12, 11), "2026-12-07"),  # Friday
+        (date(2026, 12, 12), "2026-12-14"),  # Saturday: the week ahead
+        (date(2026, 12, 13), "2026-12-14"),
+        (date(2027, 1, 2), "2027-01-04"),
+    ]:
+        assert routines.week_start(days, today).isoformat() == week, today
+    assert routines.week_start(["mon", "thu"], date(2026, 12, 8)).isoformat() == "2026-12-07"
+    assert routines.week_start(["mon", "thu"], date(2026, 12, 11)).isoformat() == "2026-12-14"
+    schedule = routines.validate(_manifest(schedule={"every": "7d", "between": WEEKDAYS}))
+    assert routines.period_of(schedule["schedule"], _la(2026, 12, 14, 6, 30)) == "2026-12-14"
+    assert (
+        routines.period_of({"every": "1d", "seconds": 86400, "between": None}, _la(2026, 12, 14))
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "by_hand",
+    [_la(2026, 12, 12, 10, 0), _la(2026, 12, 13, 23, 0), _la(2026, 12, 14, 6, 30)],
+    ids=["saturday", "sunday night", "monday before seven"],
+)
+def test_a_week_built_by_hand_is_not_built_again_on_monday(conn, by_hand) -> None:
+    routine = _weekly(conn)
+    _ran_at(conn, by_hand)
+    assert not routines.due_status(conn, routine, _la(2026, 12, 14, 7, 0))["due"]
+    assert routines.due_status(conn, routine, _la(2026, 12, 21, 7, 0))["due"]
+
+
+def test_a_run_for_another_week_leaves_this_week_due(conn) -> None:
+    routine = _weekly(conn)
+    _ran_at(conn, _la(2026, 12, 9, 10, 0), period="2026-11-30")  # last week, asked for by name
+    assert routines.due_status(conn, routine, _la(2026, 12, 9, 10, 5))["due"]
+    _ran_at(conn, _la(2026, 12, 9, 10, 10))
+    status = routines.due_status(conn, routine, _la(2026, 12, 9, 11, 0))
+    assert not status["due"] and status["next_at"] == _la(2026, 12, 14, 7, 0).isoformat()
+
+
+def test_the_monday_after_the_clocks_go_forward_is_on_time(conn) -> None:
+    routine = _weekly(conn)
+    _ran_at(conn, _la(2026, 3, 2, 7, 0))
+    assert not routines.due_status(conn, routine, _la(2026, 3, 9, 6, 59))["due"]
+    assert routines.due_status(conn, routine, _la(2026, 3, 9, 7, 0))["due"]
+
+
+def test_a_script_records_the_week_it_built(conn) -> None:
+    script = _WRITE.format(out='{"summary": "ok", "items": [], "period": "2026-11-30"}')
+    routine = _make(
+        _manifest(schedule={"every": "7d", "between": WEEKDAYS}), {"scripts/collect.py": script}
+    )
+    row = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
+    assert row["status"] == "succeeded" and row["period"] == "2026-11-30"
+
+
+def test_a_step_reads_the_week_its_run_builds(conn) -> None:
+    probe = (
+        "import json, os, pathlib\n"
+        "pathlib.Path(os.environ['MM_STEP_OUTPUT']).write_text(json.dumps({'summary': "
+        "os.environ.get('MM_PERIOD', 'none'), 'items': []}))\n"
+    )
+    routine = _make(
+        _manifest(schedule={"every": "7d", "between": WEEKDAYS}), {"scripts/collect.py": probe}
+    )
+    row = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
+    assert row["summary"] == routines.period_of(routine.manifest["schedule"], dt.now(UTC))
+
+
+@pytest.mark.parametrize("schedule", [{"every": "10m"}, {"every": "7d", "between": WEEKDAYS}])
+def test_two_heartbeats_that_both_found_it_due_start_it_once(conn, schedule) -> None:
+    judged = _manifest(schedule=schedule)
+    judged["steps"] = [
+        *judged["steps"],
+        {"id": "judge", "type": "judgment", "input": "collect.json", "output": "j.json",
+         "prompt": "Judge it."},
+    ]  # fmt: skip
+    _make(judged)
+    now = _la(2026, 12, 9, 10, 0)
+    first, second = routines.due_now(conn, now), routines.due_now(conn, now)
+    assert first and first[0]["slot"] == second[0]["slot"]
+    real = routines.due_now
+    try:
+        routines.due_now = lambda conn, now=None: first
+        a = routines.start_due(conn, now)
+        routines.due_now = lambda conn, now=None: second
+        b = routines.start_due(conn, now)
+    finally:
+        routines.due_now = real
+    assert a[0]["row"]["status"] == "waiting" and b == []
+    assert routines.run_count(conn, "check") == 1
+    with pytest.raises(routines.SlotTaken):
+        routines.start_run(
+            conn, routines.load("check"), started_by="schedule", slot=first[0]["slot"]
+        )
+    assert not list((routines.routines_dir() / "check" / "runs").iterdir())[1:], "no folder left"
+
+
+def test_a_run_folder_is_private_whatever_the_umask(conn) -> None:
+    import os
+
+    old = os.umask(0o002)
+    try:
+        routine = _make()
+        row = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
+    finally:
+        os.umask(old)
+    run_dir = Path(row["run_dir"])
+    assert run_dir.stat().st_mode & 0o777 == 0o700
+    modes = {
+        p.relative_to(run_dir).as_posix(): p.stat().st_mode & 0o777 for p in run_dir.rglob("*")
+    }
+    assert modes and all(
+        m == (0o700 if (run_dir / p).is_dir() else 0o600) for p, m in modes.items()
+    ), modes
+
+
+def test_forty_five_hours_is_not_one_day() -> None:
+    now = dt(2026, 12, 12, 18, 0, tzinfo=UTC)
+    assert routines.relative_words(now + td(hours=45), now) == "in 45 hours"
+    assert routines.relative_words(now + td(hours=50), now) == "in 2 days"
+    assert routines.relative_words(now - td(hours=30), now) == "30 hours ago"
+
+
+def test_an_empty_default_survives_being_written_back(mm_home) -> None:
+    spec = _manifest(inputs=[{"name": "week_of", "type": "string", "default": ""}])
+    spec["schedule"] = {"every": "1h"}
+    routine = routines.scaffold("blank", "Blank", "Blank.", spec)
+    assert routines.load("blank").manifest["inputs"][0]["default"] == ""
+    assert json.loads((routine.folder / "routine.json").read_text())["inputs"][0]["default"] == ""
+
+
+def test_an_older_database_gains_the_week_and_the_slot_of_a_run(mm_home) -> None:
+    from middle_manager.state import db
+
+    conn = init_db()
+    # Schema 35's routine_runs, as main wrote it, holding one finished run.
+    conn.executescript(
+        """
+        DROP TABLE routine_runs;
+        CREATE TABLE routine_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, routine TEXT NOT NULL,
+            run_id TEXT NOT NULL UNIQUE, started_by TEXT NOT NULL DEFAULT 'cli',
+            started_at TEXT NOT NULL, finished_at TEXT, updated_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'running', duration_s REAL,
+            steps TEXT NOT NULL DEFAULT '[]', current_step INTEGER NOT NULL DEFAULT 0,
+            inputs TEXT NOT NULL DEFAULT '{}', tokens INTEGER, cost REAL, model TEXT,
+            summary TEXT, output_path TEXT, run_dir TEXT NOT NULL, error TEXT,
+            request_id INTEGER
+        );
+        CREATE INDEX routine_runs_by_routine ON routine_runs (routine, started_at);
+        INSERT INTO routine_runs (routine, run_id, started_at, updated_at, status, run_dir)
+        VALUES ('hello', '20261130-070000-abcd', '2026-11-30T15:00:00+00:00',
+                '2026-11-30T15:00:01+00:00', 'succeeded', '/runs/x');
+        PRAGMA user_version = 35;
+        """
+    )
+    conn.close()
+    migrated = init_db()
+    cols = {r[1] for r in migrated.execute("PRAGMA table_info(routine_runs)")}
+    assert {"period", "slot"} <= cols and db.schema_version(migrated) == db.SCHEMA_VERSION
+    kept = migrated.execute("SELECT run_id, status, period, slot FROM routine_runs").fetchall()
+    assert [tuple(r) for r in kept] == [("20261130-070000-abcd", "succeeded", None, None)]
+    index = migrated.execute(
+        "SELECT sql FROM sqlite_master WHERE name = 'routine_runs_slot'"
+    ).fetchone()
+    assert "UNIQUE" in index[0] and "slot IS NOT NULL" in index[0]
