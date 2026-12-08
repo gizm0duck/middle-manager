@@ -615,3 +615,114 @@ def test_a_failure_the_install_does_not_expect_is_still_one_line(
     out = _setup(capsys)
 
     assert "routines: the shipped routines were not installed: something unforeseen" in out
+
+
+# ------------------------------------------------------------------- before a template ships
+
+
+def test_emptying_a_paused_copys_state_never_switches_it_on(root) -> None:
+    _template(root, "nightly", schedule=WEEKLY)
+    routine_templates.install(now=NOW)
+    routine = routines.load("nightly")
+    assert routines.schedule_state(routine)["paused"] is True
+
+    shutil.rmtree(routine.folder / "state")
+    (routine.folder / "state").mkdir()
+
+    assert routines.schedule_state(routine)["paused"] is True
+    assert routines.due_status(init_db(), routine, NOW)["reason"] == "paused"
+    # Resumed on purpose, it stays on through the same; paused again, it stays paused.
+    assert routines.set_paused(routine, False) is True
+    shutil.rmtree(routine.folder / "state")
+    assert routines.schedule_state(routine)["paused"] is False
+    assert routines.set_paused(routine, True) is True
+    (routine.folder / "state" / routines.SCHEDULE_STATE).unlink()
+    assert routines.schedule_state(routine)["paused"] is True
+
+
+def test_a_deleted_record_never_brings_a_removed_routine_back(root) -> None:
+    _template(root, "weekly")
+    routine_templates.install(now=NOW)
+    shutil.rmtree(routines.routines_dir() / "weekly")
+    ledger = routines.routines_dir() / routine_templates.LEDGER
+    ledger.unlink()
+
+    [outcome] = routine_templates.install(now=NOW)
+
+    assert outcome.action == "skipped"
+    assert "you removed it, so it stays removed" in outcome.line
+    assert not (routines.routines_dir() / "weekly").exists()
+    assert "weekly" in json.loads(ledger.read_text())["installed"], "the file is written again"
+    # The whole routines folder gone (copy, record and all): still not back.
+    shutil.rmtree(routines.routines_dir())
+    assert routine_templates.install(now=NOW)[0].action == "skipped"
+
+
+def test_mm_routine_remove_takes_a_routine_out_and_a_shipped_one_stays_out(root, capsys) -> None:
+    _template(root, "weekly")
+    routine_templates.install(now=NOW)
+    conn = init_db()
+    routine = routines.load("weekly")
+    done = routines.advance(conn, routines.start_run(conn, routine, {})["run_id"])
+    assert done["status"] == "succeeded"
+    capsys.readouterr()
+
+    assert cli.main(["routine", "remove", "weekly"]) == 0
+
+    out = capsys.readouterr().out
+    assert "weekly removed: its folder is now" in out and "1 run(s) stay in the history" in out
+    assert "stays removed through updates" in out
+    assert not (routines.routines_dir() / "weekly").exists()
+    [moved] = list(routine_templates.removed_dir().iterdir())
+    assert (moved / "routine.json").is_file(), "moved aside, not deleted"
+    assert routines.run_count(conn, "weekly") == 1
+    assert routine_templates.install(now=NOW)[0].action == "skipped"
+    assert cli.main(["routine", "remove", "weekly"]) == 1
+    assert "no routine 'weekly'" in capsys.readouterr().err
+
+
+def test_mm_routine_remove_waits_for_a_running_run_and_closes_a_waiting_one(root, capsys) -> None:
+    routines.scaffold("mine", "Mine", "My own.")
+    conn = init_db()
+    running = routines.start_run(conn, routines.load("mine"), {})
+    assert cli.main(["routine", "remove", "mine"]) == 1
+    assert "running its scripts" in capsys.readouterr().err
+    assert (routines.routines_dir() / "mine").is_dir()
+    conn.execute(
+        "UPDATE routine_runs SET status = 'waiting' WHERE run_id = ?", (running["run_id"],)
+    )
+    conn.commit()
+
+    assert cli.main(["routine", "remove", "mine"]) == 0
+
+    assert "closed as set aside" in capsys.readouterr().out
+    assert routines.get_run(conn, running["run_id"])["status"] == "failed"
+    assert not (routines.routines_dir() / "mine").exists()
+
+
+def test_installs_at_the_same_time_lose_no_record(root) -> None:
+    import threading
+
+    names = [f"t{n}" for n in range(6)]
+    for name in names:
+        _template(root, name)
+    start = threading.Barrier(len(names))
+    errors: list[BaseException] = []
+
+    def one(name: str) -> None:
+        try:
+            start.wait()
+            routine_templates.install(now=NOW, names=[name])
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+
+    assert not errors
+    assert sorted(routine_templates.ledger()) == names
+    on_disk = json.loads((routines.routines_dir() / routine_templates.LEDGER).read_text())
+    assert sorted(on_disk["installed"]) == names

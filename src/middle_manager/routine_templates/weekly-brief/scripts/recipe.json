@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "about": "The base recipe for the weekly brief. It names kinds of sources, never a person, team or account. The first run copies it to state/recipe.json, and from then on only that copy changes.",
+  "sources": [
+    {
+      "id": "middle-manager",
+      "label": "Middle Manager",
+      "read": "script",
+      "what": "tasks finished and in flight, pull requests, what waits on you, the deck, open to-dos"
+    },
+    {
+      "id": "code",
+      "label": "Code forge",
+      "read": "judgment",
+      "what": "pull requests that wait on your review, failing checks on the main branch, releases",
+      "budget": {"minutes": 3, "items": 100}
+    },
+    {
+      "id": "tickets",
+      "label": "Ticket tracker",
+      "read": "judgment",
+      "what": "tickets assigned to you or waiting on you, due dates this week, items marked blocked",
+      "budget": {"minutes": 3, "items": 100}
+    },
+    {
+      "id": "email",
+      "label": "Email",
+      "read": "judgment",
+      "what": "threads that wait on your answer, dates and deadlines, decisions asked of you; never newsletters or automatic notifications",
+      "budget": {"minutes": 4, "items": 200}
+    },
+    {
+      "id": "calendar",
+      "label": "Calendar",
+      "read": "judgment",
+      "what": "every meeting Monday to Friday (for the week's shape), and the ones that need you to read or bring something",
+      "budget": {"minutes": 2, "items": 80}
+    },
+    {
+      "id": "chat",
+      "label": "Chat",
+      "read": "judgment",
+      "what": "questions to you still unanswered, decisions made in your channels, news about your team",
+      "budget": {"minutes": 4, "items": 300}
+    },
+    {
+      "id": "documents",
+      "label": "Documents",
+      "read": "judgment",
+      "what": "documents shared with you or changed this week that ask for your review or decision",
+      "budget": {"minutes": 2, "items": 50}
+    }
+  ],
+  "reasons": {
+    "deadline": 5,
+    "blocks others": 5,
+    "asked of you": 4,
+    "at risk": 4,
+    "you said it matters": 3,
+    "recurring": 2
+  },
+  "categories": [
+    {"id": "decide", "title": "Decisions to make", "intro": "Choices only you can make, and what each one holds up.", "weight": 3, "limit": 4},
+    {"id": "due", "title": "Deadlines and deliverables", "intro": "Things you owe by a date.", "weight": 3, "limit": 5},
+    {"id": "asks", "title": "Asks waiting on you", "intro": "Questions people asked you that are still unanswered.", "weight": 2, "limit": 5},
+    {"id": "review", "title": "Reviews and approvals", "intro": "Work that waits on your review or sign-off.", "weight": 2, "limit": 5},
+    {"id": "risk", "title": "Risks and blockers", "intro": "What could slip, and what is already stuck.", "weight": 2, "limit": 4},
+    {"id": "meet", "title": "Meetings to prepare for", "intro": "Only the meetings that need you to read or bring something.", "weight": 1, "limit": 4},
+    {"id": "know", "title": "Know about", "intro": "Team and project news. Nothing to do.", "weight": 0, "limit": 5}
+  ],
+  "bonus": {"dated_this_week": 2, "recurring_per_week": 1},
+  "limits": {"items": 30, "candidates": 80, "focus": 3, "suggestions": 2},
+  "week_shape": {"workday": ["09:00", "17:30"], "focus_block_hours": 2, "no_room_under_hours": 1.5}
+}

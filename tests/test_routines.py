@@ -1044,3 +1044,86 @@ def test_no_cron_or_raw_interval_ever_renders(app, conn, capsys) -> None:
         found = CRON_OR_RAW.search(visible)
         assert found is None, f"cron-like or raw schedule text {found.group(0)!r} rendered"
         assert '"every"' not in visible
+
+
+# --------------------------------------------------------------------------- weekdays and "local"
+
+WEEKDAYS = {
+    "start": "07:00",
+    "end": "20:00",
+    "tz": "America/Los_Angeles",
+    "days": ["mon", "tue", "wed", "thu", "fri"],
+}
+
+
+def test_a_window_on_some_weekdays_is_validated_and_written_back(mm_home) -> None:
+    given = {"every": "7d", "between": {**WEEKDAYS, "days": ["fri", "mon"]}}
+    m = routines.validate(_manifest(schedule=given))
+    assert m["schedule"]["between"]["days"] == ["mon", "fri"], "kept in weekday order"
+    assert routines.to_spec(m)["schedule"]["between"]["days"] == ["mon", "fri"]
+    for bad in ([], ["monday"], "mon", ["mon", "mon"]):
+        text = _refused(_manifest(schedule={"every": "1d", "between": {**WEEKDAYS, "days": bad}}))
+        assert "schedule.between.days" in text, bad
+    assert routines.describe_schedule(m["schedule"]) == (
+        "Every 7 days, Monday and Friday, 7am to 8pm Pacific"
+    )
+    weekdays = routines.validate(_manifest(schedule={"every": "7d", "between": WEEKDAYS}))
+    assert routines.describe_schedule(weekdays["schedule"]).startswith(
+        "Every 7 days, Monday to Friday, 7am to 8pm"
+    )
+
+
+def test_a_local_window_takes_this_machines_zone_and_stays_local_on_disk(
+    mm_home, monkeypatch
+) -> None:
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    given = {"every": "1d", "between": {"start": "07:00", "end": "09:00", "tz": "local"}}
+    m = routines.validate(_manifest(schedule=given))
+    assert m["schedule"]["between"]["tz"] == "Europe/Berlin"
+    assert routines.to_spec(m)["schedule"] == given, "never frozen to one machine's zone"
+    assert "Berlin time (this machine's time)" in routines.describe_schedule(m["schedule"])
+    monkeypatch.setenv("TZ", "Not/AZone")
+    assert routines.local_zone() != "Not/AZone"
+
+
+def test_a_weekday_window_is_shut_at_the_weekend() -> None:
+    pacific = WEEKDAYS
+    saturday_8am = dt(2026, 12, 12, 16, 0, tzinfo=UTC)
+    assert not routines.in_window(pacific, saturday_8am)
+    assert routines.in_window(pacific, dt(2026, 12, 11, 16, 0, tzinfo=UTC)), "Friday 8am"
+    # From Saturday morning the window next opens on Monday at 7am Pacific.
+    assert routines.next_open(pacific, saturday_8am) == dt(2026, 12, 14, 15, 0, tzinfo=UTC)
+    night = {"start": "22:00", "end": "06:00", "tz": "UTC", "days": ["fri"]}
+    assert routines.in_window(night, dt(2026, 12, 12, 3, 0, tzinfo=UTC)), "Friday's night"
+    assert not routines.in_window(night, dt(2026, 12, 13, 3, 0, tzinfo=UTC)), "Saturday's"
+
+
+def test_a_weekly_routine_missed_on_monday_runs_later_and_is_due_again_on_monday(conn) -> None:
+    routine = _scheduled(every="7d", between=WEEKDAYS)
+    monday_7am = dt(2026, 12, 7, 15, 0, tzinfo=UTC)
+    tuesday_10am = dt(2026, 12, 8, 18, 0, tzinfo=UTC)
+    assert routines.due_status(conn, routine, monday_7am)["due"]
+    # No session ran on Monday: the first heartbeat on Tuesday builds it.
+    assert routines.due_status(conn, routine, tuesday_10am)["due"]
+    _ran(conn, tuesday_10am, by="schedule")
+    status = routines.due_status(conn, routine, tuesday_10am + td(days=1))
+    assert not status["due"]
+    assert status["next_at"] == "2026-12-14T15:00:00+00:00", "next Monday, not next Tuesday"
+    assert routines.due_status(conn, routine, dt(2026, 12, 14, 15, 1, tzinfo=UTC))["due"]
+    assert not routines.due_status(conn, routine, dt(2026, 12, 13, 18, 0, tzinfo=UTC))["due"]
+
+
+def test_a_step_can_run_this_same_middle_manager_on_this_same_home(conn) -> None:
+    probe = (
+        "import json, os, pathlib, subprocess, sys\n"
+        "out = subprocess.run([sys.executable, '-m', 'middle_manager', 'watermark', 'set',"
+        " 'probe', '2026-12-07T00:00:00Z'], capture_output=True, text=True)\n"
+        "pathlib.Path(os.environ['MM_STEP_OUTPUT']).write_text(json.dumps({'summary': "
+        "out.stdout + out.stderr, 'items': [], 'home': os.environ['MM_HOME']}))\n"
+    )
+    routine = _make(_manifest(), {"scripts/collect.py": probe})
+    row = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
+    assert row["status"] == "succeeded", row["error"]
+    out = routines.output_of(row)
+    assert out["home"] == str(routines.routines_dir().parent)
+    assert conn.execute("SELECT watermark FROM watermarks WHERE key = 'probe'").fetchone()

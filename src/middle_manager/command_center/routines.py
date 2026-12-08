@@ -41,7 +41,10 @@ The manifest
 - ``schedule`` (optional): ``every`` (an interval like ``10m``, ``1h`` or ``1d``, at
   least a minute), ``between`` (a daily window ``{"start": "07:00", "end": "22:00",
   "tz": "America/Los_Angeles"}`` in an IANA timezone, never the process's own
-  clock) and ``inputs`` (the values a scheduled run uses). See :func:`due_status`.
+  clock, and optionally ``"days": ["mon", "tue"]``, the weekdays it opens on) and
+  ``inputs`` (the values a scheduled run uses). See :func:`due_status`. A shipped
+  routine cannot know its user's timezone, so its window may say ``"tz":
+  "local"``: this machine's zone (:func:`local_zone`), resolved when it loads.
 
 Running
 -------
@@ -53,8 +56,10 @@ timeout:
 ``MM_ROUTINE``, ``MM_ROUTINE_DIR``, ``MM_RUN_ID``, ``MM_RUN_DIR``, ``MM_STATE_DIR``,
 ``MM_INPUTS`` (the inputs file), ``MM_INPUT_<NAME>`` (each input's value),
 ``MM_PREV_OUTPUT`` (the previous step's output file, empty for the first step),
-``MM_STEP_OUTPUT`` (where this step writes its JSON) and ``MM_OUTPUT`` (the run's
-``output.json``).
+``MM_STEP_OUTPUT`` (where this step writes its JSON), ``MM_OUTPUT`` (the run's
+``output.json``) and ``MM_HOME`` (the home the routine belongs to). ``PYTHONPATH``
+names the Middle Manager that started the run, so ``python -m middle_manager``
+in a step is that same Middle Manager, on that same home.
 
 An input's value only ever reaches a script as an environment variable and in the
 inputs file: never in its argument list, never through a shell.
@@ -132,6 +137,8 @@ INTERPRETERS = {
     "bash": "bash",
     "node": "node",
 }
+#: Where the running Middle Manager's package is: a step's ``PYTHONPATH``.
+_MM_SOURCE = str(Path(__file__).resolve().parents[2])
 #: The only variables a script inherits from the process that starts it.
 PASSED_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ")
 
@@ -163,7 +170,7 @@ _FIELDS = {
     "judgment": {"id", "type", "prompt", "input", "output"},
     "efficiency": {"expected_seconds", "model_tier"},
     "schedule": {"every", "between", "inputs"},
-    "between": {"start", "end", "tz"},
+    "between": {"start", "end", "tz", "days"},
     "view": {"sections"},
     "stats": {"type", "title", "items"},
     "stat": {"label", "path", "tone", "unit"},
@@ -578,6 +585,9 @@ def _between(c: _Checker, value: Any) -> dict[str, str] | None:
         else:
             out[end] = c.match(raw, f"schedule.between.{end}", CLOCK, 'a 24-hour time like "07:00"')
     tz = b.get("tz")
+    local = tz == LOCAL_ZONE
+    if local:
+        tz = local_zone()
     if tz is None:
         c.fail(
             'schedule.between.tz is required, an IANA timezone like "America/Los_Angeles": '
@@ -586,9 +596,54 @@ def _between(c: _Checker, value: Any) -> dict[str, str] | None:
     elif _zone(tz) is None:
         c.fail(f'schedule.between.tz {tz!r} is not an IANA timezone like "Europe/Berlin"')
     out["tz"] = tz if isinstance(tz, str) else ""
+    if local:
+        out["local"] = True
+    if "days" in b:
+        out["days"] = _days(c, b["days"])
     if out.get("start") and out.get("start") == out.get("end"):
         c.fail("schedule.between.start and end are the same time; the window would be empty")
     return out
+
+
+#: The weekdays a window may open on, Monday first (``date.weekday()`` order).
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_DAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+#: ``between.tz`` for "this machine's zone": a shipped routine cannot know its user's.
+LOCAL_ZONE = "local"
+
+
+def _days(c: _Checker, value: Any) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or not all(isinstance(d, str) and d in WEEKDAYS for d in value)
+    ):
+        c.fail(
+            f"schedule.between.days must be a list of weekdays from {', '.join(WEEKDAYS)}, "
+            'like ["mon", "tue"]'
+        )
+        return []
+    if len(set(value)) != len(value):
+        c.fail("schedule.between.days names a day more than once")
+    return [d for d in WEEKDAYS if d in value]
+
+
+def local_zone() -> str:
+    """This machine's IANA timezone: ``TZ`` when it names one, else ``/etc/localtime``, else UTC.
+
+    Only a window that says ``"tz": "local"`` uses it (a shipped routine, written
+    for everyone); the user's own routines name their zone.
+    """
+    given = os.environ.get("TZ", "").lstrip(":")
+    if given and _zone(given) is not None:
+        return given
+    with contextlib.suppress(OSError):
+        target = os.readlink("/etc/localtime")
+        if "zoneinfo/" in target:
+            name = target.split("zoneinfo/", 1)[1]
+            if _zone(name) is not None:
+                return name
+    return "UTC"
 
 
 def _schedule(c: _Checker, value: Any, inputs: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -740,7 +795,12 @@ def to_spec(manifest: dict[str, Any]) -> dict[str, Any]:
     if schedule:
         out["schedule"] = {"every": schedule["every"]}
         if schedule["between"]:
-            out["schedule"]["between"] = dict(schedule["between"])
+            between = dict(schedule["between"])
+            if between.pop("local", False):
+                between["tz"] = LOCAL_ZONE
+            if not between.get("days"):
+                between.pop("days", None)
+            out["schedule"]["between"] = between
         if schedule["inputs"]:
             out["schedule"]["inputs"] = dict(schedule["inputs"])
     return out
@@ -1274,6 +1334,8 @@ def _env(routine: Routine, row: sqlite3.Row, step: dict[str, Any], previous: str
         MM_PREV_OUTPUT=previous,
         MM_STEP_OUTPUT=str(run_dir / step["writes"]),
         MM_OUTPUT=str(run_dir / "output.json"),
+        MM_HOME=str(mm_home()),
+        PYTHONPATH=_MM_SOURCE,
     )
     for name, value in json.loads(row["inputs"] or "{}").items():
         text = ("true" if value else "false") if isinstance(value, bool) else str(value)
@@ -1743,8 +1805,19 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def schedule_state(routine: Routine) -> dict[str, Any]:
-    """``{"paused": bool, "changed_at": iso | None}`` from the routine's state folder."""
+    """``{"paused": bool, "changed_at": iso | None}`` from the routine's state folder.
+
+    A shipped copy whose ``state/`` holds no schedule file (it was emptied) takes
+    the state its ledger entry keeps, so a copy installed paused never switches on
+    by losing a file.
+    """
     data = _read_json(routine.state_dir / SCHEDULE_STATE)
+    if not isinstance(data.get("paused"), bool):
+        from middle_manager.command_center import routine_templates
+
+        kept = routine_templates.kept_schedule(routine.name)
+        if kept is not None:
+            return kept
     return {"paused": data.get("paused") is True, "changed_at": data.get("changed_at")}
 
 
@@ -1759,10 +1832,14 @@ def set_paused(routine: Routine, paused: bool, *, by: str = "cli") -> bool:
         )
     if schedule_state(routine)["paused"] == paused:
         return False
+    at = now_iso()
     _write_json(
         routine.state_dir / SCHEDULE_STATE,
-        {"paused": paused, "changed_at": now_iso(), "changed_by": by},
+        {"paused": paused, "changed_at": at, "changed_by": by},
     )
+    from middle_manager.command_center import routine_templates
+
+    routine_templates.remember_schedule(routine.name, paused, at)
     return True
 
 
@@ -1796,31 +1873,46 @@ def _clock(text: str) -> dtime:
     return dtime(int(hours), int(minutes))
 
 
-def in_window(between: dict[str, str] | None, at: datetime) -> bool:
+def _opens_on(between: dict[str, str], day: date) -> bool:
+    """Does the window open on ``day`` (in its own timezone)? Every day without ``days``."""
+    days = between.get("days")
+    return not days or WEEKDAYS[day.weekday()] in days
+
+
+def in_window(between: dict[str, Any] | None, at: datetime) -> bool:
     """Is ``at`` inside the daily window, on the window's own clock? Start counts, end doesn't.
 
-    A window whose end is before its start runs overnight (22:00 to 06:00).
+    A window whose end is before its start runs overnight (22:00 to 06:00), and
+    belongs to the day it opened on: with ``days``, only those days' windows count.
     """
     if not between:
         return True
-    local = at.astimezone(ZoneInfo(between["tz"])).time().replace(tzinfo=None)
+    moment = at.astimezone(ZoneInfo(between["tz"]))
+    local = moment.time().replace(tzinfo=None)
     start, end = _clock(between["start"]), _clock(between["end"])
     if start < end:
-        return start <= local < end
-    return local >= start or local < end
+        return start <= local < end and _opens_on(between, moment.date())
+    if local >= start:
+        return _opens_on(between, moment.date())
+    return local < end and _opens_on(between, moment.date() - timedelta(days=1))
 
 
-def next_open(between: dict[str, str] | None, at: datetime) -> datetime:
+def next_open(between: dict[str, Any] | None, at: datetime) -> datetime:
     """The earliest moment at or after ``at`` inside the window, in UTC."""
     if not between or in_window(between, at):
         return at
     tz = ZoneInfo(between["tz"])
     local = at.astimezone(tz)
     start = _clock(between["start"])
-    day: date = local.date()
-    candidate = datetime.combine(day, start, tzinfo=tz)
-    if candidate <= local:
-        candidate = datetime.combine(day + timedelta(days=1), start, tzinfo=tz)
+    candidate = None
+    for ahead in range(9):
+        day: date = local.date() + timedelta(days=ahead)
+        if not _opens_on(between, day):
+            continue
+        candidate = datetime.combine(day, start, tzinfo=tz)
+        if candidate > local:
+            break
+    assert candidate is not None  # a window opens on at least one day of every week
     opens = candidate.astimezone(UTC)
     # A start inside the hour the clocks skip does not exist; the window opens when the
     # clocks jump past it, which is up to that much earlier than the naive reading.
@@ -1832,16 +1924,29 @@ def next_open(between: dict[str, str] | None, at: datetime) -> datetime:
     return opens
 
 
-def window_opened(between: dict[str, str], at: datetime) -> datetime:
-    """When the window last opened at or before ``at``, in UTC."""
+def window_opened(between: dict[str, Any], at: datetime, *, weekly: bool = False) -> datetime:
+    """When the window last opened at or before ``at``, in UTC.
+
+    With ``days`` and ``weekly`` (a schedule of whole weeks), the opening that
+    counts is the first of its days in the week: a brief due Monday that runs on
+    Tuesday belongs to Monday, so the next one is still due on a Monday.
+    """
     tz = ZoneInfo(between["tz"])
     local = at.astimezone(tz)
-    opened = datetime.combine(local.date(), _clock(between["start"]), tzinfo=tz)
-    if opened > local:
-        opened = datetime.combine(
-            local.date() - timedelta(days=1), _clock(between["start"]), tzinfo=tz
-        )
-    return opened.astimezone(UTC)
+    start = _clock(between["start"])
+    days = between.get("days")
+    first = days[0] if days and weekly else None
+    for back in range(8):
+        day = local.date() - timedelta(days=back)
+        if first is not None and WEEKDAYS[day.weekday()] != first:
+            continue
+        if first is None and not _opens_on(between, day):
+            continue
+        opened = datetime.combine(day, start, tzinfo=tz)
+        if opened <= local:
+            return opened.astimezone(UTC)
+    # Nothing opened in the week before (a by-hand run before the first opening).
+    return (local - timedelta(days=7)).astimezone(UTC)
 
 
 def _slack(seconds: int) -> timedelta:
@@ -1906,7 +2011,9 @@ def due_status(
         # A daily (or longer) windowed routine counts from the window its last run
         # belonged to, so a late or by-hand run never pushes the next one out of
         # tomorrow's window and skips a day.
-        started = window_opened(schedule["between"], started)
+        started = window_opened(
+            schedule["between"], started, weekly=schedule["seconds"] % (7 * 86400) == 0
+        )
     ready = started is None or now >= started + every - _slack(schedule["seconds"])
     target = now if ready or started is None else started + every
     target = next_open(schedule["between"], target)
@@ -2024,8 +2131,22 @@ def describe_schedule(schedule: dict[str, Any]) -> str:
     words = every_words(schedule["seconds"])
     b = schedule.get("between")
     if b:
-        words += f", {clock_words(b['start'])} to {clock_words(b['end'])} {zone_words(b['tz'])}"
+        if b.get("days"):
+            words += f", {days_words(b['days'])}"
+        zone = zone_words(b["tz"]) + (" (this machine's time)" if b.get("local") else "")
+        words += f", {clock_words(b['start'])} to {clock_words(b['end'])} {zone}"
     return words[0].upper() + words[1:]
+
+
+def days_words(days: list[str]) -> str:
+    """``["mon", ..., "fri"]`` as "Monday to Friday"; ``["mon", "thu"]``, "Monday and Thursday"."""
+    at = [WEEKDAYS.index(d) for d in days]
+    names = [_DAY_NAMES[i] for i in at]
+    if len(at) >= 3 and at == list(range(at[0], at[0] + len(at))):
+        return f"{names[0]} to {names[-1]}"
+    if len(names) == 1:
+        return f"{names[0]}s only"
+    return ", ".join(names[:-1]) + f" and {names[-1]}"
 
 
 def schedule_zone(schedule: dict[str, Any] | None) -> str | None:

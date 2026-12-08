@@ -1,0 +1,75 @@
+{
+  "name": "weekly-brief",
+  "title": "Weekly brief",
+  "goal": "One page each Monday that sets your priorities and focus for the week, from your work in Middle Manager and the sources you connect. Every item says where it came from and why it is there.",
+  "inputs": [
+    {
+      "name": "week_of",
+      "type": "string",
+      "default": "",
+      "label": "Week of",
+      "help": "Any day of the week to brief, as YYYY-MM-DD. Empty: this week (on a weekend, the week ahead)."
+    }
+  ],
+  "steps": [
+    {"id": "collect", "type": "script", "run": ["python", "scripts/collect.py"], "timeout": 120},
+    {
+      "id": "read_sources",
+      "type": "judgment",
+      "input": "collect.json",
+      "output": "candidates.json",
+      "prompt": "Follow the weekly-brief skill, \"Read your sources\". For each source in collect.json that the recipe reads by judgment, read only what is new since its read_since, inside its time and item budget, with your own connected tools. Cut each source to candidate items before reading the next: each one a title, a body, a category, exactly one reason from the fixed list, its source (label and link), and its day and time when it falls this week. List every Monday-to-Friday meeting, one row per source saying what was read and whether it could be reached, one line on what was left out, and the newest timestamp read per source as cursors. No source link, no item. Write candidates.json as the routine's SKILL.md describes."
+    },
+    {"id": "rank", "type": "script", "run": ["python", "scripts/rank.py"], "timeout": 60},
+    {
+      "id": "write",
+      "type": "judgment",
+      "input": "rank.json",
+      "output": "writing.json",
+      "prompt": "Follow the weekly-brief skill, \"Write the brief\". From rank.json only, never from anything you did not rank: the week's takeaway as the title, at most three focus areas that cite their items as {N}, the week's shape, last week closed out, at most two suggestions for the brief itself, what is not verified, and a one-sentence summary. Write writing.json as the routine's SKILL.md describes."
+    },
+    {"id": "publish", "type": "script", "run": ["python", "scripts/render.py"], "timeout": 120}
+  ],
+  "outputs": {
+    "summary": "string",
+    "title": "string",
+    "doc_key": "string",
+    "url": "string",
+    "count": "integer",
+    "items": "list",
+    "focus": "list",
+    "sources": "list"
+  },
+  "view": {
+    "sections": [
+      {"type": "stats", "items": [{"label": "Items in the brief", "path": "count"}]},
+      {
+        "type": "list",
+        "title": "This week's items",
+        "path": "items",
+        "item": {"title": "title", "meta": "section", "body": "why", "link": "url"},
+        "empty": "No items this week"
+      },
+      {
+        "type": "table",
+        "title": "Sources and coverage",
+        "path": "sources",
+        "columns": [
+          {"key": "source", "label": "Source"},
+          {"key": "read", "label": "What was read"},
+          {"key": "used", "label": "In the brief"},
+          {
+            "key": "reach",
+            "label": "Reach",
+            "tones": {"connected": "good", "needs sign-in": "warn", "not connected": "warn", "not read": "neutral"}
+          }
+        ]
+      }
+    ]
+  },
+  "efficiency": {"expected_seconds": 300, "model_tier": "medium"},
+  "schedule": {
+    "every": "7d",
+    "between": {"start": "07:00", "end": "20:00", "tz": "local", "days": ["mon", "tue", "wed", "thu", "fri"]}
+  }
+}
