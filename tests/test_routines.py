@@ -597,7 +597,7 @@ def test_a_custom_view_runs_in_a_frame_with_no_scripts(app, conn) -> None:
 def test_running_from_the_app_needs_the_token(app, conn) -> None:
     _make()
     assert _post(app, "/api/routines/check/run", {}, token=None).status == 403
-    assert _post(app, "/api/routines/check/run", {}, cookie=None).status == 403
+    assert _post(app, "/api/routines/check/run", {}, token="wrong").status == 403
     assert _post(app, "/api/routines/check/run", {}, origin="http://evil.test").status == 403
     assert routines.runs_of(conn, "check") == []
 

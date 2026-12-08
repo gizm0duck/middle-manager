@@ -401,15 +401,13 @@ def test_a_message_post_records_a_request_and_raises_the_event(app, conn) -> Non
     assert len(wake.pending(conn)) == 2
 
 
-def test_only_a_signed_in_browser_on_this_machine_can_send_a_message(app, conn) -> None:  # noqa: F811
-    """The route runs every check the app's other writes do: Host, Origin, cookie, token."""
+def test_only_the_command_center_itself_can_send_a_message(app, conn) -> None:  # noqa: F811
+    """The route runs every check the app's other writes do: Host, Origin, token."""
     _sync(conn, _ws())
     data = {"text": "Ship it?", "workstream": "search"}
     for case in (
         {"token": None},
         {"token": "wrong"},
-        {"cookie": None},
-        {"cookie": "wrong"},
         {"origin": None},
         {"origin": "http://evil.test"},
         {"origin": "http://127.0.0.1:7717.evil.test"},
