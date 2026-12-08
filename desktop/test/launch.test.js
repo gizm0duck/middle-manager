@@ -138,7 +138,9 @@ function runner(outputs) {
 test('a Command Center that is up is used as it is, and nothing is started', async () => {
   const { run, calls } = runner(['http://127.0.0.1:7717/\nsign in:\nhttp://127.0.0.1:7717/login?code=abcdefghijklmnopqrstuv\n']);
   const start = () => { throw new Error('must not start anything'); };
-  const got = await launch.connect({ bin: '/x/mm', env: {}, run, start });
+  const steps = [];
+  const got = await launch.connect({ bin: '/x/mm', env: {}, run, start, onStep: (s) => steps.push(s) });
+  assert.deepEqual(steps, ['reach', 'signIn'], 'never says it is starting one');
   assert.equal(got.child, null);
   assert.equal(got.origin, 'http://127.0.0.1:7717');
   assert.deepEqual(calls, ['app link']);
@@ -168,7 +170,11 @@ test('a Command Center that is down is started as a child, then signed in to', a
   };
   try {
     let held = null;
-    const got = await launch.connect({ bin: '/x/mm', env: {}, run, start, onChild: (c) => { held = c; } });
+    const steps = [];
+    const got = await launch.connect({
+      bin: '/x/mm', env: {}, run, start, onChild: (c) => { held = c; }, onStep: (s) => steps.push(s),
+    });
+    assert.deepEqual(steps, ['reach', 'start', 'signIn']);
     assert.deepEqual(started, ['app serve'], 'never the supervisor');
     assert.equal(detached, true, 'in a process group of its own, so quitting reaches all of it');
     assert.equal(held, got.child, 'the app holds it from the moment it starts');
@@ -178,6 +184,24 @@ test('a Command Center that is down is started as a child, then signed in to', a
   } finally {
     server.close();
   }
+});
+
+test('every step connect reports has words for the starting window', async () => {
+  const { run } = runner(['http://127.0.0.1:7717/\nsign in:\nhttp://127.0.0.1:7717/login?code=abcdefghijklmnopqrstuv\n']);
+  const steps = [];
+  await launch.connect({ bin: '/x/mm', env: {}, run, start: () => null, onStep: (s) => steps.push(s) });
+  for (const step of [...steps, 'find', 'start']) {
+    assert.match(launch.STEPS[step], /^[A-Z][^.]*…$/, step);
+  }
+});
+
+test('a step that fails is not followed by signing in', async () => {
+  const { run } = runner(['http://127.0.0.1:7717/\nthe Command Center is turned off\n']);
+  const steps = [];
+  await assert.rejects(launch.connect({
+    bin: '/x/mm', env: {}, run, start: () => null, onStep: (s) => steps.push(s),
+  }));
+  assert.deepEqual(steps, ['reach']);
 });
 
 test('a serve that dies says what to run, with what it printed', async () => {

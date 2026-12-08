@@ -306,7 +306,10 @@ your login shell's PATH. `MM_HOME` comes from the app's environment, then `mmHom
 that settings file, then your login shell, else mm's own default. If the Command
 Center is already up (the supervisor runs it), the app uses it. Otherwise it starts
 `mm app serve` itself and stops it when you quit. It never starts or stops the
-supervisor. It signs in with `mm app link`. If any step fails, an alert on the window
+supervisor. It signs in with `mm app link`. While it starts, the window animates the
+two Ms and says which step it is on (finding `mm`, looking for the Command Center,
+starting it, signing in); with Reduce Motion on, the mark holds still. If any step
+fails, the animation stops, the window shows what went wrong, and an alert on it
 tells you what to run, with Try Again; when it can't find `mm`, Locate mm lets you pick
 your checkout's `bin/mm` and remembers it.
 

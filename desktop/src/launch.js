@@ -11,6 +11,17 @@ const path = require('node:path');
 const MM_BIN_ENV = 'MM_BIN';
 /** How long `mm app serve` gets to answer before the app says it didn't start. */
 const START_TIMEOUT_MS = 30000;
+/**
+ * What the starting window says while each step runs, in plain words. ``connect`` reports
+ * ``reach``, ``start`` (only when it starts ``mm app serve`` itself) and ``signIn``
+ * through its ``onStep``; the app shows ``find`` before it looks for mm.
+ */
+const STEPS = Object.freeze({
+  find: 'Finding mm…',
+  reach: 'Looking for the Command Center…',
+  start: 'Starting the Command Center…',
+  signIn: 'Signing in…',
+});
 
 class LaunchError extends Error {
   /**
@@ -250,11 +261,14 @@ function tail(text, n = 6) {
 /**
  * Reach a signed-in Command Center: use the one that is up, or start ``mm app serve``
  * as a child of the app. Resolves ``{origin, link, child}`` (``child`` is null when the
- * Command Center was already up) or rejects with a :class:`LaunchError`.
+ * Command Center was already up) or rejects with a :class:`LaunchError`. ``onStep`` hears
+ * each step as it begins, by its key in :data:`STEPS`.
  */
 async function connect({
   bin, env, run = execFile, start = spawn, wait = START_TIMEOUT_MS, onChild = () => {},
+  onStep = () => {},
 }) {
+  onStep('reach');
   const first = await runMm(bin, ['app', 'link'], env, run);
   if (!first.ok && !first.stdout) {
     throw new LaunchError('mm didn\'t run',
@@ -275,6 +289,7 @@ async function connect({
   if (said.state === 'down') {
     // In a process group of its own, so stopping it reaches mm's Python and not just
     // the launcher in front of it (see stopChild).
+    onStep('start');
     child = start(bin, ['app', 'serve'], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     onChild(child);
     let output = '';
@@ -302,6 +317,7 @@ async function connect({
     throw new LaunchError('Couldn\'t sign in to the Command Center',
       'Run `mm app link` in a terminal; it should print a one-time sign-in link.');
   }
+  onStep('signIn');
   return { origin, link: said.link, child };
 }
 
@@ -351,7 +367,7 @@ function stopChild(child, graceMs = 3000) {
 }
 
 module.exports = {
-  LaunchError, MM_BIN_ENV, cleanSections, connect, findMm, isExternal, isLocal, menuTitle,
+  LaunchError, MM_BIN_ENV, STEPS, cleanSections, connect, findMm, isExternal, isLocal, menuTitle,
   notFound, withMmPath,
   loginShellEnv, mmEnv, onPath, originOf, parseLink, readSettings, repoAround, signal, stopChild,
 };
