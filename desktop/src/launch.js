@@ -13,14 +13,14 @@ const MM_BIN_ENV = 'MM_BIN';
 const START_TIMEOUT_MS = 30000;
 /**
  * What the starting window says while each step runs, in plain words. ``connect`` reports
- * ``reach``, ``start`` (only when it starts ``mm app serve`` itself) and ``signIn``
- * through its ``onStep``; the app shows ``find`` before it looks for mm.
+ * ``reach`` and ``start`` (only when it starts ``mm app serve`` itself) through its
+ * ``onStep``; the app shows ``find`` before it looks for mm. Signing in gets no step
+ * of its own.
  */
 const STEPS = Object.freeze({
   find: 'Finding mm…',
   reach: 'Looking for the Command Center…',
   start: 'Starting the Command Center…',
-  signIn: 'Signing in…',
 });
 
 class LaunchError extends Error {
@@ -317,7 +317,6 @@ async function connect({
     throw new LaunchError('Couldn\'t sign in to the Command Center',
       'Run `mm app link` in a terminal; it should print a one-time sign-in link.');
   }
-  onStep('signIn');
   return { origin, link: said.link, child };
 }
 

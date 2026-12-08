@@ -140,7 +140,7 @@ test('a Command Center that is up is used as it is, and nothing is started', asy
   const start = () => { throw new Error('must not start anything'); };
   const steps = [];
   const got = await launch.connect({ bin: '/x/mm', env: {}, run, start, onStep: (s) => steps.push(s) });
-  assert.deepEqual(steps, ['reach', 'signIn'], 'never says it is starting one');
+  assert.deepEqual(steps, ['reach'], 'never says it is starting one, nor signing in');
   assert.equal(got.child, null);
   assert.equal(got.origin, 'http://127.0.0.1:7717');
   assert.deepEqual(calls, ['app link']);
@@ -174,7 +174,7 @@ test('a Command Center that is down is started as a child, then signed in to', a
     const got = await launch.connect({
       bin: '/x/mm', env: {}, run, start, onChild: (c) => { held = c; }, onStep: (s) => steps.push(s),
     });
-    assert.deepEqual(steps, ['reach', 'start', 'signIn']);
+    assert.deepEqual(steps, ['reach', 'start'], 'and no sign-in step');
     assert.deepEqual(started, ['app serve'], 'never the supervisor');
     assert.equal(detached, true, 'in a process group of its own, so quitting reaches all of it');
     assert.equal(held, got.child, 'the app holds it from the moment it starts');
@@ -195,7 +195,7 @@ test('every step connect reports has words for the starting window', async () =>
   }
 });
 
-test('a step that fails is not followed by signing in', async () => {
+test('a step that fails is followed by no other step', async () => {
   const { run } = runner(['http://127.0.0.1:7717/\nthe Command Center is turned off\n']);
   const steps = [];
   await assert.rejects(launch.connect({

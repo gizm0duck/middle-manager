@@ -311,7 +311,7 @@ Center is already up (the supervisor runs it), the app uses it. Otherwise it sta
 `mm app serve` itself and stops it when you quit. It never starts or stops the
 supervisor. It signs in with `mm app link`. While it starts, the window animates the
 two Ms and says which step it is on (finding `mm`, looking for the Command Center,
-starting it, signing in); with Reduce Motion on, the mark holds still. If any step
+starting it); with Reduce Motion on, the mark holds still. If any step
 fails, the animation stops, the window shows what went wrong, and an alert on it
 tells you what to run, with Try Again; when it can't find `mm`, Locate mm lets you pick
 your checkout's `bin/mm` and remembers it.
