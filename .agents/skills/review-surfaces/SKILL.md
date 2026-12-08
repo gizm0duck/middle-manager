@@ -35,7 +35,7 @@ mm card add --key K --title "…" --body-file body.html \
 mm doc add --key K --title "…" --file proposal.md                       # a write-up to review
 mm doc add --key K --title "…" --file brief.html --kind document         # a brief to read
 mm map add --file map.json                  # many connected pieces (the connected-maps skill)
-mm app                      # the URL, and opens the user's browser signed in
+mm app                      # the URL, and opens the user's browser on it
 # ... end your turn; the user answers and comments in the browser ...
 mm app pending              # what they did, each with the command that finishes it
 mm app ack ID --note "…"    # after an answered card's next step: what you did, for the user
