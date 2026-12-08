@@ -66,23 +66,26 @@ Two layers stand in the way.
    of the turn (:func:`check_all`). What moved during the turn and whose tip mm
    did not push is judged from the forge: what the slot's store lacks is fetched
    into ``refs/mm/forge-refs/`` (by name, at most :data:`FETCH_CAP` refs; then by
-   id what is still missing; a shallow range is deepened), and clean means every
-   added content was read. Between turns only what the store holds is read.
-   Nothing is skipped by name but ``refs/pull/`` and ``refs/merge-requests/`` on
-   the forges that make them. A ref is gated once per repository, and a refused
-   file said once by its content: one ``forge_ref_moved_outside_mm`` fact about
-   the repository, one to-do, shown until a person acknowledges it. It stops a
-   turn only when the commits were made in that worker's worktree (blame is
-   asked per task, best effort). A ref still unread is a ``forge_ref_unread``
-   fact that holds nothing and is read again at every check.
+   id what is still missing; a shallow range is deepened), history is read with
+   the slot's graft and shallow files and replace refs off, and clean means every
+   added content was read (or sized, from 64 KiB). A turn whose end read failed is
+   compared at the next read that succeeds, as that turn. Between turns only what
+   the store holds is read. Nothing is skipped by name but ``refs/pull/`` and
+   ``refs/merge-requests/`` on github.com and gitlab.com. One check of a
+   repository runs at a time and gates at most :data:`FETCH_CAP` distinct tips,
+   each once; a ref is gated once per repository, and a refused file said once by
+   its content: one ``forge_ref_moved_outside_mm`` fact about the repository, one
+   to-do, shown until a person acknowledges it. It stops a turn only when the
+   commits were made in that worker's worktree (HEAD's reflog; asked per task). A
+   ref still unread is a ``forge_ref_unread`` fact, and refs left unexamined (the
+   cap, a failed fetch) a ``forge_refs_unexamined`` one: both hold nothing and are
+   tried again at every check of the repository.
 
-   What it does not see: a push to another repository (nothing of it is on this
-   forge); a push between turns of commits the store does not hold (judged only
-   when the store holds them); a ref pushed and deleted, or a secret pushed and
-   then covered by a clean force-push, inside one turn (the forge is read at
-   launch and at the turn's end, not between); more than :data:`FETCH_CAP` refs
-   moved at once (the rest wait for the next check); and a worker that writes
-   mm's database, which can record any commit as mm's own.
+   What it does not see is listed in ``docs/manager-runtime.md`` (another
+   repository; between turns, what the store does not hold; a push undone inside
+   one turn; blame from the reflog only; a tag on a blob or a tree stops no turn;
+   large contents sized, not read; the fetch by id and the deepen outside the cap;
+   a worker that writes mm's database).
 """
 
 from __future__ import annotations
