@@ -164,6 +164,35 @@ def _context_handoff() -> dict:
     return out
 
 
+def _shipped_routines() -> dict:
+    """How many shipped routines this home was offered, and which never were. Read-only."""
+    try:
+        from middle_manager.command_center import routine_templates
+
+        names = [t.name for t in routine_templates.shipped()]
+        offered = routine_templates.ledger()
+    except Exception as exc:  # noqa: BLE001 - doctor reports; it never fails on this check
+        return {"error": str(exc).replace("\n", " ") or type(exc).__name__}
+    return {"shipped": names, "never_offered": [n for n in names if n not in offered]}
+
+
+def render_shipped_routines(info: dict) -> str | None:
+    """The doctor's one line on the routines Middle Manager ships, or None when it ships none."""
+    if info.get("error"):
+        return f"Shipped routines: could not check them: {info['error']}"
+    names, never = info.get("shipped") or [], info.get("never_offered") or []
+    if not names:
+        return None
+    line = f"Shipped routines: this home was offered {len(names) - len(never)} of {len(names)}"
+    if never:
+        them = "it" if len(never) == 1 else "them"
+        line += (
+            f"; never offered: {', '.join(never)} "
+            f"(`mm routine install {' '.join(never)}` adds {them})"
+        )
+    return line
+
+
 def collect() -> dict:
     report = discover()
     home = mm_home()
@@ -191,6 +220,7 @@ def collect() -> dict:
         "context_handoff": _context_handoff(),
         "unusable_slots": _unusable_slots(),
         "worker_push_guard": _worker_push_guard(),
+        "shipped_routines": _shipped_routines(),
     }
     if cfg_status.get("forge") == "bitbucket":
         from middle_manager import forge
@@ -372,6 +402,10 @@ def render_text(data: dict) -> str:
         for entry in slots:
             lines.append(f"  {health.describe_unusable_slot(entry)}")
     lines.extend(_render_context_handoff(data.get("context_handoff") or {}))
+    shipped = render_shipped_routines(data.get("shipped_routines") or {})
+    if shipped:
+        lines.append("")
+        lines.append(shipped)
     db = data["state_db"]
     if db.get("present") and db.get("version") is not None:
         mark = "ok" if db.get("version") == db.get("expected") else "MISMATCH"

@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -853,3 +856,173 @@ def test_a_remove_that_cannot_move_the_folder_leaves_the_waiting_run_alone(root,
 
     assert (routines.routines_dir() / "judged").is_dir()
     assert routines.get_run(conn, row["run_id"])["status"] == "waiting"
+
+
+# ------------------------------------------------------------------------- an update
+
+_REPO = Path(__file__).resolve().parents[1]
+
+#: Stands in for uv: no sync and no network; `uv run --project ROOT python ...` runs
+#: the suite's own Python, so ./bin/install runs end to end in a scratch checkout.
+_FAKE_UV = '#!/bin/sh\nif [ "$1" = sync ]; then exit 0; fi\nshift 4\nexec "{python}" "$@"\n'
+
+
+@pytest.fixture
+def checkout(tmp_path, mm_home):
+    """A scratch copy of this checkout's bin/ and src/, its templates the test's own."""
+    root = tmp_path / "checkout"
+    (root / "bin").mkdir(parents=True)
+    for name in ("install", "mm"):
+        shutil.copy2(_REPO / "bin" / name, root / "bin" / name)
+    shutil.copytree(
+        _REPO / "src" / "middle_manager",
+        root / "src" / "middle_manager",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    templates = root / "src" / "middle_manager" / "routine_templates"
+    shutil.rmtree(templates)
+    templates.mkdir()
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    uv = tools / "uv"
+    uv.write_text(_FAKE_UV.format(python=sys.executable))
+    uv.chmod(0o755)
+    return root, templates, tools
+
+
+def _update(checkout) -> subprocess.CompletedProcess:
+    """Run the scratch checkout's ./bin/install, as an update does."""
+    root, _, tools = checkout
+    env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+    return subprocess.run(
+        [str(root / "bin" / "install")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+
+def _routine_lines(done: subprocess.CompletedProcess) -> list[str]:
+    out = (done.stdout + done.stderr).splitlines()
+    return [line for line in out if "routine" in line]
+
+
+def test_an_update_installs_a_shipped_routine_paused(checkout) -> None:
+    """The home is in use and has no routines folder: the routine arrives, paused."""
+    _, templates, _ = checkout
+    _template(templates, "weekly", schedule=WEEKLY)
+    init_db().close()
+    assert not routines.routines_dir().exists()
+
+    done = _update(checkout)
+
+    assert done.returncode == 0, done.stderr
+    assert _routine_lines(done) == [
+        "[install] routine weekly: installed (The weekly routine). Its schedule (Every 7 days, "
+        "9am to 5pm Pacific) is paused, so nothing runs until "
+        "`mm routine resume weekly`. `mm routine remove weekly` takes it out."
+    ]
+    assert routines.schedule_state(routines.load("weekly"))["paused"] is True
+    assert "weekly" in routine_templates.ledger()
+
+    # A second update leaves it alone.
+    again = _update(checkout)
+    assert again.returncode == 0, again.stderr
+    assert _routine_lines(again) == [
+        "[install] routine weekly: left alone; installed from the shipped template."
+    ]
+
+
+def test_an_update_never_brings_back_a_removed_routine(checkout) -> None:
+    _, templates, _ = checkout
+    _template(templates, "weekly")
+    init_db().close()
+    assert _update(checkout).returncode == 0
+    conn = init_db()
+    routine_templates.remove(conn, "weekly", now=NOW)
+    conn.close()
+
+    done = _update(checkout)
+
+    assert done.returncode == 0, done.stderr
+    [line] = _routine_lines(done)
+    assert line.startswith("[install] routine weekly: skipped; it was installed on ")
+    assert "you removed it, so it stays removed" in line
+    assert not (routines.routines_dir() / "weekly").exists()
+
+
+@pytest.mark.parametrize("trouble", ["a broken template", "an unreadable ledger", "mm fails"])
+def test_nothing_in_the_routine_step_fails_the_install(checkout, trouble) -> None:
+    root, templates, _ = checkout
+    _template(templates, "weekly")
+    init_db().close()
+    if trouble == "a broken template":
+        (_template(templates, "broken") / "scripts" / "collect.py").unlink()
+        expect = "[install] routine broken: not installed; the shipped template does not load"
+    elif trouble == "an unreadable ledger":
+        routines.routines_dir().mkdir(parents=True)
+        (routines.routines_dir() / routine_templates.LEDGER).write_text("{not json")
+        expect = "[install] routine weekly: not installed; "
+    else:
+        (root / "src" / "middle_manager" / "__main__.py").write_text(
+            "raise RuntimeError('something unforeseen')\n"
+        )
+        expect = "[install] WARNING: routines: the shipped routines were not checked: "
+
+    done = _update(checkout)
+
+    assert done.returncode == 0, done.stderr
+    assert "[install] environment ready" in done.stdout
+    assert "Traceback" not in done.stdout + done.stderr
+    lines = _routine_lines(done)
+    assert any(line.startswith(expect) for line in lines), lines
+    if trouble == "a broken template":
+        assert len(lines) == 2  # one line each, and the good one still installs
+        assert (routines.routines_dir() / "weekly").is_dir()
+    else:
+        assert len(lines) == 1
+
+
+def test_an_update_leaves_a_new_home_to_setup(checkout) -> None:
+    """Nothing is written, so `mm setup` still sees a new home and switches schedules on."""
+    _, templates, _ = checkout
+    _template(templates, "weekly", schedule=WEEKLY)
+
+    done = _update(checkout)
+
+    assert done.returncode == 0, done.stderr
+    assert _routine_lines(done) == [
+        "[install] routines: a new home; `mm setup` installs the shipped routines"
+    ]
+    assert not mm_home().exists()
+
+
+def test_the_update_step_is_not_the_manager_checking_in() -> None:
+    from middle_manager.command_center import wake
+
+    assert not wake.is_checkin(["routine", "install", "--update"])
+    assert wake.is_checkin(["routine", "install"])
+
+
+def test_doctor_says_how_many_shipped_routines_the_home_was_offered(root, monkeypatch) -> None:
+    from middle_manager.setup import doctor
+
+    monkeypatch.setattr(doctor, "discover", lambda: _fake_report(["claude"]))
+    _template(root, "weekly")
+    _template(root, "nightly")
+    init_db().close()
+    routine_templates.install(now=NOW, names=["weekly"])
+
+    text = doctor.render_text(doctor.collect())
+
+    assert (
+        "Shipped routines: this home was offered 1 of 2; never offered: nightly "
+        "(`mm routine install nightly` adds it)"
+    ) in text
+
+    routine_templates.install(now=NOW)
+    assert "Shipped routines: this home was offered 2 of 2\n" in doctor.render_text(
+        doctor.collect()
+    )
