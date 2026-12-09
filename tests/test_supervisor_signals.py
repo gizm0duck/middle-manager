@@ -137,8 +137,22 @@ def _dispatch(home: Path, instructions: str) -> int:
         provider="fake",
     )
     task_id = int(resp["task_id"])
-    _wait_for(lambda: _live_worker_pid(task_id) is not None, what="the worker to start")
+    _wait_for(lambda: _ready_worker_pid(task_id) is not None, what="the worker to start")
     return task_id
+
+
+def _ready_worker_pid(task_id: int) -> int | None:
+    """The worker's pid once it answers SIGINT as its instructions say.
+
+    The stand-in worker sets its SIGINT handler before it says its session, so a
+    runner row with a session is a worker whose handler is in place. A signal sent
+    on the pid alone, under load, could land before that and end it with no line in
+    its SIGLOG (seen once at 14 workers).
+    """
+    for row in _runners(task_id):
+        if row["status"] == "running" and row["pid"] and row["session_id"]:
+            return int(row["pid"])
+    return None
 
 
 def _start_detached(home: Path, *, drain_seconds: float | None = None) -> int:
