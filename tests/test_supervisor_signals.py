@@ -332,6 +332,10 @@ def test_a_supervisor_with_sigint_ignored_still_interrupts_its_workers(
         # pid is recorded; an interrupt sent before it is ignored like the
         # supervisor's own, so the test interrupts what the step started.
         _wait_for(lambda: _past_the_reset(worker), what="the worker past its SIGINT reset")
+        # And once the worker runs its own code: an interrupt that lands while the
+        # interpreter is still starting can be swallowed by a site hook (a measured
+        # coverage run's .pth catches everything while it imports).
+        _wait_for(lambda: _ready_worker_pid(task_id) is not None, what="the worker to run")
         started = time.monotonic()
         drained = supervisor.shutdown()
         took = time.monotonic() - started

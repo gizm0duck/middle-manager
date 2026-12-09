@@ -23,13 +23,15 @@ dev = [
 # tests start (the supervisor, `python -m middle_manager`, stand-in workers) are
 # measured: `patch = subprocess` hands this configuration to each child through
 # its environment, and coverage's own .pth starts it there. A child saves its data
-# when it exits, on SIGTERM, at os._exit and before an exec; one killed with
+# when it exits normally or on SIGTERM; one that ends with os._exit, an exec or
 # SIGKILL saves nothing, which is why the baseline is the lowest of three runs.
+# coverage's _exit and execv patches are left off: they changed how the detached
+# watch daemon ends (its pid file was gone before its launcher read it).
 branch = true
 parallel = true
 sigterm = true
 source_pkgs = ["middle_manager"]
-patch = ["subprocess", "_exit", "execv"]
+patch = ["subprocess"]
 
 [tool.uv]
 # This repository is an agent-home/control-plane, not a distributable wheel.
