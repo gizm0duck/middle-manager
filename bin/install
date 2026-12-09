@@ -2,7 +2,8 @@
 # Middle Manager bootstrap. Small, idempotent, and safe to rerun.
 # Verifies prerequisites, provisions the local Python environment, and points at
 # `mm start`. It never installs or logs into a model provider without consent;
-# companion tools are provisioned later by `mm setup`.
+# companion tools are provisioned later by `mm setup`. On a home already in use it
+# installs the routines Middle Manager now ships, as `mm setup` does.
 
 set -eu
 
@@ -52,6 +53,20 @@ elif [ -z "$hooks_path" ]; then
     say "enabled the commit hooks that keep private information out of Middle Manager"
 elif [ "$hooks_path" != ".githooks" ]; then
     warn "core.hooksPath is '$hooks_path', so Middle Manager's commit hooks are not active; run them from your hooks, or 'git config core.hooksPath .githooks'"
+fi
+
+# An update brings in the routines Middle Manager now ships: the step `mm setup`
+# runs, on the home this checkout uses, after its state database is migrated. It
+# never overwrites one, never brings back one the user removed, and installs a
+# scheduled one paused; a new home is left to `mm setup`. Nothing here fails the
+# install: a problem is one line.
+if routine_lines="$("$ROOT/bin/mm" routine install --update 2>&1)"; then
+    printf '%s\n' "$routine_lines" | while IFS= read -r line; do
+        if [ -n "$line" ]; then say "$line"; fi
+    done
+else
+    last="$(printf '%s\n' "$routine_lines" | sed '/^[[:space:]]*$/d' | tail -n 1)"
+    warn "routines: the shipped routines were not checked: ${last:-mm exited with an error}"
 fi
 
 say "environment ready"

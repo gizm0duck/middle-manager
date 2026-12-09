@@ -136,6 +136,8 @@ def is_checkin(argv: list[str]) -> bool:
         return len(argv) > 1 and argv[1] in ("pending", "reply")
     if argv[:2] == ["routine", "install"] and "--dry-run" in argv:
         return False  # a dry run writes nothing, not even the check-in
+    if argv[:2] == ["routine", "install"] and "--update" in argv:
+        return False  # ./bin/install runs it, not the manager
     return argv[0] in CHECKIN_COMMANDS
 
 

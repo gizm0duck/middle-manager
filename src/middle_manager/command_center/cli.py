@@ -136,6 +136,13 @@ def add_parsers(sub) -> None:
     rinst.add_argument(
         "--dry-run", action="store_true", help="print the same lines and write nothing"
     )
+    rinst.add_argument(
+        "--update",
+        action="store_true",
+        help="what ./bin/install runs: in a home in use, migrate the state database, then "
+        "install as `mm setup` does (a scheduled one paused); a new home is left to "
+        "`mm setup`. Always exits 0: a problem is one line",
+    )
     rrm = rsub.add_parser(
         "remove",
         help="take a routine out of this home: its folder is moved aside, its history kept, "
@@ -787,10 +794,40 @@ def _print_run(row, routine, as_json: bool) -> None:
         print(f"logs: {Path(row['run_dir']) / 'logs'}")
 
 
+def _cmd_routine_update() -> int:
+    """`mm routine install --update`: the step ./bin/install runs, on the home it updates.
+
+    The same step `mm setup` runs, after the state database is migrated: every
+    shipped routine the home lacks and was never offered is installed, a scheduled
+    one paused, one line each. A new home is left to `mm setup`, which switches a
+    shipped schedule on there. It never fails the install: a problem is one line.
+    """
+    from middle_manager import cli as mm_cli
+
+    try:
+        if mm_cli._home_is_new():
+            print("routines: a new home; `mm setup` installs the shipped routines")
+            return 0
+        from middle_manager.state import init_db
+
+        init_db().close()  # the migration, before anything reads or records the ledger
+    except Exception as exc:  # noqa: BLE001 - this step never fails the install
+        detail = str(exc).replace("\n", " ") or type(exc).__name__
+        print(f"routines: the shipped routines were not checked: {detail}")
+        return 0
+    mm_cli._setup_shipped_routines(new_home=False)
+    return 0
+
+
 def _cmd_routine_install(args: argparse.Namespace) -> int:
     """`mm routine install`: never switches a schedule on, and a dry run creates nothing."""
     from middle_manager.command_center import routine_templates
 
+    if args.update:
+        if args.names or args.dry_run:
+            print("error: --update takes no names and no --dry-run", file=sys.stderr)
+            return 2
+        return _cmd_routine_update()
     outcomes = routine_templates.install(dry_run=args.dry_run, names=args.names or None)
     if not outcomes:
         print("Middle Manager ships no routines yet")
