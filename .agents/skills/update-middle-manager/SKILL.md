@@ -146,16 +146,18 @@ monitor (the old one ended in step 3). Confirm with `mm supervisor status` — i
 names the log and the code it serves, and no line says to restart it — and
 `mm status`, whose heartbeat line says the listener is armed and whose `app:`
 line gives the Command Center's address. The supervisor starts the app itself;
-if `mm status` has no `app:` line, the supervisor log says why (the port is taken,
-or the app is off in config). Free the port and restart the supervisor rather
-than starting a separate `mm app serve`.
+when it could not, the `app:` line says `not running` and why (the port is taken,
+say by an `mm app serve` still holding it) or `off` (the app is off in config).
+Free the port and restart the supervisor rather than starting a separate
+`mm app serve`.
 
-If the desktop app (the Electron window in `desktop/`) was open before the update,
-quit it in step 3 and relaunch it here with `npm start` from `desktop/`, run in the
-background so it does not hold your turn. It shows the Command Center the
-supervisor serves, so it must come back after the supervisor does, and a relaunch
-picks up any change the pull made under `desktop/`. Check that its process is
-running before you say it is back.
+If the desktop app was open before the update, quit it in step 3 and open it
+again here, after the supervisor is back: it shows the Command Center the
+supervisor serves. Run from this checkout, that is `npm start` from `desktop/`,
+in the background so it does not hold your turn, and the relaunch picks up any
+change the pull made under `desktop/`; an installed Middle Manager.app is opened
+the usual way and changes only when a new build is installed. Check that its
+process is running before you say it is back.
 
 ## 7. Pick back up where the work was paused
 
