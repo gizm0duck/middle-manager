@@ -117,14 +117,17 @@ test-timing:
 # Line and branch coverage of src/middle_manager in the test processes and every
 # Python process they start (pyproject's [tool.coverage.run]), checked per module
 # against tests/coverage-baseline.json: missed lines and missed branches never
-# rise, and the number of tests collected never falls. Never part of `make test`.
+# rise, and the number of tests collected never falls. The check runs even when a
+# test failed, and the target then fails. Never part of `make test`.
 coverage:
-	$(MAKE) --no-print-directory coverage-data SUITE=full
-	uv run python tests/tools/coverage_check.py check full $(COVERAGE_DIR)/full/coverage.json
+	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=full || rc=$$?; \
+	uv run python tests/tools/coverage_check.py check full $(COVERAGE_DIR)/full/coverage.json \
+		|| rc=1; exit $$rc
 
 coverage-fast:
-	$(MAKE) --no-print-directory coverage-data SUITE=fast
-	uv run python tests/tools/coverage_check.py check fast $(COVERAGE_DIR)/fast/coverage.json
+	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=fast || rc=$$?; \
+	uv run python tests/tools/coverage_check.py check fast $(COVERAGE_DIR)/fast/coverage.json \
+		|| rc=1; exit $$rc
 
 # Measures SUITE RUNS times, in one process unless WORKERS says otherwise, and
 # writes its baseline: per module the most lines and branches any run missed,
