@@ -780,13 +780,32 @@ def _claude_only() -> dict:
     return {"harnesses": [harness], "requirements": [], "companions": []}
 
 
+def _committed(path: str) -> dict:
+    """The file as this checkout's HEAD commits it, whatever a local edit has made of it.
+
+    `mm setup` writes a person's own status line into the checkout's
+    .claude/settings.json, so the working copy is theirs; what the repository
+    wires is what it commits.
+    """
+    proc = subprocess.run(
+        ["git", "show", f"HEAD:{path}"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={k: v for k, v in os.environ.items() if k != "GIT_CEILING_DIRECTORIES"},
+    )
+    return json.loads(proc.stdout)
+
+
 def test_the_repository_wires_every_hook_for_both_harnesses() -> None:
-    claude = json.loads((ROOT / ".claude" / "settings.json").read_text())["hooks"]
+    settings = _committed(".claude/settings.json")
+    claude = settings["hooks"]
     for event, argument in harness_hooks.CLAUDE_EVENTS.items():
         commands = [h["command"] for e in claude[event] for h in e["hooks"]]
         assert f"./bin/mm hook {argument}" in commands, event
-    assert "statusLine" not in json.loads((ROOT / ".claude" / "settings.json").read_text())
-    codex = json.loads((ROOT / ".codex" / "hooks.json").read_text())["hooks"]
+    assert "statusLine" not in settings
+    codex = _committed(".codex/hooks.json")["hooks"]
     for event, argument in harness_hooks.CODEX_EVENTS.items():
         commands = [h["command"] for e in codex[event] for h in e["hooks"]]
         assert any(c.endswith(f'bin/mm" hook {argument}') for c in commands), event

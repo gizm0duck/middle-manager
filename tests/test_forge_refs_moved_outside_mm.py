@@ -12,6 +12,7 @@ Other people's and mm's refs are not. The forge is a local repository
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -1059,12 +1060,17 @@ def test_a_ref_name_that_is_not_utf8_gets_its_todo_and_breaks_no_report(
     [moved] = _all_events(worker_push.REF_MOVED)
     assert moved["gate"] == "refused" and moved["todo_id"] and len(_rotations()) == 1
     assert "caf\\xe9" in moved["summary"]
+    # The child imports middle_manager from this checkout's src/, as bin/mm gives it,
+    # not from whatever PYTHONPATH the run happens to have.
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    pythonpath = os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH")) if p)
     for command in ("status", "health"):
         proc = subprocess.run(
             [sys.executable, "-m", "middle_manager", command],
             capture_output=True,
             text=True,
             errors="replace",
+            env={**os.environ, "PYTHONPATH": pythonpath},
         )
         assert "Traceback" not in proc.stderr, (command, proc.stderr[-300:])
         assert "caf\\xe9" in proc.stdout, command
