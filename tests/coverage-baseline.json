@@ -1,0 +1,858 @@
+{
+ "suites": {
+  "full": {
+   "selection": "not live",
+   "python": "3.12.14",
+   "runs": 3,
+   "collected": 2782,
+   "modules": {
+    "middle_manager/__init__.py": {
+     "statements": 3,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/__main__.py": {
+     "statements": 3,
+     "missed_lines": 0,
+     "branches": 2,
+     "missed_branches": 1
+    },
+    "middle_manager/artifacts.py": {
+     "statements": 59,
+     "missed_lines": 3,
+     "branches": 10,
+     "missed_branches": 3
+    },
+    "middle_manager/assessments.py": {
+     "statements": 192,
+     "missed_lines": 24,
+     "branches": 64,
+     "missed_branches": 21
+    },
+    "middle_manager/board.py": {
+     "statements": 160,
+     "missed_lines": 5,
+     "branches": 38,
+     "missed_branches": 3
+    },
+    "middle_manager/brief_lint.py": {
+     "statements": 343,
+     "missed_lines": 2,
+     "branches": 160,
+     "missed_branches": 2
+    },
+    "middle_manager/captures.py": {
+     "statements": 75,
+     "missed_lines": 9,
+     "branches": 36,
+     "missed_branches": 6
+    },
+    "middle_manager/cli.py": {
+     "statements": 2542,
+     "missed_lines": 400,
+     "branches": 840,
+     "missed_branches": 192
+    },
+    "middle_manager/command_center/__init__.py": {
+     "statements": 0,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/command_center/annotate.py": {
+     "statements": 50,
+     "missed_lines": 0,
+     "branches": 10,
+     "missed_branches": 0
+    },
+    "middle_manager/command_center/answered.py": {
+     "statements": 197,
+     "missed_lines": 11,
+     "branches": 64,
+     "missed_branches": 9
+    },
+    "middle_manager/command_center/changes.py": {
+     "statements": 199,
+     "missed_lines": 13,
+     "branches": 48,
+     "missed_branches": 7
+    },
+    "middle_manager/command_center/cli.py": {
+     "statements": 814,
+     "missed_lines": 170,
+     "branches": 288,
+     "missed_branches": 88
+    },
+    "middle_manager/command_center/deck_drafts.py": {
+     "statements": 7,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/command_center/demo.py": {
+     "statements": 149,
+     "missed_lines": 2,
+     "branches": 12,
+     "missed_branches": 0
+    },
+    "middle_manager/command_center/docs.py": {
+     "statements": 351,
+     "missed_lines": 16,
+     "branches": 132,
+     "missed_branches": 19
+    },
+    "middle_manager/command_center/export.py": {
+     "statements": 235,
+     "missed_lines": 3,
+     "branches": 58,
+     "missed_branches": 5
+    },
+    "middle_manager/command_center/history.py": {
+     "statements": 161,
+     "missed_lines": 11,
+     "branches": 68,
+     "missed_branches": 10
+    },
+    "middle_manager/command_center/home.py": {
+     "statements": 151,
+     "missed_lines": 9,
+     "branches": 42,
+     "missed_branches": 5
+    },
+    "middle_manager/command_center/inbox.py": {
+     "statements": 223,
+     "missed_lines": 19,
+     "branches": 82,
+     "missed_branches": 11
+    },
+    "middle_manager/command_center/maps.py": {
+     "statements": 480,
+     "missed_lines": 41,
+     "branches": 220,
+     "missed_branches": 37
+    },
+    "middle_manager/command_center/maps_page.py": {
+     "statements": 157,
+     "missed_lines": 2,
+     "branches": 40,
+     "missed_branches": 3
+    },
+    "middle_manager/command_center/pages.py": {
+     "statements": 437,
+     "missed_lines": 15,
+     "branches": 96,
+     "missed_branches": 7
+    },
+    "middle_manager/command_center/paging.py": {
+     "statements": 40,
+     "missed_lines": 0,
+     "branches": 6,
+     "missed_branches": 0
+    },
+    "middle_manager/command_center/routine_demo.py": {
+     "statements": 75,
+     "missed_lines": 1,
+     "branches": 14,
+     "missed_branches": 2
+    },
+    "middle_manager/command_center/routine_templates.py": {
+     "statements": 441,
+     "missed_lines": 31,
+     "branches": 124,
+     "missed_branches": 11
+    },
+    "middle_manager/command_center/routines.py": {
+     "statements": 1417,
+     "missed_lines": 152,
+     "branches": 550,
+     "missed_branches": 103
+    },
+    "middle_manager/command_center/routines_page.py": {
+     "statements": 513,
+     "missed_lines": 39,
+     "branches": 162,
+     "missed_branches": 27
+    },
+    "middle_manager/command_center/server.py": {
+     "statements": 186,
+     "missed_lines": 21,
+     "branches": 38,
+     "missed_branches": 8
+    },
+    "middle_manager/command_center/shell.py": {
+     "statements": 44,
+     "missed_lines": 0,
+     "branches": 2,
+     "missed_branches": 0
+    },
+    "middle_manager/command_center/tasks.py": {
+     "statements": 210,
+     "missed_lines": 13,
+     "branches": 76,
+     "missed_branches": 13
+    },
+    "middle_manager/command_center/tasks_page.py": {
+     "statements": 103,
+     "missed_lines": 5,
+     "branches": 36,
+     "missed_branches": 7
+    },
+    "middle_manager/command_center/wake.py": {
+     "statements": 149,
+     "missed_lines": 6,
+     "branches": 46,
+     "missed_branches": 4
+    },
+    "middle_manager/command_center/web.py": {
+     "statements": 159,
+     "missed_lines": 5,
+     "branches": 32,
+     "missed_branches": 3
+    },
+    "middle_manager/command_center/workstreams.py": {
+     "statements": 474,
+     "missed_lines": 55,
+     "branches": 182,
+     "missed_branches": 44
+    },
+    "middle_manager/command_center/workstreams_page.py": {
+     "statements": 162,
+     "missed_lines": 7,
+     "branches": 54,
+     "missed_branches": 7
+    },
+    "middle_manager/companions.py": {
+     "statements": 18,
+     "missed_lines": 6,
+     "branches": 6,
+     "missed_branches": 4
+    },
+    "middle_manager/compose.py": {
+     "statements": 137,
+     "missed_lines": 13,
+     "branches": 36,
+     "missed_branches": 3
+    },
+    "middle_manager/config.py": {
+     "statements": 367,
+     "missed_lines": 26,
+     "branches": 140,
+     "missed_branches": 21
+    },
+    "middle_manager/context_window.py": {
+     "statements": 426,
+     "missed_lines": 35,
+     "branches": 154,
+     "missed_branches": 30
+    },
+    "middle_manager/crossrepo.py": {
+     "statements": 48,
+     "missed_lines": 1,
+     "branches": 22,
+     "missed_branches": 2
+    },
+    "middle_manager/daemon.py": {
+     "statements": 293,
+     "missed_lines": 62,
+     "branches": 84,
+     "missed_branches": 21
+    },
+    "middle_manager/decisions.py": {
+     "statements": 79,
+     "missed_lines": 2,
+     "branches": 16,
+     "missed_branches": 2
+    },
+    "middle_manager/deck.py": {
+     "statements": 419,
+     "missed_lines": 30,
+     "branches": 148,
+     "missed_branches": 28
+    },
+    "middle_manager/deck_cli.py": {
+     "statements": 144,
+     "missed_lines": 22,
+     "branches": 40,
+     "missed_branches": 13
+    },
+    "middle_manager/deck_page.py": {
+     "statements": 127,
+     "missed_lines": 2,
+     "branches": 34,
+     "missed_branches": 3
+    },
+    "middle_manager/delivery.py": {
+     "statements": 338,
+     "missed_lines": 23,
+     "branches": 146,
+     "missed_branches": 17
+    },
+    "middle_manager/environment.py": {
+     "statements": 336,
+     "missed_lines": 24,
+     "branches": 130,
+     "missed_branches": 14
+    },
+    "middle_manager/file_gate.py": {
+     "statements": 356,
+     "missed_lines": 24,
+     "branches": 134,
+     "missed_branches": 18
+    },
+    "middle_manager/final_report.py": {
+     "statements": 303,
+     "missed_lines": 16,
+     "branches": 108,
+     "missed_branches": 13
+    },
+    "middle_manager/forge.py": {
+     "statements": 320,
+     "missed_lines": 35,
+     "branches": 120,
+     "missed_branches": 25
+    },
+    "middle_manager/gh_stack.py": {
+     "statements": 199,
+     "missed_lines": 30,
+     "branches": 74,
+     "missed_branches": 23
+    },
+    "middle_manager/git_door.py": {
+     "statements": 320,
+     "missed_lines": 26,
+     "branches": 140,
+     "missed_branches": 19
+    },
+    "middle_manager/handoff.py": {
+     "statements": 315,
+     "missed_lines": 23,
+     "branches": 122,
+     "missed_branches": 20
+    },
+    "middle_manager/health.py": {
+     "statements": 449,
+     "missed_lines": 42,
+     "branches": 140,
+     "missed_branches": 18
+    },
+    "middle_manager/hooks.py": {
+     "statements": 116,
+     "missed_lines": 3,
+     "branches": 38,
+     "missed_branches": 2
+    },
+    "middle_manager/hygiene.py": {
+     "statements": 231,
+     "missed_lines": 5,
+     "branches": 104,
+     "missed_branches": 7
+    },
+    "middle_manager/lifecycle.py": {
+     "statements": 124,
+     "missed_lines": 8,
+     "branches": 38,
+     "missed_branches": 7
+    },
+    "middle_manager/liveness.py": {
+     "statements": 42,
+     "missed_lines": 1,
+     "branches": 14,
+     "missed_branches": 1
+    },
+    "middle_manager/manager/__init__.py": {
+     "statements": 3,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/manager/launch.py": {
+     "statements": 72,
+     "missed_lines": 8,
+     "branches": 16,
+     "missed_branches": 1
+    },
+    "middle_manager/markdown_render.py": {
+     "statements": 324,
+     "missed_lines": 7,
+     "branches": 124,
+     "missed_branches": 8
+    },
+    "middle_manager/memory.py": {
+     "statements": 68,
+     "missed_lines": 2,
+     "branches": 4,
+     "missed_branches": 0
+    },
+    "middle_manager/memory_cli.py": {
+     "statements": 52,
+     "missed_lines": 2,
+     "branches": 18,
+     "missed_branches": 5
+    },
+    "middle_manager/memory_items.py": {
+     "statements": 408,
+     "missed_lines": 23,
+     "branches": 170,
+     "missed_branches": 17
+    },
+    "middle_manager/memory_sweep.py": {
+     "statements": 681,
+     "missed_lines": 75,
+     "branches": 268,
+     "missed_branches": 52
+    },
+    "middle_manager/memory_triage.py": {
+     "statements": 439,
+     "missed_lines": 39,
+     "branches": 136,
+     "missed_branches": 18
+    },
+    "middle_manager/merge_card.py": {
+     "statements": 214,
+     "missed_lines": 11,
+     "branches": 58,
+     "missed_branches": 8
+    },
+    "middle_manager/migrations.py": {
+     "statements": 269,
+     "missed_lines": 22,
+     "branches": 104,
+     "missed_branches": 15
+    },
+    "middle_manager/overlap.py": {
+     "statements": 142,
+     "missed_lines": 12,
+     "branches": 58,
+     "missed_branches": 10
+    },
+    "middle_manager/paths.py": {
+     "statements": 45,
+     "missed_lines": 0,
+     "branches": 6,
+     "missed_branches": 0
+    },
+    "middle_manager/plain_language.py": {
+     "statements": 63,
+     "missed_lines": 5,
+     "branches": 22,
+     "missed_branches": 5
+    },
+    "middle_manager/plan_cli.py": {
+     "statements": 98,
+     "missed_lines": 15,
+     "branches": 36,
+     "missed_branches": 14
+    },
+    "middle_manager/plan_parts.py": {
+     "statements": 905,
+     "missed_lines": 60,
+     "branches": 410,
+     "missed_branches": 56
+    },
+    "middle_manager/plan_review.py": {
+     "statements": 144,
+     "missed_lines": 10,
+     "branches": 48,
+     "missed_branches": 7
+    },
+    "middle_manager/plan_review_cli.py": {
+     "statements": 54,
+     "missed_lines": 5,
+     "branches": 18,
+     "missed_branches": 4
+    },
+    "middle_manager/pr_body.py": {
+     "statements": 215,
+     "missed_lines": 5,
+     "branches": 94,
+     "missed_branches": 6
+    },
+    "middle_manager/pr_check.py": {
+     "statements": 57,
+     "missed_lines": 6,
+     "branches": 12,
+     "missed_branches": 3
+    },
+    "middle_manager/preflight.py": {
+     "statements": 294,
+     "missed_lines": 21,
+     "branches": 116,
+     "missed_branches": 18
+    },
+    "middle_manager/prior_attempts.py": {
+     "statements": 79,
+     "missed_lines": 5,
+     "branches": 24,
+     "missed_branches": 4
+    },
+    "middle_manager/probes/__init__.py": {
+     "statements": 2,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/probes/__main__.py": {
+     "statements": 93,
+     "missed_lines": 70,
+     "branches": 18,
+     "missed_branches": 16
+    },
+    "middle_manager/probes/capability.py": {
+     "statements": 42,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/probes/fixtures.py": {
+     "statements": 36,
+     "missed_lines": 21,
+     "branches": 4,
+     "missed_branches": 4
+    },
+    "middle_manager/probes/process.py": {
+     "statements": 112,
+     "missed_lines": 45,
+     "branches": 24,
+     "missed_branches": 13
+    },
+    "middle_manager/probes/providers.py": {
+     "statements": 112,
+     "missed_lines": 49,
+     "branches": 50,
+     "missed_branches": 35
+    },
+    "middle_manager/probes/report.py": {
+     "statements": 48,
+     "missed_lines": 0,
+     "branches": 8,
+     "missed_branches": 0
+    },
+    "middle_manager/probes/scenarios.py": {
+     "statements": 171,
+     "missed_lines": 132,
+     "branches": 40,
+     "missed_branches": 32
+    },
+    "middle_manager/progress.py": {
+     "statements": 59,
+     "missed_lines": 4,
+     "branches": 18,
+     "missed_branches": 2
+    },
+    "middle_manager/providers/__init__.py": {
+     "statements": 2,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/providers/base.py": {
+     "statements": 69,
+     "missed_lines": 2,
+     "branches": 2,
+     "missed_branches": 0
+    },
+    "middle_manager/providers/capability.py": {
+     "statements": 104,
+     "missed_lines": 5,
+     "branches": 22,
+     "missed_branches": 1
+    },
+    "middle_manager/providers/claude.py": {
+     "statements": 121,
+     "missed_lines": 15,
+     "branches": 56,
+     "missed_branches": 9
+    },
+    "middle_manager/providers/codex.py": {
+     "statements": 75,
+     "missed_lines": 8,
+     "branches": 30,
+     "missed_branches": 1
+    },
+    "middle_manager/providers/command_rules.py": {
+     "statements": 14,
+     "missed_lines": 0,
+     "branches": 2,
+     "missed_branches": 0
+    },
+    "middle_manager/providers/fake.py": {
+     "statements": 61,
+     "missed_lines": 5,
+     "branches": 16,
+     "missed_branches": 1
+    },
+    "middle_manager/providers/fake_worker.py": {
+     "statements": 186,
+     "missed_lines": 22,
+     "branches": 72,
+     "missed_branches": 11
+    },
+    "middle_manager/receipt.py": {
+     "statements": 77,
+     "missed_lines": 8,
+     "branches": 12,
+     "missed_branches": 5
+    },
+    "middle_manager/reflections.py": {
+     "statements": 59,
+     "missed_lines": 2,
+     "branches": 18,
+     "missed_branches": 1
+    },
+    "middle_manager/repo_rules.py": {
+     "statements": 223,
+     "missed_lines": 14,
+     "branches": 70,
+     "missed_branches": 11
+    },
+    "middle_manager/report_cli.py": {
+     "statements": 41,
+     "missed_lines": 7,
+     "branches": 6,
+     "missed_branches": 2
+    },
+    "middle_manager/repos.py": {
+     "statements": 790,
+     "missed_lines": 73,
+     "branches": 316,
+     "missed_branches": 53
+    },
+    "middle_manager/review.py": {
+     "statements": 92,
+     "missed_lines": 11,
+     "branches": 32,
+     "missed_branches": 8
+    },
+    "middle_manager/router.py": {
+     "statements": 37,
+     "missed_lines": 2,
+     "branches": 10,
+     "missed_branches": 0
+    },
+    "middle_manager/routing.py": {
+     "statements": 52,
+     "missed_lines": 1,
+     "branches": 18,
+     "missed_branches": 0
+    },
+    "middle_manager/safe_html.py": {
+     "statements": 74,
+     "missed_lines": 2,
+     "branches": 34,
+     "missed_branches": 1
+    },
+    "middle_manager/schemas.py": {
+     "statements": 55,
+     "missed_lines": 10,
+     "branches": 36,
+     "missed_branches": 13
+    },
+    "middle_manager/setup/__init__.py": {
+     "statements": 0,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/setup/discovery.py": {
+     "statements": 86,
+     "missed_lines": 3,
+     "branches": 14,
+     "missed_branches": 3
+    },
+    "middle_manager/setup/doctor.py": {
+     "statements": 273,
+     "missed_lines": 27,
+     "branches": 94,
+     "missed_branches": 11
+    },
+    "middle_manager/setup/harness_hooks.py": {
+     "statements": 93,
+     "missed_lines": 4,
+     "branches": 30,
+     "missed_branches": 1
+    },
+    "middle_manager/setup/provision.py": {
+     "statements": 147,
+     "missed_lines": 40,
+     "branches": 40,
+     "missed_branches": 20
+    },
+    "middle_manager/setup/statusline.py": {
+     "statements": 175,
+     "missed_lines": 12,
+     "branches": 50,
+     "missed_branches": 4
+    },
+    "middle_manager/setup/wizard.py": {
+     "statements": 118,
+     "missed_lines": 15,
+     "branches": 48,
+     "missed_branches": 13
+    },
+    "middle_manager/stack_merge.py": {
+     "statements": 800,
+     "missed_lines": 114,
+     "branches": 358,
+     "missed_branches": 70
+    },
+    "middle_manager/stacks.py": {
+     "statements": 400,
+     "missed_lines": 18,
+     "branches": 152,
+     "missed_branches": 20
+    },
+    "middle_manager/state/__init__.py": {
+     "statements": 2,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/state/db.py": {
+     "statements": 110,
+     "missed_lines": 11,
+     "branches": 78,
+     "missed_branches": 12
+    },
+    "middle_manager/state/store.py": {
+     "statements": 279,
+     "missed_lines": 17,
+     "branches": 54,
+     "missed_branches": 13
+    },
+    "middle_manager/supervisor/__init__.py": {
+     "statements": 3,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/supervisor/autocommit.py": {
+     "statements": 163,
+     "missed_lines": 12,
+     "branches": 48,
+     "missed_branches": 4
+    },
+    "middle_manager/supervisor/client.py": {
+     "statements": 56,
+     "missed_lines": 0,
+     "branches": 4,
+     "missed_branches": 0
+    },
+    "middle_manager/supervisor/core.py": {
+     "statements": 1517,
+     "missed_lines": 101,
+     "branches": 576,
+     "missed_branches": 65
+    },
+    "middle_manager/supervisor/procs.py": {
+     "statements": 64,
+     "missed_lines": 12,
+     "branches": 16,
+     "missed_branches": 4
+    },
+    "middle_manager/supervisor/protocol.py": {
+     "statements": 29,
+     "missed_lines": 4,
+     "branches": 10,
+     "missed_branches": 5
+    },
+    "middle_manager/supervisor/runner.py": {
+     "statements": 616,
+     "missed_lines": 46,
+     "branches": 212,
+     "missed_branches": 27
+    },
+    "middle_manager/supervisor/server.py": {
+     "statements": 291,
+     "missed_lines": 28,
+     "branches": 74,
+     "missed_branches": 6
+    },
+    "middle_manager/supervisor/spool.py": {
+     "statements": 30,
+     "missed_lines": 10,
+     "branches": 6,
+     "missed_branches": 6
+    },
+    "middle_manager/supervisor/threads.py": {
+     "statements": 29,
+     "missed_lines": 1,
+     "branches": 4,
+     "missed_branches": 1
+    },
+    "middle_manager/supervisor/version.py": {
+     "statements": 58,
+     "missed_lines": 5,
+     "branches": 14,
+     "missed_branches": 3
+    },
+    "middle_manager/turn_end.py": {
+     "statements": 362,
+     "missed_lines": 35,
+     "branches": 122,
+     "missed_branches": 13
+    },
+    "middle_manager/watch.py": {
+     "statements": 1149,
+     "missed_lines": 95,
+     "branches": 436,
+     "missed_branches": 51
+    },
+    "middle_manager/watermarks.py": {
+     "statements": 32,
+     "missed_lines": 0,
+     "branches": 6,
+     "missed_branches": 0
+    },
+    "middle_manager/worker_process.py": {
+     "statements": 33,
+     "missed_lines": 1,
+     "branches": 12,
+     "missed_branches": 1
+    },
+    "middle_manager/worker_push.py": {
+     "statements": 1251,
+     "missed_lines": 93,
+     "branches": 408,
+     "missed_branches": 53
+    },
+    "middle_manager/worktree/__init__.py": {
+     "statements": 2,
+     "missed_lines": 0,
+     "branches": 0,
+     "missed_branches": 0
+    },
+    "middle_manager/worktree/lease.py": {
+     "statements": 178,
+     "missed_lines": 17,
+     "branches": 44,
+     "missed_branches": 9
+    },
+    "middle_manager/worktree/provision.py": {
+     "statements": 119,
+     "missed_lines": 20,
+     "branches": 22,
+     "missed_branches": 9
+    },
+    "middle_manager/worktree/reclaim.py": {
+     "statements": 403,
+     "missed_lines": 45,
+     "branches": 160,
+     "missed_branches": 20
+    }
+   },
+   "varies": {
+    "middle_manager/supervisor/core.py": [
+     2030,
+     2749
+    ],
+    "middle_manager/supervisor/server.py": [
+     243,
+     247,
+     248
+    ]
+   }
+  }
+ },
+ "about": "Per module of src/middle_manager: the most lines and branches any baseline run missed, and the tests collected. Written by `make coverage-baseline`, checked by `make coverage` and `make coverage-fast` (tests/tools/coverage_check.py)."
+}

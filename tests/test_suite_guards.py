@@ -262,9 +262,12 @@ def test_a_module_that_misses_more_fails_and_one_that_misses_less_is_noted() -> 
     assert any("c.py: new" in n for n in notes)
 
 
-def test_a_measured_file_is_named_from_its_package_wherever_the_checkout_is() -> None:
-    name = coverage_check.module_name("/any/where/src/middle_manager/supervisor/core.py")
-    assert name == "middle_manager/supervisor/core.py"
+def test_only_the_checkouts_own_files_are_measured_modules() -> None:
+    assert coverage_check.module_name("src/middle_manager/supervisor/core.py") == (
+        "middle_manager/supervisor/core.py"
+    )
+    # A copy of the package a test installed elsewhere is not the code under test.
+    assert coverage_check.module_name("/tmp/t/install/src/middle_manager/cli.py") is None
 
 
 def test_the_count_of_collected_tests_is_read_with_or_without_a_deselection() -> None:

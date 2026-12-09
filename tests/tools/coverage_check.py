@@ -33,12 +33,18 @@ BASELINE = ROOT / "tests" / "coverage-baseline.json"
 SELECTIONS = {"full": "not live", "fast": "not live and not integration"}
 
 
-def module_name(path: str) -> str:
-    """``middle_manager/x.py`` for a measured file, wherever the checkout is."""
-    parts = Path(path).parts
-    if "middle_manager" in parts:
-        return "/".join(parts[parts.index("middle_manager") :])
-    return Path(path).as_posix()
+def module_name(path: str) -> str | None:
+    """``middle_manager/x.py`` for a file of the checkout's own src/, else None.
+
+    `coverage json` names a file under the checkout it runs in relatively
+    (``src/middle_manager/x.py``). A copy of the package somewhere else that a
+    test's child imported (an installation made in a temp folder) is named by its
+    absolute path and is not the code being measured.
+    """
+    posix = Path(path).as_posix()
+    if posix.startswith("src/middle_manager/"):
+        return posix[len("src/") :]
+    return None
 
 
 def read_report(path: Path) -> dict[str, dict]:
@@ -46,8 +52,11 @@ def read_report(path: Path) -> dict[str, dict]:
     data = json.loads(Path(path).read_text())
     modules = {}
     for name, entry in data["files"].items():
+        name = module_name(name)
+        if name is None:
+            continue
         summary = entry["summary"]
-        modules[module_name(name)] = {
+        modules[name] = {
             "statements": summary["num_statements"],
             "missed_lines": summary["missing_lines"],
             "branches": summary.get("num_branches", 0),
