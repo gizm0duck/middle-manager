@@ -431,7 +431,10 @@ manager* mode — that's me, on the job — so if you're hacking on the framewor
 explicitly.
 
 ```bash
-make test        # hermetic tests (no provider spawning)
+make test        # hermetic tests in parallel, then the serial ones (no provider spawning)
+make test-fast   # the same without integration tests (no real supervisor, worker or timeout)
+make test-timing # per-test times and per-file totals, for before-and-after
+make coverage    # line and branch coverage per module against tests/coverage-baseline.json
 make lint        # ruff check
 make fmt         # ruff format
 make test-live   # opt-in: spawn real Claude/Codex probes
