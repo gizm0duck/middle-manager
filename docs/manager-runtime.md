@@ -1065,12 +1065,70 @@ that see one slice with no context.
   seen. A rewrite from the user's own configuration (global or system, by
   whatever include, `includeIf "gitdir:..."` too) is theirs and is followed,
   as git reads it in that slot; a mismatch is worked out again from scratch
-  before it counts, so a rewrite the user just added is not a changed route. What the end of the turn does not see: a push to **another
-  branch name or a tag**, a push to **another repository** (a second clone
-  pushing the task's own branch is seen, as a move outside mm), and a secret
-  pushed and then **covered by a clean force-push inside one turn**: the forge
-  is read once, at the turn's end, and sees only the clean tip, while the
-  leaked commit stays in the forge's object store, seen by nothing.
+  before it counts, so a rewrite the user just added is not a changed route.
+  **Every other ref** of the forge is read in the same `ls-remote`, as the
+  worker launches (its own 30-second limit; compared with the last read mm
+  kept) and at the end of the turn (compared with the launch read). What moved
+  **during the turn**, whose tip mm did not push, is judged from the forge:
+  what the slot's object store lacks is fetched into `refs/mm/forge-refs/`
+  (one fetch by name for up to 100 refs, then by id what is still missing; a
+  shallow range is deepened), and every walk and read of history runs with
+  the slot's graft file, shallow file and replace refs switched off. A turn
+  whose end read failed keeps its launch read: the next read that succeeds is
+  compared as that turn's own, and status and health say the check is owed
+  until then. What moved **between turns** is judged from what the store
+  holds; nothing is fetched for it. Another task's branch is judged like any
+  ref. A range leaves out only what mm pushed and what a check has read (and
+  the default branch as the baseline had it): a task's first read holds
+  nothing as read. One check gates at most 100 distinct tips, each once for
+  every ref on it, and one check of a repository runs at a time, so a ref is
+  gated once per repository. A refused file is said once, by its content: one
+  `forge_ref_moved_outside_mm` fact about the repository, one rotation to-do
+  worded for the ref, one heartbeat line, shown in status and health until
+  `mm task seen-push` on any task of that repository. It stops a turn only
+  when the commits were made in that worker's worktree, asked per task, so the
+  worker who pushed it is named even when another task's check read it first;
+  a teammate's branch or a default-branch merge the worker pulled stops no
+  one. A clean move is reported once, only when the commits are the worker's;
+  a clean tag on a tree or a blob is not reported. A ref the gate still cannot
+  read is one `forge_ref_unread` line: it holds no push or delivery, every
+  check reads it again, and it says what clears it. Refs left unexamined,
+  beyond the cap or because mm's fetch failed, are one line for the
+  repository and are tried again at every check of the repository while they
+  are on the forge; acknowledging the line quiets it, status and health still
+  name them, and they drain at most 100 tips per check. A kept read that is
+  gone or altered is one `forge_refs_uncompared` event, shown until seen; a
+  turn whose supervisor died is compared when its orphan is reaped, whatever
+  the task's status is by then. Cost: one more `ls-remote` per launch; the
+  kept read is about 60 bytes a ref (1.2 MB for 20,000 refs), per task.
+
+  **Limits** (what the check does not see, or reads less than in full):
+  - a push to **another repository**;
+  - a push **between turns** of commits the store does not hold;
+  - a ref pushed and deleted, or a secret pushed and then **covered by a
+    clean force-push**, inside one turn (the leaked commit stays in the forge's
+    object store, seen by nothing);
+  - refs beyond the cap, or that mm's fetch could not bring (a slot whose
+    configuration breaks `git fetch`), wait for a later check: one line says
+    how many;
+  - **blame reads the worktree's HEAD reflog and nothing else**: a commit
+    built with `commit-tree`, made in another clone or a second worktree, a
+    stash commit, commits a rebase picks, or a reflog the worker expired or
+    removed are not the worker's. The stop is lost, never the report: the
+    event, the to-do and the line stay;
+  - **a tag on a blob or a tree never stops a turn**: nothing says who made
+    the object. A refused one is reported for the repository, with its to-do;
+  - **contents of 64 KiB or more are sized, not read** (the size gate applies;
+    a private key in a large file is not seen), as in mm's own push gate;
+  - `refs/pull/` and `refs/merge-requests/` are skipped on github.com and
+    gitlab.com only: on GitHub Enterprise and a self-hosted GitLab they are
+    judged like any ref (and the forge refuses a push there);
+  - the fetch by id and the deepen are not under the cap of 100 refs, and each
+    has its own time limit (300 seconds; the deepen up to twice); what is
+    fetched has no size limit;
+  - mm's own branch push gate switches the graft file off and reads the
+    shallow file as PR 199 does (it deepens past a boundary);
+  - a worker that writes mm's database can make any commit look like mm's own.
   When the file is **already on the forge**, the refusal says so: treat the
   secret as leaked and rotate it, because removing the file from the branch does
   not unpublish it.

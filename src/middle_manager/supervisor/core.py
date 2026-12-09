@@ -2151,6 +2151,11 @@ class Supervisor:
         own = runner.runner_id if runner is not None else None
         if own in runner_ids and thread is not None and thread.is_alive():
             thread.join(timeout=self.STOP_KILL_SECONDS)
+            # The interrupted worker is gone (the drain waited for it, or killed
+            # it); its thread is recording the retired turn, the forge compare
+            # included. What it did on the forge is read before the next turn
+            # starts, however slow the machine is.
+            thread.join(timeout=self.RETIRED_RECORD_SECONDS)
         for runner_id in runner_ids:
             if runner_id == own:
                 continue
@@ -3048,13 +3053,16 @@ class Supervisor:
             )
             if not recovered:
                 # The task moved on (closed, delivered, resumed) or another mark won:
-                # close the row, write nothing.
-                conn.execute(
+                # close the row, write nothing. The turn's pushes happened either way,
+                # so the forge is compared whatever the task's status is now.
+                closed = conn.execute(
                     "UPDATE runners SET status = 'orphaned' WHERE id = ? "
                     "AND status IN ('starting', 'running')",
                     (row["id"],),
-                )
+                ).rowcount
                 conn.commit()
+                if closed:
+                    _forge_after_orphan(conn, task_id)
                 continue
             task = store.get_task(conn, task_id)
             what = (
@@ -3078,6 +3086,7 @@ class Supervisor:
                 run_id=task["run_id"] if task else None,
                 task_id=task_id,
             )
+            _forge_after_orphan(conn, task_id)
             marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
         return marked
 
@@ -3130,6 +3139,8 @@ class Supervisor:
                 )
                 if not recovered:
                     store.update_runner(conn, row["id"], status="orphaned")
+                    # The task moved on meanwhile; its turn's pushes are compared anyway.
+                    _forge_after_orphan(conn, int(row["task_id"]))
                 if recovered:
                     store.append_event(
                         conn,
@@ -3142,6 +3153,7 @@ class Supervisor:
                         run_id=task["run_id"] if task else None,
                         task_id=row["task_id"],
                     )
+                    _forge_after_orphan(conn, int(row["task_id"]))
                 findings.append(
                     {
                         "runner": row["id"],
@@ -3225,6 +3237,9 @@ class Supervisor:
     # and then for the runner thread to finish recording the retired session.
     STOP_DRAIN_SECONDS = 20.0
     STOP_KILL_SECONDS = 5.0
+    #: How long a resume waits for an interrupted turn whose worker has exited to
+    #: finish recording (its forge compare reads and may fetch).
+    RETIRED_RECORD_SECONDS = 120.0
 
     def stop_task(
         self,
@@ -3631,6 +3646,20 @@ def _is_over(conn, task_id: int) -> bool:
     """True when the task was ended by the manager: closed, cancelled or delivered."""
     task = store.get_task(conn, task_id)
     return task is None or task["status"] in lifecycle.TERMINAL_STATUSES
+
+
+def _forge_after_orphan(conn, task_id: int) -> None:
+    """A turn nobody recorded still had its forge compared: now, as the orphan is reaped.
+
+    The read kept at the turn's launch is the baseline, and the compare spans that
+    turn (what moved may be fetched to be read), so a push the worker made before
+    its supervisor died is judged now, not at a next launch that may never come.
+    Best effort: a check that fails leaves it to the next launch's compare.
+    """
+    from middle_manager import worker_push
+
+    with contextlib.suppress(Exception):
+        worker_push.check_all(conn, task_id, during_turn=True)
 
 
 def _still_the_worker(orphan: dict) -> bool:

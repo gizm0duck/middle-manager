@@ -287,13 +287,13 @@ def test_a_failed_forge_read_is_made_before_mms_own_push(server, source_repo, mo
     first = _commit(worktree, "one.txt")
     _commit(worktree, "two.txt")
     _bypass(worktree, source_repo, f"{first}:refs/heads/{branch}")
-    real, calls = turn_end._remote_tip, []
+    real, calls = worker_push.forge_refs, []
 
     def flaky(*args, **kwargs):
         calls.append(args)
         return None if len(calls) == 1 else real(*args, **kwargs)
 
-    monkeypatch.setattr(turn_end, "_remote_tip", flaky)
+    monkeypatch.setattr(worker_push, "forge_refs", flaky)
 
     assert worker_push.check(init_db(), task_id) is None
     assert worker_push.owed(init_db(), task_id)
@@ -312,10 +312,10 @@ def test_a_failed_forge_read_is_made_before_mms_own_push(server, source_repo, mo
 def test_an_owed_check_that_finds_nothing_says_so_once(server, source_repo, monkeypatch):
     _srv, client = server
     task_id, _task = _first_turn(client, source_repo)
-    real = turn_end._remote_tip
-    monkeypatch.setattr(turn_end, "_remote_tip", lambda *a, **k: None)
+    real = worker_push.forge_refs
+    monkeypatch.setattr(worker_push, "forge_refs", lambda *a, **k: None)
     worker_push.check(init_db(), task_id)
-    monkeypatch.setattr(turn_end, "_remote_tip", real)
+    monkeypatch.setattr(worker_push, "forge_refs", real)
     assert worker_push.owed(init_db(), task_id)
     assert worker_push.check(init_db(), task_id) is None
     assert not worker_push.owed(init_db(), task_id)
@@ -502,7 +502,7 @@ def test_an_owed_check_that_fails_again_holds_mms_push(server, source_repo, monk
     first = _commit(worktree, "one.txt")
     _commit(worktree, "two.txt")
     _bypass(worktree, source_repo, f"{first}:refs/heads/{branch}")
-    monkeypatch.setattr(turn_end, "_remote_tip", lambda *a, **k: None)
+    monkeypatch.setattr(worker_push, "forge_refs", lambda *a, **k: None)
 
     assert worker_push.check(init_db(), task_id) is None
     for _attempt in range(3):
@@ -522,15 +522,15 @@ def test_delivery_makes_an_owed_check_first_and_waits_while_it_is_owed(
     _commit(worktree, "two.txt")
     _bypass(worktree, source_repo, f"{first}:refs/heads/{branch}")
     monkeypatch.setattr(delivery, "is_approved_at_head", lambda tid: (True, ""))
-    real = turn_end._remote_tip
-    monkeypatch.setattr(turn_end, "_remote_tip", lambda *a, **k: None)
+    real = worker_push.forge_refs
+    monkeypatch.setattr(worker_push, "forge_refs", lambda *a, **k: None)
     assert worker_push.check(init_db(), task_id) is None
 
     with pytest.raises(delivery.DeliveryError, match="the check is owed"):
         delivery.deliver(task_id, open_pr=False)
     assert _forge_tip(source_repo, branch) == first
 
-    monkeypatch.setattr(turn_end, "_remote_tip", real)
+    monkeypatch.setattr(worker_push, "forge_refs", real)
     delivery.deliver(task_id, open_pr=False)
     assert not worker_push.owed(init_db(), task_id)
     [event] = _events(task_id, worker_push.WORKER_PUSHED)
@@ -545,7 +545,7 @@ def test_an_owed_check_is_in_status_and_health_and_the_heartbeat_says_it(
 
     _srv, client = server
     task_id, _task = _first_turn(client, source_repo)
-    monkeypatch.setattr(turn_end, "_remote_tip", lambda *a, **k: None)
+    monkeypatch.setattr(worker_push, "forge_refs", lambda *a, **k: None)
     worker_push.check(init_db(), task_id)
     capsys.readouterr()
     main(["health"])

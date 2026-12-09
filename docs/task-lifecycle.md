@@ -156,10 +156,23 @@ configuration that sends every push to a refusing helper). At the end of every
 turn a tip of the task's branch on the forge that mm did not push is fetched and
 gated at once, whoever pushed it: a `worker_pushed` event when the commits are the
 worker's own, `branch_moved_outside_mm` otherwise. A tip the gate cannot read is
-not recorded: the check is owed, and mm's own push and delivery wait for it. A
-push to another branch name, a tag or another repository is not seen there, nor
-is a secret pushed and then covered by a clean force-push inside one turn. Claude
-workers are told the same thing up front in the injected command rules.
+not recorded: the check is owed, and mm's own push and delivery wait for it.
+Every other ref of the forge is read in the same `ls-remote`, as the worker
+launches and at the end of the turn. What moved during the turn and whose tip mm
+did not push is judged from the forge (what the slot lacks is fetched into mm's
+own refs, and history is read with the slot's graft and shallow files off); what
+moved between turns, from what the slot holds. A turn whose end read failed is
+compared at the next read that succeeds, as that turn. A refused file is a fact
+about the repository, said once by its content (`forge_ref_moved_outside_mm`
+and one rotation to-do), shown until acknowledged for the repository; it stops a
+turn only when the commits were made in that worker's worktree (blame reads
+HEAD's reflog only; a tag on a blob or a tree stops no turn). A ref the gate
+cannot read (`forge_ref_unread`) and refs left unexamined (beyond 100 tips a
+check, or a failed fetch) hold nothing and are tried again at every check of
+the repository. A push to another repository is not seen, nor a push between
+turns of commits the slot does not hold, nor a secret pushed and then covered by
+a clean force-push inside one turn; contents of 64 KiB or more are sized, not
+read. The full list is in `docs/manager-runtime.md`. Claude workers are told the same thing up front in the injected command rules.
 
 For repeatable proof, `mm receipt <task> -- <command>` runs in that task's clean,
 resolved process environment, writes combined output to the task evidence directory

@@ -222,6 +222,19 @@ class GateError(RuntimeError):
     """The push gate could not read the range, so nothing may be pushed."""
 
 
+class Unread(GateError):
+    """Some content the range adds is not in the object store, so it was not read.
+
+    The gate says clean only when it read every content it was asked about: a
+    content it could not read is never judged by its name alone. ``missing`` names
+    the objects, for a caller that can fetch them from the forge.
+    """
+
+    def __init__(self, message: str, missing: list[str]) -> None:
+        super().__init__(message)
+        self.missing = missing
+
+
 class Unconnected(GateError):
     """The range reached the shallow clone's boundary before any excluded tip.
 
@@ -239,7 +252,9 @@ class Added:
     blob: str
 
 
-def _git(worktree: str, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess:
+def _git(
+    worktree: str, *args: str, stdin: bytes | None = None, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     try:
         return git_door.run(
             ["--literal-pathspecs", *args],
@@ -247,7 +262,18 @@ def _git(worktree: str, *args: str, stdin: bytes | None = None) -> subprocess.Co
             input=stdin,
             timeout=GIT_TIMEOUT_SECONDS,
             # A credential prompt would wait out the timeout inside the supervisor.
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            # ``env`` adds to it (a caller that must not fetch says so, or switches
+            # the slot's graft and shallow files off: kept, as a read may).
+            env={
+                **git_door.without_git_env(os.environ),
+                "GIT_TERMINAL_PROMPT": "0",
+                # A graft file in the slot would change the parents git reports, and
+                # hide a commit from every range: never read (replace refs are off
+                # already, :func:`git_door.without_git_env`).
+                "GIT_GRAFT_FILE": os.path.join(os.devnull, "mm-none"),
+                **(env or {}),
+            },
+            keep_git_env=True,
             text=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -259,7 +285,9 @@ def _chunks(items: list[str], size: int = 500):
         yield items[i : i + size]
 
 
-def _tree_blobs(worktree: str, commit: str, paths: list[str]) -> dict[str, str]:
+def _tree_blobs(
+    worktree: str, commit: str, paths: list[str], *, env: dict[str, str] | None = None
+) -> dict[str, str]:
     """``{path: blob}`` for those of ``paths`` the tree of ``commit`` holds.
 
     500 paths per call, so a branch that adds thousands of files never overruns
@@ -267,7 +295,7 @@ def _tree_blobs(worktree: str, commit: str, paths: list[str]) -> dict[str, str]:
     """
     found: dict[str, str] = {}
     for chunk in _chunks(sorted(set(paths))):
-        proc = _git(worktree, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *chunk)
+        proc = _git(worktree, "ls-tree", "-r", "-z", "--full-tree", commit, "--", *chunk, env=env)
         if proc.returncode != 0:
             raise GateError(f"git could not read the tree of {commit[:12]}")
         for record in proc.stdout.split(b"\0"):
@@ -315,6 +343,22 @@ def added_blobs(
             f"the range reaches the shallow clone's boundary at {sorted(boundary)[0][:12]} "
             "before the forge's branch"
         )
+    return added_by(worktree, commits, tracked=tracked)
+
+
+def added_by(
+    worktree: str,
+    commits: list[str],
+    *,
+    tracked: str | None = None,
+    env: dict[str, str] | None = None,
+) -> list[Added]:
+    """Every content one of ``commits`` gave a file ``tracked`` lacks (:func:`added_blobs`).
+
+    For a caller that listed the commits itself: the ones a ref on the forge gained
+    that nothing mm pushed and nothing the forge held before holds
+    (:mod:`middle_manager.worker_push`). ``env`` is added to git's environment.
+    """
     if not commits:
         return []
     proc = _git(
@@ -332,11 +376,12 @@ def added_blobs(
         "--no-abbrev",
         "--no-commit-id",
         stdin="".join(f"{sha}\n" for sha in commits).encode(),
+        env=env,
     )
     if proc.returncode != 0:
         said = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         raise GateError(
-            f"git could not list the files {head[:12]} adds"
+            f"git could not list the files {commits[0][:12]} adds"
             + (": " + " ".join(said) if said else "")
         )
     found: list[Added] = []
@@ -346,7 +391,36 @@ def added_blobs(
             seen.add(added)
             found.append(added)
     if tracked and found:
-        known = _tree_blobs(worktree, tracked, [a.path for a in found])
+        known = _tree_blobs(worktree, tracked, [a.path for a in found], env=env)
+        found = [a for a in found if a.path not in known]
+    return found
+
+
+def added_in_tree(
+    worktree: str, tree: str, *, tracked: str | None = None, env: dict[str, str] | None = None
+) -> list[Added]:
+    """Every file a tree holds that ``tracked`` lacks: a ref that points at a tree.
+
+    A tag may name a tree rather than a commit; whatever it holds is on the forge
+    under that name, so the tree is gated as if one commit added all of it.
+    """
+    proc = _git(worktree, "ls-tree", "-r", "-z", "--full-tree", tree, env=env)
+    if proc.returncode != 0:
+        said = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise GateError(
+            f"git could not list the files of the tree {tree[:12]}"
+            + (": " + " ".join(said) if said else "")
+        )
+    found: list[Added] = []
+    for record in proc.stdout.split(b"\0"):
+        meta, _, name = record.partition(b"\t")
+        fields = meta.split()
+        if len(fields) == 3 and fields[1] == b"blob":
+            found.append(
+                Added(path=name.decode("utf-8", "surrogateescape"), blob=fields[2].decode())
+            )
+    if tracked and found:
+        known = _tree_blobs(worktree, tracked, [a.path for a in found], env=env)
         found = [a for a in found if a.path not in known]
     return found
 
@@ -377,12 +451,16 @@ def _raw_records(out: bytes) -> Iterable[Added]:
         yield Added(path=path, blob=fields[3].decode())
 
 
-def _batch(worktree: str, blobs: list[str], *, contents: bool) -> dict:
+def _batch(
+    worktree: str, blobs: list[str], *, contents: bool, env: dict[str, str] | None = None
+) -> dict:
     """Sizes (``contents=False``) or bytes of ``blobs``, through one ``cat-file`` call."""
     if not blobs:
         return {}
     mode = "--batch" if contents else "--batch-check"
-    proc = _git(worktree, "cat-file", mode, stdin="".join(f"{b}\n" for b in blobs).encode())
+    proc = _git(
+        worktree, "cat-file", mode, stdin="".join(f"{b}\n" for b in blobs).encode(), env=env
+    )
     if proc.returncode != 0:
         raise GateError(f"git could not read the files this push adds (cat-file {mode})")
     out, pos, found = proc.stdout, 0, {}
@@ -403,12 +481,26 @@ def _batch(worktree: str, blobs: list[str], *, contents: bool) -> dict:
     return found
 
 
-def check_added(added: list[Added], worktree: str, rules: FileRules) -> dict[Added, str]:
-    """``{added: reason}`` for each content the rules catch, read by blob id."""
+def check_added(
+    added: list[Added], worktree: str, rules: FileRules, *, env: dict[str, str] | None = None
+) -> dict[Added, str]:
+    """``{added: reason}`` for each content the rules catch, read by blob id.
+
+    Every content is read, or none is judged: one the object store does not hold
+    raises :class:`Unread` naming it, and is never passed on its name alone (a
+    private key whose blob was deleted once read as clean).
+    """
     blobs = sorted({a.blob for a in added})
-    sizes = _batch(worktree, blobs, contents=False)
+    sizes = _batch(worktree, blobs, contents=False, env=env)
     small = [b for b in blobs if 0 < sizes.get(b, 0) < CONTENT_SCAN_BYTES]
-    data = _batch(worktree, small, contents=True)
+    data = _batch(worktree, small, contents=True, env=env)
+    missing = [b for b in blobs if b not in sizes] + [b for b in small if b not in data]
+    if missing:
+        raise Unread(
+            f"{len(missing)} content(s) it adds are not in the object store "
+            f"({', '.join(m[:12] for m in missing[:3])}{', ...' if len(missing) > 3 else ''})",
+            missing,
+        )
     caught: dict[Added, str] = {}
     for item in added:
         blob = data.get(item.blob)
