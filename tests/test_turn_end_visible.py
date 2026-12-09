@@ -26,6 +26,8 @@ from middle_manager.state import init_db, store
 from middle_manager.supervisor import runner as runner_mod
 from middle_manager.supervisor.core import LaunchRefused, Supervisor, SupervisorError
 
+pytestmark = pytest.mark.integration
+
 
 def _wait_for(predicate, timeout: float = 15.0) -> None:
     deadline = time.monotonic() + timeout

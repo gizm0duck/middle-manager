@@ -690,6 +690,7 @@ def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) ->
     assert time.monotonic() - began < 3
 
 
+@pytest.mark.integration
 def test_two_installations_each_add_and_recognise_their_own_line(
     home, tmp_path, monkeypatch
 ) -> None:
@@ -847,6 +848,7 @@ def test_setup_merges_missing_hooks_and_keeps_the_users_own(home) -> None:
     assert settings.read_text() == "{ broken"
 
 
+@pytest.mark.integration
 def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
     home, monkeypatch, capsys
 ) -> None:
@@ -866,6 +868,7 @@ def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
     assert "status   [recording] mm's own status line" in report
 
 
+@pytest.mark.integration
 def test_setup_edits_a_users_status_line_only_with_statusline(
     home, monkeypatch, capsys, tmp_path
 ) -> None:

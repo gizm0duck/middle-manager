@@ -110,6 +110,7 @@ def _first_line(text: str) -> str:
     return text.splitlines()[0] if text else ""
 
 
+@pytest.mark.integration
 def test_the_ping_reports_the_code_and_schema_the_supervisor_serves(mm_home, capsys) -> None:
     server = SupervisorServer()
     server.start_background()
@@ -128,6 +129,7 @@ def test_the_ping_reports_the_code_and_schema_the_supervisor_serves(mm_home, cap
         server.stop()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ping", [TOO_OLD, OLDER], ids=["no-version", "older-version"])
 def test_every_status_surface_says_first_to_restart_an_older_supervisor(
     old_supervisor, ping, capsys

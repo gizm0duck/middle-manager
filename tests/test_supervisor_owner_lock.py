@@ -91,6 +91,7 @@ def home(mm_home):
     return mm_home
 
 
+@pytest.mark.integration
 def test_two_processes_racing_to_start_leave_exactly_one_owner(home, tmp_path) -> None:
     go = tmp_path / "go"
     first, second = _spawn(home, go), _spawn(home, go)
@@ -113,6 +114,7 @@ def test_two_processes_racing_to_start_leave_exactly_one_owner(home, tmp_path) -
         _stop(second)
 
 
+@pytest.mark.integration
 def test_a_late_starter_refuses_without_touching_the_owners_files(home, tmp_path) -> None:
     go = tmp_path / "go"
     owner = _spawn(home, go)
@@ -134,6 +136,7 @@ def test_a_late_starter_refuses_without_touching_the_owners_files(home, tmp_path
         _stop(owner)
 
 
+@pytest.mark.integration
 def test_an_orderly_stop_hands_the_home_to_the_next_start(home, tmp_path) -> None:
     first = _spawn(home, tmp_path / "go")
     (tmp_path / "go").touch()
@@ -152,6 +155,7 @@ def test_an_orderly_stop_hands_the_home_to_the_next_start(home, tmp_path) -> Non
         _stop(second)
 
 
+@pytest.mark.integration
 def test_a_crashed_owner_is_replaced_and_its_surviving_child_is_still_counted(
     home, tmp_path
 ) -> None:
@@ -200,6 +204,7 @@ def test_a_crashed_owner_is_replaced_and_its_surviving_child_is_still_counted(
             child.kill()
 
 
+@pytest.mark.integration
 def test_a_custom_socket_path_does_not_escape_the_owner_lock(home) -> None:
     # AF_UNIX paths are short on macOS; pytest's tmp_path is not.
     short = Path(tempfile.mkdtemp(prefix="mm-", dir="/tmp" if os.path.isdir("/tmp") else None))

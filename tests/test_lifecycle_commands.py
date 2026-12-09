@@ -66,6 +66,7 @@ def _status(task_id):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_close_sets_closed_records_the_reason_and_releases_the_lease(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -87,6 +88,7 @@ def test_close_sets_closed_records_the_reason_and_releases_the_lease(server, sou
     assert lease["status"] == "released"
 
 
+@pytest.mark.integration
 def test_close_refuses_without_a_reason(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -96,6 +98,7 @@ def test_close_refuses_without_a_reason(server, source_repo):
     assert _status(task_id) == "worker_done"
 
 
+@pytest.mark.integration
 def test_closing_a_task_keeps_its_branch(server, source_repo):
     """A released slot must never destroy commits that were never pushed."""
     srv, client = server
@@ -132,6 +135,7 @@ def _running_task(client, repo_name, hold="30"):
     return task_id
 
 
+@pytest.mark.integration
 def test_closing_a_task_stops_its_running_worker_and_stays_closed(server, source_repo):
     """A closed task's worker must not keep running, nor write its status over `closed`."""
     srv, client = server
@@ -192,6 +196,7 @@ def _task_with_runner(pid, status="running"):
     return task_id
 
 
+@pytest.mark.integration
 def test_closing_refuses_when_a_worker_runs_and_no_supervisor_can_stop_it(mm_home, orphan_worker):
     proc = orphan_worker()
     task_id = _task_with_runner(proc.pid)
@@ -204,6 +209,7 @@ def test_closing_refuses_when_a_worker_runs_and_no_supervisor_can_stop_it(mm_hom
     assert proc.poll() is None
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ignore_interrupt", [False, True])
 def test_closing_stops_a_worker_that_outlived_a_supervisor_restart(
     server, orphan_worker, monkeypatch, ignore_interrupt
@@ -226,6 +232,7 @@ def test_closing_stops_a_worker_that_outlived_a_supervisor_restart(
     assert _events(task_id, "runner_superseded")[-1]["orphaned"] is True
 
 
+@pytest.mark.integration
 def test_a_dead_workers_reused_pid_is_never_signalled(server, orphan_worker):
     """A pid that no longer leads its own process group is not the worker any more."""
     import os
@@ -254,6 +261,7 @@ def test_an_ended_task_is_not_brought_back_by_a_runtime_status_write(mm_home):
     assert _status(task_id) == "worker_stopped"
 
 
+@pytest.mark.integration
 def test_a_closed_task_is_not_resumed_or_steered_back_to_life(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -278,6 +286,7 @@ def test_a_closed_task_is_not_resumed_or_steered_back_to_life(server, source_rep
     assert lease["n"] == 0
 
 
+@pytest.mark.integration
 def test_a_turn_ending_after_the_task_was_cancelled_keeps_cancelled(server, source_repo):
     """A status set while the turn ran is the manager's; the runner never overwrites it."""
     srv, client = server
@@ -299,6 +308,7 @@ def test_a_turn_ending_after_the_task_was_cancelled_keeps_cancelled(server, sour
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_set_status_records_the_transition_and_the_note(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -325,6 +335,7 @@ def test_set_status_records_the_transition_and_the_note(server, source_repo):
     }
 
 
+@pytest.mark.integration
 def test_set_status_rejects_a_status_no_reader_understands(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -338,6 +349,7 @@ def test_set_status_rejects_a_status_no_reader_understands(server, source_repo):
         main(["task", "set-status", str(task_id), "done-ish"])
 
 
+@pytest.mark.integration
 def test_task_id_shorthand_still_snapshots(server, source_repo, capsys):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -351,6 +363,7 @@ def test_task_id_shorthand_still_snapshots(server, source_repo, capsys):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_lease_release_frees_the_slot_with_an_event(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -373,6 +386,7 @@ def _git(repo_path, *args):
     ).stdout
 
 
+@pytest.mark.integration
 def test_lease_release_commits_uncommitted_work_to_the_branch_first(server, source_repo):
     """A forced worktree removal must not take edits nobody committed with it."""
     srv, client = server
@@ -391,6 +405,7 @@ def test_lease_release_commits_uncommitted_work_to_the_branch_first(server, sour
     assert _events(task_id, "lease_released")[-1]["saved_uncommitted"] == ["half-done.txt"]
 
 
+@pytest.mark.integration
 def test_lease_release_keeps_the_lease_when_the_work_cannot_be_committed(
     server, source_repo, tmp_path
 ):
@@ -414,6 +429,7 @@ def test_lease_release_keeps_the_lease_when_the_work_cannot_be_committed(
     assert not _events(task_id, "lease_released")
 
 
+@pytest.mark.integration
 def test_lease_release_refuses_when_it_cannot_tell_what_is_uncommitted(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -436,6 +452,7 @@ def test_lease_release_refuses_when_it_cannot_tell_what_is_uncommitted(server, s
     assert released["released"] is True
 
 
+@pytest.mark.integration
 def test_lease_release_is_idempotent(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -460,6 +477,7 @@ def test_lease_release_on_a_task_with_no_lease_says_so(mm_home):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_deliver_merged_records_delivery_without_pushing(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -489,6 +507,7 @@ def test_deliver_merged_records_delivery_without_pushing(server, source_repo):
     assert _remote_tip() == before
 
 
+@pytest.mark.integration
 def test_deliver_merged_needs_a_real_sha(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -539,6 +558,7 @@ def test_a_merge_seen_on_the_forge_is_recorded_but_a_live_workers_stack_stays_up
     assert _events(task_id, "compose_down") == []
 
 
+@pytest.mark.integration
 def test_deliver_merged_does_not_need_an_approved_review(server, source_repo):
     """The commit already shipped; the exact-HEAD gate has nothing left to guard."""
     srv, client = server

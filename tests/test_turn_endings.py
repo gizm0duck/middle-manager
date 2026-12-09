@@ -33,6 +33,8 @@ from middle_manager.state import init_db, store
 from middle_manager.supervisor import runner
 from middle_manager.supervisor.core import Supervisor
 
+pytestmark = pytest.mark.integration
+
 
 def _wait_for(predicate, timeout: float = 30.0, what: str = "condition") -> None:
     deadline = time.monotonic() + timeout

@@ -426,6 +426,7 @@ def files(repo: str, sha: str) -> list[str]:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a1_tree_proof_over_a_real_remote(tmp_path) -> None:
     """Honest update-branch merge accepted; forged tree, swapped parents, three parents,
     hand-resolved conflict all refused. The fetch goes to the base clone and leaves the

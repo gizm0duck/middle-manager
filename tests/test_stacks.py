@@ -70,6 +70,7 @@ def _wait_terminal(client, task_id, timeout=15.0):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_stack_on_starts_from_the_parent_task_s_branch_and_records_the_chain(
     server, source_repo
 ) -> None:
@@ -102,6 +103,7 @@ def test_stack_on_starts_from_the_parent_task_s_branch_and_records_the_chain(
     )
 
 
+@pytest.mark.integration
 def test_stack_on_accepts_a_parent_whose_branch_has_not_been_pushed_yet(
     server, source_repo
 ) -> None:
@@ -160,6 +162,7 @@ def test_stack_on_accepts_a_parent_whose_branch_has_not_been_pushed_yet(
     assert client.task_status(third["task_id"])["task"]["base_sha"] == bottom_tip
 
 
+@pytest.mark.integration
 def test_stacking_on_a_task_with_no_branch_is_refused_plainly(server, source_repo) -> None:
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -362,6 +365,7 @@ def test_layer_by_layer_stack_merge_retargets_then_stops_on_the_next_red_check(
     assert store.get_task(conn, bottom)["merged_sha"] == "a" * 40
 
 
+@pytest.mark.integration
 def test_deliver_refuses_composed_open_task_commits_but_not_a_merged_sibling(
     server, source_repo
 ) -> None:
@@ -433,6 +437,7 @@ def _cascade_remote_branch(source_repo, branch: str) -> str:
     return rewritten
 
 
+@pytest.mark.integration
 def test_a_rebased_remote_branch_moves_the_worktree_and_records_an_event(
     server, source_repo
 ) -> None:
@@ -455,6 +460,7 @@ def test_a_rebased_remote_branch_moves_the_worktree_and_records_an_event(
     assert stacks.sync_worktree_with_remote(task["id"])["action"] == "none"
 
 
+@pytest.mark.integration
 def test_a_cascade_never_resets_over_uncommitted_work(server, source_repo) -> None:
     """Moving onto a rewritten remote is a hard reset; uncommitted edits stop it.
 
@@ -488,6 +494,7 @@ def test_a_cascade_never_resets_over_uncommitted_work(server, source_repo) -> No
     assert edited.read_text(encoding="utf-8") == "work a refused auto-commit left behind\n"
 
 
+@pytest.mark.integration
 def test_a_cascade_never_overwrites_an_untracked_file_the_remote_now_tracks(
     server, source_repo
 ) -> None:
@@ -504,6 +511,7 @@ def test_a_cascade_never_overwrites_an_untracked_file_the_remote_now_tracks(
     assert mine.read_text(encoding="utf-8") == "the worker's own untracked notes\n"
 
 
+@pytest.mark.integration
 def test_a_diverged_worktree_is_refused_with_both_commits_named(server, source_repo) -> None:
     srv, client = server
     task = _task_on_a_pushed_branch(client, source_repo)
@@ -520,6 +528,7 @@ def test_a_diverged_worktree_is_refused_with_both_commits_named(server, source_r
     assert _git(task["worktree_path"], "rev-parse", "HEAD") == local
 
 
+@pytest.mark.integration
 def test_resume_and_deliver_refuse_a_diverged_worktree(server, source_repo) -> None:
     from middle_manager.review import record_review
 
@@ -538,6 +547,7 @@ def test_resume_and_deliver_refuse_a_diverged_worktree(server, source_repo) -> N
     assert "have both moved" in str(exc.value)
 
 
+@pytest.mark.integration
 def test_deliver_cascades_a_stale_worktree_and_then_wants_the_new_head_reviewed(
     server, source_repo
 ) -> None:
@@ -1058,6 +1068,7 @@ def _push_from_elsewhere(source_repo, branch: str) -> str:
     return sha
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("via", ["deliver", "rebuild"])
 def test_a_plain_push_after_review_is_never_laundered_as_a_cascade(
     server, source_repo, monkeypatch, via
@@ -1095,6 +1106,7 @@ def test_a_plain_push_after_review_is_never_laundered_as_a_cascade(
     assert fake.prs[task["branch"]]["state"] == "OPEN"
 
 
+@pytest.mark.integration
 def test_a_branch_that_diverged_from_the_forge_needs_a_look_by_hand(
     server, source_repo, monkeypatch
 ) -> None:
@@ -1178,6 +1190,7 @@ def test_only_the_clean_merge_mm_computes_is_taken_as_its_update(tmp_path) -> No
     assert not check("d" * 40)  # a commit mm can't read
 
 
+@pytest.mark.integration
 def test_a_delivery_refused_for_want_of_review_resets_nothing(server, source_repo) -> None:
     """A delivery whose worktree head isn't approved is refused before the remote sync,
     so the worktree stays where it is and no cascade is recorded."""

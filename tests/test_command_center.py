@@ -1253,6 +1253,7 @@ def test_a_final_report_shows_with_its_radar(app, conn, tmp_path) -> None:
 # --------------------------------------------------------------------------- the supervisor
 
 
+@pytest.mark.integration
 def test_the_supervisor_starts_the_app_on_the_configured_port(mm_home, monkeypatch) -> None:
     from middle_manager import config
     from middle_manager.supervisor.server import SupervisorServer
@@ -1269,6 +1270,7 @@ def test_the_supervisor_starts_the_app_on_the_configured_port(mm_home, monkeypat
     assert not server.is_running(port)
 
 
+@pytest.mark.integration
 def test_the_supervisor_runs_without_the_app_when_it_cannot_start(mm_home, monkeypatch) -> None:
     from middle_manager import config
     from middle_manager.supervisor.server import SupervisorServer
@@ -1324,6 +1326,7 @@ def test_an_unreadable_config_never_opens_a_listener_but_a_missing_one_keeps_the
     assert config.app_off_reason() == "turned off by MM_APP=off"
 
 
+@pytest.mark.integration
 def test_demo_seeds_every_section(tmp_path, monkeypatch, capsys) -> None:
     home = tmp_path / "demo" / ".mm"
     monkeypatch.setenv("MM_HOME", str(tmp_path / "elsewhere"))

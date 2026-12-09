@@ -264,6 +264,7 @@ def spawned(monkeypatch):
     return built
 
 
+@pytest.mark.integration
 def test_a_repo_with_no_forge_whose_origin_is_a_checkout_is_refused_and_no_worker_runs(
     registered, server, spawned, tmp_path, capsys
 ) -> None:
@@ -281,6 +282,7 @@ def test_a_repo_with_no_forge_whose_origin_is_a_checkout_is_refused_and_no_worke
     assert init_db().execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
 
 
+@pytest.mark.integration
 def test_a_lease_at_the_wrong_commit_is_refused_by_the_supervisor_directly(
     registered, server, spawned
 ) -> None:
@@ -385,6 +387,7 @@ def test_accepting_the_gate_check_lets_the_dispatch_through_with_the_reason(
     assert "preflight gate accepted" in capsys.readouterr().out
 
 
+@pytest.mark.integration
 def test_an_accepted_check_is_recorded_as_an_event_on_the_task(registered, server) -> None:
     _srv, client = server
 
@@ -403,6 +406,7 @@ def test_an_accepted_check_is_recorded_as_an_event_on_the_task(registered, serve
     assert event["overridden"] == "no make target"
 
 
+@pytest.mark.integration
 def test_an_accepted_lease_mismatch_starts_the_worker_and_records_what_it_waved_through(
     registered, server
 ) -> None:

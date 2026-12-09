@@ -596,6 +596,7 @@ def _events(task_id, kind):
     return [json.loads(r["payload"]) for r in rows]
 
 
+@pytest.mark.integration
 def test_the_task_event_names_what_the_autocommit_left_out(server, source_repo, monkeypatch):
     """Dispatch lists the receipt directory in git's exclude file; when it cannot,
     the auto-commit's own rule is what keeps the receipts off the branch."""
@@ -625,6 +626,7 @@ def test_the_task_event_names_what_the_autocommit_left_out(server, source_repo, 
     assert Path(worktree, ".mm-evidence/after.png").exists()
 
 
+@pytest.mark.integration
 def test_a_refused_safety_commit_stops_the_turn_instead_of_finishing_it(
     server, source_repo, monkeypatch
 ):

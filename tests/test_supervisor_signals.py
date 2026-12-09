@@ -174,6 +174,7 @@ def _assert_recorded_and_closed(task_id: int, worker_pid: int) -> None:
     assert not _alive(worker_pid)
 
 
+@pytest.mark.integration
 def test_sigterm_to_a_detached_supervisor_drains_its_worker_and_a_restart_finds_nothing_dead(
     home,
 ) -> None:
@@ -208,6 +209,7 @@ def test_sigterm_to_a_detached_supervisor_drains_its_worker_and_a_restart_finds_
     )
 
 
+@pytest.mark.integration
 def test_a_second_sigterm_during_the_drain_does_not_cut_it_short(home, tmp_path) -> None:
     """The drain is bounded; a second signal while it runs is said, and changes nothing."""
     pid = _start_detached(home)
@@ -227,6 +229,7 @@ def test_a_second_sigterm_during_the_drain_does_not_cut_it_short(home, tmp_path)
     assert f"interrupted: task {task_id}" in log
 
 
+@pytest.mark.integration
 def test_a_worker_that_ignores_the_interrupt_is_killed_by_the_drain_and_recorded(home) -> None:
     """Never left running with no supervisor and no record: the drain kills and says so."""
     pid = _start_detached(home, drain_seconds=1.0)
@@ -241,6 +244,7 @@ def test_a_worker_that_ignores_the_interrupt_is_killed_by_the_drain_and_recorded
     assert f"killed after ignoring the interrupt: task {task_id}" in log
 
 
+@pytest.mark.integration
 def test_ctrl_c_on_supervisor_serve_drains_once_and_reaches_workers_only_through_it(
     home, tmp_path
 ) -> None:
@@ -295,6 +299,7 @@ def _ping_ok() -> bool:
         return False
 
 
+@pytest.mark.integration
 def test_a_supervisor_with_sigint_ignored_still_interrupts_its_workers(
     mm_home, source_repo
 ) -> None:
@@ -324,6 +329,7 @@ def test_a_supervisor_with_sigint_ignored_still_interrupts_its_workers(
     _assert_recorded_and_closed(task_id, worker)
 
 
+@pytest.mark.integration
 def test_a_worker_launched_with_sigint_handled_is_started_as_it_was(mm_home) -> None:
     """Exec already resets a handled SIGINT, so the launch is unchanged unless it is ignored."""
     from middle_manager.supervisor.runner import interruptible_argv
@@ -363,6 +369,7 @@ def test_a_worker_launched_with_sigint_handled_is_started_as_it_was(mm_home) -> 
     assert plain.strip() == "True" and reset.strip() == "False"
 
 
+@pytest.mark.integration
 def test_a_serve_loop_that_crashes_drains_its_workers_before_it_goes(
     mm_home, source_repo, tmp_path
 ) -> None:
@@ -446,6 +453,7 @@ def _database_intact(home: Path) -> None:
     init_db().execute("SELECT COUNT(*) FROM tasks").fetchone()
 
 
+@pytest.mark.integration
 def test_a_detached_supervisor_whose_serve_loop_fails_leaves_its_database_whole(
     home, tmp_path
 ) -> None:
@@ -478,6 +486,7 @@ def test_a_detached_supervisor_whose_serve_loop_fails_leaves_its_database_whole(
     assert "refused:" not in log
 
 
+@pytest.mark.integration
 def test_a_detached_watch_whose_loop_fails_leaves_the_database_whole(home) -> None:
     """M1 for `mm watch --detach`, which runs through the same detach."""
     init_db().execute("SELECT 1").fetchone()  # the database exists, with its header
@@ -521,6 +530,7 @@ def test_the_ready_pipe_is_never_written_after_it_is_closed(tmp_path) -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_sighup_to_a_detached_supervisor_drains_like_sigterm(home) -> None:
     """A closed terminal or `kill -HUP` drains: the worker is interrupted and recorded."""
     pid = _start_detached(home)

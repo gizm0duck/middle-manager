@@ -175,6 +175,9 @@ def pytest_sessionstart(session):
         # worker makes fails the run there, with the line shown; a worker has no
         # terminal to show it on.
         return
+    # What already runs beside the run as it starts is not the suite's (on macOS,
+    # `caffeinate -i pytest` leaves a watcher child under the pytest process).
+    session.config._mm_already_running = set(_processes())
     root = str(session.config.rootpath)
     temps = _temp_roots(session.config)
     session.config._mm_checkouts = {p: checkout_state(p, temps) for p in guarded_checkouts(root)}
@@ -268,17 +271,18 @@ def _working_dirs() -> dict[int, str]:
     return found
 
 
-def suite_processes(root: str, me: int) -> dict[int, str]:
+def suite_processes(root: str, me: int, already: set[int] = frozenset()) -> dict[int, str]:
     """Processes of this run still alive: pid -> where they are and what they run.
 
     A descendant of this process, or any process working under ``root`` (the
-    run's basetemp: every worker's and every test's temp folder is in it).
+    run's basetemp: every worker's and every test's temp folder is in it), that
+    was not already running (``already``) when the run started.
     """
     table = _processes()
     cwds = _working_dirs()
     found = {}
     for pid, (_ppid, command) in table.items():
-        if pid == me:
+        if pid == me or pid in already:
             continue
         ancestor, seen = table.get(pid, (0, ""))[0], set()
         while ancestor and ancestor != me and ancestor not in seen:
@@ -298,11 +302,12 @@ def _survivors(session) -> list[str]:
     if factory is None:
         return []
     root = os.path.realpath(factory.getbasetemp())
+    already = getattr(session.config, "_mm_already_running", set())
     deadline = time.monotonic() + SURVIVOR_GRACE_SECONDS
-    left = suite_processes(root, os.getpid())
+    left = suite_processes(root, os.getpid(), already)
     while left and time.monotonic() < deadline:
         time.sleep(0.2)
-        left = suite_processes(root, os.getpid())
+        left = suite_processes(root, os.getpid(), already)
     if not left:
         return []
     import signal

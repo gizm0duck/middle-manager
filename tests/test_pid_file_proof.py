@@ -156,6 +156,7 @@ def old_heartbeat(run):
         proc.kill()
 
 
+@pytest.mark.integration
 def test_status_says_an_older_heartbeat_may_be_running_and_never_not_running(
     old_heartbeat, capsys
 ) -> None:
@@ -169,6 +170,7 @@ def test_status_says_an_older_heartbeat_may_be_running_and_never_not_running(
     assert daemon.pid_path("watch").exists() and _alive(old_heartbeat)
 
 
+@pytest.mark.integration
 def test_health_says_an_older_heartbeat_may_be_running(old_heartbeat, capsys) -> None:
     pid = old_heartbeat.pid
     cli.main(["health"])
@@ -179,6 +181,7 @@ def test_health_says_an_older_heartbeat_may_be_running(old_heartbeat, capsys) ->
     assert daemon.pid_path("watch").exists() and _alive(old_heartbeat)
 
 
+@pytest.mark.integration
 def test_stop_signals_nothing_and_says_how_to_check(old_heartbeat, capsys) -> None:
     pid = old_heartbeat.pid
     assert cli.main(["watch", "--stop"]) == 1
@@ -190,6 +193,7 @@ def test_stop_signals_nothing_and_says_how_to_check(old_heartbeat, capsys) -> No
     assert _alive(old_heartbeat) and daemon.pid_path("watch").exists()
 
 
+@pytest.mark.integration
 def test_detach_follow_and_a_terminal_watch_refuse_to_start_a_second_heartbeat(
     old_heartbeat, monkeypatch, capsys
 ) -> None:
@@ -207,6 +211,7 @@ def test_detach_follow_and_a_terminal_watch_refuse_to_start_a_second_heartbeat(
     assert _alive(old_heartbeat) and daemon.pid_path("watch").exists()
 
 
+@pytest.mark.integration
 def test_naming_the_checked_pid_stops_the_older_heartbeat_and_clears_the_file(
     old_heartbeat, capsys
 ) -> None:
@@ -243,6 +248,7 @@ def test_naming_the_pid_never_signals_a_process_that_is_not_a_watch(run, strange
     assert _alive(stranger) and daemon.pid_path("watch").exists()
 
 
+@pytest.mark.integration
 def test_naming_the_pid_signals_nothing_when_its_command_line_cannot_be_read(
     old_heartbeat, monkeypatch, capsys
 ) -> None:
@@ -272,6 +278,7 @@ def test_what_counts_as_a_middle_manager_watch(command, is_watch) -> None:
     assert daemon.is_watch_command(command) is is_watch
 
 
+@pytest.mark.integration
 def test_not_the_watch_clears_the_file_and_signals_nothing(old_heartbeat, capsys) -> None:
     pid = old_heartbeat.pid
     assert cli.main(["watch", "--stop", "--not-the-watch", str(pid)]) == 0
@@ -357,6 +364,7 @@ def test_supervisor_status_with_none_running_removes_a_stale_pid_file_and_says_s
     assert _alive(stranger) and daemon.pid_path("supervisor").exists()
 
 
+@pytest.mark.integration
 def test_supervisor_status_proves_a_live_supervisor_and_leaves_a_stranger_alone(
     run, stranger, capsys
 ) -> None:
@@ -380,6 +388,7 @@ def test_supervisor_status_proves_a_live_supervisor_and_leaves_a_stranger_alone(
         server.stop()
 
 
+@pytest.mark.integration
 def test_a_proven_watch_is_still_stopped(run) -> None:
     """The proof costs nothing to the real case: a watch holding its lock is stopped."""
     proc = subprocess.Popen(

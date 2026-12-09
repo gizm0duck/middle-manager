@@ -14,6 +14,8 @@ from middle_manager.supervisor.core import Supervisor, SupervisorError
 from middle_manager.supervisor.runner import RunnerGuardian
 from middle_manager.supervisor.server import SupervisorServer
 
+pytestmark = pytest.mark.integration
+
 
 def _bounded_config(limit: int = 1) -> None:
     save_config(
