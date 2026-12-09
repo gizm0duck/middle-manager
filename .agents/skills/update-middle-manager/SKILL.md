@@ -61,7 +61,10 @@ Stop all three, with the code you are about to replace:
    monitor (its harness task). `mm status` must no longer say "listener armed".
 2. The heartbeat: `mm watch --stop`. `mm status` must say `heartbeat: not running`.
 3. The supervisor: `mm supervisor stop`. `mm supervisor status` must say no
-   supervisor.
+   supervisor. The Command Center runs inside the supervisor, so this stops it
+   too. An app started on its own with `mm app serve` is not the supervisor's:
+   stop that one as well (end its harness task or terminal), or it keeps the
+   port, serves the old code, and the new supervisor comes up without an app.
 
 All three keep running the code they started with, and a heartbeat or listener
 from older code holds no lock, so the new code cannot prove it is still running.
@@ -141,7 +144,20 @@ Every step is idempotent; run all of them, in order:
 `mm watch --detach`, then re-arm `mm watch --follow` as your harness background
 monitor (the old one ended in step 3). Confirm with `mm supervisor status` — it says `(detached)`,
 names the log and the code it serves, and no line says to restart it — and
-`mm status`, whose heartbeat line says the listener is armed.
+`mm status`, whose heartbeat line says the listener is armed and whose `app:`
+line gives the Command Center's address. The supervisor starts the app itself;
+when it could not, the `app:` line says `not running` and why (the port is taken,
+say by an `mm app serve` still holding it) or `off` (the app is off in config).
+Free the port and restart the supervisor rather than starting a separate
+`mm app serve`.
+
+If the desktop app was open before the update, quit it in step 3 and open it
+again here, after the supervisor is back: it shows the Command Center the
+supervisor serves. Run from this checkout, that is `npm start` from `desktop/`,
+in the background so it does not hold your turn, and the relaunch picks up any
+change the pull made under `desktop/`; an installed Middle Manager.app is opened
+the usual way and changes only when a new build is installed. Check that its
+process is running before you say it is back.
 
 ## 7. Pick back up where the work was paused
 
