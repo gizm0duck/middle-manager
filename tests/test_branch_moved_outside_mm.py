@@ -335,6 +335,7 @@ def test_an_owed_check_that_finds_nothing_says_so_once(server, source_repo, monk
 # ---- a superseded turn, and a resume's sync --------------------------------- #
 
 
+@pytest.mark.serial
 @pytest.mark.integration
 def test_a_superseded_turn_is_checked_too(server, source_repo, monkeypatch):
     """A steer retires the turn; what it did on the forge is read before the next turn starts."""

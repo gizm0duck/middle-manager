@@ -674,6 +674,7 @@ def test_the_added_line_starts_no_mm_for_a_session_outside_the_installation(home
     assert _wait_for(started.exists)
 
 
+@pytest.mark.serial
 def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) -> None:
     bin_dir = home.parent / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)

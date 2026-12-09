@@ -193,6 +193,7 @@ def test_poller_reopens_and_retries_once_after_not_found(tmp_path, env_with_fake
         _run(["stop", str(surface)], env, str(tmp_path))
 
 
+@pytest.mark.serial
 def test_open_reports_bounded_readiness_failure(tmp_path, env_with_fake_lavish):
     surface = tmp_path / "never-ready.html"
     surface.write_text("<html></html>")

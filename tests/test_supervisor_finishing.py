@@ -828,6 +828,7 @@ def test_a_steer_refused_while_stopping_with_no_live_turn_says_it_was_not_queued
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.serial
 @pytest.mark.integration
 def test_a_slow_pristine_check_holds_up_no_dispatch_and_no_stop(team, monkeypatch):
     from middle_manager.supervisor.core import LaunchRefused

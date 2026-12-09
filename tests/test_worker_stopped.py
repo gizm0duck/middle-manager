@@ -54,6 +54,17 @@ def _wait_status(client, task_id, wanted, timeout=20.0):
     raise AssertionError(f"task {task_id} never reached {wanted} (last {last})")
 
 
+def _wait_for_turns_ended(task_id, turns, timeout=20.0):
+    """Until ``turns`` runners of the task have started and none is still live."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        runners = store.task_runners(init_db(), task_id)
+        if len(runners) >= turns and not store.live_runners_for_task(init_db(), task_id):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"task {task_id} never ended {turns} turns")
+
+
 def _events(task_id, kind):
     conn = init_db()
     rows = conn.execute(
@@ -562,9 +573,13 @@ def test_a_bare_resume_tells_the_worker_what_was_cut_short(server, source_repo) 
     assert "foreground" in message and "background" in message
     assert "do not push: mm pushes your branch when the turn ends" in message
 
-    # An explicit message still wins.
+    # An explicit message still wins, once the resumed turn has ended: the task's
+    # status stays the first turn's until the resume's runner starts, so a wait on
+    # the status alone could return before the second turn began, and the second
+    # resume was then refused unseen.
+    _wait_for_turns_ended(task_id, 2)
     _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
-    client.resume_task(task_id, "do this instead")
+    assert client.resume_task(task_id, "do this instead")["ok"]
     assert _events(task_id, "resumed")[-1]["message"] == "do this instead"
 
 

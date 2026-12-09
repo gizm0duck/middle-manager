@@ -580,6 +580,7 @@ def server(mm_home):
     srv.stop()
 
 
+@pytest.mark.serial
 @pytest.mark.integration
 def test_waiting_on_a_run_that_does_not_exist_is_refused_at_once(server, capsys) -> None:
     started = time.monotonic()

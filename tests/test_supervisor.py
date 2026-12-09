@@ -103,6 +103,7 @@ def test_run_and_task_snapshots_are_nonblocking(server, source_repo, capsys) -> 
     assert "worker_done" in out
 
 
+@pytest.mark.serial
 def test_wait_timeout_zero_returns_immediately(server, source_repo) -> None:
     """The blocking primitive drains without blocking when --timeout 0."""
     from middle_manager.cli import main
