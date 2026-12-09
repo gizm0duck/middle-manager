@@ -52,8 +52,12 @@ markers = [
     "strict_forge: exercises the real forge-URL rule in `mm repo add` instead of the fixture default that makes a temp source repo its own forge",
     "strict_report: exercises the real final-report gate in delivery instead of the fixture default that turns it off",
     "real_provider_default: exercises the real unnamed-provider rule (the configured worker provider) instead of the fixture default that makes a hermetic dispatch fake",
+    "integration: starts a real supervisor, worker process or other child process, or waits on a real timeout; `make test-fast` leaves these out",
+    "serial: must not run beside other tests (a real timeout that a loaded machine cannot honour, or a count of the machine's processes); `make test` runs these one at a time after the parallel run",
 ]
-# Default run stays hermetic (no live network, no provider spawning).
+# Default run stays hermetic (no live network, no provider spawning). A `-m` on
+# the command line replaces this one, so every make target that selects with -m
+# says `not live` itself (tests/test_suite_guards.py checks).
 addopts = "-m 'not live'"
 # A thread that dies in a test fails it: supervisor threads record their own
 # deaths, so an unhandled one is a bug, never noise.

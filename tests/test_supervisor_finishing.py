@@ -942,10 +942,12 @@ def _kill_task_workers(task_id: int) -> None:
     import os
     import signal
 
-    from middle_manager.supervisor.core import _worker_group_alive
+    from middle_manager.supervisor import procs
 
+    # By the row's recorded identity: a group that is gone may have its pid reused
+    # by another xdist worker's process.
     for row in store.task_runners(init_db(), task_id):
-        if row["pid"] and _worker_group_alive(row["pid"]):
+        if row["pid"] and procs.row_identity(row) == procs.WORKER:
             os.killpg(row["pid"], signal.SIGKILL)
 
 

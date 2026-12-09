@@ -173,15 +173,26 @@ def test_a_worktree_under_the_temp_directory_still_commits_its_own_files(worktre
     assert autocommit.work_left_behind(str(worktree)) == []
 
 
-def test_a_worktree_under_private_tmp_commits_its_work_and_keeps_it_as_work():
+def test_a_worktree_under_private_tmp_commits_its_work_and_keeps_it_as_work(tmp_path, monkeypatch):
     """Every file of a worktree under /private/tmp used to count as held back by the
-    shipped `/private/tmp/` rule, so prune deleted the slot's untracked work."""
+    shipped `/private/tmp/` rule, so prune deleted the slot's untracked work.
+
+    The run's own temp folder when it is under /private/tmp; otherwise a folder of
+    its own there, behind a git ceiling like the run's."""
+    import os
     import shutil
     import tempfile
 
     from conftest import make_git_repo as _make
 
-    base = Path(tempfile.mkdtemp(prefix="mm-a9-", dir="/private/tmp"))
+    if os.path.realpath(tmp_path).startswith("/private/tmp/"):
+        base = Path(os.path.realpath(tmp_path))
+    else:
+        base = Path(tempfile.mkdtemp(prefix="mm-a9-", dir="/private/tmp"))
+        ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+        monkeypatch.setenv(
+            "GIT_CEILING_DIRECTORIES", os.pathsep.join(p for p in (str(base), ceiling) if p)
+        )
     try:
         path = Path(_make(base / "wt"))
         _write(path, "src/app.py")
@@ -194,7 +205,8 @@ def test_a_worktree_under_private_tmp_commits_its_work_and_keeps_it_as_work():
         _write(path, "notes/unsaved.md")
         assert autocommit.work_left_behind(str(path)) == ["notes/unsaved.md"]
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        if base != Path(os.path.realpath(tmp_path)):
+            shutil.rmtree(base, ignore_errors=True)
 
 
 @pytest.mark.parametrize(

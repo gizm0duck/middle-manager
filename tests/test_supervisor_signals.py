@@ -27,6 +27,7 @@ import pytest
 import middle_manager
 from middle_manager import config, daemon, repos, turn_end
 from middle_manager.state import init_db, store
+from middle_manager.supervisor import procs
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.core import Supervisor
 
@@ -119,7 +120,11 @@ def home(mm_home, source_repo):
     with contextlib.suppress(Exception):
         daemon.stop("supervisor", grace=30.0)
     with contextlib.suppress(Exception):
-        for row in init_db().execute("SELECT pid FROM runners WHERE pid IS NOT NULL"):
+        rows = init_db().execute("SELECT * FROM runners WHERE pid IS NOT NULL")
+        for row in rows:
+            # Only a group that is still this test's worker, by its recorded start.
+            if procs.row_identity(row) != procs.WORKER:
+                continue
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(int(row["pid"]), signal.SIGKILL)
 
