@@ -143,6 +143,7 @@ def test_the_review_is_bound_to_the_newest_plan_note(mm_home, capsys) -> None:
     assert _events(task_id, "plan_reviewed")[-1]["progress_event_id"] == second
 
 
+@pytest.mark.integration
 def test_review_show_prints_the_plan_review_record(server, source_repo, capsys) -> None:
     srv, client = server
     task_id = _planned_task(client, source_repo)
@@ -164,6 +165,7 @@ def test_review_show_prints_the_plan_review_record(server, source_repo, capsys) 
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_resume_and_steer_are_refused_on_an_unreviewed_plan(server, source_repo) -> None:
     srv, client = server
     task_id = _planned_task(client, source_repo)
@@ -181,6 +183,7 @@ def test_resume_and_steer_are_refused_on_an_unreviewed_plan(server, source_repo)
     assert len(_events(task_id, "resumed")) == resumes_before, "nothing was launched"
 
 
+@pytest.mark.integration
 def test_the_cli_resume_prints_the_one_line_refusal(server, source_repo, capsys) -> None:
     srv, client = server
     task_id = _planned_task(client, source_repo)
@@ -193,6 +196,7 @@ def test_the_cli_resume_prints_the_one_line_refusal(server, source_repo, capsys)
     assert f"mm review plan {task_id}" in capsys.readouterr().err
 
 
+@pytest.mark.integration
 def test_force_unreviewed_records_its_reason(server, source_repo) -> None:
     srv, client = server
     task_id = _planned_task(client, source_repo)
@@ -208,6 +212,7 @@ def test_force_unreviewed_records_its_reason(server, source_repo) -> None:
     assert forced[-1]["progress_event_id"] is not None
 
 
+@pytest.mark.integration
 def test_a_reviewed_plan_opens_the_gate(server, source_repo) -> None:
     srv, client = server
     task_id = _planned_task(client, source_repo)
@@ -235,6 +240,7 @@ def test_a_done_note_never_trips_the_gate(mm_home) -> None:
     assert plan_review.all_awaiting(conn) == []
 
 
+@pytest.mark.integration
 def test_a_task_that_never_planned_is_not_gated(server, source_repo) -> None:
     srv, client = server
     task_id = _finished_task(client, source_repo)
@@ -247,6 +253,7 @@ def test_a_task_that_never_planned_is_not_gated(server, source_repo) -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_an_approval_delivers_its_message_on_a_bare_resume(server, source_repo) -> None:
     srv, client = server
     task_id = _planned_task(client, source_repo)
@@ -268,6 +275,7 @@ def test_an_approval_delivers_its_message_on_a_bare_resume(server, source_repo) 
     assert _events(task_id, "resumed")[-1]["message"] == "next thing", "delivered once"
 
 
+@pytest.mark.integration
 def test_a_plan_sent_back_delivers_its_findings(server, source_repo) -> None:
     srv, client = server
     task_id = _planned_task(client, source_repo)
@@ -285,6 +293,7 @@ def test_a_plan_sent_back_delivers_its_findings(server, source_repo) -> None:
     assert message.endswith("and keep it small"), "an explicit message still goes along"
 
 
+@pytest.mark.integration
 def test_a_bare_resume_after_request_changes_carries_the_findings(server, source_repo) -> None:
     """Issue #102."""
     srv, client = server
@@ -302,6 +311,7 @@ def test_a_bare_resume_after_request_changes_carries_the_findings(server, source
     assert _events(task_id, "resumed")[-1]["message"] == "next", "delivered once"
 
 
+@pytest.mark.integration
 def test_an_approval_after_request_changes_sends_nothing_stale(server, source_repo) -> None:
     srv, client = server
     task_id = _finished_task(client, source_repo)

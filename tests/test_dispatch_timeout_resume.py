@@ -74,6 +74,7 @@ def launched(monkeypatch) -> list:
     return specs
 
 
+@pytest.mark.integration
 def test_a_dispatch_that_died_while_leasing_resumes_with_its_brief_and_can_be_approved(
     mm_home, source_repo, monkeypatch, launched
 ) -> None:
@@ -118,6 +119,7 @@ def test_a_dispatch_that_died_while_leasing_resumes_with_its_brief_and_can_be_ap
     assert stored["base_sha"] == after["base_sha"]
 
 
+@pytest.mark.integration
 def test_a_first_launch_that_died_before_a_session_resumes_with_its_brief(
     mm_home, source_repo, monkeypatch
 ) -> None:
@@ -210,6 +212,7 @@ def _parent_with_work(added) -> tuple[int, str]:
     return parent, _git(tree, "rev-parse", "HEAD")
 
 
+@pytest.mark.integration
 def test_a_stacked_task_that_never_started_resumes_on_the_layer_below(
     mm_home, source_repo, monkeypatch, launched
 ) -> None:
@@ -234,6 +237,7 @@ def test_a_stacked_task_that_never_started_resumes_on_the_layer_below(
     _git(after["worktree_path"], "merge-base", "--is-ancestor", tip, "HEAD")
 
 
+@pytest.mark.integration
 def test_a_stack_parent_that_is_gone_refuses_the_first_start_and_keeps_no_worktree(
     mm_home, source_repo, monkeypatch, launched
 ) -> None:
@@ -257,6 +261,7 @@ def test_a_stack_parent_that_is_gone_refuses_the_first_start_and_keeps_no_worktr
     assert store.get_task(init_db(), child)["base_sha"] is None
 
 
+@pytest.mark.integration
 def test_a_brief_that_cannot_be_archived_does_not_stop_the_dispatch(
     mm_home, source_repo, monkeypatch, launched
 ) -> None:
@@ -275,6 +280,7 @@ def test_a_brief_that_cannot_be_archived_does_not_stop_the_dispatch(
     _wait_for(lambda: _status(result["task_id"]) == "worker_done")
 
 
+@pytest.mark.integration
 def test_a_resume_while_the_lease_is_still_being_cut_is_refused(
     mm_home, source_repo, monkeypatch, launched
 ) -> None:

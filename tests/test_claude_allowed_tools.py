@@ -184,6 +184,7 @@ def server(mm_home):
     srv.stop()
 
 
+@pytest.mark.integration
 def test_dispatch_refuses_a_claude_worker_with_no_tools(server, source_repo, monkeypatch):
     srv, client = server
     save_config(MMConfig(worker=WorkerCeiling("claude", "sonnet", "medium")))
@@ -205,6 +206,7 @@ def test_dispatch_refuses_a_claude_worker_with_no_tools(server, source_repo, mon
     assert conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
 
 
+@pytest.mark.integration
 def test_a_codex_dispatch_is_unaffected_by_the_claude_profile(server, source_repo, monkeypatch):
     srv, client = server
     save_config(MMConfig())

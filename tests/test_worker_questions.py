@@ -82,6 +82,7 @@ def _blocked_task(supervisor, added) -> int:
     return task_id
 
 
+@pytest.mark.integration
 def test_a_blocked_note_lands_the_task_blocked_with_the_note_as_its_question(team) -> None:
     supervisor, added = team
     task_id = _blocked_task(supervisor, added)
@@ -92,6 +93,7 @@ def test_a_blocked_note_lands_the_task_blocked_with_the_note_as_its_question(tea
     assert not _events(task_id, "worker_stopped")
 
 
+@pytest.mark.integration
 def test_mm_answer_answers_a_blocked_note_and_records_the_decision(team) -> None:
     supervisor, added = team
     task_id = _blocked_task(supervisor, added)
@@ -103,6 +105,7 @@ def test_mm_answer_answers_a_blocked_note_and_records_the_decision(team) -> None
     _wait_for(lambda: _status(task_id) == "worker_done")
 
 
+@pytest.mark.integration
 def test_a_bare_resume_of_a_blocked_task_is_refused_and_points_at_mm_answer(team) -> None:
     supervisor, added = team
     task_id = supervisor.dispatch_task(
@@ -120,6 +123,7 @@ def test_a_bare_resume_of_a_blocked_task_is_refused_and_points_at_mm_answer(team
     _wait_for(lambda: _status(task_id) == "worker_done")
 
 
+@pytest.mark.integration
 def test_a_statement_style_blocked_note_is_shown_as_blocked_not_as_a_question(team) -> None:
     """A scope conflict is a statement; every surface labels it "Blocked: <note>"."""
     from middle_manager import handoff
@@ -161,6 +165,7 @@ def test_the_preamble_says_what_a_question_note_holds() -> None:
     assert "the question, the options you see, and what you will do with each answer" in text
 
 
+@pytest.mark.integration
 def test_a_resume_after_a_plan_note_carries_only_the_plan_review(team) -> None:
     supervisor, added = team
     task_id = supervisor.dispatch_task(
@@ -182,6 +187,7 @@ def test_a_resume_after_a_plan_note_carries_only_the_plan_review(team) -> None:
     assert "push your branch" not in message
 
 
+@pytest.mark.integration
 def test_the_auto_answer_repeat_guard_survives_a_supervisor_restart(team) -> None:
     """The guard is read from `auto_answered` events, not a supervisor's memory."""
     supervisor, added = team
@@ -220,6 +226,7 @@ def test_the_auto_answer_repeat_guard_survives_a_supervisor_restart(team) -> Non
     assert core._auto_answered_before(conn, task_id, "which endpoint?")
 
 
+@pytest.mark.integration
 def test_an_auto_answer_records_the_decision_it_used(team) -> None:
     supervisor, added = team
     decision_id = decisions.record_decision(
@@ -259,6 +266,7 @@ def _failed_after_a_blocked_note(supervisor, added, note: str = QUESTION) -> int
     return task_id
 
 
+@pytest.mark.integration
 def test_the_decision_is_stored_only_after_the_resume_carrying_it_launched(
     team, monkeypatch
 ) -> None:
@@ -289,6 +297,7 @@ def test_the_decision_is_stored_only_after_the_resume_carrying_it_launched(
     _wait_for(lambda: _status(task_id) == "worker_done")
 
 
+@pytest.mark.integration
 def test_an_answer_while_the_worker_has_not_ended_its_turn_is_refused_and_stores_nothing(
     team,
 ) -> None:
@@ -315,6 +324,7 @@ def test_an_answer_while_the_worker_has_not_ended_its_turn_is_refused_and_stores
     _wait_for(lambda: _settled(task_id) and not _live(task_id))
 
 
+@pytest.mark.integration
 def test_the_newest_turn_is_the_one_turn_end_draws(team, monkeypatch) -> None:
     """An earlier turn's question is answered already; the boundary is turn_end's own."""
     from middle_manager import turn_end
@@ -342,6 +352,7 @@ def test_the_newest_turn_is_the_one_turn_end_draws(team, monkeypatch) -> None:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_blocked_note_then_a_killed_turn_keeps_the_question_and_mm_answer_takes_it(
     team,
 ) -> None:
@@ -363,6 +374,7 @@ def test_a_blocked_note_then_a_killed_turn_keeps_the_question_and_mm_answer_take
     _wait_for(lambda: _settled(task_id) and not _live(task_id))
 
 
+@pytest.mark.integration
 def test_a_failed_task_whose_question_was_answered_refuses_a_second_answer(team) -> None:
     supervisor, added = team
     task_id = _failed_after_a_blocked_note(supervisor, added)
@@ -375,6 +387,7 @@ def test_a_failed_task_whose_question_was_answered_refuses_a_second_answer(team)
     assert len(_events(task_id, "resumed")) == 1
 
 
+@pytest.mark.integration
 def test_an_answer_on_a_stopped_task_resumes_with_the_answer_and_the_question(team) -> None:
     supervisor, added = team
     task_id = _blocked_task(supervisor, added)
@@ -392,6 +405,7 @@ def test_an_answer_on_a_stopped_task_resumes_with_the_answer_and_the_question(te
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_an_empty_blocked_note_is_refused(team) -> None:
     supervisor, added = team
     task_id = supervisor.dispatch_task(
@@ -402,6 +416,7 @@ def test_an_empty_blocked_note_is_refused(team) -> None:
     _wait_for(lambda: _settled(task_id) and not _live(task_id))
 
 
+@pytest.mark.integration
 def test_the_placeholder_is_never_stored_as_a_decision_nor_answered_from_one(team) -> None:
     from middle_manager import turn_end
 
@@ -448,6 +463,7 @@ def test_the_placeholder_is_never_stored_as_a_decision_nor_answered_from_one(tea
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_plan_start_on_a_blocked_task_says_mm_answer_not_mm_resume(team) -> None:
     from middle_manager import plan_parts
 
@@ -464,6 +480,7 @@ def test_stop_and_flag_says_how_to_file_the_note_and_to_end_the_turn() -> None:
     assert "then end your turn" in flag
 
 
+@pytest.mark.integration
 def test_a_forced_resume_past_an_unreviewed_plan_says_go_ahead(team) -> None:
     supervisor, added = team
     task_id = supervisor.dispatch_task(

@@ -10,6 +10,8 @@ from middle_manager import repos
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def server(mm_home):

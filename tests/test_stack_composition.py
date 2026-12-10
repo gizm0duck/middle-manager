@@ -25,6 +25,8 @@ from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 from middle_manager.worktree import LeaseManager
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def server(mm_home):

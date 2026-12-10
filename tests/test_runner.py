@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 from middle_manager import repos
 from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.fake import FakeProvider
@@ -35,6 +37,7 @@ def _dispatch_spec(source_repo, instructions=""):
     return spec, run_id, task_id
 
 
+@pytest.mark.integration
 def test_fake_worker_completes_and_commits(mm_home, source_repo) -> None:
     spec, run_id, task_id = _dispatch_spec(source_repo)
     result = RunnerGuardian(FakeProvider()).run(spec)
@@ -52,6 +55,7 @@ def test_fake_worker_completes_and_commits(mm_home, source_repo) -> None:
     assert sess["provider_session_id"] == result.session_id
 
 
+@pytest.mark.integration
 def test_fake_worker_blocked_path(mm_home, source_repo) -> None:
     spec, run_id, task_id = _dispatch_spec(source_repo, instructions="ASK: which API?")
     result = RunnerGuardian(FakeProvider()).run(spec)
@@ -63,6 +67,7 @@ def test_fake_worker_blocked_path(mm_home, source_repo) -> None:
     assert "question" in kinds
 
 
+@pytest.mark.integration
 def test_fake_worker_failure_is_not_silent_success(mm_home, source_repo) -> None:
     spec, run_id, task_id = _dispatch_spec(source_repo, instructions="FAIL")
     result = RunnerGuardian(FakeProvider()).run(spec)
@@ -126,6 +131,7 @@ def test_a_launch_stopped_while_it_was_starting_never_starts(
     assert _superseded_events(task_id)[0]["started"] is False
 
 
+@pytest.mark.integration
 def test_a_close_landing_as_the_worker_starts_stops_it_at_once(
     mm_home, source_repo, monkeypatch
 ) -> None:
@@ -155,6 +161,7 @@ def test_a_close_landing_as_the_worker_starts_stops_it_at_once(
     assert "worker_done" not in kinds and "error" not in kinds
 
 
+@pytest.mark.integration
 def test_a_merge_recorded_as_the_worker_starts_keeps_delivered(
     mm_home, source_repo, monkeypatch
 ) -> None:
@@ -186,6 +193,7 @@ def test_a_merge_recorded_as_the_worker_starts_keeps_delivered(
     assert "worker_done" not in kinds and "error" not in kinds
 
 
+@pytest.mark.integration
 def test_a_worker_that_fills_its_stderr_pipe_does_not_hang_the_runner(mm_home, source_repo) -> None:
     """stderr is drained while stdout is read, so a chatty CLI cannot deadlock the runner.
 

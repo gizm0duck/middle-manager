@@ -10,6 +10,7 @@ dist/
 .ruff_cache/
 .mypy_cache/
 .coverage
+.coverage.*
 htmlcov/
 
 # uv keeps the resolved lockfile (uv.lock) in git; the .venv it builds is local.

@@ -495,6 +495,7 @@ def test_the_nav_badge_counts_maps_with_news_or_decisions(app, conn) -> None:
     assert nav.index(">Your desk") < nav.index(">Maps") < nav.index(">Replies")
 
 
+@pytest.mark.integration
 def test_the_demo_has_a_map_with_a_decision_and_two_walks(tmp_path, monkeypatch) -> None:
     spec = maps.validate(demo.launch_map())
     assert len(spec["walks"]) == 2 and len({n["lane"] for n in spec["nodes"]}) == 5

@@ -60,6 +60,7 @@ def home(mm_home):
         daemon.stop(name, grace=2.0)
 
 
+@pytest.mark.integration
 def test_supervisor_start_detaches_reports_ready_and_is_not_our_child(home) -> None:
     started = _mm(home, "supervisor", "start")
     assert started.returncode == 0, started.stderr
@@ -91,6 +92,7 @@ def test_supervisor_start_detaches_reports_ready_and_is_not_our_child(home) -> N
     assert not (home / "run" / "supervisor.pid").exists()
 
 
+@pytest.mark.integration
 def test_serve_detach_is_the_same_as_start(home) -> None:
     started = _mm(home, "supervisor", "serve", "--detach")
     assert started.returncode == 0, started.stderr
@@ -99,6 +101,7 @@ def test_serve_detach_is_the_same_as_start(home) -> None:
     assert daemon.stop("supervisor").pid == pid
 
 
+@pytest.mark.integration
 def test_watch_detaches_writes_ticks_to_its_log_and_stops(home) -> None:
     started = _mm(home, "watch", "--detach", "--interval", "0.2")
     assert started.returncode == 0, started.stderr
@@ -148,6 +151,7 @@ def _tcp_listeners(pid: int) -> list[str]:
     return found
 
 
+@pytest.mark.integration
 def test_a_test_supervisor_started_through_the_real_cli_listens_on_no_tcp_port(home) -> None:
     """A test home must never take the port a person's own Command Center uses.
 
@@ -171,6 +175,7 @@ def test_a_test_supervisor_started_through_the_real_cli_listens_on_no_tcp_port(h
         _wait_for(lambda: daemon.running_pid("supervisor") is None)
 
 
+@pytest.mark.integration
 def test_the_listener_probe_sees_an_app_that_opted_in_on_a_free_port(home) -> None:
     """The control for the guard above: an opted-in app on a free port is seen listening."""
     import socket
@@ -220,6 +225,7 @@ def _status(task_id: int) -> str:
     return store.get_task(init_db(), task_id)["status"]
 
 
+@pytest.mark.integration
 def test_liveness_sees_a_live_worker_a_finished_one_and_nothing(mm_home, source_repo) -> None:
     added = repos.add_repo(source_repo)
     supervisor = Supervisor()
@@ -243,6 +249,7 @@ def test_liveness_sees_a_live_worker_a_finished_one_and_nothing(mm_home, source_
     assert "This is an incident" in missing.describe(ghost)
 
 
+@pytest.mark.integration
 def test_cli_resume_reports_liveness_and_fails_when_no_worker_appears(
     mm_home, source_repo, monkeypatch, capsys
 ) -> None:
@@ -295,6 +302,7 @@ def test_status_names_a_dead_worker_as_an_incident(mm_home, capsys) -> None:
     assert f"INCIDENT: 1 worker process(es) gone with no result — task(s) {task_id}" in out
 
 
+@pytest.mark.integration
 def test_a_detached_start_is_refused_while_another_watch_holds_the_lock(home) -> None:
     """D1: the pid check alone let two starts (or a terminal watch and a detached one)
     run at once; the detached heartbeat takes the same owner lock before it says ready."""
@@ -310,6 +318,7 @@ def test_a_detached_start_is_refused_while_another_watch_holds_the_lock(home) ->
         os.close(fd)
 
 
+@pytest.mark.integration
 def test_a_watch_in_a_terminal_is_the_same_heartbeat_to_every_command(home) -> None:
     """D1: a terminal watch held the lock with no pid file and no log, so status said not
     running, `--detach` and `--stop` answered wrong and `--follow` streamed nothing."""
@@ -337,6 +346,7 @@ def test_a_watch_in_a_terminal_is_the_same_heartbeat_to_every_command(home) -> N
             terminal.kill()
 
 
+@pytest.mark.integration
 def test_follow_starts_the_heartbeat_and_leaves_with_its_harness(home) -> None:
     """D1: the listener starts the detached watch when none runs, and a harness ending it
     with SIGTERM takes its pid record with it, so status stops counting it."""

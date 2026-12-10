@@ -674,6 +674,7 @@ def test_the_added_line_starts_no_mm_for_a_session_outside_the_installation(home
     assert _wait_for(started.exists)
 
 
+@pytest.mark.serial
 def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) -> None:
     bin_dir = home.parent / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -690,6 +691,7 @@ def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) ->
     assert time.monotonic() - began < 3
 
 
+@pytest.mark.integration
 def test_two_installations_each_add_and_recognise_their_own_line(
     home, tmp_path, monkeypatch
 ) -> None:
@@ -780,13 +782,32 @@ def _claude_only() -> dict:
     return {"harnesses": [harness], "requirements": [], "companions": []}
 
 
+def _committed(path: str) -> dict:
+    """The file as this checkout's HEAD commits it, whatever a local edit has made of it.
+
+    `mm setup` writes a person's own status line into the checkout's
+    .claude/settings.json, so the working copy is theirs; what the repository
+    wires is what it commits.
+    """
+    proc = subprocess.run(
+        ["git", "show", f"HEAD:{path}"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={k: v for k, v in os.environ.items() if k != "GIT_CEILING_DIRECTORIES"},
+    )
+    return json.loads(proc.stdout)
+
+
 def test_the_repository_wires_every_hook_for_both_harnesses() -> None:
-    claude = json.loads((ROOT / ".claude" / "settings.json").read_text())["hooks"]
+    settings = _committed(".claude/settings.json")
+    claude = settings["hooks"]
     for event, argument in harness_hooks.CLAUDE_EVENTS.items():
         commands = [h["command"] for e in claude[event] for h in e["hooks"]]
         assert f"./bin/mm hook {argument}" in commands, event
-    assert "statusLine" not in json.loads((ROOT / ".claude" / "settings.json").read_text())
-    codex = json.loads((ROOT / ".codex" / "hooks.json").read_text())["hooks"]
+    assert "statusLine" not in settings
+    codex = _committed(".codex/hooks.json")["hooks"]
     for event, argument in harness_hooks.CODEX_EVENTS.items():
         commands = [h["command"] for e in codex[event] for h in e["hooks"]]
         assert any(c.endswith(f'bin/mm" hook {argument}') for c in commands), event
@@ -828,6 +849,7 @@ def test_setup_merges_missing_hooks_and_keeps_the_users_own(home) -> None:
     assert settings.read_text() == "{ broken"
 
 
+@pytest.mark.integration
 def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
     home, monkeypatch, capsys
 ) -> None:
@@ -847,6 +869,7 @@ def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
     assert "status   [recording] mm's own status line" in report
 
 
+@pytest.mark.integration
 def test_setup_edits_a_users_status_line_only_with_statusline(
     home, monkeypatch, capsys, tmp_path
 ) -> None:

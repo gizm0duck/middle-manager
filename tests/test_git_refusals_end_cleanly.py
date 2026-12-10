@@ -104,6 +104,7 @@ def _lose_git(task_id) -> Path:
     return worktree
 
 
+@pytest.mark.integration
 def test_slots_sit_inside_the_manager_checkout_here(checkout, server, source_repo):
     tmp_path, _ = checkout
     task_id = _finished(server[1], source_repo)
@@ -111,6 +112,7 @@ def test_slots_sit_inside_the_manager_checkout_here(checkout, server, source_rep
     assert worktree.is_relative_to(tmp_path / ".mm" / "worktree-pools")
 
 
+@pytest.mark.integration
 def test_release_keeps_the_lease_records_why_and_leaves_the_checkout_alone(
     checkout, server, source_repo
 ):
@@ -133,6 +135,7 @@ def test_release_keeps_the_lease_records_why_and_leaves_the_checkout_alone(
     assert _state(tmp_path) == before
 
 
+@pytest.mark.integration
 def test_the_turn_is_recorded_once_with_nothing_committed(checkout, server, source_repo, gates):
     tmp_path, before = checkout
     _srv, client = server
@@ -170,6 +173,7 @@ def test_the_turn_is_recorded_once_with_nothing_committed(checkout, server, sour
     assert not (tmp_path / f"mm-fake-{task_id}.txt").exists()
 
 
+@pytest.mark.integration
 def test_delivery_refuses_naming_the_folder_and_what_it_found(checkout, server, source_repo):
     from conftest import approve_pinned
     from middle_manager.delivery import DeliveryError, deliver
@@ -190,6 +194,7 @@ def test_delivery_refuses_naming_the_folder_and_what_it_found(checkout, server, 
     assert not _events(task_id, "delivered")
 
 
+@pytest.mark.integration
 def test_the_cascade_reset_names_the_folder_too(checkout, server, source_repo, monkeypatch):
     """The cascade sync's hard reset (delivery, resume) is proved before it runs."""
     from types import SimpleNamespace

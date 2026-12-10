@@ -119,6 +119,7 @@ def _dispatch(client, repo: str, touches: str, **kwargs) -> dict:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_an_overlapping_dispatch_is_refused_naming_the_sibling_and_the_stack_on_to_use(
     server, registered
 ) -> None:
@@ -139,6 +140,7 @@ def test_an_overlapping_dispatch_is_refused_naming_the_sibling_and_the_stack_on_
     assert _task_count() == before, "a refused dispatch must not create a task row"
 
 
+@pytest.mark.integration
 def test_stacking_on_the_overlapping_task_passes(server, registered) -> None:
     _srv, client = server
     parent = _in_progress_task(registered.name, "rework serve", touches=["src/serve.py"])
@@ -151,6 +153,7 @@ def test_stacking_on_the_overlapping_task_passes(server, registered) -> None:
     _wait_terminal(client, resp["task_id"])
 
 
+@pytest.mark.integration
 def test_stacking_on_another_task_is_refused_for_the_overlapping_sibling(
     server, registered
 ) -> None:
@@ -166,6 +169,7 @@ def test_stacking_on_another_task_is_refused_for_the_overlapping_sibling(
     assert f"--stack-on {parent}" not in resp["error"]
 
 
+@pytest.mark.integration
 def test_an_accepted_overlap_passes_and_records_what_it_waved_through(server, registered) -> None:
     _srv, client = server
     sibling = _in_progress_task(registered.name, "rework serve", touches=["src/serve.py"])
@@ -187,6 +191,7 @@ def test_an_accepted_overlap_passes_and_records_what_it_waved_through(server, re
     _wait_terminal(client, resp["task_id"])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("status", ["delivered", "merged", "closed"])
 def test_a_task_no_longer_in_flight_never_causes_an_overlap_refusal(
     server, registered, status
@@ -207,6 +212,7 @@ def test_a_task_no_longer_in_flight_never_causes_an_overlap_refusal(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_stacking_on_a_parent_with_no_commits_beyond_its_base_is_refused(
     server, registered
 ) -> None:
@@ -225,6 +231,7 @@ def test_stacking_on_a_parent_with_no_commits_beyond_its_base_is_refused(
     assert _task_count() == before
 
 
+@pytest.mark.integration
 def test_base_naming_an_in_flight_task_s_empty_lease_branch_is_refused(server, registered) -> None:
     _srv, client = server
     parent = _in_progress_task(registered.name, "parent layer")
@@ -235,6 +242,7 @@ def test_base_naming_an_in_flight_task_s_empty_lease_branch_is_refused(server, r
     assert "no commits beyond its own base" in resp["error"]
 
 
+@pytest.mark.integration
 def test_a_parent_commit_in_its_lease_worktree_is_enough_to_stack_on(server, registered) -> None:
     _srv, client = server
     parent = _in_progress_task(registered.name, "parent layer")
@@ -247,6 +255,7 @@ def test_a_parent_commit_in_its_lease_worktree_is_enough_to_stack_on(server, reg
     _wait_terminal(client, resp["task_id"])
 
 
+@pytest.mark.integration
 def test_a_parent_commit_on_the_forge_is_enough_to_stack_on(server, registered) -> None:
     """Pushed, then the lease worktree moved back to base: only the forge has it."""
     _srv, client = server
@@ -263,6 +272,7 @@ def test_a_parent_commit_on_the_forge_is_enough_to_stack_on(server, registered) 
     _wait_terminal(client, resp["task_id"])
 
 
+@pytest.mark.integration
 def test_an_accepted_empty_parent_passes_and_records_the_event(server, registered) -> None:
     _srv, client = server
     parent = _in_progress_task(registered.name, "parent layer")

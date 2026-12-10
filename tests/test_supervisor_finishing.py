@@ -97,6 +97,7 @@ def _task(status: str = "in_progress") -> int:
     return task_id
 
 
+@pytest.mark.integration
 def test_reconcile_leaves_a_runner_this_supervisor_is_still_finishing(mm_home):
     """The worker exited; the runner thread is committing and pushing. Not vanished."""
     sup = Supervisor()
@@ -126,6 +127,7 @@ def test_reconcile_leaves_a_runner_this_supervisor_is_still_finishing(mm_home):
     assert store.get_runner(init_db(), "r-finishing")["status"] == "running"
 
 
+@pytest.mark.integration
 def test_reconcile_still_marks_a_runner_nobody_holds(mm_home):
     sup = Supervisor()
     task_id = _task()
@@ -142,6 +144,7 @@ def test_reconcile_still_marks_a_runner_nobody_holds(mm_home):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_an_instant_failure_on_a_stacked_slot_gives_its_lease_back(team):
     """The pristine check compares with where the work started, not where the slot was cut."""
     sup, added = team
@@ -157,6 +160,7 @@ def test_an_instant_failure_on_a_stacked_slot_gives_its_lease_back(team):
     assert _events(child, "lease_released")[-1]["reason"] == "failed, pristine"
 
 
+@pytest.mark.integration
 def test_a_pristine_failure_keeps_its_worktree_for_a_resume_already_admitted(team, monkeypatch):
     """`mm answer` admitted as the failed turn ended: its worktree was removed under it."""
     sup, added = team
@@ -181,6 +185,7 @@ def test_a_pristine_failure_keeps_its_worktree_for_a_resume_already_admitted(tea
     assert _active_lease(task_id) is not None
 
 
+@pytest.mark.integration
 def test_an_instant_failure_gives_its_lease_back_after_a_restart(team, monkeypatch):
     sup, added = team
     # The supervisor that ran the worker went away before it could hand the lease back.
@@ -198,6 +203,7 @@ def test_an_instant_failure_gives_its_lease_back_after_a_restart(team, monkeypat
     assert _events(task_id, "lease_released")[-1]["reason"] == "failed, pristine"
 
 
+@pytest.mark.integration
 def test_a_failure_that_left_work_behind_keeps_its_lease_after_a_restart(team, monkeypatch):
     sup, added = team
     monkeypatch.setattr(sup, "_release_lease_if_pristine", lambda task_id: None)
@@ -217,6 +223,7 @@ def test_a_failure_that_left_work_behind_keeps_its_lease_after_a_restart(team, m
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ignores_interrupt", [False, True])
 def test_stopping_the_supervisor_records_each_interrupted_turn(
     team, monkeypatch, ignores_interrupt
@@ -254,6 +261,7 @@ def test_stopping_the_supervisor_records_each_interrupted_turn(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_an_interrupt_steer_kills_a_worker_that_ignores_it_and_resumes(team, monkeypatch):
     sup, added = team
     monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
@@ -277,6 +285,7 @@ def test_an_interrupt_steer_kills_a_worker_that_ignores_it_and_resumes(team, mon
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_runner_thread_that_dies_after_its_turn_records_why(team, monkeypatch):
     """A queued steer lost to a crashed thread used to leave no trace at all."""
     sup, added = team
@@ -332,6 +341,7 @@ def _kill_leftovers(task_id: int) -> None:
             os.killpg(row["pid"], signal.SIGKILL)
 
 
+@pytest.mark.integration
 def test_stopping_with_a_queued_steer_starts_no_new_worker(team, monkeypatch):
     """The end of the interrupted turn used to resume the task during the shutdown."""
     sup, added = team
@@ -370,6 +380,7 @@ def test_stopping_with_a_queued_steer_starts_no_new_worker(team, monkeypatch):
     after.shutdown()
 
 
+@pytest.mark.integration
 def test_a_stopping_supervisor_refuses_every_launch(team):
     sup, added = team
     done = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
@@ -385,6 +396,7 @@ def test_a_stopping_supervisor_refuses_every_launch(team):
     assert sup.retry_deferred_continuations() == []
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("status", ["failed", "worker_stopped", "needs_recovery"])
 def test_stopping_the_supervisor_removes_no_worktree(team, monkeypatch, status):
     """A stop leaves every worktree a task can still be resumed or inspected in."""
@@ -410,6 +422,7 @@ def test_stopping_the_supervisor_removes_no_worktree(team, monkeypatch, status):
     assert _active_lease(task_id) is not None
 
 
+@pytest.mark.integration
 def test_an_unreadable_worktree_is_not_pristine(team, monkeypatch):
     """A corrupt index over an uncommitted file used to lose the file with the lease."""
     import os
@@ -457,6 +470,7 @@ def _leftover_row(task_id: int, pid: int, *, started: str | None) -> None:
     store.set_task_status(conn, task_id, "in_progress")
 
 
+@pytest.mark.integration
 def test_a_steer_after_a_restart_never_signals_a_process_it_cannot_prove(team, monkeypatch):
     sup, added = team
     monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
@@ -482,6 +496,7 @@ def test_a_steer_after_a_restart_never_signals_a_process_it_cannot_prove(team, m
         stranger.kill()
 
 
+@pytest.mark.integration
 def test_a_steer_after_a_restart_interrupts_its_proven_worker_and_resumes(team, monkeypatch):
     from middle_manager.supervisor import procs
 
@@ -504,6 +519,7 @@ def test_a_steer_after_a_restart_interrupts_its_proven_worker_and_resumes(team, 
         worker.kill()
 
 
+@pytest.mark.integration
 def test_a_stop_after_a_restart_never_signals_a_process_it_cannot_prove(team):
     sup, added = team
     task_id = sup.dispatch_task(repo=added.name, title="earlier turn", provider="fake")["task_id"]
@@ -538,6 +554,7 @@ def _unproven_worker(team):
     return task_id, process
 
 
+@pytest.mark.integration
 def test_a_stop_keeps_a_live_process_it_cannot_prove_and_says_how_to_check(team):
     from middle_manager import lifecycle
 
@@ -557,6 +574,7 @@ def test_a_stop_keeps_a_live_process_it_cannot_prove_and_says_how_to_check(team)
         process.kill()
 
 
+@pytest.mark.integration
 def test_a_person_who_checked_the_pid_gets_through_and_it_is_recorded(team):
     task_id, process = _unproven_worker(team)
     try:
@@ -573,6 +591,7 @@ def test_a_person_who_checked_the_pid_gets_through_and_it_is_recorded(team):
         process.kill()
 
 
+@pytest.mark.integration
 def test_a_resume_beside_a_live_process_it_cannot_prove_is_refused(team):
     from middle_manager.supervisor.core import LaunchRefused
 
@@ -586,6 +605,7 @@ def test_a_resume_beside_a_live_process_it_cannot_prove_is_refused(team):
         process.kill()
 
 
+@pytest.mark.integration
 def test_mm_health_lists_a_live_process_it_cannot_prove(team):
     from middle_manager import health
 
@@ -598,6 +618,7 @@ def test_mm_health_lists_a_live_process_it_cannot_prove(team):
         process.kill()
 
 
+@pytest.mark.integration
 def test_a_real_worker_with_no_start_time_is_not_run_beside_after_a_restart(team, monkeypatch):
     """A live worker whose row kept no start time, steered by the next supervisor."""
     sup, added = team
@@ -627,6 +648,7 @@ def _worker_alive(pid: int) -> bool:
     return _worker_group_alive(pid)
 
 
+@pytest.mark.integration
 def test_a_time_zone_change_does_not_make_a_worker_a_stranger(monkeypatch):
     from middle_manager.supervisor import procs
 
@@ -640,6 +662,7 @@ def test_a_time_zone_change_does_not_make_a_worker_a_stranger(monkeypatch):
         worker.kill()
 
 
+@pytest.mark.integration
 def test_ps_that_cannot_be_read_leaves_a_live_process_unknown(monkeypatch):
     from middle_manager.supervisor import procs
 
@@ -653,6 +676,7 @@ def test_ps_that_cannot_be_read_leaves_a_live_process_unknown(monkeypatch):
         worker.kill()
 
 
+@pytest.mark.integration
 def test_a_stop_proves_the_worker_again_before_killing_it(team, monkeypatch):
     from middle_manager.supervisor import procs
 
@@ -730,6 +754,7 @@ def test_a_dispatch_admitted_before_the_stop_never_starts_its_worker(team, monke
     assert sup._active_executions() == []
 
 
+@pytest.mark.integration
 def test_a_resume_admitted_before_the_stop_never_starts_its_worker(team, monkeypatch):
     from middle_manager import stacks
 
@@ -762,6 +787,7 @@ def test_a_resume_admitted_before_the_stop_never_starts_its_worker(team, monkeyp
     assert _status(task_id) == "worker_stopped"
 
 
+@pytest.mark.integration
 def test_an_interrupt_steer_while_stopping_is_queued_and_says_so(team, monkeypatch, gates):
     sup, added = team
     monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
@@ -784,6 +810,7 @@ def test_an_interrupt_steer_while_stopping_is_queued_and_says_so(team, monkeypat
         sup.shutdown()
 
 
+@pytest.mark.integration
 def test_a_steer_refused_while_stopping_with_no_live_turn_says_it_was_not_queued(team):
     from middle_manager.supervisor.core import LaunchRefused
 
@@ -801,6 +828,8 @@ def test_a_steer_refused_while_stopping_with_no_live_turn_says_it_was_not_queued
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.serial
+@pytest.mark.integration
 def test_a_slow_pristine_check_holds_up_no_dispatch_and_no_stop(team, monkeypatch):
     from middle_manager.supervisor.core import LaunchRefused
     from middle_manager.worktree import LeaseManager
@@ -837,6 +866,7 @@ def test_a_slow_pristine_check_holds_up_no_dispatch_and_no_stop(team, monkeypatc
     assert task_id not in sup._releasing
 
 
+@pytest.mark.integration
 def test_a_resume_asked_for_during_a_quick_release_waits_and_launches(team, monkeypatch):
     from middle_manager.worktree import LeaseManager
 
@@ -863,6 +893,7 @@ def test_a_resume_asked_for_during_a_quick_release_waits_and_launches(team, monk
     _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
 
 
+@pytest.mark.integration
 def test_reconcile_says_a_turn_stuck_finishing_by_name(mm_home, monkeypatch):
     sup = Supervisor()
     task_id = _task()
@@ -942,13 +973,16 @@ def _kill_task_workers(task_id: int) -> None:
     import os
     import signal
 
-    from middle_manager.supervisor.core import _worker_group_alive
+    from middle_manager.supervisor import procs
 
+    # By the row's recorded identity: a group that is gone may have its pid reused
+    # by another xdist worker's process.
     for row in store.task_runners(init_db(), task_id):
-        if row["pid"] and _worker_group_alive(row["pid"]):
+        if row["pid"] and procs.row_identity(row) == procs.WORKER:
             os.killpg(row["pid"], signal.SIGKILL)
 
 
+@pytest.mark.integration
 def test_a_launch_in_flight_costs_the_running_workers_none_of_their_drain(team, monkeypatch):
     from middle_manager.supervisor import runner as runner_mod
 
@@ -992,6 +1026,7 @@ def test_a_launch_in_flight_costs_the_running_workers_none_of_their_drain(team, 
             _kill_task_workers(row["id"])
 
 
+@pytest.mark.integration
 def test_a_launch_still_in_flight_when_the_drain_runs_out_is_named_and_recorded(team, monkeypatch):
     from middle_manager import cli
 
@@ -1018,6 +1053,7 @@ def test_a_launch_still_in_flight_when_the_drain_runs_out_is_named_and_recorded(
     assert _status(task_id) == "worker_stopped"
 
 
+@pytest.mark.integration
 def test_a_worker_started_across_the_stop_that_ignores_the_interrupt_is_killed(team, monkeypatch):
     from middle_manager.supervisor import runner as runner_mod
 
@@ -1059,6 +1095,7 @@ def _pids_of(task_id: int):
     return [r for r in store.task_runners(init_db(), task_id) if r["pid"]]
 
 
+@pytest.mark.integration
 def test_a_blocked_turns_end_does_not_mark_its_task_as_releasing(team, monkeypatch):
     sup, added = team
     calls = []
@@ -1073,6 +1110,7 @@ def test_a_blocked_turns_end_does_not_mark_its_task_as_releasing(team, monkeypat
     assert calls == []
 
 
+@pytest.mark.integration
 def test_resumes_sent_the_moment_a_task_reads_blocked_are_never_refused(team):
     from middle_manager.supervisor.core import LaunchRefused
 
@@ -1095,6 +1133,7 @@ def test_resumes_sent_the_moment_a_task_reads_blocked_are_never_refused(team):
     assert refused == []
 
 
+@pytest.mark.integration
 def test_admission_refusing_a_release_in_progress_waits_and_admits(team):
     sup, added = team
     task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
@@ -1118,6 +1157,7 @@ def test_admission_refusing_a_release_in_progress_waits_and_admits(team):
     _wait_for(lambda: _status(task_id) == "worker_done" and not _live(task_id))
 
 
+@pytest.mark.integration
 def test_a_refused_command_never_clears_the_pid_a_person_named(team):
     from middle_manager.supervisor.core import LaunchRefused
 
@@ -1134,6 +1174,7 @@ def test_a_refused_command_never_clears_the_pid_a_person_named(team):
         process.kill()
 
 
+@pytest.mark.integration
 def test_mm_answer_takes_the_flag_its_refusal_names(team):
     from middle_manager.cli import build_parser
 
@@ -1210,6 +1251,7 @@ def _hook(path: str, body: str) -> None:
     os.chmod(path, 0o755)
 
 
+@pytest.mark.integration
 def test_a_push_the_remote_took_is_not_recorded_as_refused_when_its_reply_is_slow(
     team, monkeypatch
 ):
@@ -1232,6 +1274,7 @@ def test_a_push_the_remote_took_is_not_recorded_as_refused_when_its_reply_is_slo
     assert not _events(task_id, "worker_stopped")
 
 
+@pytest.mark.integration
 def test_a_push_cut_at_its_limit_says_it_did_not_finish_and_takes_its_hook_with_it(
     team, monkeypatch, tmp_path
 ):
@@ -1269,6 +1312,7 @@ def _pid_running(pid: int) -> bool:
     return True
 
 
+@pytest.mark.integration
 def test_a_repo_whose_push_hook_runs_the_full_suite_gets_the_suites_time(team):
     from middle_manager import stacks, turn_end
 
@@ -1355,6 +1399,7 @@ def test_a_run_less_thread_death_reaches_mm_health(mm_home, capsys):
     assert "test_supervisor_finishing.py" in out  # the site it died at
 
 
+@pytest.mark.integration
 def test_mm_supervisor_stop_through_the_server_prints_who_was_stopped(team, monkeypatch, capsys):
     """The real path: CLI -> socket -> server -> shutdown -> back to the CLI.
 

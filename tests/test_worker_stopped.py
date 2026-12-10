@@ -54,6 +54,17 @@ def _wait_status(client, task_id, wanted, timeout=20.0):
     raise AssertionError(f"task {task_id} never reached {wanted} (last {last})")
 
 
+def _wait_for_turns_ended(task_id, turns, timeout=20.0):
+    """Until ``turns`` runners of the task have started and none is still live."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        runners = store.task_runners(init_db(), task_id)
+        if len(runners) >= turns and not store.live_runners_for_task(init_db(), task_id):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"task {task_id} never ended {turns} turns")
+
+
 def _events(task_id, kind):
     conn = init_db()
     rows = conn.execute(
@@ -97,6 +108,7 @@ def _reject_pushes(source_repo, message: str) -> Path:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_worker_that_pushed_and_filed_a_done_note_is_done(server, source_repo) -> None:
     srv, client = server
     resp = _dispatch(client, source_repo, "")
@@ -177,6 +189,7 @@ def test_review_terminal_phase_needs_review_note_and_does_not_need_a_push(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_no_done_note_stops_the_task_with_that_reason(server, source_repo) -> None:
     srv, client = server
     resp = _dispatch(client, source_repo, "NODONE")
@@ -187,6 +200,7 @@ def test_no_done_note_stops_the_task_with_that_reason(server, source_repo) -> No
     assert not _events(resp["task_id"], "worker_done"), "a stopped turn is never also done"
 
 
+@pytest.mark.integration
 def test_a_note_that_never_reached_done_stops_the_task(server, source_repo) -> None:
     """The incident's own shape: the newest report said `test`, and the turn ended."""
     srv, client = server
@@ -201,6 +215,7 @@ def test_a_note_that_never_reached_done_stops_the_task(server, source_repo) -> N
     assert "'test', not a done note" in verdict.reasons[0]
 
 
+@pytest.mark.integration
 def test_a_backgrounded_last_command_stops_the_task(server, source_repo) -> None:
     srv, client = server
     resp = _dispatch(client, source_repo, "BACKGROUND")
@@ -214,6 +229,7 @@ def test_a_backgrounded_last_command_stops_the_task(server, source_repo) -> None
     )
 
 
+@pytest.mark.integration
 def test_a_cascaded_branch_is_not_mistaken_for_unpushed_work(server, source_repo) -> None:
     """A rebase upstream renames every commit; that is not work the worker withheld."""
     from middle_manager import stacks
@@ -244,6 +260,7 @@ def test_a_cascaded_branch_is_not_mistaken_for_unpushed_work(server, source_repo
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_done_note_with_unpushed_commits_gets_its_branch_pushed_for_it(
     server, source_repo
 ) -> None:
@@ -263,6 +280,7 @@ def test_a_done_note_with_unpushed_commits_gets_its_branch_pushed_for_it(
     )
 
 
+@pytest.mark.integration
 def test_a_worker_that_never_filed_a_done_note_is_not_pushed_for(server, source_repo) -> None:
     """A turn that stopped mid-gate is missing more than a push; pushing it would lie."""
     srv, client = server
@@ -275,6 +293,7 @@ def test_a_worker_that_never_filed_a_done_note_is_not_pushed_for(server, source_
     assert _branch_sha(source_repo, task["branch"]) is None
 
 
+@pytest.mark.integration
 def test_a_remote_that_refuses_the_push_keeps_the_task_stopped_in_its_own_words(
     server, source_repo
 ) -> None:
@@ -292,6 +311,7 @@ def test_a_remote_that_refuses_the_push_keeps_the_task_stopped_in_its_own_words(
     assert not _events(task_id, turn_end.PUSHED_BY_MANAGER)
 
 
+@pytest.mark.integration
 def test_pushing_a_stopped_task_by_hand_finishes_the_job(server, source_repo) -> None:
     """`mm task push` is the same push, for when the hook that refused has been fixed."""
     from middle_manager.cli import main
@@ -312,6 +332,7 @@ def test_pushing_a_stopped_task_by_hand_finishes_the_job(server, source_repo) ->
     assert _events(task_id, turn_end.PUSHED_BY_MANAGER)[-1]["branch"] == task["branch"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("pushed_first", [False, True])
 def test_the_safety_commit_goes_up_with_the_workers_commits(
     server, source_repo, pushed_first
@@ -346,6 +367,7 @@ def test_the_safety_commit_goes_up_with_the_workers_commits(
         assert reported == []
 
 
+@pytest.mark.integration
 def test_a_resumed_turn_does_not_inherit_the_last_turns_done_note(server, source_repo) -> None:
     """After a resume, the turn is judged on the notes it filed, not the turn before."""
     srv, client = server
@@ -397,6 +419,7 @@ def _record_delivery(conn, task_id: int, pr_url: str | None) -> None:
     )
 
 
+@pytest.mark.integration
 def test_a_branch_behind_an_open_pull_request_is_not_pushed_for_the_worker(
     server, source_repo
 ) -> None:
@@ -427,6 +450,7 @@ def test_a_branch_behind_an_open_pull_request_is_not_pushed_for_the_worker(
     assert _branch_sha(source_repo, task["branch"]) is None
 
 
+@pytest.mark.integration
 def test_a_pull_request_seen_by_the_watch_also_holds_the_push(server, source_repo) -> None:
     """A PR opened outside `mm deliver` still backs the branch."""
     from middle_manager import merge_card
@@ -440,6 +464,7 @@ def test_a_pull_request_seen_by_the_watch_also_holds_the_push(server, source_rep
     assert pushed.pushed is False and pushed.held_for_review == "PR #7"
 
 
+@pytest.mark.integration
 def test_a_pull_request_that_closed_no_longer_holds_the_push(server, source_repo) -> None:
     from middle_manager import merge_card
 
@@ -455,6 +480,7 @@ def test_a_pull_request_that_closed_no_longer_holds_the_push(server, source_repo
     assert _branch_sha(source_repo, task["branch"]) == pushed.sha
 
 
+@pytest.mark.integration
 def test_a_delivery_without_a_pull_request_does_not_hold_the_push(server, source_repo) -> None:
     """`mm deliver --no-pr` pushed a branch nobody reviews on a forge; keep rescuing it."""
     srv, client = server
@@ -468,6 +494,7 @@ def test_a_delivery_without_a_pull_request_does_not_hold_the_push(server, source
     assert verdict.stopped is False
 
 
+@pytest.mark.integration
 def test_a_resume_with_an_open_pull_request_tells_the_worker_not_to_push(
     server, source_repo
 ) -> None:
@@ -490,6 +517,7 @@ def test_a_resume_with_an_open_pull_request_tells_the_worker_not_to_push(
     assert f"backs open {_PR_URL}" in message, "an explicit message gets the hold too"
 
 
+@pytest.mark.integration
 def test_a_resume_without_a_pull_request_says_nothing_about_holding_the_push(
     server, source_repo
 ) -> None:
@@ -509,6 +537,7 @@ def test_a_resume_without_a_pull_request_says_nothing_about_holding_the_push(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_run_and_task_snapshots_name_the_reason(server, source_repo, capsys) -> None:
     from middle_manager.cli import main
 
@@ -529,6 +558,7 @@ def test_run_and_task_snapshots_name_the_reason(server, source_repo, capsys) -> 
     assert "mm resume" in out
 
 
+@pytest.mark.integration
 def test_a_bare_resume_tells_the_worker_what_was_cut_short(server, source_repo) -> None:
     srv, client = server
     resp = _dispatch(client, source_repo, "NODONE NOPUSH")
@@ -543,9 +573,13 @@ def test_a_bare_resume_tells_the_worker_what_was_cut_short(server, source_repo) 
     assert "foreground" in message and "background" in message
     assert "do not push: mm pushes your branch when the turn ends" in message
 
-    # An explicit message still wins.
+    # An explicit message still wins, once the resumed turn has ended: the task's
+    # status stays the first turn's until the resume's runner starts, so a wait on
+    # the status alone could return before the second turn began, and the second
+    # resume was then refused unseen.
+    _wait_for_turns_ended(task_id, 2)
     _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
-    client.resume_task(task_id, "do this instead")
+    assert client.resume_task(task_id, "do this instead")["ok"]
     assert _events(task_id, "resumed")[-1]["message"] == "do this instead"
 
 

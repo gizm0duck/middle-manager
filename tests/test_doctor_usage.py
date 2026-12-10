@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
+
 from middle_manager.setup import doctor
 from middle_manager.state import init_db, store
 
 
+@pytest.mark.integration
 def test_doctor_reports_schema_and_capability_drift(mm_home) -> None:
     init_db()  # create the state DB at the current schema version
     data = doctor.collect()

@@ -12,9 +12,13 @@ import json
 import time
 from pathlib import Path
 
+import pytest
+
 from middle_manager import lifecycle, repos
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.core import Supervisor
+
+pytestmark = pytest.mark.integration
 
 
 def _wait_for(predicate, timeout: float = 15.0) -> None:

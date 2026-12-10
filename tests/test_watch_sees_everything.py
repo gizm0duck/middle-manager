@@ -482,6 +482,7 @@ def test_approving_with_uncommitted_changes_says_the_approval_does_not_cover_the
 NOT_RUNNING = "supervisor: not running — start it with `mm supervisor start`"
 
 
+@pytest.mark.integration
 def test_every_status_surface_says_first_that_no_supervisor_runs(mm_home, capsys) -> None:
     init_db()
     for argv in (["status"], ["health"], ["doctor"]):
@@ -493,6 +494,7 @@ def test_every_status_surface_says_first_that_no_supervisor_runs(mm_home, capsys
             assert "supervisor: [FAILED] not running" in out
 
 
+@pytest.mark.integration
 def test_a_running_supervisor_is_not_said_and_doctor_passes_that_check(mm_home, capsys):
     server = SupervisorServer()
     server.start_background()
@@ -541,6 +543,7 @@ def test_the_heartbeat_says_once_that_the_supervisor_is_not_running(home, monkey
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_with_a_listener_and_no_heartbeat_status_names_detach_and_stop_ends_it(
     mm_home, capsys
 ) -> None:
@@ -577,6 +580,8 @@ def server(mm_home):
     srv.stop()
 
 
+@pytest.mark.serial
+@pytest.mark.integration
 def test_waiting_on_a_run_that_does_not_exist_is_refused_at_once(server, capsys) -> None:
     started = time.monotonic()
     assert cli.main(["wait", "999", "--timeout", "5"]) == 1
@@ -603,6 +608,7 @@ def test_status_prints_no_app_url_when_the_app_is_off_or_not_running(mm_home, mo
     assert "http://" not in out.getvalue()
 
 
+@pytest.mark.integration
 def test_mm_run_says_a_stop_only_while_the_task_is_still_stopped(server, capsys) -> None:
     conn = init_db()
     run_id = store.create_run(conn, "ship it")
@@ -921,6 +927,7 @@ def _settle(task_id: int) -> None:
     _until(lambda: not store.live_runners_for_task(init_db(), task_id), timeout=30)
 
 
+@pytest.mark.integration
 def test_the_tick_that_marks_an_orphan_never_relaunches_it_through_a_deferred_steer(
     mm_home, source_repo
 ) -> None:
@@ -997,6 +1004,7 @@ def test_an_automatic_launch_never_starts_a_task_that_needs_recovery(mm_home) ->
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_resume_after_rm_rf_clears_the_stale_registration_and_says_so(mm_home, source_repo) -> None:
     import shutil
 
@@ -1191,6 +1199,7 @@ def test_recording_the_merge_by_hand_closes_its_to_do(home, tmp_path, monkeypatc
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_doctor_calls_a_busy_supervisor_busy_not_stopped(mm_home, capsys) -> None:
     import socket
 
@@ -1232,6 +1241,7 @@ def test_a_dead_row_beside_a_live_worker_of_the_same_task_marks_nothing(mm_home,
     assert [r["id"] for r in store.live_runners_for_task(conn, task_id)] == ["old-live"]
 
 
+@pytest.mark.integration
 def test_a_blocked_task_its_thread_is_about_to_answer_is_not_all_terminal(
     mm_home, source_repo, monkeypatch
 ) -> None:

@@ -170,6 +170,7 @@ def test_the_configuration_includes_the_users_global_files_and_lives_under_the_h
     assert worker_push.holds_rule(path)
 
 
+@pytest.mark.integration
 def test_a_given_global_configuration_is_included_and_ours_never_includes_itself(tmp_path, mm_home):
     mine = tmp_path / "mine.gitconfig"
     env = worker_env({"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": str(mine)}, task_id=3)
@@ -190,6 +191,7 @@ def test_no_task_value_can_point_a_workers_git_elsewhere(tmp_path, mm_home):
     assert env["GIT_CONFIG_GLOBAL"] == str(worker_push.config_path(4))
 
 
+@pytest.mark.integration
 def test_doctor_and_health_say_the_guard_is_in_force(mm_home, capsys):
     from middle_manager.setup import doctor
 
@@ -246,6 +248,7 @@ def _log_lines(path: Path) -> list[str]:
     return path.read_text().splitlines() if path.exists() else []
 
 
+@pytest.mark.integration
 def test_each_launch_kind_carries_the_refusal(server, source_repo, tmp_path):
     """Dispatch, resume, steer and answer all launch through one door with the config."""
     _srv, client = server
@@ -278,6 +281,7 @@ def test_each_launch_kind_carries_the_refusal(server, source_repo, tmp_path):
     assert client.task_status(task_id)["task"]["status"] == "worker_done"
 
 
+@pytest.mark.integration
 def test_the_fake_worker_does_not_push_and_the_supervisor_does(server, source_repo):
     _srv, client = server
     added = repos.add_repo(source_repo)
@@ -292,6 +296,7 @@ def test_the_fake_worker_does_not_push_and_the_supervisor_does(server, source_re
     )
 
 
+@pytest.mark.integration
 def test_a_push_around_the_refusal_is_reported_in_the_same_turn(server, source_repo, capsys):
     from middle_manager.cli import main
 
@@ -328,6 +333,7 @@ def test_a_push_around_the_refusal_is_reported_in_the_same_turn(server, source_r
     assert len(_events(task_id, worker_push.WORKER_PUSHED)) == 1
 
 
+@pytest.mark.integration
 def test_a_worker_that_pushes_a_secret_stops_the_turn_with_a_rotation_todo(server, source_repo):
     from middle_manager import board
 
@@ -350,6 +356,7 @@ def test_a_worker_that_pushes_a_secret_stops_the_turn_with_a_rotation_todo(serve
     assert todo[0]["task_id"] == task_id
 
 
+@pytest.mark.integration
 def test_a_tip_someone_else_put_on_the_forge_is_gated_and_not_blamed_on_the_worker(
     server, source_repo, tmp_path
 ):
@@ -389,6 +396,7 @@ def test_a_tip_someone_else_put_on_the_forge_is_gated_and_not_blamed_on_the_work
     assert worker_push.check(init_db(), task_id) is None, "a gated tip is not gated twice"
 
 
+@pytest.mark.integration
 def test_nothing_left_to_push_still_runs_the_gate_unless_the_tip_was_gated(server, source_repo):
     """The early return before the gate is gone: a published secret stops the turn."""
     _srv, client = server
@@ -409,6 +417,7 @@ def test_nothing_left_to_push_still_runs_the_gate_unless_the_tip_was_gated(serve
     assert not judged(True).stopped
 
 
+@pytest.mark.integration
 def test_delivery_still_refuses_what_the_worker_pushed(server, source_repo, monkeypatch):
     _srv, client = server
     added = repos.add_repo(source_repo)

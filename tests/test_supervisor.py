@@ -10,6 +10,8 @@ from middle_manager import repos
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def server(mm_home):
@@ -49,8 +51,14 @@ def test_dispatch_completes_via_socket(server, source_repo) -> None:
 
     assert _wait_terminal(client, task_id) == "worker_done"
 
-    waited = client.wait_actionable(run_id, timeout=5)
-    assert waited["all_terminal"] is True
+    # The task says worker_done while its runner thread may still be finishing the
+    # turn's end; the run is settled (all_terminal) only once that thread is done.
+    # The worker_done event wakes the first wait at once, so a watcher waits past it
+    # with the cursor, as `mm watch` does, until the run settles.
+    seen, deadline = 0, time.monotonic() + 20
+    while not (waited := client.wait_actionable(run_id, timeout=5, after_seq=seen))["all_terminal"]:
+        assert time.monotonic() < deadline, "the run never settled"
+        seen = max([seen, *(int(a["seq"]) for a in waited["actionable"])])
 
     rs = client.run_status(run_id)
     assert rs["usage"]["input_tokens"] == 250
@@ -101,6 +109,7 @@ def test_run_and_task_snapshots_are_nonblocking(server, source_repo, capsys) -> 
     assert "worker_done" in out
 
 
+@pytest.mark.serial
 def test_wait_timeout_zero_returns_immediately(server, source_repo) -> None:
     """The blocking primitive drains without blocking when --timeout 0."""
     from middle_manager.cli import main

@@ -289,6 +289,7 @@ def test_allow_history_alone_leaves_the_head_content_refused(mm_home, source_rep
     assert _remote_sha(source_repo, branch) is None
 
 
+@pytest.mark.integration
 def test_allow_file_covers_the_one_content_of_a_file_gone_from_the_head(
     mm_home, source_repo, monkeypatch
 ):
@@ -306,6 +307,7 @@ def test_allow_file_covers_the_one_content_of_a_file_gone_from_the_head(
     assert _remote_sha(source_repo, branch)
 
 
+@pytest.mark.integration
 def test_two_contents_gone_from_the_head_need_allow_history(mm_home, source_repo, monkeypatch):
     conn, task_id, wt, branch = _lease_task(source_repo)
     _write(wt, ".env", "A=1\n")
@@ -408,6 +410,7 @@ def _shallow_task(tmp_path, *, ahead: int, files: int = 300):
     return conn, task_id, wt, branch, source
 
 
+@pytest.mark.integration
 def test_a_shallow_clone_two_behind_the_forge_pushes_a_one_file_task(mm_home, tmp_path):
     """The forge's tip came in with --depth 1, so the task's base read as a
     parentless commit and its whole tree as added: 304 records, and the fixture

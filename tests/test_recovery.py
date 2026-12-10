@@ -37,6 +37,7 @@ def _wait_status(client, task_id, want, timeout=15.0):
     raise AssertionError(f"task {task_id} never reached {want}")
 
 
+@pytest.mark.integration
 def test_state_survives_supervisor_restart(mm_home, source_repo) -> None:
     srv1 = SupervisorServer()
     client1 = _start(srv1)
@@ -56,6 +57,7 @@ def test_state_survives_supervisor_restart(mm_home, source_repo) -> None:
     srv2.stop()
 
 
+@pytest.mark.integration
 def test_event_replay_matches_spool(mm_home, source_repo) -> None:
     srv = SupervisorServer()
     client = _start(srv)

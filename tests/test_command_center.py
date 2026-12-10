@@ -1020,7 +1020,9 @@ def test_the_full_reply_loop(app, conn, capsys) -> None:
     assert wake.pending(conn) == [] and inbox.open_items(conn) == []
     body = _get(app, "/replies/m1").body
     assert ">Sent</p>" in body
-    assert "m1" not in _get(app, "/replies").body.split("cc-list")[-1]
+    # The list links an open item as /replies/<id>; a bare "m1" can also turn up
+    # in the page's random session token (it did, once in a serial run).
+    assert "/replies/m1" not in _get(app, "/replies").body
 
 
 def test_mentions_render_as_names_and_unknown_ones_as_ids() -> None:
@@ -1253,6 +1255,7 @@ def test_a_final_report_shows_with_its_radar(app, conn, tmp_path) -> None:
 # --------------------------------------------------------------------------- the supervisor
 
 
+@pytest.mark.integration
 def test_the_supervisor_starts_the_app_on_the_configured_port(mm_home, monkeypatch) -> None:
     from middle_manager import config
     from middle_manager.supervisor.server import SupervisorServer
@@ -1269,6 +1272,7 @@ def test_the_supervisor_starts_the_app_on_the_configured_port(mm_home, monkeypat
     assert not server.is_running(port)
 
 
+@pytest.mark.integration
 def test_the_supervisor_runs_without_the_app_when_it_cannot_start(mm_home, monkeypatch) -> None:
     from middle_manager import config
     from middle_manager.supervisor.server import SupervisorServer
@@ -1324,6 +1328,7 @@ def test_an_unreadable_config_never_opens_a_listener_but_a_missing_one_keeps_the
     assert config.app_off_reason() == "turned off by MM_APP=off"
 
 
+@pytest.mark.integration
 def test_demo_seeds_every_section(tmp_path, monkeypatch, capsys) -> None:
     home = tmp_path / "demo" / ".mm"
     monkeypatch.setenv("MM_HOME", str(tmp_path / "elsewhere"))

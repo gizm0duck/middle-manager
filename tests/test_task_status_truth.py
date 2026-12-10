@@ -24,6 +24,8 @@ from middle_manager.state import init_db, store
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def server(mm_home):

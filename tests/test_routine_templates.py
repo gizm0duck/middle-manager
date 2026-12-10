@@ -105,6 +105,7 @@ def test_a_template_is_installed_when_the_home_lacks_it(root) -> None:
     assert "weekly" in routine_templates.ledger()
 
 
+@pytest.mark.integration
 def test_an_installed_copy_runs(root) -> None:
     _template(root, "weekly")
     routine_templates.install(now=NOW)
@@ -350,6 +351,7 @@ def test_a_users_own_routine_of_that_name_is_never_overwritten_nor_replaced(root
     assert capsys.readouterr().out.startswith("routine weekly: installed (The weekly routine).")
 
 
+@pytest.mark.integration
 def test_a_name_that_ran_here_before_is_not_given_to_a_shipped_routine(root) -> None:
     conn = init_db()
     routines.scaffold("weekly", "My weekly", "Mine.")
@@ -722,6 +724,7 @@ def test_a_deleted_record_never_brings_a_removed_routine_back(root) -> None:
     assert routine_templates.install(now=NOW)[0].action == "skipped"
 
 
+@pytest.mark.integration
 def test_mm_routine_remove_takes_a_routine_out_and_a_shipped_one_stays_out(root, capsys) -> None:
     _template(root, "weekly")
     routine_templates.install(now=NOW)
@@ -839,6 +842,7 @@ def test_mm_routine_remove_calls_a_link_a_link_and_leaves_its_target(root, tmp_p
     assert (routines.routines_dir() / "mine").is_symlink()
 
 
+@pytest.mark.integration
 def test_a_remove_that_cannot_move_the_folder_leaves_the_waiting_run_alone(root, capsys) -> None:
     conn = init_db()
     spec = _spec("judged")
@@ -909,6 +913,7 @@ def _routine_lines(done: subprocess.CompletedProcess) -> list[str]:
     return [line for line in out if "routine" in line]
 
 
+@pytest.mark.integration
 def test_an_update_installs_a_shipped_routine_paused(checkout) -> None:
     """The home is in use and has no routines folder: the routine arrives, paused."""
     _, templates, _ = checkout

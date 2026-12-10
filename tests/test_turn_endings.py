@@ -26,11 +26,14 @@ from pathlib import Path
 
 import pytest
 
+from conftest import kill_if_still
 from middle_manager import cli, repos, turn_end
 from middle_manager.providers import fake as fake_provider
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import runner
 from middle_manager.supervisor.core import Supervisor
+
+pytestmark = pytest.mark.integration
 
 
 def _wait_for(predicate, timeout: float = 30.0, what: str = "condition") -> None:
@@ -93,12 +96,10 @@ def _alive(pid: int) -> bool:
     return bool(state) and not state.startswith("Z")
 
 
-def _kill(pid_file: str) -> None:
-    try:
-        with open(pid_file) as fh:
-            os.kill(int(fh.read()), signal.SIGKILL)
-    except (OSError, ValueError):
-        pass
+def _started(pid_file: str) -> tuple[int, str | None]:
+    """The pid a worker's script wrote, and its start time: what `kill_if_still` checks."""
+    pid = int(Path(pid_file).read_text())
+    return pid, runner.procs.process_started(pid)
 
 
 def _limit_threads() -> list[str]:
@@ -344,20 +345,21 @@ def test_output_held_outside_the_group_still_ends_the_turn_at_the_limit(
     task_id = supervisor.dispatch_task(
         repo=repo, title="hung behind a helper", instructions="x", time_limit="1s"
     )["task_id"]
+    helper: tuple[int | None, str | None] = (None, None)
     try:
         _wait_for(lambda: os.path.exists(helper_pid_file), what="the helper to start")
-        helper = int(Path(helper_pid_file).read_text())
+        helper = _started(helper_pid_file)
         _wait_for(lambda: _settled(task_id), timeout=15, what="the turn to be recorded")
         assert _status(task_id) == turn_end.WORKER_STOPPED
         (stopped,) = _events(task_id, turn_end.WORKER_STOPPED)
         assert stopped["over_limit"]
         assert "outside the worker's process group" in stopped["output_abandoned"]
         if runner.shutil.which("lsof"):
-            assert f"pid {helper}" in stopped["output_abandoned"]
+            assert f"pid {helper[0]}" in stopped["output_abandoned"]
         assert all(r["status"] not in ("starting", "running") for r in _runners(task_id))
-        assert _alive(helper), "the helper is outside the group; nothing here ends it"
+        assert _alive(helper[0]), "the helper is outside the group; nothing here ends it"
     finally:
-        _kill(helper_pid_file)
+        kill_if_still(*helper)
 
 
 # --------------------------------------------------------------------------- #
@@ -383,18 +385,19 @@ def test_a_stop_ends_a_group_whose_leader_exited_and_records_the_turn(
     task_id = supervisor.dispatch_task(
         repo=repo, title="leader gone", instructions="x", time_limit="none"
     )["task_id"]
+    child: tuple[int | None, str | None] = (None, None)
     try:
         _wait_for(lambda: os.path.exists(child_file) and Path(child_file).read_text(), what="child")
-        child = int(Path(child_file).read_text())
+        child = _started(child_file)
         time.sleep(1.0)
         drained = supervisor.shutdown()
-        assert not _alive(child), drained
+        assert not _alive(child[0]), drained
         assert drained["interrupted"] == [task_id]
         assert drained["unfinished"] == [] and "held_open" not in drained
         assert _status(task_id) == turn_end.WORKER_STOPPED
         assert all(r["status"] not in ("starting", "running") for r in _runners(task_id))
     finally:
-        _kill(child_file)
+        kill_if_still(*child)
 
 
 def test_a_stop_reports_output_held_outside_the_group_as_what_it_is(
@@ -418,8 +421,10 @@ def test_a_stop_reports_output_held_outside_the_group_as_what_it_is(
     task_id = supervisor.dispatch_task(
         repo=repo, title="helper", instructions="x", time_limit="none"
     )["task_id"]
+    helper: tuple[int | None, str | None] = (None, None)
     try:
         _wait_for(lambda: os.path.exists(helper_pid_file), what="the helper to start")
+        helper = _started(helper_pid_file)
         drained = supervisor.shutdown()
         assert [h["task_id"] for h in drained["held_open"]] == [task_id]
         assert drained["unfinished"] == []
@@ -430,7 +435,7 @@ def test_a_stop_reports_output_held_outside_the_group_as_what_it_is(
         (stopped,) = _events(task_id, turn_end.WORKER_STOPPED)
         assert "outside the worker's process group" in stopped["output_abandoned"]
     finally:
-        _kill(helper_pid_file)
+        kill_if_still(*helper)
 
 
 # --------------------------------------------------------------------------- #

@@ -429,6 +429,7 @@ def test_a_git_backend_slot_is_proved_before_it_is_leased(mm_home, source_repo, 
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_doctor_and_health_name_a_slot_without_git(mm_home, source_repo, tmp_path):
     from middle_manager import health, repos
     from middle_manager.setup import doctor
@@ -552,6 +553,7 @@ def test_the_guard_leaves_out_only_the_runs_own_temp_folder(tmp_path):
     assert conftest.checkout_state(str(repo), (str(temp),))["status"] != was["status"]
 
 
+@pytest.mark.integration
 def test_the_incident_a_release_test_run_inside_a_dirty_checkout_leaves_it_untouched(
     tmp_path,
 ):

@@ -12,6 +12,7 @@ Other people's and mm's refs are not. The forge is a local repository
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -170,6 +171,7 @@ _REFS = {
 # ---- what is caught --------------------------------------------------------- #
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kind", list(_REFS))
 def test_a_secret_pushed_to_another_ref_in_the_turn_stops_it_and_opens_the_rotation(
     server, source_repo, tmp_path, kind
@@ -191,6 +193,7 @@ def test_a_secret_pushed_to_another_ref_in_the_turn_stops_it_and_opens_the_rotat
     assert not _events(task_id, worker_push.WORKER_PUSHED)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("kind", list(_REFS))
 def test_a_clean_push_of_the_workers_commits_to_another_ref_is_said_once(
     server, source_repo, tmp_path, kind
@@ -213,6 +216,7 @@ def test_a_clean_push_of_the_workers_commits_to_another_ref_is_said_once(
     assert [e for e in worker_push.unseen(conn) if e["kind"] == worker_push.REF_MOVED]
 
 
+@pytest.mark.integration
 def test_one_report_only_across_repeated_turns(server, source_repo, tmp_path):
     _srv, client = server
     act = _push_and_take_back(source_repo, "tag", secret=True)
@@ -224,6 +228,7 @@ def test_one_report_only_across_repeated_turns(server, source_repo, tmp_path):
     assert len([t for t in board.open_todos() if t["text"].startswith("ROTATE:")]) == 1
 
 
+@pytest.mark.integration
 def test_a_push_between_turns_is_judged_by_the_next_launchs_read(server, source_repo):
     _srv, client = server
     task_id, _status, task = _first_turn(client, source_repo)
@@ -237,6 +242,7 @@ def test_a_push_between_turns_is_judged_by_the_next_launchs_read(server, source_
     assert moved["gate"] == "refused" and moved["tip"] == leaked
 
 
+@pytest.mark.integration
 def test_every_turn_reads_the_forges_refs_twice_and_no_more(server, source_repo, monkeypatch):
     _srv, client = server
     reads, tips = [], []
@@ -258,6 +264,7 @@ def test_every_turn_reads_the_forges_refs_twice_and_no_more(server, source_repo,
 # ---- what is not reported --------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_another_tasks_branch_is_not_reported(server, source_repo, tmp_path):
     _srv, client = server
     other_id, _status, other = _first_turn(client, source_repo)
@@ -274,6 +281,7 @@ def test_another_tasks_branch_is_not_reported(server, source_repo, tmp_path):
     assert not _all_events(worker_push.REF_MOVED)
 
 
+@pytest.mark.integration
 def test_a_default_branch_merge_is_not_reported_even_once_fetched(server, source_repo, tmp_path):
     _srv, client = server
     _first_id, _status, first = _first_turn(client, source_repo)
@@ -293,6 +301,7 @@ def test_a_default_branch_merge_is_not_reported_even_once_fetched(server, source
     assert not [t for t in board.open_todos() if t["text"].startswith("ROTATE:")]
 
 
+@pytest.mark.integration
 def test_a_tag_made_elsewhere_is_gated_from_the_forge_and_stops_no_turn(
     server, source_repo, tmp_path
 ):
@@ -323,6 +332,7 @@ def test_a_tag_made_elsewhere_is_gated_from_the_forge_and_stops_no_turn(
 # ---- a read that fails ------------------------------------------------------ #
 
 
+@pytest.mark.integration
 def test_a_failed_end_read_leaves_the_check_owed_and_it_is_made_before_mms_push(
     server, source_repo, tmp_path, monkeypatch
 ):
@@ -349,6 +359,7 @@ def test_a_failed_end_read_leaves_the_check_owed_and_it_is_made_before_mms_push(
     assert moved["tip"] == leaked and moved["gate"] == "refused"
 
 
+@pytest.mark.integration
 def test_with_no_read_to_compare_with_the_turn_says_so(server, source_repo, tmp_path, monkeypatch):
     _srv, client = server
     real, reads = worker_push.forge_refs, []
@@ -369,6 +380,7 @@ def test_with_no_read_to_compare_with_the_turn_says_so(server, source_repo, tmp_
 # ---- PR 199's read of the task's branch, again ----------------------------- #
 
 
+@pytest.mark.integration
 def test_a_ref_whose_name_ends_in_the_tasks_branch_does_not_hide_its_tip(
     server, source_repo, monkeypatch
 ):
@@ -387,6 +399,7 @@ def test_a_ref_whose_name_ends_in_the_tasks_branch_does_not_hide_its_tip(
     assert noticed is not None and noticed.tip == leaked and noticed.gate == "refused"
 
 
+@pytest.mark.integration
 def test_the_commits_named_are_counted_from_the_forges_default_branch(server, source_repo):
     """Not from the local tracking ref, which the worker can move onto its own tip."""
     _srv, client = server
@@ -402,6 +415,7 @@ def test_the_commits_named_are_counted_from_the_forges_default_branch(server, so
     assert noticed.commits == [{"sha": mine, "subject": "the worker's own"}]
 
 
+@pytest.mark.integration
 def test_an_unread_ref_holds_no_delivery_stays_in_view_and_is_read_again(
     server, source_repo, monkeypatch
 ):
@@ -476,6 +490,7 @@ def _teammate_branch(source_repo, name, filename, text, base="main"):
     return sha
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("prune", ["gc", "loose-object"])
 def test_a_secret_pushed_then_pruned_from_the_slot_is_fetched_from_the_forge_and_gated(
     server, source_repo, tmp_path, prune
@@ -503,6 +518,7 @@ def test_a_secret_pushed_then_pruned_from_the_slot_is_fetched_from_the_forge_and
     assert not _git(task["worktree_path"], "for-each-ref", "refs/mm/forge-refs").stdout.strip()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("what", ["blob", "tree"])
 def test_a_tag_on_a_blob_or_a_tree_is_gated_as_that_object(server, source_repo, tmp_path, what):
     _srv, client = server
@@ -529,6 +545,7 @@ def test_a_tag_on_a_blob_or_a_tree_is_gated_as_that_object(server, source_repo, 
 KEY = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n"
 
 
+@pytest.mark.integration
 def test_a_ref_under_refs_pull_is_judged_on_a_forge_that_does_not_reserve_it(
     server, source_repo, tmp_path
 ):
@@ -556,6 +573,7 @@ def test_only_a_forge_known_to_make_them_has_its_pull_and_merge_request_refs_ski
     assert worker_push.reserved_prefixes(None) == ()
 
 
+@pytest.mark.integration
 def test_a_private_key_whose_blob_was_deleted_from_the_slot_is_read_not_called_clean(
     server, source_repo, tmp_path
 ):
@@ -583,6 +601,7 @@ def test_the_gate_never_calls_a_content_it_could_not_read_clean(source_repo):
     assert unread.value.missing == ["0" * 40]
 
 
+@pytest.mark.integration
 def test_a_force_push_over_a_default_branch_the_slot_lacks_is_not_gated_against_itself(
     server, source_repo, tmp_path
 ):
@@ -613,6 +632,7 @@ def test_a_force_push_over_a_default_branch_the_slot_lacks_is_not_gated_against_
     assert status == turn_end.WORKER_STOPPED
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ending", ["delivered", "closed"])
 def test_another_tasks_branch_is_judged_whatever_that_task_is(
     server, source_repo, tmp_path, monkeypatch, ending
@@ -644,6 +664,7 @@ def test_another_tasks_branch_is_judged_whatever_that_task_is(
     assert status == turn_end.WORKER_STOPPED, "its own commits: the pusher's turn stops"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("how", ["deleted", "rewritten"])
 def test_a_kept_read_gone_or_altered_is_said_and_shown_until_seen(server, source_repo, how):
     _srv, client = server
@@ -664,6 +685,7 @@ def test_a_kept_read_gone_or_altered_is_said_and_shown_until_seen(server, source
     assert not [e for e in worker_push.unseen(conn) if e["kind"] == worker_push.REFS_UNCOMPARED]
 
 
+@pytest.mark.integration
 def test_a_turn_whose_supervisor_died_is_compared_when_its_orphan_is_reaped(server, source_repo):
     from middle_manager.supervisor.core import Supervisor
 
@@ -687,6 +709,7 @@ def test_a_turn_whose_supervisor_died_is_compared_when_its_orphan_is_reaped(serv
     assert moved["tip"] == leaked and moved["gate"] == "refused"
 
 
+@pytest.mark.integration
 def test_a_slow_forge_holds_a_launch_for_the_launch_reads_own_limit(
     server, source_repo, monkeypatch
 ):
@@ -711,6 +734,7 @@ def _url_repo(source_repo, monkeypatch, **kwargs):
     return repos.add_repo(url, name="byurl", forge_url=url, **kwargs)
 
 
+@pytest.mark.integration
 def test_on_a_shallow_repository_a_moved_default_branch_is_deepened_and_stops_nothing(
     server, source_repo, tmp_path, monkeypatch
 ):
@@ -738,6 +762,7 @@ def test_on_a_shallow_repository_a_moved_default_branch_is_deepened_and_stops_no
     assert not _all_events(worker_push.REF_MOVED) and not worker_push.unread_refs(init_db())
 
 
+@pytest.mark.integration
 def test_on_a_sparse_repository_the_presence_check_fetches_nothing(
     server, source_repo, tmp_path, monkeypatch
 ):
@@ -776,6 +801,7 @@ def test_on_a_sparse_repository_the_presence_check_fetches_nothing(
 # ---- verdict 43: who is told ----------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_teammates_refused_file_is_a_repository_fact_said_once_and_stops_no_turn(
     server, source_repo, tmp_path
 ):
@@ -803,6 +829,7 @@ def test_a_teammates_refused_file_is_a_repository_fact_said_once_and_stops_no_tu
     assert not [e for e in worker_push.unseen(conn) if e["kind"] == worker_push.REF_MOVED]
 
 
+@pytest.mark.integration
 def test_a_clean_commit_on_top_of_a_refused_file_says_nothing_more(server, source_repo, tmp_path):
     _srv, client = server
     b_id, _status, b = _first_turn(client, source_repo)
@@ -822,6 +849,7 @@ def test_a_clean_commit_on_top_of_a_refused_file_says_nothing_more(server, sourc
     assert len(_all_events(worker_push.REF_MOVED)) == 1 and len(_rotations()) == 1
 
 
+@pytest.mark.integration
 def test_blame_is_asked_per_task_whichever_check_read_it_first(server, source_repo, tmp_path):
     _srv, client = server
     a_id, a_release, a = _start_held(client, source_repo, tmp_path)
@@ -845,6 +873,7 @@ def test_blame_is_asked_per_task_whichever_check_read_it_first(server, source_re
     assert len(_rotations()) == 1
 
 
+@pytest.mark.integration
 def test_a_default_branch_merge_the_worker_pulled_in_is_not_its_own(server, source_repo, tmp_path):
     _srv, client = server
 
@@ -860,6 +889,7 @@ def test_a_default_branch_merge_the_worker_pulled_in_is_not_its_own(server, sour
     assert status == "worker_done" and not _all_events(worker_push.REF_MOVED)
 
 
+@pytest.mark.integration
 def test_beyond_the_fetch_cap_one_line_says_how_many_and_the_next_check_reads_them(
     server, source_repo, tmp_path, monkeypatch
 ):
@@ -893,6 +923,7 @@ def _secret_then_clean(worktree):
     return base, secret, _git(worktree, "rev-parse", "HEAD").stdout.strip()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("override", ["graft", "replace", "shallow"])
 def test_the_slots_own_account_of_history_never_hides_a_commit_from_the_gate(
     server, source_repo, tmp_path, override
@@ -923,6 +954,7 @@ def test_the_slots_own_account_of_history_never_hides_a_commit_from_the_gate(
     assert status == turn_end.WORKER_STOPPED
 
 
+@pytest.mark.integration
 def test_a_graft_file_never_hides_a_commit_from_mms_own_push_gate(server, source_repo, tmp_path):
     _srv, client = server
 
@@ -936,6 +968,7 @@ def test_a_graft_file_never_hides_a_commit_from_mms_own_push_gate(server, source
     assert not _events(task_id, worker_push.FORGE_PUSH_INTENDED), "the gate refused it itself"
 
 
+@pytest.mark.integration
 def test_a_turn_whose_end_read_failed_is_compared_as_that_turn_at_the_next_read(
     server, source_repo, tmp_path, monkeypatch
 ):
@@ -964,6 +997,7 @@ def test_a_turn_whose_end_read_failed_is_compared_as_that_turn_at_the_next_read(
     assert moved["tip"] == act.leaked and moved["gate"] == "refused", "fetched and read"
 
 
+@pytest.mark.integration
 def test_two_turns_of_one_repository_ending_together_say_a_refused_file_once(
     server, source_repo, tmp_path
 ):
@@ -981,6 +1015,7 @@ def test_two_turns_of_one_repository_ending_together_say_a_refused_file_once(
     assert len(_all_events(worker_push.REF_MOVED)) == 1 and len(_rotations()) == 1
 
 
+@pytest.mark.integration
 def test_a_tasks_first_read_holds_nothing_so_a_tip_moved_over_a_secret_is_read_whole(
     server, source_repo, tmp_path
 ):
@@ -1006,6 +1041,7 @@ def test_a_tasks_first_read_holds_nothing_so_a_tip_moved_over_a_secret_is_read_w
     assert moved["gate"] == "refused" and secret in moved["range"]
 
 
+@pytest.mark.integration
 def test_refs_a_failed_fetch_left_unexamined_are_retried_by_the_repository_and_stay_in_view(
     server, source_repo, tmp_path
 ):
@@ -1038,6 +1074,7 @@ def test_refs_a_failed_fetch_left_unexamined_are_retried_by_the_repository_and_s
     assert not [e for e in worker_push.owed_checks(init_db()) if e.get("kind") == "refs_unexamined"]
 
 
+@pytest.mark.integration
 def test_a_ref_name_that_is_not_utf8_gets_its_todo_and_breaks_no_report(
     server, source_repo, tmp_path
 ):
@@ -1059,17 +1096,23 @@ def test_a_ref_name_that_is_not_utf8_gets_its_todo_and_breaks_no_report(
     [moved] = _all_events(worker_push.REF_MOVED)
     assert moved["gate"] == "refused" and moved["todo_id"] and len(_rotations()) == 1
     assert "caf\\xe9" in moved["summary"]
+    # The child imports middle_manager from this checkout's src/, as bin/mm gives it,
+    # not from whatever PYTHONPATH the run happens to have.
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    pythonpath = os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH")) if p)
     for command in ("status", "health"):
         proc = subprocess.run(
             [sys.executable, "-m", "middle_manager", command],
             capture_output=True,
             text=True,
             errors="replace",
+            env={**os.environ, "PYTHONPATH": pythonpath},
         )
         assert "Traceback" not in proc.stderr, (command, proc.stderr[-300:])
         assert "caf\\xe9" in proc.stdout, command
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("ending", ["closed", "delivered"])
 def test_an_orphaned_turn_is_compared_whatever_the_tasks_status_is_now(server, source_repo, ending):
     from middle_manager.supervisor.core import Supervisor
@@ -1094,6 +1137,7 @@ def test_an_orphaned_turn_is_compared_whatever_the_tasks_status_is_now(server, s
     assert moved["tip"] == leaked and moved["gate"] == "refused"
 
 
+@pytest.mark.integration
 def test_two_thousand_refs_on_one_commit_are_gated_once_and_the_turn_ends_quickly(
     server, source_repo, tmp_path
 ):
@@ -1121,6 +1165,7 @@ def test_two_thousand_refs_on_one_commit_are_gated_once_and_the_turn_ends_quickl
     assert gated["refs"] == 2000 and len(gated["gated"]) == 1
 
 
+@pytest.mark.integration
 def test_beyond_the_cap_of_distinct_tips_the_rest_wait_and_events_name_at_most_a_hundred(
     server, source_repo, tmp_path, monkeypatch
 ):
@@ -1160,6 +1205,7 @@ def test_mms_fetch_for_the_gate_always_has_a_time_limit(source_repo, monkeypatch
     assert seen and all(t is not None and t > 0 for t in seen)
 
 
+@pytest.mark.integration
 def test_a_ref_moved_onto_a_tip_mm_pushed_is_not_gated_again(server, source_repo, tmp_path):
     """mm's own pushes passed mm's gate when it made them: a ref moved onto one is
     not read again (reading it would find nothing new, at the cost of a read)."""
@@ -1178,6 +1224,7 @@ def test_a_ref_moved_onto_a_tip_mm_pushed_is_not_gated_again(server, source_repo
         assert all(g["ref"] != "refs/heads/copy" for g in event["gated"])
 
 
+@pytest.mark.integration
 def test_the_same_refused_content_on_a_second_ref_is_not_said_again(server, source_repo, tmp_path):
     _srv, client = server
 
@@ -1197,6 +1244,7 @@ def test_the_same_refused_content_on_a_second_ref_is_not_said_again(server, sour
     assert len(_all_events(worker_push.REF_MOVED)) == 1 and len(_rotations()) == 1
 
 
+@pytest.mark.integration
 def test_a_teammates_commit_taken_by_a_fast_forward_cherry_pick_is_not_the_workers(
     server, source_repo, tmp_path
 ):
@@ -1215,6 +1263,7 @@ def test_a_teammates_commit_taken_by_a_fast_forward_cherry_pick_is_not_the_worke
     assert not moved["by_worker"] and status == "worker_done"
 
 
+@pytest.mark.integration
 def test_a_teammates_clean_tag_on_a_tree_waits_for_no_one(server, source_repo, tmp_path):
     _srv, client = server
 

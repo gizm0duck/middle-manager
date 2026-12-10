@@ -1,7 +1,7 @@
 # Middle Manager control-plane developer targets.
 # All Python runs go through uv, respecting versions pinned by pyproject/uv.lock.
 
-.PHONY: help hooks fmt lint test test-live probe clean contribution-check
+.PHONY: help hooks fmt lint test test-fast test-serial test-timing test-live coverage coverage-fast coverage-ratchet coverage-baseline coverage-data probe clean contribution-check
 
 help:
 	@echo "Targets:"
@@ -9,7 +9,13 @@ help:
 	@echo "  make contribution-check BASE=origin/main  The gate a pull request to mm must pass (TESTS=all for the whole suite)"
 	@echo "  make fmt        Format with ruff"
 	@echo "  make lint       Lint with ruff"
-	@echo "  make test       Run hermetic tests (no provider spawning)"
+	@echo "  make test       Run the hermetic suite in parallel, then its serial tests (no provider spawning)"
+	@echo "  make test-fast  The same without integration tests (no real supervisor, worker or timeout)"
+	@echo "  make test-serial  The hermetic suite in one process, one test at a time"
+	@echo "  make test-timing  make test with per-test times and per-file totals in build/test-reports"
+	@echo "  make coverage   make test under coverage, checked against tests/coverage-baseline.json"
+	@echo "  make coverage-fast  The same for make test-fast"
+	@echo "  make coverage-ratchet  The committed coverage baseline against the merge base's (no tests run)"
 	@echo "  make test-live  Run opt-in live probe tests (spawns Claude/Codex)"
 	@echo "  make probe      Run the live interrupt/resume probe matrix into .mm/provider-capabilities.json (machine-local)"
 
@@ -36,7 +42,7 @@ contribution-check:
 	uv run ruff format --check .
 	uv run pytest --collect-only -q >/dev/null
 	@if [ "$(TESTS)" = "all" ]; then \
-		uv run pytest; \
+		$(MAKE) --no-print-directory test; \
 	else \
 		files="$(TESTS)"; \
 		if [ "$$files" = "changed" ]; then \
@@ -49,6 +55,7 @@ contribution-check:
 		echo "UV_PROJECT_ENVIRONMENT=$(MIN_PYTHON_ENV) uv run --python $(MIN_PYTHON) pytest -q $(MIN_PYTHON_TESTS)"; \
 		UV_PROJECT_ENVIRONMENT=$(MIN_PYTHON_ENV) uv run --python $(MIN_PYTHON) pytest -q $(MIN_PYTHON_TESTS); \
 	fi
+	$(MAKE) --no-print-directory coverage-ratchet
 	./bin/mm hygiene check --range $(BASE)..HEAD
 	gitleaks git --log-opts="$(BASE)..HEAD" --redact --no-banner
 	@echo "contribution-check: passed for $$(git rev-parse --short HEAD) against $(BASE)"
@@ -59,8 +66,100 @@ fmt:
 lint:
 	uv run ruff check .
 
+# The suite runs in parallel with pytest-xdist: WORKERS processes (auto: one per
+# core), each with its own temp folders and MM_HOME. Tests marked `serial` must
+# not run beside others; they run after the parallel part, one at a time, in the
+# same target. Each part runs whatever the other did, and either failing fails
+# the target. A `-m` replaces pyproject's `not live`, so every selection here
+# says it again (tests/test_suite_guards.py checks).
+WORKERS ?= auto
+DIST ?= worksteal
+ARGS ?=
+PYTEST ?= uv run pytest
+REPORTS ?= build/test-reports
+COVERAGE_DIR ?= build/coverage
+SUITE ?= full
+RUNS ?= 3
+
+# $(1): the tests to run, as a -m expression.
+define run_suite
+	@rc=0; \
+	echo '$(PYTEST) -n $(WORKERS) --dist $(DIST) -m "($(1)) and not serial" $(ARGS)'; \
+	$(PYTEST) -n $(WORKERS) --dist $(DIST) -m "($(1)) and not serial" $(ARGS) || rc=$$?; \
+	echo '$(PYTEST) -p no:xdist -m "($(1)) and serial" $(ARGS)'; \
+	$(PYTEST) -p no:xdist -m "($(1)) and serial" $(ARGS) || { s=$$?; [ $$s -eq 5 ] || rc=$$s; }; \
+	exit $$rc
+endef
+
 test:
-	uv run pytest
+	$(call run_suite,not live)
+
+test-fast:
+	$(call run_suite,not live and not integration)
+
+test-serial:
+	$(PYTEST) -p no:xdist -m "not live" $(ARGS)
+
+# Before-and-after times for a pull request: per-test durations and per-file
+# totals of a `make test` run (WORKERS=0 times it in one process).
+test-timing:
+	@mkdir -p $(REPORTS)
+	@rc=0; start=$$(date +%s); \
+	$(PYTEST) -n $(WORKERS) --dist $(DIST) -m "not live and not serial" --durations=0 \
+		--junitxml=$(REPORTS)/junit-parallel.xml $(ARGS) > $(REPORTS)/parallel.txt 2>&1 || rc=$$?; \
+	$(PYTEST) -p no:xdist -m "not live and serial" --durations=0 \
+		--junitxml=$(REPORTS)/junit-serial.xml $(ARGS) > $(REPORTS)/serial.txt 2>&1 \
+		|| { s=$$?; [ $$s -eq 5 ] || rc=$$s; }; \
+	end=$$(date +%s); \
+	uv run python tests/tools/timing_report.py --wall $$((end-start)) \
+		$(REPORTS)/junit-parallel.xml $(REPORTS)/junit-serial.xml > $(REPORTS)/timing.txt; \
+	tail -1 $(REPORTS)/parallel.txt; tail -1 $(REPORTS)/serial.txt; head -30 $(REPORTS)/timing.txt; \
+	echo "per-test and per-file times: $(REPORTS)/timing.txt"; exit $$rc
+
+# Line and branch coverage of src/middle_manager in the test processes and every
+# Python process they start (pyproject's [tool.coverage.run]), checked per module
+# against tests/coverage-baseline.json: missed lines and missed branches never
+# rise, and the number of tests collected never falls; in the fast suite a module
+# the baseline does not have misses nothing. The ratchet (coverage-ratchet) runs
+# too. The check runs even when a test failed, and the target then fails. Never
+# part of `make test`.
+coverage:
+	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=full || rc=$$?; \
+	uv run python tests/tools/coverage_check.py check full $(COVERAGE_DIR)/full/coverage.json \
+		--base $(BASE) || rc=1; exit $$rc
+
+coverage-fast:
+	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=fast || rc=$$?; \
+	uv run python tests/tools/coverage_check.py check fast $(COVERAGE_DIR)/fast/coverage.json \
+		--base $(BASE) || rc=1; exit $$rc
+
+# The committed baseline against the one at the merge base with BASE: no module
+# misses more, no suite collects fewer tests, except where this pull request adds
+# an entry to tests/coverage-lowered.txt. Runs no tests.
+coverage-ratchet:
+	uv run python tests/tools/coverage_check.py ratchet --base $(BASE)
+
+# Measures SUITE RUNS times, in one process unless WORKERS says otherwise, and
+# writes its baseline: per module the most lines and branches any run missed,
+# so a line that only some runs reach never fails the check.
+coverage-baseline:
+	@for i in $$(seq $(RUNS)); do \
+		$(MAKE) --no-print-directory coverage-data SUITE=$(SUITE) \
+			COVERAGE_DIR=$(COVERAGE_DIR)/baseline-$$i WORKERS=$(if $(filter auto,$(WORKERS)),0,$(WORKERS)) \
+			|| exit $$?; \
+	done
+	uv run python tests/tools/coverage_check.py baseline $(SUITE) \
+		$$(for i in $$(seq $(RUNS)); do echo $(COVERAGE_DIR)/baseline-$$i/$(SUITE)/coverage.json; done)
+
+# The coverage data of one SUITE run (full: make test; fast: make test-fast).
+coverage-data: export COVERAGE_FILE = $(abspath $(COVERAGE_DIR)/$(SUITE))/.coverage
+coverage-data:
+	@mkdir -p $(COVERAGE_DIR)/$(SUITE)
+	@uv run coverage erase
+	@rc=0; $(MAKE) --no-print-directory $(if $(filter fast,$(SUITE)),test-fast,test) \
+		PYTEST="uv run coverage run -m pytest" || rc=$$?; \
+	uv run coverage combine -q && uv run coverage json -q -o $(COVERAGE_DIR)/$(SUITE)/coverage.json; \
+	exit $$rc
 
 test-live:
 	uv run pytest -m live

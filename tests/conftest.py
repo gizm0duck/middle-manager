@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -34,17 +35,45 @@ def _ceiling_with(path: str, existing: str | None) -> str:
     return os.pathsep.join(entries)
 
 
+def ceiling_roots(basetemp: str, *, worker: bool, tempdir: str, checkout: str) -> list[str]:
+    """Where git's search for a repository stops, for one test process.
+
+    The process's own basetemp; under xdist also the run's basetemp, the parent
+    of every worker's own (``popen-gwN``); and the temp folder ``tempfile``
+    hands out (a test's ``mkdtemp``), unless that folder holds the checkout.
+    """
+    roots = [basetemp]
+    if worker:
+        roots.append(os.path.dirname(basetemp))
+    if not (checkout + os.sep).startswith(tempdir + os.sep):
+        roots.append(tempdir)
+    return list(dict.fromkeys(roots))
+
+
 @pytest.fixture(scope="session", autouse=True)
-def _git_ceiling_at_basetemp(tmp_path_factory):
-    """Every git command a test runs stops at the session's basetemp.
+def _git_ceiling_at_basetemp(tmp_path_factory, request):
+    """Every git command a test runs stops at the session's temp folders.
 
     A temp folder with no ``.git`` is then "not a git repository", wherever the
     basetemp sits (inside a checkout included), instead of the checkout above it.
+    Session scope runs once per xdist worker: this writes only the worker's own
+    environment, never a path two workers share.
     """
+    import tempfile
+
     basetemp = os.path.realpath(tmp_path_factory.getbasetemp())
+    roots = ceiling_roots(
+        basetemp,
+        worker=hasattr(request.config, "workerinput"),
+        tempdir=os.path.realpath(tempfile.gettempdir()),
+        checkout=os.path.realpath(request.config.rootpath),
+    )
     before = os.environ.get("GIT_CEILING_DIRECTORIES")
-    os.environ["GIT_CEILING_DIRECTORIES"] = _ceiling_with(basetemp, before)
-    yield basetemp
+    ceiling = before
+    for root in reversed(roots):
+        ceiling = _ceiling_with(root, ceiling)
+    os.environ["GIT_CEILING_DIRECTORIES"] = ceiling
+    yield ceiling
     if before is None:
         os.environ.pop("GIT_CEILING_DIRECTORIES", None)
     else:
@@ -54,10 +83,10 @@ def _git_ceiling_at_basetemp(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def _git_ceiling(_git_ceiling_at_basetemp, monkeypatch):
     """The session ceiling, put back for each test in case an earlier one cleared it."""
-    monkeypatch.setenv(
-        "GIT_CEILING_DIRECTORIES",
-        _ceiling_with(_git_ceiling_at_basetemp, os.environ.get("GIT_CEILING_DIRECTORIES")),
-    )
+    ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    for root in reversed(_git_ceiling_at_basetemp.split(os.pathsep)):
+        ceiling = _ceiling_with(root, ceiling)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", ceiling)
 
 
 def _guard_git(path: str, *args: str) -> str | None:
@@ -134,14 +163,46 @@ def _drop_git_env() -> list[str]:
 _drop_git_env()
 
 
+def _is_xdist_worker(config) -> bool:
+    return hasattr(config, "workerinput")
+
+
 def pytest_sessionstart(session):
     _drop_git_env()
+    if _is_xdist_worker(session.config):
+        # The run's process (the xdist controller) checks the checkouts before the
+        # first worker starts and after the last one has stopped, so a change any
+        # worker makes fails the run there, with the line shown; a worker has no
+        # terminal to show it on.
+        return
+    # What already runs beside the run as it starts is not the suite's (on macOS,
+    # `caffeinate -i pytest` leaves a watcher child under the pytest process).
+    session.config._mm_already_running = set(_processes())
     root = str(session.config.rootpath)
     temps = _temp_roots(session.config)
     session.config._mm_checkouts = {p: checkout_state(p, temps) for p in guarded_checkouts(root)}
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
+    if _is_xdist_worker(session.config):
+        return
+    _fail_the_run(session, _changed_checkouts(session) + _survivors(session))
+
+
+def _fail_the_run(session, lines: list[str]) -> None:
+    if not lines:
+        return
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    for line in lines:
+        if reporter is not None:
+            reporter.write_line(line, red=True, bold=True)
+        else:
+            print(line, file=sys.stderr)
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def _changed_checkouts(session) -> list[str]:
     before = getattr(session.config, "_mm_checkouts", None) or {}
     temps = _temp_roots(session.config)
     changed = []
@@ -150,18 +211,115 @@ def pytest_sessionfinish(session, exitstatus):
         for key in ("HEAD", "branch", "status"):
             if now[key] != was[key]:
                 changed.append(f"{path}: {key} was {was[key]!r}, is now {now[key]!r}")
-    if changed:
-        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-        lines = [
-            "THE TEST RUN CHANGED A CHECKOUT OUTSIDE ITS TEMP FOLDERS:",
-            *changed,
-        ]
-        for line in lines:
-            if reporter is not None:
-                reporter.write_line(line, red=True, bold=True)
-            else:
-                print(line, file=sys.stderr)
-        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    if not changed:
+        return []
+    return ["THE TEST RUN CHANGED A CHECKOUT OUTSIDE ITS TEMP FOLDERS:", *changed]
+
+
+# --------------------------------------------------------------------------- #
+# No process of the suite outlives the run.
+#
+# Under xdist a daemon one test leaves running takes time from every other
+# worker. As the run ends (after the last worker has stopped) any process still
+# working in the run's temp folders, or still a child of the run, fails the run;
+# the folder it works in names the test that left it. It is then killed.
+# --------------------------------------------------------------------------- #
+
+#: How long a process that is already on its way out gets to finish.
+SURVIVOR_GRACE_SECONDS = 10.0
+
+
+_PS = ["ps", "-A", "-o", "pid=,ppid=,stat=,command="]
+
+
+def _processes() -> dict[int, tuple[int, str]]:
+    """Every live process but this listing itself: pid -> (parent pid, command).
+
+    A zombie (exited, not yet reaped) runs nothing and is left out.
+    """
+    proc = subprocess.run(_PS, capture_output=True, text=True, check=False)
+    found = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit()):
+            continue
+        command = parts[3] if len(parts) > 3 else ""
+        if parts[2].startswith("Z") or command == " ".join(_PS):
+            continue
+        found[int(parts[0])] = (int(parts[1]), command)
+    return found
+
+
+def _working_dirs() -> dict[int, str]:
+    """This user's processes: pid -> working directory (empty when lsof is missing)."""
+    try:
+        proc = subprocess.run(
+            ["lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    found, pid = {}, None
+    for line in proc.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid is not None:
+            found[pid] = os.path.realpath(line[1:])
+    return found
+
+
+def suite_processes(root: str, me: int, already: set[int] = frozenset()) -> dict[int, str]:
+    """Processes of this run still alive: pid -> where they are and what they run.
+
+    A descendant of this process, or any process working under ``root`` (the
+    run's basetemp: every worker's and every test's temp folder is in it), that
+    was not already running (``already``) when the run started.
+    """
+    table = _processes()
+    cwds = _working_dirs()
+    found = {}
+    for pid, (_ppid, command) in table.items():
+        if pid == me or pid in already:
+            continue
+        ancestor, seen = table.get(pid, (0, ""))[0], set()
+        while ancestor and ancestor != me and ancestor not in seen:
+            seen.add(ancestor)
+            ancestor = table.get(ancestor, (0, ""))[0]
+        cwd = cwds.get(pid, "")
+        if ancestor == me or cwd == root or cwd.startswith(root + os.sep):
+            where = os.path.relpath(cwd, root) if cwd.startswith(root) else cwd or "?"
+            found[pid] = f"pid {pid} in {where}: {command[:160]}"
+    return found
+
+
+def _survivors(session) -> list[str]:
+    import time
+
+    factory = getattr(session.config, "_tmp_path_factory", None)
+    if factory is None:
+        return []
+    root = os.path.realpath(factory.getbasetemp())
+    already = getattr(session.config, "_mm_already_running", set())
+    deadline = time.monotonic() + SURVIVOR_GRACE_SECONDS
+    left = suite_processes(root, os.getpid(), already)
+    while left and time.monotonic() < deadline:
+        time.sleep(0.2)
+        left = suite_processes(root, os.getpid(), already)
+    if not left:
+        return []
+    import signal
+
+    for pid in left:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    return [
+        "THE TEST RUN LEFT PROCESSES RUNNING (each folder names the test that left it;"
+        " they are now killed):",
+        *left.values(),
+    ]
 
 
 _REAL_POPEN_INIT = subprocess.Popen.__init__
@@ -504,6 +662,54 @@ def _no_command_center_in_test_homes(monkeypatch):
     from middle_manager import config
 
     monkeypatch.setenv(config.APP_SWITCH_ENV, "off")
+
+
+#: The longest Unix socket path macOS takes (``sun_path`` is 104 bytes, its NUL included).
+SOCKET_PATH_LIMIT = 103
+
+
+@pytest.fixture(autouse=True)
+def _no_fixed_port_and_no_long_socket_path(monkeypatch):
+    """No test binds a fixed TCP port, and no socket path is too long to bind.
+
+    Tests run side by side in xdist workers: a fixed port (the Command Center's
+    7717 above all, which a person's own app holds) collides with a neighbour or
+    with the person. Port 0 lets the system choose. A worker's temp folder is
+    deeper than a serial run's, so a socket made under it can pass the macOS
+    limit; that fails here, by name, instead of as an obscure bind error.
+    """
+    import socket
+
+    real_bind = socket.socket.bind
+
+    def bind(self, address):
+        if self.family in (socket.AF_INET, socket.AF_INET6) and address[1] != 0:
+            raise AssertionError(f"a test bound the fixed port {address[1]}; bind port 0")
+        if self.family == socket.AF_UNIX and isinstance(address, str | bytes):
+            size = len(os.fsencode(address))
+            assert size <= SOCKET_PATH_LIMIT, f"socket path of {size} bytes: {address!r}"
+        return real_bind(self, address)
+
+    monkeypatch.setattr(socket.socket, "bind", bind)
+
+
+def kill_if_still(pid: int | None, started: str | None, sig=None, *, group: bool = False) -> bool:
+    """Signal ``pid`` (its group, with ``group``) only while it is the process the test started.
+
+    ``started`` is its start time, read with ``procs.process_started`` when the test
+    learned the pid. A process that has exited may have its pid reused by another
+    xdist worker's process; that one is never signalled. Returns whether it was.
+    """
+    import signal
+
+    from middle_manager.supervisor import procs
+
+    if not pid or not started or procs.process_started(pid) != started:
+        return False
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        (os.killpg if group else os.kill)(pid, signal.SIGKILL if sig is None else sig)
+        return True
+    return False
 
 
 @pytest.fixture
