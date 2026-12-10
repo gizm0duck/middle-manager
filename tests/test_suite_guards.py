@@ -262,6 +262,129 @@ def test_a_module_that_misses_more_fails_and_one_that_misses_less_is_noted() -> 
     assert any("c.py: new" in n for n in notes)
 
 
+def test_in_the_fast_suite_a_new_module_misses_nothing_and_a_dropped_one_is_named() -> None:
+    baseline = {"middle_manager/a.py": _module(3, 1), "middle_manager/gone.py": _module(0, 0)}
+    current = {
+        "middle_manager/a.py": _module(3, 1),
+        "middle_manager/new.py": _module(1, 0),
+        "middle_manager/whole.py": _module(0, 0),
+    }
+    failures, notes = coverage_check.compare(baseline, current, new_must_miss_nothing=True)
+    assert len(failures) == 1 and failures[0].startswith("middle_manager/new.py: new, 1 lines")
+    assert any(n.startswith("middle_manager/whole.py: new") for n in notes)
+    assert any(n.startswith("middle_manager/gone.py: dropped out of the report") for n in notes)
+    # The full suite only notes a new module.
+    failures, _notes = coverage_check.compare(baseline, current)
+    assert failures == []
+
+
+def _suite(collected, **modules):
+    return {"collected": collected, "modules": modules}
+
+
+def _baseline(**suites):
+    return {"suites": suites}
+
+
+def test_the_ratchet_fails_a_baseline_lowered_against_the_merge_base() -> None:
+    old = _baseline(
+        full=_suite(
+            10, **{"middle_manager/a.py": _module(3, 1), "middle_manager/b.py": _module(2, 2)}
+        ),
+        fast=_suite(8, **{"middle_manager/a.py": _module(5, 2)}),
+    )
+    new = _baseline(
+        full=_suite(9, **{"middle_manager/a.py": _module(4, 1)}),
+        fast=_suite(
+            8, **{"middle_manager/a.py": _module(5, 3), "middle_manager/c.py": _module(1, 0)}
+        ),
+    )
+    failures, _notes = coverage_check.ratchet(old, new, set())
+    assert sorted(failures) == [
+        "fast middle_manager/a.py: 3 branches missed, merge base 2",
+        "fast middle_manager/c.py: new with 1 lines and 0 branches missed",
+        "full collected 9, merge base 10",
+        "full middle_manager/a.py: 4 lines missed, merge base 3",
+        "full middle_manager/b.py: no longer in the baseline",
+    ]
+
+
+def test_the_ratchet_passes_an_unchanged_or_better_baseline_and_a_new_full_module() -> None:
+    old = _baseline(full=_suite(10, **{"middle_manager/a.py": _module(3, 1)}))
+    new = _baseline(
+        full=_suite(
+            12, **{"middle_manager/a.py": _module(1, 1), "middle_manager/n.py": _module(4, 4)}
+        )
+    )
+    assert coverage_check.ratchet(old, new, set()) == ([], [])
+    assert coverage_check.ratchet(None, new, set())[0] == []
+    assert coverage_check.ratchet(old, _baseline(), set())[0] == ["full: the baseline was removed"]
+
+
+def test_only_what_the_pull_request_names_may_be_lowered() -> None:
+    old = _baseline(full=_suite(10, **{"middle_manager/a.py": _module(3, 1)}))
+    new = _baseline(full=_suite(9, **{"middle_manager/a.py": _module(4, 2)}))
+    allowed = {("full", "middle_manager/a.py"), ("full", "collected")}
+    failures, notes = coverage_check.ratchet(old, new, allowed)
+    assert failures == []
+    assert sum("allowed by coverage-lowered.txt" in n for n in notes) == 3
+    # An entry naming another suite allows nothing here.
+    failures, _notes = coverage_check.ratchet(old, new, {("fast", "middle_manager/a.py")})
+    assert len(failures) == 3
+
+
+def test_the_lowered_list_is_read_strictly_and_only_new_entries_count() -> None:
+    text = "# a comment\n\nfull middle_manager/a.py moved to b.py, tested there\n"
+    assert coverage_check.read_lowered(text) == {("full", "middle_manager/a.py")}
+    for bad in ("full middle_manager/a.py\n", "slow middle_manager/a.py reason\n"):
+        with pytest.raises(SystemExit):
+            coverage_check.read_lowered(bad)
+    later = text + "fast collected test_x removed; test_y checks it\n"
+    assert coverage_check.added_lowered(text, later) == {("fast", "collected")}
+    assert coverage_check.added_lowered(later, later) == set()
+    assert coverage_check.added_lowered(None, text) == {("full", "middle_manager/a.py")}
+
+
+def test_a_pull_request_that_rewrites_the_baseline_worse_fails_until_it_names_it(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+
+    repo = Path(make_git_repo(tmp_path / "repo"))
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+    baseline = repo / "tests" / "coverage-baseline.json"
+    lowered = repo / "tests" / "coverage-lowered.txt"
+    baseline.parent.mkdir()
+    baseline.write_text(
+        json.dumps(_baseline(full=_suite(10, **{"middle_manager/a.py": _module(3, 1)})))
+    )
+    lowered.write_text("# header only\n")
+    git("add", ".")
+    git("commit", "-qm", "baseline")
+    git("checkout", "-qb", "pr")
+    baseline.write_text(
+        json.dumps(_baseline(full=_suite(10, **{"middle_manager/a.py": _module(5, 1)})))
+    )
+    git("commit", "-qam", "a worse baseline")
+    monkeypatch.setattr(coverage_check, "ROOT", repo)
+    monkeypatch.setattr(coverage_check, "BASELINE", baseline)
+    monkeypatch.setattr(coverage_check, "LOWERED", lowered)
+
+    failures, notes = coverage_check.run_ratchet("main")
+    assert failures == ["full middle_manager/a.py: 5 lines missed, merge base 3"]
+
+    lowered.write_text("# header only\nfull middle_manager/a.py split out of a.py; see the table\n")
+    git("commit", "-qam", "name it")
+    failures, notes = coverage_check.run_ratchet("main")
+    assert failures == [] and any("allowed by" in n for n in notes)
+
+    with pytest.raises(SystemExit):
+        coverage_check.run_ratchet("no-such-ref")
+
+
 def test_only_the_checkouts_own_files_are_measured_modules() -> None:
     assert coverage_check.module_name("src/middle_manager/supervisor/core.py") == (
         "middle_manager/supervisor/core.py"

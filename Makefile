@@ -1,7 +1,7 @@
 # Middle Manager control-plane developer targets.
 # All Python runs go through uv, respecting versions pinned by pyproject/uv.lock.
 
-.PHONY: help hooks fmt lint test test-fast test-serial test-timing test-live coverage coverage-fast coverage-baseline coverage-data probe clean contribution-check
+.PHONY: help hooks fmt lint test test-fast test-serial test-timing test-live coverage coverage-fast coverage-ratchet coverage-baseline coverage-data probe clean contribution-check
 
 help:
 	@echo "Targets:"
@@ -15,6 +15,7 @@ help:
 	@echo "  make test-timing  make test with per-test times and per-file totals in build/test-reports"
 	@echo "  make coverage   make test under coverage, checked against tests/coverage-baseline.json"
 	@echo "  make coverage-fast  The same for make test-fast"
+	@echo "  make coverage-ratchet  The committed coverage baseline against the merge base's (no tests run)"
 	@echo "  make test-live  Run opt-in live probe tests (spawns Claude/Codex)"
 	@echo "  make probe      Run the live interrupt/resume probe matrix into .mm/provider-capabilities.json (machine-local)"
 
@@ -54,6 +55,7 @@ contribution-check:
 		echo "UV_PROJECT_ENVIRONMENT=$(MIN_PYTHON_ENV) uv run --python $(MIN_PYTHON) pytest -q $(MIN_PYTHON_TESTS)"; \
 		UV_PROJECT_ENVIRONMENT=$(MIN_PYTHON_ENV) uv run --python $(MIN_PYTHON) pytest -q $(MIN_PYTHON_TESTS); \
 	fi
+	$(MAKE) --no-print-directory coverage-ratchet
 	./bin/mm hygiene check --range $(BASE)..HEAD
 	gitleaks git --log-opts="$(BASE)..HEAD" --redact --no-banner
 	@echo "contribution-check: passed for $$(git rev-parse --short HEAD) against $(BASE)"
@@ -117,17 +119,25 @@ test-timing:
 # Line and branch coverage of src/middle_manager in the test processes and every
 # Python process they start (pyproject's [tool.coverage.run]), checked per module
 # against tests/coverage-baseline.json: missed lines and missed branches never
-# rise, and the number of tests collected never falls. The check runs even when a
-# test failed, and the target then fails. Never part of `make test`.
+# rise, and the number of tests collected never falls; in the fast suite a module
+# the baseline does not have misses nothing. The ratchet (coverage-ratchet) runs
+# too. The check runs even when a test failed, and the target then fails. Never
+# part of `make test`.
 coverage:
 	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=full || rc=$$?; \
 	uv run python tests/tools/coverage_check.py check full $(COVERAGE_DIR)/full/coverage.json \
-		|| rc=1; exit $$rc
+		--base $(BASE) || rc=1; exit $$rc
 
 coverage-fast:
 	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=fast || rc=$$?; \
 	uv run python tests/tools/coverage_check.py check fast $(COVERAGE_DIR)/fast/coverage.json \
-		|| rc=1; exit $$rc
+		--base $(BASE) || rc=1; exit $$rc
+
+# The committed baseline against the one at the merge base with BASE: no module
+# misses more, no suite collects fewer tests, except where this pull request adds
+# an entry to tests/coverage-lowered.txt. Runs no tests.
+coverage-ratchet:
+	uv run python tests/tools/coverage_check.py ratchet --base $(BASE)
 
 # Measures SUITE RUNS times, in one process unless WORKERS says otherwise, and
 # writes its baseline: per module the most lines and branches any run missed,

@@ -163,7 +163,12 @@ machine's processes) carries `@pytest.mark.serial`. A test binds port 0, never a
 fixed port, and signals only a process it started. A change that removes tests
 or code a test covered runs `make coverage` (and `make coverage-fast`): missed
 lines and branches per module never rise, and a lower test count names, in the
-pull request, the test that now checks each removed one's behaviour.
+pull request, the test that now checks each removed one's behaviour. A new module
+misses nothing in `make coverage-fast`. A rewritten `tests/coverage-baseline.json`
+is held to the one at the merge base (`make coverage-ratchet`, part of
+`make contribution-check`): anything it lowers needs an entry the pull request
+adds to `tests/coverage-lowered.txt` (suite, module or `collected`, reason), and
+the same entry in the pull request's table.
 
 ## Reviewing someone else's pull request
 
