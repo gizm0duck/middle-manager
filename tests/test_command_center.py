@@ -1020,7 +1020,9 @@ def test_the_full_reply_loop(app, conn, capsys) -> None:
     assert wake.pending(conn) == [] and inbox.open_items(conn) == []
     body = _get(app, "/replies/m1").body
     assert ">Sent</p>" in body
-    assert "m1" not in _get(app, "/replies").body.split("cc-list")[-1]
+    # The list links an open item as /replies/<id>; a bare "m1" can also turn up
+    # in the page's random session token (it did, once in a serial run).
+    assert "/replies/m1" not in _get(app, "/replies").body
 
 
 def test_mentions_render_as_names_and_unknown_ones_as_ids() -> None:
