@@ -335,7 +335,6 @@ def test_an_owed_check_that_finds_nothing_says_so_once(server, source_repo, monk
 # ---- a superseded turn, and a resume's sync --------------------------------- #
 
 
-@pytest.mark.serial
 @pytest.mark.integration
 def test_a_superseded_turn_is_checked_too(server, source_repo, monkeypatch):
     """A steer retires the turn; what it did on the forge is read before the next turn starts."""
@@ -343,9 +342,16 @@ def test_a_superseded_turn_is_checked_too(server, source_repo, monkeypatch):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
     assert client.resume_task(task_id, "HOLD:30")["ok"]
+    # The push below is the held turn's own only once that turn has read the forge
+    # at launch and started its worker. A row that is still `starting` has done
+    # neither: steered then, under load, the turn is retired before it starts and
+    # the push is read by the next turn's launch instead.
     deadline = time.monotonic() + 20
-    while not store.live_runners_for_task(init_db(), task_id):
-        assert time.monotonic() < deadline
+    while not any(
+        row["status"] == "running" and row["pid"]
+        for row in store.live_runners_for_task(init_db(), task_id)
+    ):
+        assert time.monotonic() < deadline, "the held turn's worker never started"
         time.sleep(0.05)
     mine = _commit(task["worktree_path"], "mine.txt")
     _bypass(task["worktree_path"], source_repo, f"{mine}:refs/heads/{task['branch']}")
