@@ -139,17 +139,21 @@ coverage-fast:
 coverage-ratchet:
 	uv run python tests/tools/coverage_check.py ratchet --base $(BASE)
 
-# Measures SUITE RUNS times, in one process unless WORKERS says otherwise, and
-# writes its baseline: per module the most lines and branches any run missed,
-# so a line that only some runs reach never fails the check.
+# Measures SUITE in the mode the gate runs: RUNS parallel runs (WORKERS workers)
+# and one in a single process, and writes its baseline from all of them. Per
+# module it is what ANY run missed, so a line only some runs reach never fails
+# the check; those lines are listed as varying. The fast suite refuses to write
+# a baseline while anything varies between its runs.
 coverage-baseline:
 	@for i in $$(seq $(RUNS)); do \
 		$(MAKE) --no-print-directory coverage-data SUITE=$(SUITE) \
-			COVERAGE_DIR=$(COVERAGE_DIR)/baseline-$$i WORKERS=$(if $(filter auto,$(WORKERS)),0,$(WORKERS)) \
-			|| exit $$?; \
+			COVERAGE_DIR=$(COVERAGE_DIR)/baseline-$$i || exit $$?; \
 	done
+	@$(MAKE) --no-print-directory coverage-data SUITE=$(SUITE) \
+		COVERAGE_DIR=$(COVERAGE_DIR)/baseline-serial WORKERS=0
 	uv run python tests/tools/coverage_check.py baseline $(SUITE) \
-		$$(for i in $$(seq $(RUNS)); do echo $(COVERAGE_DIR)/baseline-$$i/$(SUITE)/coverage.json; done)
+		$$(for i in $$(seq $(RUNS)); do echo $(COVERAGE_DIR)/baseline-$$i/$(SUITE)/coverage.json; done) \
+		$(COVERAGE_DIR)/baseline-serial/$(SUITE)/coverage.json
 
 # The coverage data of one SUITE run (full: make test; fast: make test-fast).
 coverage-data: export COVERAGE_FILE = $(abspath $(COVERAGE_DIR)/$(SUITE))/.coverage

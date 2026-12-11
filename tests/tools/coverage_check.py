@@ -22,10 +22,15 @@ suite, a module (or ``collected``) and the reason; entries that were already the
 at the merge base allow nothing. `check` runs the ratchet too, and
 `make contribution-check` runs it on its own (no tests run).
 
-The baseline is the lowest of several runs: per module the most lines and
-branches any run missed, with the lines that some runs reached and others did not
-listed under ``varies`` so a pull request can name them. Run it with
-`make coverage-baseline SUITE=full|fast` (three runs, one process each).
+The baseline is measured in the mode the gate runs: `make coverage-baseline
+SUITE=full|fast` makes three parallel runs and one in a single process. For the
+full suite it is, per module, the lines and the branches missed in ANY of those
+runs (their union), and the lines and branches some runs reached and others did
+not are listed under ``varies`` and ``varies_branches``: the worklist of lines
+whose coverage depends on timing. The cost of the union: in a module with N such
+lines, a real loss of up to N lines can hide in the full suite. The fast suite is
+exact: its baseline is not written while any line or branch varies between its
+runs, and the ratchet compares exact counts.
 """
 
 from __future__ import annotations
@@ -76,6 +81,7 @@ def read_report(path: Path) -> dict[str, dict]:
             "branches": summary.get("num_branches", 0),
             "missed_branches": summary.get("missing_branches", 0),
             "missing": sorted(entry.get("missing_lines", [])),
+            "missing_branches": sorted(tuple(b) for b in entry.get("missing_branches", [])),
         }
     return modules
 
@@ -100,23 +106,36 @@ def count_from(output: str) -> int:
     return int(match.group(1))
 
 
-def make_baseline(reports: list[dict[str, dict]]) -> tuple[dict[str, dict], dict[str, list]]:
-    """The lowest of several runs per module, and the lines that came and went."""
+def make_baseline(
+    reports: list[dict[str, dict]],
+) -> tuple[dict[str, dict], dict[str, list], dict[str, list]]:
+    """Per module, what ANY run missed (the union), and what came and went.
+
+    Returns ``(modules, varies, varies_branches)``: the counts of lines and branches
+    missed in at least one run, and per module the lines and the branches that
+    some runs reached and others missed. A module missing from a run counts as
+    varying with nothing to name.
+    """
     modules: dict[str, dict] = {}
     varies: dict[str, list[int]] = {}
+    varies_branches: dict[str, list[list[int]]] = {}
     for name in sorted(set().union(*reports)):
         runs = [r[name] for r in reports if name in r]
+        lines = [set(r["missing"]) for r in runs]
+        arcs = [set(map(tuple, r.get("missing_branches", []))) for r in runs]
         modules[name] = {
             "statements": max(r["statements"] for r in runs),
-            "missed_lines": max(r["missed_lines"] for r in runs),
+            "missed_lines": len(set().union(*lines)),
             "branches": max(r["branches"] for r in runs),
-            "missed_branches": max(r["missed_branches"] for r in runs),
+            "missed_branches": len(set().union(*arcs)),
         }
-        missing = [set(r["missing"]) for r in runs]
-        changing = sorted(set().union(*missing) - set.intersection(*missing))
+        changing = sorted(set().union(*lines) - set.intersection(*lines))
+        changing_arcs = sorted(set().union(*arcs) - set.intersection(*arcs))
         if changing or len(runs) < len(reports):
             varies[name] = changing
-    return modules, varies
+        if changing_arcs:
+            varies_branches[name] = [list(a) for a in changing_arcs]
+    return modules, varies, varies_branches
 
 
 def compare(
@@ -305,12 +324,22 @@ def check_ratchet(base: str) -> int:
 
 
 def write_baseline(suite: str, reports: list[Path]) -> int:
-    modules, varies = make_baseline([read_report(r) for r in reports])
+    modules, varies, varies_branches = make_baseline([read_report(r) for r in reports])
+    if suite == "fast" and (varies or varies_branches):
+        # The fast suite is exact: a line it reaches only sometimes is fixed with a
+        # test that reaches it on purpose, never absorbed into its baseline.
+        print("the fast baseline is not written: these vary between its runs")
+        for name, lines in varies.items():
+            print(f"  {name} lines {lines}")
+        for name, arcs in varies_branches.items():
+            print(f"  {name} branches {arcs}")
+        return 1
     data = _load()
     data["about"] = (
-        "Per module of src/middle_manager: the most lines and branches any baseline run"
-        " missed, and the tests collected. Written by `make coverage-baseline`, checked by"
-        " `make coverage` and `make coverage-fast` (tests/tools/coverage_check.py)."
+        "Per module of src/middle_manager: the lines and branches missed in any baseline"
+        " run (three parallel, one in a single process), the tests collected, and what"
+        " came and went between the runs. Written by `make coverage-baseline`, checked"
+        " by `make coverage` and `make coverage-fast` (tests/tools/coverage_check.py)."
     )
     data["suites"][suite] = {
         "selection": SELECTIONS[suite],
@@ -319,12 +348,15 @@ def write_baseline(suite: str, reports: list[Path]) -> int:
         "collected": collected(suite),
         "modules": modules,
         "varies": varies,
+        "varies_branches": varies_branches,
     }
     data["suites"] = dict(sorted(data["suites"].items()))
     BASELINE.write_text(json.dumps(data, indent=1, sort_keys=False) + "\n")
     print(f"wrote the {suite} baseline: {len(modules)} modules, {len(reports)} runs")
     for name, lines in varies.items():
         print(f"  varies between runs: {name} lines {lines}")
+    for name, arcs in varies_branches.items():
+        print(f"  varies between runs: {name} branches {arcs}")
     return 0
 
 

@@ -227,26 +227,69 @@ def test_a_process_left_running_by_a_worker_fails_the_run_names_the_test_and_is_
 # --------------------------------------------------------------------------- #
 
 
-def _module(missed_lines, missed_branches, missing=()):
+def _module(missed_lines, missed_branches, missing=(), missing_branches=()):
     return {
         "statements": 100,
         "missed_lines": missed_lines,
         "branches": 40,
         "missed_branches": missed_branches,
         "missing": list(missing),
+        "missing_branches": [tuple(b) for b in missing_branches],
     }
 
 
-def test_the_baseline_is_the_most_any_run_missed_and_names_the_lines_that_varied() -> None:
+def test_the_baseline_is_what_any_run_missed_and_names_what_varied() -> None:
     runs = [
-        {"middle_manager/a.py": _module(3, 1, [5, 6, 9])},
-        {"middle_manager/a.py": _module(2, 2, [5, 6])},
-        {"middle_manager/a.py": _module(2, 1, [5, 6])},
+        {"middle_manager/a.py": _module(3, 1, [5, 6, 9], [(5, 6)])},
+        {"middle_manager/a.py": _module(3, 1, [5, 6, 12], [(7, 8)])},
+        {"middle_manager/a.py": _module(2, 1, [5, 6], [(5, 6)])},
     ]
-    modules, varies = coverage_check.make_baseline(runs)
-    assert modules["middle_manager/a.py"]["missed_lines"] == 3
+    modules, varies, varies_branches = coverage_check.make_baseline(runs)
+    # The union: lines 5, 6, 9 and 12, branches 5->6 and 7->8; no single run missed as much.
+    assert modules["middle_manager/a.py"]["missed_lines"] == 4
     assert modules["middle_manager/a.py"]["missed_branches"] == 2
-    assert varies == {"middle_manager/a.py": [9]}
+    assert varies == {"middle_manager/a.py": [9, 12]}
+    assert varies_branches == {"middle_manager/a.py": [[5, 6], [7, 8]]}
+
+
+def test_a_baseline_from_runs_that_agree_names_nothing() -> None:
+    same = _module(2, 1, [5, 6], [(5, 6)])
+    modules, varies, varies_branches = coverage_check.make_baseline(
+        [{"middle_manager/a.py": same}, {"middle_manager/a.py": same}]
+    )
+    assert modules["middle_manager/a.py"]["missed_lines"] == 2
+    assert varies == {} and varies_branches == {}
+
+
+def test_the_fast_baseline_is_not_written_while_its_runs_disagree(tmp_path, monkeypatch) -> None:
+    import json
+
+    reports = []
+    for i, (lines, arcs) in enumerate([([5], []), ([5], [[7, 8]])]):
+        report = tmp_path / f"r{i}.json"
+        entry = {
+            "summary": {
+                "num_statements": 10,
+                "missing_lines": len(lines),
+                "num_branches": 4,
+                "missing_branches": len(arcs),
+            },
+            "missing_lines": lines,
+            "missing_branches": arcs,
+        }
+        report.write_text(json.dumps({"files": {"src/middle_manager/a.py": entry}}))
+        reports.append(report)
+    baseline = tmp_path / "coverage-baseline.json"
+    monkeypatch.setattr(coverage_check, "BASELINE", baseline)
+    monkeypatch.setattr(coverage_check, "collected", lambda suite: 7)
+
+    assert coverage_check.write_baseline("fast", reports) == 1
+    assert not baseline.exists()
+    assert coverage_check.write_baseline("full", reports) == 0
+    written = json.loads(baseline.read_text())["suites"]["full"]
+    assert written["modules"]["middle_manager/a.py"]["missed_branches"] == 1
+    assert written["varies_branches"] == {"middle_manager/a.py": [[7, 8]]}
+    assert written["runs"] == 2 and written["collected"] == 7
 
 
 def test_a_module_that_misses_more_fails_and_one_that_misses_less_is_noted() -> None:

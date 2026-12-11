@@ -168,7 +168,12 @@ misses nothing in `make coverage-fast`. A rewritten `tests/coverage-baseline.jso
 is held to the one at the merge base (`make coverage-ratchet`, part of
 `make contribution-check`): anything it lowers needs an entry the pull request
 adds to `tests/coverage-lowered.txt` (suite, module or `collected`, reason), and
-the same entry in the pull request's table.
+the same entry in the pull request's table. The full baseline counts what any of
+its runs missed (three parallel, one in a single process), so in a module with N
+lines whose coverage depends on timing, a real loss of up to N lines can hide
+there; the fast suite and the ratchet are exact. A line whose coverage depends on
+timing gets a test that reaches it on purpose; the baseline is never raised for
+it.
 
 ## Reviewing someone else's pull request
 
