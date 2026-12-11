@@ -233,6 +233,50 @@ def test_closing_stops_a_worker_that_outlived_a_supervisor_restart(
 
 
 @pytest.mark.integration
+def test_a_killed_worker_still_alive_at_the_first_look_is_looked_at_again(
+    server, orphan_worker, monkeypatch
+):
+    """After the kill, a group that has not died yet is waited for, not taken as gone.
+
+    The first look after SIGKILL usually finds the group gone already; on a loaded
+    machine it can still find it alive, and the stop then waits and looks again.
+    That look is made to see the group alive once, so the wait runs every time.
+    """
+    from middle_manager.supervisor import core
+
+    srv, client = server
+    monkeypatch.setattr(srv.supervisor, "STOP_DRAIN_SECONDS", 0.5)
+    real_signal, real_alive = core._signal_group, core._worker_group_alive
+    killed: list[int] = []
+    looks_after_kill: list[int] = []
+
+    def signal_group(pid, *, runner_signal):
+        real_signal(pid, runner_signal=runner_signal)
+        if runner_signal == "kill":
+            killed.append(pid)
+
+    def alive(pid):
+        if killed:
+            looks_after_kill.append(pid)
+            if len(looks_after_kill) == 1:
+                return True  # the kill has not landed yet
+        return real_alive(pid)
+
+    monkeypatch.setattr(core, "_signal_group", signal_group)
+    monkeypatch.setattr(core, "_worker_group_alive", alive)
+    proc = orphan_worker(ignore_interrupt=True)
+    task_id = _task_with_runner(proc.pid)
+
+    res = lifecycle.close_task(task_id, "user cancelled")
+
+    assert killed == [proc.pid]
+    assert res["worker"]["killed"] is True and res["worker"]["stopped"] is True
+    assert len(looks_after_kill) >= 2, "the stop looked again after finding the group alive"
+    _wait_for(lambda: proc.poll() is not None, timeout=5)
+    assert _status(task_id) == "closed"
+
+
+@pytest.mark.integration
 def test_a_dead_workers_reused_pid_is_never_signalled(server, orphan_worker):
     """A pid that no longer leads its own process group is not the worker any more."""
     import os
