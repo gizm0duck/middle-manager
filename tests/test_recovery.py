@@ -117,6 +117,47 @@ def test_reconcile_marks_vanished_runner(mm_home, source_repo) -> None:
     assert "error" in kinds
 
 
+@pytest.mark.parametrize("another_mark_won", [False, True])
+def test_an_orphan_whose_task_moved_on_is_closed_and_its_forge_compared_once(
+    mm_home, monkeypatch, another_mark_won
+) -> None:
+    """Reconcile meets a gone worker's row after its task has moved on.
+
+    The needs_recovery mark is refused (the task is no longer running), so the row
+    is closed as orphaned, nothing is said, and the forge is compared for the
+    turn. When another mark closed the row first, this one closes nothing and
+    compares nothing. Which of these a reconcile meets depends on timing in a real
+    run; here each is made to happen.
+    """
+    from middle_manager.supervisor import core
+
+    conn = init_db()
+    run_id = store.create_run(conn, "obj")
+    task_id = store.add_task(conn, run_id=run_id, title="t")
+    store.set_task_status(conn, task_id, "worker_done")
+    # No pid: the worker is provably gone.
+    store.register_runner(conn, runner_id="r1", task_id=task_id, provider="fake")
+    store.update_runner(conn, "r1", status="running")
+    compared: list[int] = []
+    monkeypatch.setattr(core, "_forge_after_orphan", lambda c, t: compared.append(t))
+    real_end_turn = store.end_turn
+
+    def end_turn(c, **kwargs):
+        if another_mark_won:
+            c.execute("UPDATE runners SET status = 'orphaned' WHERE id = ?", (kwargs["runner_id"],))
+            c.commit()
+        return real_end_turn(c, **kwargs)
+
+    monkeypatch.setattr(store, "end_turn", end_turn)
+
+    assert Supervisor().mark_orphans() == []
+
+    assert store.get_runner(conn, "r1")["status"] == "orphaned"
+    assert store.get_task(conn, task_id)["status"] == "worker_done"
+    assert compared == ([] if another_mark_won else [task_id])
+    assert "error" not in [e["kind"] for e in store.events_after(conn, run_id, 0)]
+
+
 @pytest.mark.parametrize(
     "recorded,installed,drift", [("2.1.251", "2.1.251", False), ("2.1.251", "2.2.0", True)]
 )
