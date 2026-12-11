@@ -782,22 +782,60 @@ def _claude_only() -> dict:
     return {"harnesses": [harness], "requirements": [], "companions": []}
 
 
-def _committed(path: str) -> dict:
-    """The file as this checkout's HEAD commits it, whatever a local edit has made of it.
+def _committed(path: str, root: Path = ROOT) -> dict:
+    """The file as the tree's HEAD commits it, whatever a local edit has made of it.
 
     `mm setup` writes a person's own status line into the checkout's
     .claude/settings.json, so the working copy is theirs; what the repository
-    wires is what it commits.
+    wires is what it commits. HEAD is read only when ``root`` is itself the top of
+    a repository: git looks no higher than ``root`` (the ceiling is its parent), so
+    a tree that is not a repository (an exported copy) never reads the file of a
+    repository around it. Such a tree has only the file on disk, and that is read.
     """
-    proc = subprocess.run(
-        ["git", "show", f"HEAD:{path}"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-        env={k: v for k, v in os.environ.items() if k != "GIT_CEILING_DIRECTORIES"},
-    )
-    return json.loads(proc.stdout)
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)}
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True, check=False, env=env
+        )
+
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode == 0 and Path(top.stdout.strip()).resolve() == root.resolve():
+        shown = git("show", f"HEAD:{path}")
+        shown.check_returncode()
+        return json.loads(shown.stdout)
+    return json.loads((root / path).read_text())
+
+
+def test_the_committed_file_is_heads_in_a_repository_and_the_disks_anywhere_else(
+    tmp_path,
+) -> None:
+    from conftest import make_git_repo
+
+    def write(root: Path, value: str) -> None:
+        (root / ".claude").mkdir(parents=True, exist_ok=True)
+        (root / ".claude" / "settings.json").write_text(json.dumps({"from": value}))
+
+    def git(root: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    # A repository: HEAD's version, not the local edit.
+    repo = Path(make_git_repo(tmp_path / "repo"))
+    write(repo, "head")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "settings")
+    write(repo, "local edit")
+    assert _committed(".claude/settings.json", repo) == {"from": "head"}
+
+    # A plain folder: the file on disk.
+    plain = tmp_path / "plain"
+    write(plain, "disk")
+    assert _committed(".claude/settings.json", plain) == {"from": "disk"}
+
+    # A folder inside another repository: its own file, never the outer one's.
+    inner = repo / "exported"
+    write(inner, "inner disk")
+    assert _committed(".claude/settings.json", inner) == {"from": "inner disk"}
 
 
 def test_the_repository_wires_every_hook_for_both_harnesses() -> None:
