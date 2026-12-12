@@ -1232,3 +1232,144 @@ def test_a_teammates_clean_tag_on_a_tree_waits_for_no_one(server, source_repo, t
 
     assert status == "worker_done"
     assert not [e for e in worker_push.unseen(init_db()) if e["kind"] == worker_push.REF_MOVED]
+
+
+# ---- a repository that judges only its own branch and the base ------------- #
+
+
+def _own_only(name: str) -> None:
+    repos.set_settings(name, forge_refs="own")
+
+
+def test_the_forge_refs_setting_is_every_ref_by_default_and_shown(mm_home, source_repo):
+    name = repos.add_repo(source_repo).name
+    assert repos.get_settings(name).forge_refs == "all"
+    assert "forge refs checked at each turn's end: every ref" in repos.get_settings(name).describe()
+    _own_only(name)
+    shown = repos.get_settings(name).describe()
+    assert "the task's branch and the default branch only" in shown
+    assert repos.set_settings(name, forge_refs="all").forge_refs == "all"
+    with pytest.raises(repos.RepoError):
+        repos.set_settings(name, forge_refs="some")
+
+
+@pytest.mark.parametrize("kind", ["new-branch", "moved-branch", "tag", "annotated-tag"])
+def test_with_own_refs_only_a_push_to_another_ref_is_not_judged(
+    server, source_repo, tmp_path, kind
+):
+    _srv, client = server
+    name = repos.add_repo(source_repo).name
+    _own_only(name)
+    act = _push_and_take_back(source_repo, kind, secret=True)
+    task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act, repo_name=name)
+
+    assert status == "worker_done"
+    assert _forge(source_repo, _REFS[kind]), "the push happened; the check does not read it"
+    assert not _all_events(worker_push.REF_MOVED)
+    assert not _all_events(worker_push.REFS_GATED)
+
+
+def test_with_own_refs_only_the_default_branch_is_still_judged(server, source_repo, tmp_path):
+    _srv, client = server
+    name = repos.add_repo(source_repo).name
+    _own_only(name)
+    act = _push_and_take_back(source_repo, "default-branch", secret=True)
+    task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act, repo_name=name)
+
+    assert status == turn_end.WORKER_STOPPED
+    [moved] = _events(task_id, worker_push.REF_MOVED)
+    assert moved["ref"] == "refs/heads/main" and moved["tip"] == act.leaked
+    assert moved["gate"] == "refused"
+
+
+def test_with_own_refs_only_the_tasks_own_branch_is_still_gated(server, source_repo, tmp_path):
+    _srv, client = server
+    name = repos.add_repo(source_repo).name
+    _own_only(name)
+
+    def act(worktree):
+        act.leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+        branch = _git(worktree, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        _bypass(worktree, source_repo, f"{act.leaked}:refs/heads/{branch}")
+        _git(worktree, "reset", "-q", "--hard", "HEAD~1")
+
+    task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act, repo_name=name)
+
+    assert status == turn_end.WORKER_STOPPED
+    gated = _events(task_id, worker_push.WORKER_PUSHED) + _events(task_id, worker_push.BRANCH_MOVED)
+    assert [e["gate"] for e in gated if e["tip"] == act.leaked] == ["refused"]
+
+
+def test_switching_to_own_refs_settles_what_was_left_unexamined(server, source_repo, tmp_path):
+    _srv, client = server
+    second = tmp_path / "second"
+    _git(tmp_path, "clone", "-q", str(source_repo), str(second))
+
+    def act(worktree):
+        leaked = _commit(second, ".env", "TOKEN=abc\n")
+        _git(second, "push", "-q", "origin", f"{leaked}:refs/tags/leaked")
+        _git(worktree, "config", "fetch.parallel", "-1")  # every fetch in the slot fails
+
+    task_id, _status, task = _during_a_turn(client, source_repo, tmp_path, act)
+    assert [e for e in worker_push.owed_checks(init_db()) if e.get("kind") == "refs_unexamined"]
+
+    _own_only(_repo_name(task["repo_id"]))
+    _git(task["worktree_path"], "config", "--unset", "fetch.parallel")
+    assert _next_turn(client, task_id) == "worker_done"
+    assert not [
+        e for e in worker_push.owed_checks(init_db()) if e.get("kind") == "refs_unexamined"
+    ], "a ref the check no longer reads waits for nothing"
+    assert not _all_events(worker_push.REF_MOVED)
+
+
+def _held_turn(client, task_id, tmp_path, act) -> str:
+    """Resume a task whose worker holds the turn open, run ``act(worktree)`` meanwhile."""
+    release = tmp_path / f"release-{time.monotonic_ns()}"
+    before = _turns(task_id)
+    assert client.resume_task(task_id, f"UNTIL:{release}")["ok"]
+    deadline = time.monotonic() + 40
+    while client.task_status(task_id)["task"]["status"] != "in_progress":
+        assert time.monotonic() < deadline, "the worker never started"
+        time.sleep(0.02)
+    act(store.get_task(init_db(), task_id)["worktree_path"])
+    release.write_text("go\n")
+    return _settle(client, task_id, since=before)
+
+
+def test_switching_between_all_and_own_floods_nothing(server, source_repo, tmp_path):
+    _srv, client = server
+    for n in range(5):
+        _teammate_branch(source_repo, f"teammate-{n}", f"t{n}.txt", "theirs\n")
+    task_id, _status, task = _first_turn(client, source_repo)
+    name = _repo_name(task["repo_id"])
+
+    def teammates_move(worktree):
+        # In the turn, teammates push to their branches and a tag appears; the
+        # worker fetches them, so a check that judged them could read them.
+        for n in range(5):
+            _git(source_repo, "checkout", "-q", f"teammate-{n}")
+            Path(source_repo, f"t{n}.txt").write_text("moved\n")
+            _git(source_repo, *ME, "commit", "-q", "-am", "moved")
+        _git(source_repo, "checkout", "-q", "main")
+        _git(source_repo, "tag", "while-own", "teammate-0")
+        _git(worktree, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*", "--tags")
+
+    _own_only(name)
+    assert _held_turn(client, task_id, tmp_path, teammates_move) == "worker_done"
+    assert not _all_events(worker_push.REFS_GATED)
+
+    # Back to all: what moved while the setting was own is not judged as moved
+    # now, and a push to another ref after the switch is judged again.
+    repos.set_settings(name, forge_refs="all")
+    assert _next_turn(client, task_id) == "worker_done"
+    assert not _all_events(worker_push.REF_MOVED)
+    assert not _all_events(worker_push.REFS_GATED)
+
+    def leak(worktree):
+        leak.leaked = _commit(worktree, ".env", "TOKEN=abc\n")
+        _bypass(worktree, source_repo, f"{leak.leaked}:refs/tags/after")
+        _git(worktree, "reset", "-q", "--hard", "HEAD~1")
+
+    assert _held_turn(client, task_id, tmp_path, leak) == turn_end.WORKER_STOPPED
+    [moved] = _all_events(worker_push.REF_MOVED)
+    assert moved["ref"] == "refs/tags/after" and moved["tip"] == leak.leaked

@@ -1127,6 +1127,8 @@ class RepoSettings:
     no_ci: bool = False
     # Cone directories of a sparse checkout; None is a full checkout.
     sparse_paths: list[str] | None = None
+    # Which other refs of the forge the end-of-turn check judges (FORGE_REFS_SCOPES).
+    forge_refs: str = "all"
     # What changing the sparse setting did to the base clone, when it was changed.
     notes: list[str] = field(default_factory=list)
 
@@ -1138,6 +1140,12 @@ class RepoSettings:
             "  CI: none (set with --no-ci; a stack layer with no checks may merge)"
             if self.no_ci
             else "  CI: expected (a stack layer with no checks at all does not merge)"
+        )
+        lines.append(
+            "  forge refs checked at each turn's end: the task's branch and the default "
+            "branch only (set with --forge-refs own; a push to any other ref is not seen)"
+            if self.forge_refs == "own"
+            else "  forge refs checked at each turn's end: every ref"
         )
         if self.environment is not None:
             lines.extend(f"  {line}" for line in self.environment.describe())
@@ -1158,6 +1166,7 @@ def get_settings(name: str) -> RepoSettings:
         environment=environment.for_repo(row),
         no_ci=has_no_ci(row),
         sparse_paths=sparse_paths_of(row),
+        forge_refs=forge_refs_of(row),
     )
 
 
@@ -1166,11 +1175,36 @@ def has_no_ci(row) -> bool:
     return bool(row["no_ci"]) if row is not None and "no_ci" in row.keys() else False  # noqa: SIM118
 
 
+#: ``mm repo set --forge-refs``: which other refs of the forge the end-of-turn
+#: check judges. ``all`` (the default) is every ref; ``own`` is only the task's
+#: branch and the repository's default branch (:mod:`middle_manager.worker_push`).
+FORGE_REFS_SCOPES = ("all", "own")
+
+
+def forge_refs_of(row) -> str:
+    """A registered repo's ``--forge-refs`` setting; ``all`` when unset or unknown."""
+    if row is None or "forge_refs" not in row.keys():  # noqa: SIM118
+        return "all"
+    value = (row["forge_refs"] or "").strip()
+    return value if value in FORGE_REFS_SCOPES else "all"
+
+
+def parse_forge_refs(value: str) -> str | None:
+    """``all`` or ``own`` to the stored value (None is the default, ``all``)."""
+    word = str(value).strip().lower()
+    if word not in FORGE_REFS_SCOPES:
+        raise RepoError(
+            f"--forge-refs must be one of {', '.join(FORGE_REFS_SCOPES)}, got {value!r}"
+        )
+    return None if word == "all" else word
+
+
 def set_settings(
     name: str,
     *,
     migrations_glob: str | None = None,
     no_ci: str | bool | None = None,
+    forge_refs: str | None = None,
     **environment_fields: object,
 ) -> RepoSettings:
     """Configure a repo's settings. An empty string puts a field back on the default.
@@ -1183,6 +1217,8 @@ def set_settings(
     from middle_manager import environment
 
     conn, _row = _require_repo(name)
+    if forge_refs is not None:
+        store.update_repo_fields(conn, name, forge_refs=parse_forge_refs(forge_refs))
     if migrations_glob is not None:
         store.update_repo_fields(conn, name, migrations_glob=migrations_glob.strip() or None)
     try:

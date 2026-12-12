@@ -371,11 +371,16 @@ def _cmd_repo(args: argparse.Namespace) -> int:
             asked = (
                 args.migrations_glob is not None
                 or args.no_ci is not None
+                or args.forge_refs is not None
                 or any(value is not None for value in changes.values())
             )
             settings = (
                 set_settings(
-                    args.name, migrations_glob=args.migrations_glob, no_ci=args.no_ci, **changes
+                    args.name,
+                    migrations_glob=args.migrations_glob,
+                    no_ci=args.no_ci,
+                    forge_refs=args.forge_refs,
+                    **changes,
                 )
                 if asked
                 else get_settings(args.name)
@@ -3422,6 +3427,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "this repository has no CI, so `mm stack merge` may land a layer with no checks "
             "at all (otherwise no checks means CI has not reported yet); `--no-ci no` clears it"
+        ),
+    )
+    rset.add_argument(
+        "--forge-refs",
+        dest="forge_refs",
+        choices=("all", "own"),
+        default=None,
+        help=(
+            "which other refs of the forge the end-of-turn check judges: all (the default) "
+            "or own, only the task's branch and the default branch, for a repository with "
+            "so many busy refs that judging every one takes too long; with own, a worker's "
+            "push to any other ref is not seen (its git still refuses the push)"
         ),
     )
     rset.add_argument(
