@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS repos (
     -- leased worktree materialize (an empty list is root files only). NULL: the
     -- whole repository, as before.
     sparse_paths TEXT,
+    -- Which other refs of the forge the end-of-turn check judges: 'own' is the
+    -- task's branch and the default branch only, for a repository whose every
+    -- ref is too many to judge. NULL: every ref, as before.
+    forge_refs TEXT,
     -- How fresh the base clone is (issue #147): how many commits its default
     -- branch was behind the remote tip at the last fetch (NULL: not counted,
     -- for example when a shallow clone's history cannot reach back that far),
@@ -824,6 +828,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "sparse_paths" not in repo_cols:
         # Sparse checkout for a large repository; unset is a full checkout.
         _add_column(conn, "ALTER TABLE repos ADD COLUMN sparse_paths TEXT")
+    if "forge_refs" not in repo_cols:
+        # Which other refs of the forge a check judges; unset judges every ref.
+        _add_column(conn, "ALTER TABLE repos ADD COLUMN forge_refs TEXT")
     for col, kind in (
         ("behind_count", "INTEGER"),
         ("fetched_at", "TEXT"),

@@ -57,7 +57,8 @@ told not to push, and their git refuses a push (`middle_manager.worker_push`): m
 pushes their lease branch at turn end and at delivery, through the secret-file gate,
 and at the end of every turn gates any tip of the task's branch on the forge that mm
 did not push, whoever pushed it, and every other branch or tag that moved,
-read from the forge (not a push to another repository); under `MM_WORKER` the only `mm` commands they can
+read from the forge (not a push to another repository; only the default branch
+on a repository set to `mm repo set <repo> --forge-refs own`); under `MM_WORKER` the only `mm` commands they can
 run are `mm progress`, `mm reflect` and `mm report`, for their own task.
 
 ## Operating discipline
