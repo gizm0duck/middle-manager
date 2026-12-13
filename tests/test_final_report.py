@@ -285,7 +285,9 @@ def _fake_forge(monkeypatch, head: str, calls: list) -> None:
     # the gate itself still runs.
     real_tips = file_gate.forge_tips
     monkeypatch.setattr(
-        file_gate, "forge_tips", lambda wt, _remote, branches: real_tips(wt, ".", branches)
+        file_gate,
+        "forge_tips",
+        lambda wt, _remote, branches, **kw: real_tips(wt, ".", branches, **kw),
     )
 
 

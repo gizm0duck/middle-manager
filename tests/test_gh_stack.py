@@ -666,7 +666,9 @@ def _deliverable(monkeypatch, fake: FakeGh, *, create_fails_as_existing: bool = 
     # the forge; the gate itself still runs.
     real_tips = file_gate.forge_tips
     monkeypatch.setattr(
-        file_gate, "forge_tips", lambda wt, _remote, branches: real_tips(wt, ".", branches)
+        file_gate,
+        "forge_tips",
+        lambda wt, _remote, branches, **kw: real_tips(wt, ".", branches, **kw),
     )
     return calls
 
