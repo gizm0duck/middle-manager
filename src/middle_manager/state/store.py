@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 
@@ -303,6 +305,16 @@ def dependencies_of(conn: sqlite3.Connection, task_id: int) -> list[int]:
 # --------------------------------------------------------------------------- #
 
 
+@dataclass(frozen=True)
+class NewEvent:
+    """An event written in the same transaction as the status it goes with."""
+
+    kind: str
+    payload: dict
+    run_id: int | None = None
+    task_id: int | None = None
+
+
 def append_event(
     conn: sqlite3.Connection,
     *,
@@ -311,6 +323,13 @@ def append_event(
     run_id: int | None = None,
     task_id: int | None = None,
 ) -> int:
+    event_id = _insert_event(conn, NewEvent(kind, payload, run_id, task_id))
+    conn.commit()
+    return event_id
+
+
+def _insert_event(conn: sqlite3.Connection, event: NewEvent) -> int:
+    """`append_event`'s insert, inside the caller's transaction (no commit)."""
     # The next seq is read inside the INSERT itself. A write statement holds the
     # database's write lock from its first step, so no other connection can take
     # the same number between the read and the write. Reading it in a separate
@@ -322,9 +341,15 @@ def append_event(
         SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ?
         FROM events WHERE run_id IS ?
         """,
-        (run_id, task_id, kind, json.dumps(payload), _now(), run_id),
+        (
+            event.run_id,
+            event.task_id,
+            event.kind,
+            json.dumps(event.payload),
+            _now(),
+            event.run_id,
+        ),
     )
-    conn.commit()
     return int(cur.lastrowid)
 
 
@@ -595,6 +620,7 @@ def end_turn(
     over: tuple[str, ...] = ("in_progress",),
     row_status: str = "exited",
     sole: bool = False,
+    events: Sequence[NewEvent] = (),
 ) -> bool:
     """Record a turn's ending status and close its runner row, in one transaction.
 
@@ -607,7 +633,34 @@ def end_turn(
     A task closed, cancelled, delivered or resumed meanwhile is left as it is,
     and False says so. The row is closed (``row_status``) in the same write, so
     no reader sees a finished task with a running row, or the reverse.
+
+    ``events`` are the ending's own events (`worker_stopped`, `worker_done`,
+    `question`, `error`): written in the same transaction, so a reader that sees
+    the status finds what it acts on beside it (a bare resume's reasons, the
+    question an answer answers). A lost compare-and-set writes none of them, and
+    a failure part way (an event that will not serialize, say) writes nothing
+    and leaves no transaction open to hold the database's write lock.
     """
+    try:
+        return _end_turn(
+            conn, task_id, runner_id, status, exit_code, over, row_status, sole, events
+        )
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _end_turn(
+    conn: sqlite3.Connection,
+    task_id: int,
+    runner_id: str | None,
+    status: str,
+    exit_code: int,
+    over: tuple[str, ...],
+    row_status: str,
+    sole: bool,
+    events: Sequence[NewEvent],
+) -> bool:
     marks = ",".join("?" for _ in over)
     sql = (
         f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status IN ({marks}) "
@@ -633,6 +686,8 @@ def end_turn(
     row = conn.execute("SELECT run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is not None:
         sync_run_status(conn, int(row["run_id"]))
+    for event in events:
+        _insert_event(conn, event)
     conn.commit()
     return True
 

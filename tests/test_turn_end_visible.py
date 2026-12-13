@@ -163,19 +163,53 @@ def test_a_stale_finishing_row_is_recoverable(team, held_turn_end, monkeypatch):
 def test_the_status_and_the_row_close_together(team, monkeypatch):
     sup, added = team
     seen = []
-    real = store.append_event
+    real = store._insert_event
 
-    def watch(conn, *, kind, payload, **k):
-        if kind == "worker_done":
-            row = store.task_runners(conn, payload["task_id"])[-1]
-            seen.append((store.get_task(conn, payload["task_id"])["status"], row["status"]))
-        return real(conn, kind=kind, payload=payload, **k)
+    def watch(conn, event):
+        if event.kind == "worker_done":
+            # Inside the ending's transaction: what it commits together, and what
+            # another connection sees until it commits (nothing of it yet).
+            task_id = event.payload["task_id"]
+            row = store.task_runners(conn, task_id)[-1]
+            seen.append((store.get_task(conn, task_id)["status"], row["status"]))
+            seen.append(("outside", _status(task_id)))
+        return real(conn, event)
 
-    monkeypatch.setattr(store, "append_event", watch)
+    monkeypatch.setattr(store, "_insert_event", watch)
     task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
     _wait_for(lambda: not sup._threads[task_id].is_alive() and _status(task_id) == "worker_done")
-    # No reader sees a finished task with a running row (to-do 915's cause).
-    assert seen == [("worker_done", "exited")]
+    # No reader sees a finished task with a running row (to-do 915's cause), nor a
+    # finished task without its `worker_done`: the three are one transaction.
+    assert seen == [("worker_done", "exited"), ("outside", "in_progress")]
+    assert len(_events(task_id, "worker_done")) == 1
+
+
+def test_an_ending_that_fails_part_way_writes_nothing_and_holds_no_lock(mm_home):
+    conn = init_db()
+    run_id = store.create_run(conn, "objective")
+    task_id = store.add_task(conn, run_id=run_id, title="ends")
+    store.set_task_status(conn, task_id, "in_progress")
+    store.register_runner(conn, runner_id="r-ends", task_id=task_id, provider="fake")
+    store.update_runner(conn, "r-ends", status="running")
+
+    with pytest.raises(TypeError):
+        store.end_turn(
+            conn,
+            task_id=task_id,
+            runner_id="r-ends",
+            status="worker_done",
+            exit_code=0,
+            events=[store.NewEvent("worker_done", {"task_id": task_id, "bad": object()})],
+        )
+
+    assert _status(task_id) == "in_progress"
+    assert _row(task_id)["status"] == "running"
+    assert _events(task_id, "worker_done") == []
+    # The failed write left no transaction open: another connection writes at once.
+    other = init_db()
+    other.execute("PRAGMA busy_timeout = 0")
+    store.set_task_status(other, task_id, "blocked")
+    assert _status(task_id) == "blocked"
 
 
 # --------------------------------------------------------------------------- #
@@ -573,14 +607,14 @@ def test_a_crash_in_a_runner_a_close_retired_is_not_a_failure(team, monkeypatch)
 
 def test_a_crash_after_the_turn_was_recorded_keeps_its_status(team, monkeypatch):
     sup, added = team
-    real = store.append_event
+    real = runner_mod._FinishingRefresher.stop
 
-    def boom(conn, *, kind, payload, **k):
-        if kind == "worker_done":
-            raise RuntimeError("crash after the status was written")
-        return real(conn, kind=kind, payload=payload, **k)
+    def boom(self):
+        # The last step of `run`, once the turn's ending is committed.
+        real(self)
+        raise RuntimeError("crash after the status was written")
 
-    monkeypatch.setattr(store, "append_event", boom)
+    monkeypatch.setattr(runner_mod._FinishingRefresher, "stop", boom)
     task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]
     _wait_for(lambda: task_id in sup._threads and not sup._threads[task_id].is_alive())
 
