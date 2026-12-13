@@ -34,7 +34,7 @@ import subprocess
 from dataclasses import dataclass, field
 
 from middle_manager import git_door
-from middle_manager.repos import fetch_branch
+from middle_manager.repos import ForgeBranch, fetch_branch, read_forge_branch
 from middle_manager.state import init_db, store
 
 
@@ -66,6 +66,12 @@ class BranchState:
     ahead: int = 0  # commits here whose patch is nowhere on the remote branch
     behind: int = 0  # commits on the remote that this worktree does not have
     replayed: int = 0  # local commits the remote already holds under a new SHA
+    #: Why the remote branch could not be read (a fetch that failed or was cut at
+    #: its limit): then ``remote_sha`` is unset because nobody knows it, not
+    #: because the remote has no such branch.
+    unread: str = ""
+    #: The forge read this state was judged on, for :func:`unpushed` to reuse.
+    read: ForgeBranch | None = field(default=None, repr=False, compare=False)
 
     @property
     def on_remote(self) -> bool:
@@ -94,18 +100,31 @@ def _git(worktree: str, *args: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout.strip()
 
 
-def branch_state(worktree: str, branch: str, remote: str = "origin") -> BranchState:
+def branch_state(
+    worktree: str, branch: str, remote: str = "origin", *, read: ForgeBranch | None = None
+) -> BranchState:
     """Compare the worktree's head with ``<remote>/<branch>``, fetching first.
 
     A branch the remote has never seen comes back with ``remote_sha`` unset and no
-    counts — there is nothing to be behind or ahead of yet.
+    counts — there is nothing to be behind or ahead of yet. One whose fetch failed
+    or was cut at its time limit comes back the same, with ``unread`` saying why:
+    whether the remote has it is unknown. ``read`` is a read of the same branch
+    made earlier in the same piece of work, reused instead of asking the forge again.
     """
     rc, local = _git(worktree, "rev-parse", "HEAD")
     if rc != 0:
         raise StackError(f"{worktree} is not a readable git worktree")
-    remote_sha, _why = fetch_branch(worktree, remote, branch)
+    got = read if read is not None else read_forge_branch(worktree, remote, branch)
+    remote_sha = got.sha
     if not remote_sha:
-        return BranchState(branch=branch, remote=remote, local_sha=local, remote_sha=None)
+        return BranchState(
+            branch=branch,
+            remote=remote,
+            local_sha=local,
+            remote_sha=None,
+            unread=(got.why or "the forge did not answer") if got.unread else "",
+            read=got,
+        )
     rc, behind_out = _git(worktree, "rev-list", "--count", f"{local}..{remote_sha}")
     behind = int(behind_out) if rc == 0 and behind_out.isdigit() else 0
     rc, cherry = _git(worktree, "cherry", remote_sha, local)
@@ -124,6 +143,7 @@ def branch_state(worktree: str, branch: str, remote: str = "origin") -> BranchSt
         ahead=ahead,
         behind=behind,
         replayed=replayed,
+        read=got,
     )
 
 
@@ -171,15 +191,29 @@ def _remote_for(conn, task) -> str:
         raise ForgeRouteError(f"task {task['id']}: {exc}") from exc
 
 
-def task_branch_state(conn, task) -> BranchState | None:
+def task_branch_state(conn, task, *, read: ForgeBranch | None = None) -> BranchState | None:
     """``branch_state`` for a task, resolved through its repo's forge remote."""
     worktree, branch = task["worktree_path"], task["branch"]
     if not worktree or not branch:
         return None
-    return branch_state(worktree, branch, _remote_for(conn, task))
+    return branch_state(worktree, branch, _remote_for(conn, task), read=read)
 
 
-def unpushed_commits(conn, task) -> int:
+@dataclass(frozen=True)
+class Unpushed:
+    """How many commits exist only in a task's worktree, and whether that is known."""
+
+    count: int = 0
+    #: Why whether the branch is pushed is unknown (the forge's branch could not be
+    #: read, or the commits could not be counted); "" when it is known. ``count`` is
+    #: then only what no remote-tracking ref holds, never proof that all is pushed.
+    unread: str = ""
+    #: The forge read this was judged on: reused by a later judgement of the same
+    #: turn's end, so the forge is not asked twice when nothing was pushed between.
+    read: ForgeBranch | None = field(default=None, repr=False, compare=False)
+
+
+def unpushed(conn, task, *, read: ForgeBranch | None = None) -> Unpushed:
     """How many commits exist only in this task's worktree.
 
     The same question ``mm worktree prune`` asks before removing a slot, and the
@@ -188,22 +222,31 @@ def unpushed_commits(conn, task) -> int:
     cascade rebased upstream reads as pushed — which it is — instead of as a pile
     of unpushed work. A branch the remote has never seen falls back to "commits on
     no remote at all", because there is no branch to compare against yet.
+
+    A forge read that failed or was cut at its limit is not a branch the remote
+    has never seen: the count still falls back, but ``unread`` says the answer is
+    unknown, so a cut read never reads as "everything is pushed". ``read`` reuses a
+    read of the branch made earlier in the same turn's end (:attr:`Unpushed.read`).
     """
     worktree = task["worktree_path"]
     if not worktree:
-        return 0
+        return Unpushed()
     try:
-        state = task_branch_state(conn, task)
+        state = task_branch_state(conn, task, read=read)
     except ForgeRouteError:
         # The forge cannot be asked through this slot: what no remote holds is
         # still counted, so nothing reads as pushed that may not be.
         state = None
     except StackError:
-        return 0
+        return Unpushed()
     if state is not None and state.on_remote:
-        return state.ahead
+        return Unpushed(state.ahead, read=state.read)
+    unread = state.unread if state is not None else ""
     rc, out = _git(worktree, "rev-list", "--count", "HEAD", "--not", "--remotes")
-    return int(out) if rc == 0 and out.isdigit() else 0
+    if rc != 0 or not out.isdigit():
+        unread = unread or "git could not count the commits no remote holds"
+    count = int(out) if rc == 0 and out.isdigit() else 0
+    return Unpushed(count, unread=unread, read=state.read if state is not None else None)
 
 
 def sync_worktree_with_remote(task_id: int) -> dict:
@@ -294,6 +337,10 @@ def _sync_worktree(conn, task) -> dict:
         # An unreadable worktree is not this check's problem to report: whatever
         # runs next (a push, a diff, a resume) fails on it with a better message.
         return {"task_id": task_id, "action": "none", "note": "no readable worktree to compare"}
+    if state is not None and state.unread:
+        # Nothing is moved onto a tip nobody read; whatever runs next reads it again.
+        note = f"the remote branch could not be read, so nothing was compared: {state.unread}"
+        return {"task_id": task_id, "action": "none", "note": note}
     if state is None or not state.on_remote:
         return {"task_id": task_id, "action": "none", "note": "no remote branch to compare with"}
     if state.diverged:

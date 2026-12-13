@@ -251,6 +251,14 @@ def work_left_behind(worktree: str, *, evidence_dir: str | None = None) -> list[
     ]
 
 
+class Unreadable(OSError):
+    """git could not list the worktree's changes, so nothing may be staged from it.
+
+    An ``OSError``: the end of a turn already takes one as "the auto-commit could
+    not run" and commits nothing.
+    """
+
+
 class StageError(RuntimeError):
     """``git add`` refused, so the eligible paths are not (all) staged."""
 
@@ -287,12 +295,28 @@ def new_files(worktree: str) -> list[str]:
 
     Rename detection is off, so ``git mv .env.example .env`` reads as a new
     ``.env`` (and a deleted template), not as a rename of a tracked file.
+
+    Raises :class:`Unreadable` when git cannot list them (it failed, or was cut at
+    :data:`GIT_TIMEOUT_SECONDS`): that is not "no new files", and the secret-file
+    gate would then check nothing.
     """
-    proc = git_door.run(
-        ["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"], cwd=worktree
-    )
+    try:
+        proc = git_door.run(
+            ["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"],
+            cwd=worktree,
+            timeout=GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise Unreadable(
+            f"git status did not answer within {GIT_TIMEOUT_SECONDS} seconds, so the new files "
+            "the secret-file gate checks could not be listed"
+        ) from None
     if proc.returncode != 0:
-        return []
+        said = (proc.stderr or proc.stdout).strip().splitlines()
+        raise Unreadable(
+            "git could not list the new files the secret-file gate checks"
+            + (f" ({said[-1]})" if said else f" (git status exited {proc.returncode})")
+        )
     found: list[str] = []
     for record in proc.stdout.split("\0"):
         if len(record) < 4:
@@ -320,7 +344,10 @@ def stage(
     A held path the worker had already staged is unstaged here, so the commit
     really leaves it out, as the report says.
     """
-    entries = _status(worktree) or []
+    entries = _status(worktree)
+    if entries is None:
+        # Not knowing what changed is not "nothing changed": nothing is staged.
+        raise Unreadable("git could not list the worktree's changes, so nothing was staged")
     try:
         held = held_back(worktree, entries, rules=rules, evidence_dir=evidence_dir)
     except RulesError as exc:

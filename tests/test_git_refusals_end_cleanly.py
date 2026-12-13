@@ -214,8 +214,9 @@ def test_the_cascade_reset_names_the_folder_too(checkout, server, source_repo, m
         remote_sha="b" * 40,
         behind=1,
         replayed=1,
+        unread="",
     )
-    monkeypatch.setattr(stacks, "task_branch_state", lambda conn, task: rewritten)
+    monkeypatch.setattr(stacks, "task_branch_state", lambda conn, task, **_kw: rewritten)
     # A tip mm recorded (a cascade it knows of): the move is a cascade, not a move
     # outside mm, so the reset is what runs next.
     from middle_manager import worker_push

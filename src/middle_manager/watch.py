@@ -38,7 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from middle_manager import board, companions, health
+from middle_manager import board, companions, git_door, health
 from middle_manager.paths import mm_home, run_dir
 from middle_manager.state import init_db
 
@@ -2185,15 +2185,19 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
                 stream.flush()
 
     while True:
-        snapshot = tick(
-            conn,
-            since_event_id=since,
-            previous_prs=previous,
-            settled_prs=settled,
-            now=clock() if clock else None,
-            announce=not once,
-            looks=looks,
-        )
+        # A forge read the tick waits on gets 30 s, not the door's 300: a pull
+        # request it could not read is looked at again at the next re-check, and a
+        # tick that waits five minutes on one read is a heartbeat that is not ticking.
+        with git_door.forge_reads_within(git_door.FORGE_READ_SECONDS):
+            snapshot = tick(
+                conn,
+                since_event_id=since,
+                previous_prs=previous,
+                settled_prs=settled,
+                now=clock() if clock else None,
+                announce=not once,
+                looks=looks,
+            )
         since = snapshot["last_event_id"]
         previous = pr_index(snapshot["prs"])
         settled = settled_index(settled, snapshot["prs"])

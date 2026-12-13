@@ -27,7 +27,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from middle_manager import git_door
+from middle_manager import git_door, time_budget
 from middle_manager.memory import seed_repo_memory
 from middle_manager.paths import ensure_layout, repos_dir
 from middle_manager.state import init_db, store
@@ -152,20 +152,24 @@ class SyncResult:
     rules_summary: str | None = None
 
 
-def _git(args: list[str], cwd: str | None = None) -> str:
-    proc = git_door.run([*args], cwd=cwd)
+def _git(args: list[str], cwd: str | None = None, *, timeout=None) -> str:
+    proc = git_door.run([*args], cwd=cwd, timeout=timeout)
     if proc.returncode != 0:
         raise RepoError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout.strip()
 
 
 def _git_ok(
-    args: list[str], cwd: str | None = None, *, timeout: float | None = None
+    args: list[str], cwd: str | None = None, *, timeout=None, env=None
 ) -> tuple[int, str, str]:
+    """``(exit, stdout, stderr)``; a command cut at its limit is exit 124, saying so.
+
+    With no ``timeout`` the door's own limit applies (``git_door.run``).
+    """
     try:
-        proc = git_door.run([*args], cwd=cwd, timeout=timeout)
+        proc = git_door.run([*args], cwd=cwd, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        return 124, "", f"git {' '.join(args)} did not finish in {timeout} s"
+        return git_door.CUT_EXIT, "", f"git {' '.join(args)} did not finish in {timeout:g} s"
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
@@ -227,11 +231,15 @@ def forge_default_branch(local_path: str, remote: str) -> str | None:
     it still named ``feat/repo-picker`` when GitHub's default was ``main``. None
     when the remote cannot be reached or names no HEAD.
     """
-    proc = git_door.run(
-        ["ls-remote", "--symref", remote, "HEAD"],
-        cwd=local_path,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    )
+    try:
+        proc = git_door.run(
+            ["ls-remote", "--symref", remote, "HEAD"],
+            cwd=local_path,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=time_budget.limit(git_door.FORGE_READ_SECONDS),
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if proc.returncode != 0:
         return None
     for line in proc.stdout.splitlines():
@@ -673,14 +681,19 @@ def _clone(
     """
     shallow = ["--depth", str(depth)] if depth is not None else []
     if sparse is None:
-        _git(["clone", "--quiet", *shallow, source, str(dest)])
+        _git(["clone", "--quiet", *shallow, source, str(dest)], timeout=git_door.NO_LIMIT)
         if depth is not None:
             notes.append(_describe_depth(depth))
         return
-    rc, _out, err = _git_ok(["clone", "--quiet", *SPARSE_CLONE_FLAGS, *shallow, source, str(dest)])
+    rc, _out, err = _git_ok(
+        ["clone", "--quiet", *SPARSE_CLONE_FLAGS, *shallow, source, str(dest)],
+        timeout=git_door.NO_LIMIT,
+    )
     if rc != 0:
         shutil.rmtree(dest, ignore_errors=True)
-        _git(["clone", "--quiet", "--sparse", *shallow, source, str(dest)])
+        _git(
+            ["clone", "--quiet", "--sparse", *shallow, source, str(dest)], timeout=git_door.NO_LIMIT
+        )
         history = f"the last {depth} commit(s)" if depth is not None else "full history"
         notes.append(
             f"partial clone refused by the source; cloned {history} with a sparse "
@@ -787,8 +800,40 @@ def _parents_present(path: str, sha: str) -> bool:
 CONNECT_DEPTHS = (8, 64, 256)
 
 
+@dataclass(frozen=True)
+class ForgeBranch:
+    """What :func:`read_forge_branch` learned of one branch on the forge."""
+
+    #: The branch's tip on the forge, its commits here. None when it has none or
+    #: could not be read.
+    sha: str | None
+    #: Why there is no tip: the forge's answer, or why it gave none.
+    why: str = ""
+    #: The forge answered, and it has no such branch.
+    absent: bool = False
+
+    @property
+    def unread(self) -> bool:
+        """The forge's answer is unknown: it failed, or was cut at its time limit."""
+        return self.sha is None and not self.absent
+
+
+#: git's words when a fetch names a branch the remote does not have. Read under
+#: ``LC_ALL=C`` so a translation never makes "no such branch" read as "no answer".
+_NO_REMOTE_REF = "couldn't find remote ref"
+
+
 def fetch_branch(path: str, remote: str, branch: str) -> tuple[str | None, str]:
     """Fetch ``branch`` from ``remote`` and return ``(its tip, "")``, or ``(None, why)``.
+
+    :func:`read_forge_branch`, for a caller that needs no more than the tip.
+    """
+    got = read_forge_branch(path, remote, branch)
+    return got.sha, got.why
+
+
+def read_forge_branch(path: str, remote: str, branch: str) -> ForgeBranch:
+    """Fetch ``branch`` from ``remote``: its tip, or whether it has none, or why unknown.
 
     A full clone gets a plain fetch, exactly as before. A shallow clone needs more
     care, because neither plain fetch is right for it:
@@ -805,24 +850,38 @@ def fetch_branch(path: str, remote: str, branch: str) -> tuple[str | None, str]:
     commits the clone holds, and :func:`reconnect_shallow` joins them up. A branch
     that is still not connected at the deepest try forks too far below the boundary.
     It stays cut there, as its own fresh starting point.
+
+    Every call has a time limit: the ``ls-remote`` of the one ref
+    :data:`git_door.FORGE_READ_SECONDS`, each fetch the door's limit for its waiter.
+    One cut at its limit, or one that failed, leaves the branch ``unread``: never
+    read as a branch the forge does not have.
     """
     if not Path(path).is_dir():
-        return None, f"{path} is not a directory"
+        return ForgeBranch(None, f"{path} is not a directory")
     if not is_shallow(path):
-        rc, _out, err = _git_ok(["fetch", "--quiet", remote, branch], cwd=path)
+        rc, _out, err = _git_ok(
+            ["fetch", "--quiet", remote, branch], cwd=path, env={**os.environ, "LC_ALL": "C"}
+        )
         if rc != 0:
-            return None, err or f"git fetch {remote} {branch} failed"
+            absent = rc != git_door.CUT_EXIT and _NO_REMOTE_REF in err
+            return ForgeBranch(None, err or f"git fetch {remote} {branch} failed", absent)
         rc, sha, err = _git_ok(["rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}"], path)
-        return (sha, "") if rc == 0 and sha else (None, err or "FETCH_HEAD is not a commit")
-    rc, out, err = _git_ok(["ls-remote", remote, f"refs/heads/{branch}"], cwd=path)
+        if rc == 0 and sha:
+            return ForgeBranch(sha)
+        return ForgeBranch(None, err or "FETCH_HEAD is not a commit")
+    rc, out, err = _git_ok(
+        ["ls-remote", remote, f"refs/heads/{branch}"],
+        cwd=path,
+        timeout=git_door.FORGE_READ_SECONDS,
+    )
     if rc != 0:
-        return None, err or f"git ls-remote {remote} failed"
+        return ForgeBranch(None, err or f"git ls-remote {remote} failed")
     words = out.split()
     if not words:
-        return None, f"{remote} has no branch {branch!r}"
+        return ForgeBranch(None, f"{remote} has no branch {branch!r}", absent=True)
     sha = words[0]
     if _has_commit_locally(path, sha):
-        return sha, ""
+        return ForgeBranch(sha)
     before = shallow_roots(path)
     for depth in CONNECT_DEPTHS:
         rc, _out, err = _git_ok(
@@ -830,11 +889,11 @@ def fetch_branch(path: str, remote: str, branch: str) -> tuple[str | None, str]:
             cwd=path,
         )
         if rc != 0:
-            return None, err or f"git fetch {remote} {branch} failed"
+            return ForgeBranch(None, err or f"git fetch {remote} {branch} failed")
         reconnect_shallow(path)
         if not shallow_roots(path) - before:
             break
-    return sha, ""
+    return ForgeBranch(sha)
 
 
 def shallow_roots(path: str) -> set[str]:
@@ -875,6 +934,7 @@ def prepare_shallow_push(
     *,
     attempts: int = 3,
     timeout: float | None = None,
+    listed: dict[str, str] | None = None,
 ) -> list[str]:
     """Make sure the remote's current tips of ``branches`` exist locally before a push.
 
@@ -886,16 +946,26 @@ def prepare_shallow_push(
     current tip fetched right before the push, the same push is 20 objects. Fetches
     stay shallow and filtered. Returns the branches it fetched. No-op for a full clone.
     ``timeout`` bounds each network call; one that runs out fetches nothing more,
-    and the push goes ahead as it would have without the fetch.
+    and the push goes ahead as it would have without the fetch. ``listed`` is the
+    forge's tips of these branches read moments ago (``""`` for none), by the
+    secret-file gate the push just passed: the first round takes them instead of
+    asking the forge again.
     """
     if not is_shallow(path):
         return []
     wanted = [b for b in dict.fromkeys(branches) if b]
     fetched: list[str] = []
+    known = listed if listed is not None and all(b in listed for b in wanted) else None
     for _ in range(attempts):
-        rc, out, _err = _git_ok(
-            ["ls-remote", remote, *(f"refs/heads/{b}" for b in wanted)], cwd=path, timeout=timeout
-        )
+        if known is not None:
+            rc, out = 0, "\n".join(f"{known[b]}\trefs/heads/{b}" for b in wanted if known[b])
+            known = None
+        else:
+            rc, out, _err = _git_ok(
+                ["ls-remote", remote, *(f"refs/heads/{b}" for b in wanted)],
+                cwd=path,
+                timeout=timeout,
+            )
         if rc != 0:
             return fetched
         missing = []
@@ -1440,6 +1510,13 @@ def _fast_forward(
         # <branch>:<branch>` is fast-forward-only for a branch that is not HEAD,
         # so a diverged base clone fails instead of being rewritten.
         rc, _out, err = _git_ok(["fetch", "--quiet", remote, f"{branch}:{branch}"], local_path)
+    if rc == git_door.CUT_EXIT:
+        # Cut at its limit: nothing says the branch diverged, only that git (or the
+        # forge, for the fetch) did not answer.
+        raise RepoError(
+            f"the base clone's {branch!r} was not moved to {remote}/{branch}: {err}; "
+            "nothing was moved, and `mm repo sync` tries again"
+        )
     if rc != 0:
         raise RepoError(
             f"the base clone's {branch!r} cannot fast-forward to {remote}/{branch} "

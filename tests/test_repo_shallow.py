@@ -43,15 +43,15 @@ def _spy_clones(monkeypatch) -> list[list[str]]:
     calls: list[list[str]] = []
     real_git, real_git_ok = repos._git, repos._git_ok
 
-    def spy_git(args, cwd=None):
+    def spy_git(args, cwd=None, **kw):
         if args and args[0] == "clone":
             calls.append(list(args))
-        return real_git(args, cwd=cwd)
+        return real_git(args, cwd=cwd, **kw)
 
-    def spy_git_ok(args, cwd=None):
+    def spy_git_ok(args, cwd=None, **kw):
         if args and args[0] == "clone":
             calls.append(list(args))
-        return real_git_ok(args, cwd=cwd)
+        return real_git_ok(args, cwd=cwd, **kw)
 
     monkeypatch.setattr(repos, "_git", spy_git)
     monkeypatch.setattr(repos, "_git_ok", spy_git_ok)
@@ -87,11 +87,11 @@ def test_the_fallback_keeps_the_depth(mm_home, deep_repo, monkeypatch) -> None:
     calls = _spy_clones(monkeypatch)
     real_git_ok = repos._git_ok
 
-    def refuse_partial(args, cwd=None):
+    def refuse_partial(args, cwd=None, **kw):
         if args and args[0] == "clone" and "--filter=blob:none" in args:
             calls.append(list(args))
             return 1, "", "fatal: the remote end hung up unexpectedly"
-        return real_git_ok(args, cwd=cwd)
+        return real_git_ok(args, cwd=cwd, **kw)
 
     monkeypatch.setattr(repos, "_git_ok", refuse_partial)
     added = repos.add_repo(deep_repo, sparse=["a"], depth=1)
@@ -272,7 +272,7 @@ def test_the_carry_check_never_diffs_a_shallow_root(mm_home, monkeypatch) -> Non
 
     monkeypatch.setattr(repos, "shallow_roots", lambda _wt: {"root"})
     monkeypatch.setattr(delivery, "_resolved_ref", lambda _wt, *refs: next(r for r in refs if r))
-    monkeypatch.setattr(delivery, "_git_lines", lambda _wt, *args: ["mine", "root"])
+    monkeypatch.setattr(delivery, "_git_lines", lambda _wt, *args, **_kw: ["mine", "root"])
     monkeypatch.setattr(delivery, "_own_commits", lambda *a, **kw: {"theirs", "root"})
     diffed: list[set[str]] = []
     monkeypatch.setattr(delivery, "_patch_ids", lambda _wt, commits: diffed.append(commits) or {})

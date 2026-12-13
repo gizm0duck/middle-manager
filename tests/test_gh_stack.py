@@ -834,10 +834,10 @@ def test_repo_add_prints_what_it_could_not_do_about_the_default_branch(
     source = make_git_repo(tmp_path / "widgets")
     real_git = repos._git
 
-    def clone_locally(args, cwd=None):  # the forge is GitHub; the clone stays offline
+    def clone_locally(args, cwd=None, **kw):  # the forge is GitHub; the clone stays offline
         if args[:2] == ["clone", "--quiet"]:
-            return real_git(["clone", "--quiet", source, args[-1]], cwd=cwd)
-        return real_git(args, cwd=cwd)
+            return real_git(["clone", "--quiet", source, args[-1]], cwd=cwd, **kw)
+        return real_git(args, cwd=cwd, **kw)
 
     monkeypatch.setattr(repos, "_git", clone_locally)
     assert main(["repo", "add", source, "--forge-url", f"https://github.com/{SLUG}"]) == 0

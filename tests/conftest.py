@@ -870,7 +870,7 @@ def fake_delivery_push(monkeypatch, calls: list, *, stand_in: bool = False) -> N
 
     from middle_manager import delivery
 
-    def push(worktree, remote, refspec):
+    def push(worktree, remote, refspec, **_kw):
         calls.append(["git", "push", remote, refspec])
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 

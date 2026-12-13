@@ -66,6 +66,12 @@ class StopVerdict:
     phase: str | None = None
     background_command: str | None = None
     expected_phase: str = "done"
+    #: Why whether the branch is pushed is unknown (its forge read failed or was
+    #: cut at its limit); "" when it is known. Recorded as ``unpushed_unknown``.
+    unread: str = ""
+    #: The forge read the verdict was judged on (``repos.ForgeBranch``): the same
+    #: turn's end reuses it rather than asking the forge again before its push.
+    forge_read: object = field(default=None, repr=False, compare=False)
 
     @property
     def summary(self) -> str:
@@ -108,6 +114,14 @@ def unpushed_reason(count: int) -> str:
     return _unpushed_reason(count)
 
 
+def unread_reason(why: str) -> str:
+    """Why a turn stopped, when whether its branch is pushed could not be read."""
+    return (
+        f"whether the branch's commits are on the forge is unknown, because its copy of the "
+        f"branch could not be read ({why})"
+    )
+
+
 def uncommitted_line(count: int) -> str:
     """How every surface says what a stopped turn left uncommitted."""
     return f"uncommitted work in the worktree: {count} file{'' if count == 1 else 's'}"
@@ -120,6 +134,8 @@ class LeftInWorktree:
     head_sha: str | None = None
     unpushed: int = 0
     uncommitted: int = 0
+    #: Why whether the commits are pushed is unknown; "" when it is known.
+    unread: str = ""
 
 
 def uncommitted_count(conn, task) -> int | None:
@@ -156,13 +172,14 @@ def left_in_worktree(conn, task) -> LeftInWorktree:
     except (OSError, subprocess.TimeoutExpired):
         head_sha = None
     try:
-        unpushed = stacks.unpushed_commits(conn, task)
-    except Exception:  # noqa: BLE001 - a stop is recorded even when git cannot say
-        unpushed = 0
+        left = stacks.unpushed(conn, task)
+    except Exception as exc:  # noqa: BLE001 - a stop is recorded even when git cannot say
+        left = stacks.Unpushed(unread=f"{type(exc).__name__}: {exc}")
     return LeftInWorktree(
         head_sha=head_sha or None,
-        unpushed=unpushed,
+        unpushed=left.count,
         uncommitted=uncommitted_count(conn, task) or 0,
+        unread=left.unread,
     )
 
 
@@ -331,11 +348,14 @@ def last_background_command(conn, task_id: int) -> str | None:
     return None
 
 
-def why_stopped(conn, task_id: int) -> StopVerdict:
+def why_stopped(conn, task_id: int, *, read=None) -> StopVerdict:
     """Judge a finished turn on evidence. Call it before any supervisor auto-commit.
 
     The auto-commit is the supervisor's own safety net, not the worker's work, so
     it must not be what makes a task look like it has unpushed commits.
+
+    ``read`` (a ``repos.ForgeBranch``) is what the forge holds for the branch, when
+    the caller already knows it: mm's own push just put that commit there.
     """
     from middle_manager import stacks
 
@@ -359,11 +379,16 @@ def why_stopped(conn, task_id: int) -> StopVerdict:
             reason = f"no {expected} note was ever filed"
         verdict.reasons.append(reason)
 
-    unpushed = stacks.unpushed_commits(conn, task) if expected == "done" else 0
-    verdict.unpushed = unpushed
-    if unpushed > 0:
+    left = stacks.unpushed(conn, task, read=read) if expected == "done" else stacks.Unpushed()
+    verdict.unpushed = left.count
+    verdict.unread = left.unread
+    verdict.forge_read = left.read
+    if left.unread:
         verdict.stopped = True
-        verdict.reasons.append(_unpushed_reason(unpushed))
+        verdict.reasons.append(unread_reason(left.unread))
+    elif left.count > 0:
+        verdict.stopped = True
+        verdict.reasons.append(_unpushed_reason(left.count))
 
     command = last_background_command(conn, task_id)
     if command:
@@ -683,9 +708,8 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None, budget=None) -> Pus
     # A secret-shaped or oversized file this branch adds is never pushed on the
     # worker's behalf. There is no override here: the turn stops and names it.
     # The push sends exactly the commit checked, never HEAD resolved a second time.
-    refused = file_gate.check_task_push(
-        conn, task, worktree=worktree, remote=remote, head=sha or ""
-    ).refusal
+    gate = file_gate.check_task_push(conn, task, worktree=worktree, remote=remote, head=sha or "")
+    refused = gate.refusal
     if refused or not sha:
         return PushResult(
             task_id=task_id,
@@ -707,7 +731,11 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None, budget=None) -> Pus
         )
     default_branch = repos.recorded_default_branch(conn, task["repo_id"])
     repos.prepare_shallow_push(
-        worktree, remote, [default_branch, branch], timeout=stacks.GIT_TIMEOUT_SECONDS
+        worktree,
+        remote,
+        [default_branch, branch],
+        timeout=stacks.GIT_TIMEOUT_SECONDS,
+        listed=gate.tips,
     )
     limit = push_time_limit(conn, task)
     if (stop := over()) is not None:
@@ -840,31 +868,53 @@ def rescue_unpushed(
 
     if not (verdict.expected_phase == "done" and verdict.phase == "done"):
         return verdict, None
+    from middle_manager.repos import ForgeBranch
+
     task = store.get_task(conn, task_id)
-    unpushed = stacks.unpushed_commits(conn, task) if task is not None else 0
-    if unpushed <= 0:
+    # The forge's branch was read when the turn was judged, and nothing has been
+    # pushed since: that read is reused, and only this worktree's commits (the
+    # auto-commit may have added one) are counted again.
+    left = (
+        stacks.unpushed(conn, task, read=verdict.forge_read)
+        if task is not None
+        else stacks.Unpushed()
+    )
+    unpushed = left.count
+    if unpushed <= 0 and not left.unread:
         refused = None if gated or task is None else _gate_published(conn, task)
         if refused:
             verdict.stopped = True
             verdict.reasons.append(refused)
         return verdict, None
+    # Unknown is not "nothing to push": the push asks the forge itself.
     pushed = push_lease_branch(conn, task_id, turn_over=turn_over, budget=budget)
     if pushed.over is not None:
         return verdict, pushed
     if pushed.pushed:
-        return why_stopped(conn, task_id), pushed
-    if verdict.unpushed:
-        taken_back = _unpushed_reason(verdict.unpushed)
-        verdict.reasons = [reason for reason in verdict.reasons if reason != taken_back]
+        # The forge now holds exactly the commit mm pushed: no need to ask it again.
+        return why_stopped(conn, task_id, read=ForgeBranch(pushed.sha)), pushed
+    taken_back = {
+        _unpushed_reason(verdict.unpushed) if verdict.unpushed else None,
+        unread_reason(verdict.unread) if verdict.unread else None,
+    }
+    verdict.reasons = [reason for reason in verdict.reasons if reason not in taken_back]
     verdict.unpushed = unpushed
+    verdict.unread = left.unread
     if pushed.held_for_review:
         verdict.stopped = bool(verdict.reasons)
         return verdict, pushed
     verdict.stopped = True
+    what = (
+        f"whether the branch's commits are on the forge is unknown ({left.unread})"
+        if left.unread
+        else f"the branch has {unpushed} commit(s) no remote holds"
+    )
+    tried = (
+        "did not finish" if pushed.timed_out else "was refused" + ("" if left.unread else " too")
+    )
     verdict.reasons.append(
-        f"the branch has {unpushed} commit(s) no remote holds, and pushing it to "
-        f"{pushed.remote}/{pushed.branch} on the worker's behalf "
-        f"{'did not finish' if pushed.timed_out else 'was refused too'}:\n{pushed.stderr}"
+        f"{what}, and pushing it to {pushed.remote}/{pushed.branch} on the worker's behalf "
+        f"{tried}:\n{pushed.stderr}"
     )
     return verdict, pushed
 
@@ -914,4 +964,5 @@ def latest_stop_verdict(conn, task_id: int) -> StopVerdict | None:
         phase=payload.get("phase"),
         background_command=payload.get("background_command"),
         expected_phase=payload.get("expected_phase") or "done",
+        unread=str(payload.get("unpushed_unknown") or ""),
     )

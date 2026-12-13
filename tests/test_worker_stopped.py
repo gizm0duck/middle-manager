@@ -253,7 +253,7 @@ def test_a_cascaded_branch_is_not_mistaken_for_unpushed_work(server, source_repo
 
     conn = init_db()
     row = store.get_task(conn, resp["task_id"])
-    assert stacks.unpushed_commits(conn, row) == 0
+    assert stacks.unpushed(conn, row) == stacks.Unpushed(0)
     assert turn_end.why_stopped(conn, resp["task_id"]).stopped is False
 
 

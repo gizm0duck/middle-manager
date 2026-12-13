@@ -161,10 +161,10 @@ def test_non_sparse_add_and_lease_argv_are_unchanged(mm_home, big_repo, monkeypa
     clone_calls: list[list[str]] = []
     real_git = repos._git
 
-    def spy_git(args, cwd=None):
+    def spy_git(args, cwd=None, **kw):
         if args and args[0] == "clone":
             clone_calls.append(list(args))
-        return real_git(args, cwd=cwd)
+        return real_git(args, cwd=cwd, **kw)
 
     monkeypatch.setattr(repos, "_git", spy_git)
     added = repos.add_repo(big_repo)

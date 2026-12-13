@@ -24,12 +24,26 @@ else (``tests/test_git_door.py`` fails on a git command started anywhere else in
 The proof does not ask which backend made a folder: a linked worktree (both
 backends today) and a clone with its own ``.git`` both pass when their top level
 is the folder itself.
+
+Every command also has **a time limit**. A command whose caller names no
+``timeout`` gets :data:`DEFAULT_TIMEOUT_SECONDS`, or, for a read of the forge
+(``fetch``, ``ls-remote``), what its waiter allows (:func:`forge_reads_within`;
+the heartbeat's tick allows 30 s) and what is left of a running
+:mod:`~middle_manager.time_budget` budget. A command cut there comes back as an
+ordinary failed one (exit :data:`CUT_EXIT`, a line saying git did not answer
+within that many seconds), never as an exception its caller did not expect. A
+caller that names its own ``timeout`` keeps ``subprocess.run``'s behaviour; one
+that must have no limit at all says so with :data:`NO_LIMIT`, which the suite
+allows only where its allowlist gives a reason (``tests/test_time_limits.py``).
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import subprocess
+from collections.abc import Iterator
 
 try:
     import fcntl
@@ -38,6 +52,8 @@ except ImportError:  # pragma: no cover - not on Windows
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+from middle_manager import time_budget
 
 #: Commands that only read. Anything not listed here, or listed in
 #: ``_READ_SUBCOMMANDS`` with a subcommand that is not, is treated as a write.
@@ -171,6 +187,87 @@ REFUSED_EXIT = 128
 #: Commands that make a repository rather than write into one.
 _CREATES = frozenset({"init", "clone"})
 
+#: The limit of a git command whose caller names none: the one the end of a turn
+#: already gives its own git commands (``stacks.GIT_TIMEOUT_SECONDS`` and the
+#: lease's and the auto-commit's). Before it, such a command had no limit at all,
+#: and one stalled forge connection held a turn at "finishing", or a dispatch's
+#: admission slot, for good.
+DEFAULT_TIMEOUT_SECONDS = 300
+
+#: The limit of one forge read that cannot wait long: an ``ls-remote`` of one ref,
+#: or any read of the forge made from the heartbeat's tick (:func:`forge_reads_within`).
+FORGE_READ_SECONDS = 30
+
+#: The exit status of a command cut at the door's own limit (``timeout(1)``'s).
+CUT_EXIT = 124
+
+#: Commands that read the forge. Their default limit is their waiter's
+#: (:func:`forge_reads_within`) and what is left of a running time budget; every
+#: other command's is :data:`DEFAULT_TIMEOUT_SECONDS`, which no budget shortens, so a
+#: local read never fails only because a budget ran out.
+FORGE_READS = frozenset({"fetch", "ls-remote"})
+
+
+class _NoLimit:
+    """The type of :data:`NO_LIMIT`."""
+
+    def __repr__(self) -> str:
+        return "git_door.NO_LIMIT"
+
+
+#: Pass as ``timeout`` for a command that must run with no time limit at all. Only
+#: the sites ``tests/test_time_limits.py`` allows, each with its reason, may.
+NO_LIMIT = _NoLimit()
+
+_FORGE_READ_LIMIT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "middle_manager_forge_read_limit", default=None
+)
+
+
+@contextlib.contextmanager
+def forge_reads_within(seconds: float) -> Iterator[None]:
+    """Give every forge read in this thread that names no limit at most ``seconds``.
+
+    For a waiter that cannot wait as long as the default: the heartbeat's tick,
+    whose pull requests are looked at again at the next tick anyway.
+    """
+    token = _FORGE_READ_LIMIT.set(float(seconds))
+    try:
+        yield
+    finally:
+        _FORGE_READ_LIMIT.reset(token)
+
+
+def default_timeout(args: Sequence[str]) -> float:
+    """The limit :func:`run` gives ``git <args>`` when its caller names none.
+
+    Raises :class:`time_budget.OutOfTime` for a forge read once a running budget is
+    spent: it is not started.
+    """
+    verb, _rest = command_of(args)
+    if verb not in FORGE_READS:
+        return float(DEFAULT_TIMEOUT_SECONDS)
+    waiter = _FORGE_READ_LIMIT.get()
+    return time_budget.limit(DEFAULT_TIMEOUT_SECONDS if waiter is None else waiter)
+
+
+def did_not_answer(args: Sequence[str], seconds: float) -> str:
+    """The line a command cut at ``seconds`` is reported with."""
+    verb, _rest = command_of(args)
+    return f"{'git ' + verb if verb else 'git'} did not answer within {seconds:g} seconds"
+
+
+def _cut(args: Sequence[str], why: str, *, text: bool, check: bool) -> subprocess.CompletedProcess:
+    """A command cut at the door's own limit, as an ordinary failed git command."""
+    message = f"{why}\n"
+    if check:
+        raise subprocess.CalledProcessError(
+            CUT_EXIT, ["git", *args], "" if text else b"", message if text else message.encode()
+        )
+    return subprocess.CompletedProcess(
+        ["git", *args], CUT_EXIT, "" if text else b"", message if text else message.encode()
+    )
+
 
 class GitWriteRefused(Exception):
     """A git write was refused before it ran: the folder is not the one it claims to be."""
@@ -180,6 +277,15 @@ class GitWriteRefused(Exception):
         self.found = found
         self.command = command
         super().__init__(f"refusing git {command} in {path}: {found}")
+
+
+class ProofCut(GitWriteRefused):
+    """The proof's own git did not answer in time, so the write was not run.
+
+    Raised only for a caller that named no limit (a caller with one gets the
+    ``TimeoutExpired`` its command would have raised); :func:`run` returns it as
+    a command cut at its limit (:data:`CUT_EXIT`), not as a refusal.
+    """
 
 
 @dataclass(frozen=True)
@@ -448,6 +554,10 @@ def describe_folder(path: str | os.PathLike) -> str:
 PROOF_TIMEOUT_SECONDS = 60
 
 
+class _Unanswered(str):
+    """Why :func:`_locate` has no answer, when the reason is that git did not answer."""
+
+
 @dataclass(frozen=True)
 class _Where:
     """git's answer for a folder: its top level, git dir and common dir (disk spellings)."""
@@ -486,7 +596,9 @@ def _locate(path: str, *, timeout: float | None = None) -> tuple[_Where | None, 
     except subprocess.TimeoutExpired:
         if timeout:
             raise
-        return None, f"git rev-parse did not answer in {PROOF_TIMEOUT_SECONDS}s"
+        return None, _Unanswered(
+            f"git rev-parse did not answer within {PROOF_TIMEOUT_SECONDS:g} seconds"
+        )
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if proc.returncode != 0 or len(lines) < 3:
         said = (proc.stderr or proc.stdout).strip().splitlines()
@@ -561,6 +673,8 @@ def prove(
     if not os.path.isdir(real):
         raise GitWriteRefused(folder, describe_folder(folder), kind)
     where, why = _locate(real, timeout=timeout)
+    if where is None and isinstance(why, _Unanswered):
+        raise ProofCut(folder, f"{why}, so whether it is a repository of its own is unknown", kind)
     if where is None:
         raise GitWriteRefused(folder, f"{describe_folder(real)} ({why})", kind)
     if not same_folder(where.toplevel, real):
@@ -676,7 +790,7 @@ def run(
     ceiling: bool = True,
     keep_git_env: bool = False,
     env: Mapping[str, str] | None = None,
-    timeout: float | None = None,
+    timeout: float | _NoLimit | None = None,
     input: str | bytes | None = None,
     text: bool = True,
     errors: str | None = None,
@@ -693,17 +807,30 @@ def run(
     hook runs, whose staged changes are in the index git names there. Everything
     else is ``subprocess.run``'s, and so are its exceptions (``TimeoutExpired``).
 
+    ``timeout=None`` means the door's own limit (:func:`default_timeout`), not
+    none: a command cut there, or a write whose proof's git did not answer, comes
+    back the way a failed git command does (exit :data:`CUT_EXIT`, a line saying
+    git did not answer within that many seconds), and with ``check=True`` raises
+    what a failed command raises. A ``timeout`` the caller names is honoured as
+    ``subprocess.run`` honours it, ``TimeoutExpired`` and all. :data:`NO_LIMIT` is
+    no limit at all.
+
     A folder that is gone fails the way ``git -C`` did (exit 128, naming it), and
     never raises. A refused write runs nothing. It comes back the way a failed git
     command does (exit 128, the refusal in stderr), so every caller's existing
     failure path handles it and says why; with ``check=True`` it raises
     :class:`GitWriteRefused`.
     """
+    # The proof gets exactly what the caller named: with a limit of its own, a hung
+    # proof raises as the command would; without one, it is a cut (below).
+    named = None if timeout is None or isinstance(timeout, _NoLimit) else timeout
     try:
-        proof = prove(cwd, args, timeout=timeout)
+        proof = prove(cwd, args, timeout=named)
     except GitWriteRefused as exc:
         if check:
             raise
+        if isinstance(exc, ProofCut):
+            return _cut(args, f"{exc}", text=text, check=False)
         message = f"{exc}\n"
         return subprocess.CompletedProcess(
             ["git", *args],
@@ -723,17 +850,26 @@ def run(
         base_env = without_git_env(base_env)
     if cwd is not None and (ceiling or proof is not None):
         base_env = ceiling_env(cwd, base_env, keep_git_env=proof is None and keep_git_env)
-    return subprocess.run(
-        ["git", *args],
-        cwd=None if cwd is None else on_disk(cwd),
-        capture_output=capture_output,
-        text=text,
-        check=check,
-        timeout=timeout,
-        input=input,
-        errors=errors,
-        env=base_env,
-    )
+    limit = named
+    try:
+        if timeout is None:
+            limit = default_timeout(args)
+        return subprocess.run(
+            ["git", *args],
+            cwd=None if cwd is None else on_disk(cwd),
+            capture_output=capture_output,
+            text=text,
+            check=check,
+            timeout=limit,
+            input=input,
+            errors=errors,
+            env=base_env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if timeout is not None:
+            raise
+        why = str(exc) if isinstance(exc, time_budget.OutOfTime) else did_not_answer(args, limit)
+        return _cut(args, why, text=text, check=check)
 
 
 def popen(args: Sequence[str], *, cwd: str | os.PathLike, **kwargs) -> subprocess.Popen:
