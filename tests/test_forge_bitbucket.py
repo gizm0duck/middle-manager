@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -475,6 +476,56 @@ def test_lookup_open_branch(bitbucket, monkeypatch) -> None:
     assert fake.calls[1][0] == ["pull-requests", "get", "237", "--statuses"]
 
 
+def test_a_merge_hash_on_a_hanging_forge_is_left_unconfirmed_within_its_limit(
+    tmp_path, monkeypatch
+) -> None:
+    """The heartbeat's tick never waits on the merge-hash fetch past its limit; the
+    pull request is looked at again at its next re-check, and then only its
+    destination branch is fetched, never everything the remote's refspec names."""
+    upstream, clone = tmp_path / "forge", tmp_path / "clone"
+    upstream.mkdir()
+    me = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    _git(upstream, "init", "-q", "-b", "main")
+    _git(upstream, *me, "commit", "-q", "--allow-empty", "-m", "first")
+    _git(tmp_path, "clone", "-q", str(upstream), str(clone))
+    _git(upstream, *me, "commit", "-q", "--allow-empty", "-m", "the merge")
+    merged = _git(upstream, "rev-parse", "HEAD")
+    _git(upstream, "checkout", "-q", "-b", "elsewhere")
+    _git(upstream, *me, "commit", "-q", "--allow-empty", "-m", "another branch")
+    _git(upstream, "checkout", "-q", "main")
+    pr = {
+        "id": 7,
+        "state": "MERGED",
+        "merge_commit": {"hash": merged[:12]},
+        "destination": {"branch": {"name": "main"}},
+        "source": {"branch": {"name": "b"}},
+        "updated_on": "2026-12-12T10:00:00+00:00",
+    }
+    monkeypatch.setattr(forge, "slug_from_checkout", lambda cwd: SLUG)
+    monkeypatch.setattr(
+        forge, "_query", lambda branch, state, **k: [pr] if state == "MERGED" else []
+    )
+    monkeypatch.setattr(forge, "get_raw", lambda *a, **k: pr)
+    hang = tmp_path / "hang"
+    hang.write_text('#!/bin/sh\nsleep 5\nexec git upload-pack "$@"\n')
+    hang.chmod(0o755)
+    _git(clone, "config", "remote.origin.uploadpack", str(hang))
+    monkeypatch.setattr(forge, "EXPAND_SECONDS", 1)
+
+    started = time.monotonic()
+    entry = forge.lookup("b", str(clone))
+
+    assert time.monotonic() - started < 4, "the tick waited on the fetch past its limit"
+    assert entry["merged"] is False and entry["merge_commit"] is None, "unconfirmed, as today"
+
+    _git(clone, "config", "--unset", "remote.origin.uploadpack")
+    again = forge.lookup("b", str(clone))
+
+    assert again["merged"] is True and again["merge_commit"] == merged
+    remotes = _git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes/origin")
+    assert "refs/remotes/origin/elsewhere" not in remotes.split(), "only the destination branch"
+
+
 def test_lookup_merged_branch_expands_the_merge_commit(bitbucket, monkeypatch) -> None:
     merged = data("get_244_statuses.json")
     fake = FakeTwg(
@@ -492,12 +543,12 @@ def test_lookup_merged_branch_expands_the_merge_commit(bitbucket, monkeypatch) -
     )
     monkeypatch.setattr(forge, "run_twg", fake)
     monkeypatch.setattr(forge, "slug_from_checkout", lambda cwd: SLUG)
-    monkeypatch.setattr(forge, "expand_sha", lambda short, cwd: short + "f" * 28)
+    monkeypatch.setattr(forge, "expand_sha", lambda short, cwd, **_: short + "f" * 28)
     entry = forge.lookup("b", "/tmp")
     assert entry["state"] == "MERGED" and entry["merged"] is True
     assert entry["merge_commit"] == "eb9abdfb6407" + "f" * 28
     # A merge commit git cannot expand confirms nothing.
-    monkeypatch.setattr(forge, "expand_sha", lambda short, cwd: None)
+    monkeypatch.setattr(forge, "expand_sha", lambda short, cwd, **_: None)
     entry = forge.lookup("b", "/tmp")
     assert entry["merged"] is False and entry["merge_commit"] is None
 

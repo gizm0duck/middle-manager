@@ -385,33 +385,58 @@ def merge_result_pr(data: Any) -> dict | None:
     return None
 
 
-def expand_sha(short: str | None, cwd: str | None) -> str | None:
-    """The full 40-character SHA for Bitbucket's short hash, fetching once if needed."""
+#: The limit of each git command :func:`expand_sha` runs: the heartbeat's tick
+#: waits on it, and a merge not resolved in time is looked at again at the next
+#: re-check of the pull request.
+EXPAND_SECONDS = 30
+
+
+def expand_sha(short: str | None, cwd: str | None, *, branch: str | None = None) -> str | None:
+    """The full 40-character SHA for Bitbucket's short hash; None when it does not resolve.
+
+    When the clone lacks the commit, the pull request's destination ``branch`` (the
+    merge commit is on it) is fetched, once, from the forge remote (``origin``
+    when the clone has none), with :data:`EXPAND_SECONDS` as the limit: never every
+    ref the remote's refspec names. A hash that still does not resolve (no branch,
+    a fetch that failed or was cut) confirms nothing.
+    """
     if not short or not cwd or not _SHA_RE.fullmatch(short):
         return None
 
+    def run(args: list[str]) -> subprocess.CompletedProcess | None:
+        try:
+            return git_door.run(args, cwd=cwd, timeout=EXPAND_SECONDS)
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+
     def resolve() -> str | None:
-        proc = git_door.run(["rev-parse", "--verify", "--quiet", f"{short}^{{commit}}"], cwd=cwd)
-        full = proc.stdout.strip()
-        return full if proc.returncode == 0 and len(full) == 40 else None
+        proc = run(["rev-parse", "--verify", "--quiet", f"{short}^{{commit}}"])
+        full = proc.stdout.strip() if proc is not None else ""
+        return full if proc is not None and proc.returncode == 0 and len(full) == 40 else None
 
     found = resolve()
-    if found:
+    if found or not branch:
         return found
     from middle_manager.repos import FORGE_REMOTE
 
-    for remote in (FORGE_REMOTE, "origin"):
-        git_door.run(["fetch", "--quiet", remote], cwd=cwd)
-        found = resolve()
-        if found:
-            return found
-    return None
+    has_forge = run(["config", "--get", f"remote.{FORGE_REMOTE}.url"])
+    remote = FORGE_REMOTE if has_forge is not None and has_forge.returncode == 0 else "origin"
+    fetched = run(
+        [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            remote,
+            f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}",
+        ]
+    )
+    return resolve() if fetched is not None and fetched.returncode == 0 else None
 
 
 def _with_full_merge_sha(pr: dict, cwd: str | None) -> dict:
     """Expand a merged pull request's short merge hash; an unexpandable one confirms nothing."""
     if pr.get("merged"):
-        full = expand_sha(pr.get("merge_commit"), cwd)
+        full = expand_sha(pr.get("merge_commit"), cwd, branch=pr.get("baseRefName"))
         pr["merge_commit"] = full
         pr["mergeCommit"] = {"oid": full} if full else None
         pr["merged"] = full is not None
