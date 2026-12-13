@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -172,6 +172,13 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_run_seq ON events(run_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_task_kind ON events(task_id, kind);
+-- Schema 39: the events of one kind, in id order (read backwards for newest
+-- first). `mm health`, `mm status` and the heartbeat read a handful of rare kinds
+-- (worker pushes, owed forge checks, unchecked merges) out of hundreds of
+-- thousands of events; without it each read scanned the whole table. Ascending,
+-- so a read of one kind with no ORDER BY still comes back oldest first, as the
+-- table scan returned it.
+CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, id);
 
 CREATE TABLE IF NOT EXISTS decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

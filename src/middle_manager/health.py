@@ -24,6 +24,7 @@ import shlex
 import sqlite3
 import subprocess
 import tomllib
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -160,12 +161,22 @@ def _repo_uses_compose(conn: sqlite3.Connection, repo: str | None) -> bool | Non
 
 
 def dispatch_snapshot(
-    repo: str | None = None, *, conn: sqlite3.Connection | None = None
+    repo: str | None = None,
+    *,
+    conn: sqlite3.Connection | None = None,
+    stacks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Capacity facts used by both ``mm health`` and the dispatch refusal."""
+    """Capacity facts used by both ``mm health`` and the dispatch refusal.
+
+    ``stacks`` is :func:`compose.prunable_stacks` when the caller already asked
+    docker (``mm health`` does), so docker is asked once.
+    """
     conn = conn or init_db()
     uses_compose = _repo_uses_compose(conn, repo)
-    stale = None if uses_compose is False else len(compose.prunable_stacks(conn))
+    if uses_compose is False:
+        stale = None
+    else:
+        stale = len(stacks if stacks is not None else compose.prunable_stacks(conn))
     return {
         "pool": pool_capacity(repo, conn=conn),
         "stale_stacks": stale,
@@ -493,7 +504,29 @@ def stopped_with_uncommitted_work(conn: sqlite3.Connection | None = None) -> lis
     return out
 
 
-def _pool_base_clone(root: Path, conn: sqlite3.Connection) -> str | None:
+def _disk_spellings() -> Callable[[str | os.PathLike], str]:
+    """:func:`git_door.on_disk`, remembered per path for one check and no longer.
+
+    One look at the pools resolved every recorded lease's path again for each pool
+    root (7,560 resolutions for 24 slots on 2026-12-13). A path is resolved once
+    per check now; never across checks, because the disk changes between them.
+    """
+    spelled: dict[str, str] = {}
+
+    def on_disk(path: str | os.PathLike) -> str:
+        key = os.fspath(path)
+        if key not in spelled:
+            spelled[key] = git_door.on_disk(key)
+        return spelled[key]
+
+    return on_disk
+
+
+def _pool_base_clone(
+    root: Path,
+    conn: sqlite3.Connection,
+    on_disk: Callable[[str | os.PathLike], str] | None = None,
+) -> str | None:
     """The registered base clone a treehouse pool serves, when Middle Manager made it.
 
     A treehouse home also holds the user's own pools, for the same repository too.
@@ -501,8 +534,9 @@ def _pool_base_clone(root: Path, conn: sqlite3.Connection) -> str | None:
     registered base clone (read from the slot's ``.git``, no git run), or when a
     lease Middle Manager recorded sits in it. Anything else is left out.
     """
+    on_disk = on_disk or git_door.on_disk
     clones = {
-        git_door.on_disk(row["local_path"]): row["local_path"]
+        on_disk(row["local_path"]): row["local_path"]
         for row in store.list_repos(conn)
         if row["local_path"]
     }
@@ -518,7 +552,7 @@ def _pool_base_clone(root: Path, conn: sqlite3.Connection) -> str | None:
         for candidate in candidates:
             common = git_door.common_dir_of(str(candidate))
             if common and Path(common).name == ".git":
-                owner = clones.get(git_door.on_disk(Path(common).parent))
+                owner = clones.get(on_disk(Path(common).parent))
                 if owner:
                     return owner
     rows = conn.execute(
@@ -526,11 +560,7 @@ def _pool_base_clone(root: Path, conn: sqlite3.Connection) -> str | None:
     ).fetchall()
     for row in rows:
         path = row["worktree_path"] or ""
-        if (
-            path
-            and row["local_path"]
-            and git_door.on_disk(path).startswith(git_door.on_disk(root) + os.sep)
-        ):
+        if path and row["local_path"] and on_disk(path).startswith(on_disk(root) + os.sep):
             return row["local_path"]
     return None
 
@@ -558,11 +588,14 @@ def unusable_slots(conn: sqlite3.Connection | None = None) -> list[dict[str, Any
     ``rebuild`` holds a command and nothing else, every path in it quoted. It is
     empty for a slot a lease holds (``held_by`` names the task): what is left in
     that folder may be the task's only copy of its work.
+
+    One ``git rev-parse`` per slot, and each path resolved once per call.
     """
     from middle_manager.paths import worktree_pools_dir
     from middle_manager.worktree import reclaim
 
     conn = conn or init_db()
+    on_disk = _disk_spellings()
     git_pool = worktree_pools_dir()
     leases = store.active_leases(conn)
     found: list[dict[str, Any]] = []
@@ -570,7 +603,7 @@ def unusable_slots(conn: sqlite3.Connection | None = None) -> list[dict[str, Any
         backend = "git" if git_door.same_folder(root, git_pool) else "treehouse"
         base_clone = None
         if backend == "treehouse":
-            base_clone = _pool_base_clone(root, conn)
+            base_clone = _pool_base_clone(root, conn, on_disk)
             if base_clone is None:
                 continue
         try:

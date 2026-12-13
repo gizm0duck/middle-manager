@@ -197,7 +197,7 @@ def test_a_schema_36_database_gains_the_column_and_nothing_else(mm_home):
         table: [c[1] for c in migrated.execute(f"PRAGMA table_info({table})").fetchall()]
         for (table,) in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
-    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 38
+    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 39
     assert set(after["repos"]) == set(before["repos"]) and "forge_check_seconds" in after["repos"]
     assert {t: set(c) for t, c in after.items()} == {t: set(c) for t, c in before.items()}
 
