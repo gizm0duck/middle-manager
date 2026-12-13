@@ -90,12 +90,23 @@ Two layers stand in the way.
    unexamined (:data:`TIME_RAN_OUT`), hold nothing, and the next check goes on
    from there. No read fetches a missing object on its own (:data:`_NO_LAZY`).
 
+   A repository set to ``mm repo set <repo> --forge-refs own`` (default ``all``)
+   judges only the task's branch and its default branch (:func:`_in_scope`): for
+   a repository with so many busy refs that judging every one at the end of a
+   turn takes too long. The ``ls-remote`` still reads every ref, and every other
+   ref is kept as a first read keeps it (never judged, not held as read), so a
+   switch back to ``all`` compares from the latest read, and an unread or
+   unexamined fact about a ref no longer judged settles at the next check. It
+   trades away seeing a worker's push to any other ref; layer 1 still refuses
+   that push.
+
    What it does not see is listed in ``docs/manager-runtime.md`` (another
    repository; between turns, what the store does not hold; a push undone inside
    one turn; blame from the reflog only; a tag on a blob or a tree stops no turn;
    large contents sized, not read; the fetch by id and the deepen outside the cap
    (inside the budget);
-   a worker that writes mm's database).
+   a worker that writes mm's database; with ``--forge-refs own``, every ref but
+   the task's branch and the default branch).
 """
 
 from __future__ import annotations
@@ -1469,10 +1480,24 @@ def _compare_and_keep(
 
     A ref left pending is kept as the baseline had it, so the next read judges it
     again.
+
+    A repository set to ``--forge-refs own`` judges only the task's branch and its
+    default branch (:func:`_in_scope`). Every other ref is still kept, at the value
+    this read found, the way a first read keeps it: never judged, so its commits
+    are not held as read, and a switch back to ``all`` compares from this read,
+    not from the last time the ref was judged.
     """
+    judged_refs, outside = _in_scope(conn, task, refs)
     with _repo_lock(task["repo_id"]):
         judged = _judge_refs(
-            conn, task, remote, refs, baseline, during_turn=during_turn, budget=budget
+            conn,
+            task,
+            remote,
+            judged_refs,
+            baseline,
+            during_turn=during_turn,
+            budget=budget,
+            outside=outside,
         )
     keep = RefsRead(dict(refs), unjudged=set(judged.unjudged), pending=set(judged.pending))
     # A ref still as a first read found it, and not judged since, stays unheld.
@@ -1481,7 +1506,7 @@ def _compare_and_keep(
         for ref in baseline.first
         if ref not in judged.read
         and all(baseline.refs.get(k) == refs.get(k) for k in (ref, f"{ref}^{{}}"))
-    }
+    } | outside
     for ref in judged.pending:
         for key in (ref, f"{ref}^{{}}"):
             keep.refs.pop(key, None)
@@ -1489,6 +1514,32 @@ def _compare_and_keep(
                 keep.refs[key] = baseline.refs[key]
     keep_refs(conn, task, keep, at=at)
     return keep, judged.found
+
+
+#: Why a check no longer reads a ref of a repository set to ``--forge-refs own``.
+_OUT_OF_SCOPE = (
+    "the repository's check reads only the task's branch and the default branch "
+    "(`mm repo set --forge-refs own`)"
+)
+
+
+def _in_scope(conn, task, refs: dict[str, str]) -> tuple[dict[str, str], set[str]]:
+    """``(the refs a check of the task judges, the names it leaves out)``.
+
+    ``--forge-refs all`` (the default): every ref, none left out. ``own``: the
+    task's branch and the repository's default branch, with their peeled keys.
+    """
+    from middle_manager import repos
+
+    row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+    if repos.forge_refs_of(row) != "own":
+        return refs, set()
+    names = {f"refs/heads/{repos.recorded_default_branch(conn, task['repo_id'])}"}
+    if task["branch"]:
+        names.add(f"refs/heads/{task['branch']}")
+    kept = {ref: sha for ref, sha in refs.items() if ref.removesuffix("^{}") in names}
+    outside = {ref.removesuffix("^{}") for ref in refs if ref != "HEAD"} - names
+    return kept, outside
 
 
 def _peeled(refs: dict[str, str], ref: str) -> str:
@@ -1845,6 +1896,7 @@ def _judge_refs(
     *,
     during_turn: bool,
     budget: time_budget.Budget,
+    outside: set[str] = frozenset(),
 ) -> _Judged:
     """Every other ref that is new or moved since ``baseline``, judged once per repository.
 
@@ -1876,6 +1928,12 @@ def _judge_refs(
     the reason :data:`TIME_RAN_OUT`, kept pending so the next check goes on from
     there. Nothing is fetched one object at a time: the reads never fetch, and what
     they lack is fetched in one request (:func:`_fetch_for_gate`).
+
+    ``outside`` names the refs on the forge that a ``--forge-refs own`` repository
+    leaves out of ``refs``: one still unread, pending or unexamined is settled as no
+    longer read (never as gone from the forge), and never waits for a read. They are
+    left out on purpose, so they are never candidates: no budget that runs out
+    writes them to the repository's unexamined record or says them as owed.
     """
     from middle_manager import file_gate, repos
 
@@ -1897,7 +1955,8 @@ def _judge_refs(
 
     for ref in sorted(set(facts.unread) | baseline.pending):
         if judgeable(ref) and ref not in refs:
-            _settle_unread(conn, task, facts, ref, "it is gone from the forge")
+            why = _OUT_OF_SCOPE if ref in outside else "it is gone from the forge"
+            _settle_unread(conn, task, facts, ref, why)
     # Left unexamined by any check of the repository (the cap, a failed fetch), or
     # unread: tried again at every check of the repository while on the forge.
     retry = _repo_unexamined(conn, task["repo_id"])

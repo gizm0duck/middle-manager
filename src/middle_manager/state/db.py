@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 37
+SCHEMA_VERSION = 38
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -70,6 +70,10 @@ CREATE TABLE IF NOT EXISTS repos (
     -- (`mm repo set --forge-check-seconds`). NULL: the default, never stored, so a
     -- later change of the default reaches every repository that chose none.
     forge_check_seconds INTEGER,
+    -- Which other refs of the forge the end-of-turn check judges: 'own' is the
+    -- task's branch and the default branch only, for a repository whose every
+    -- ref is too many to judge. NULL: every ref, as before.
+    forge_refs TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -840,6 +844,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "forge_check_seconds" not in repo_cols:
         # Schema 37: the forge check's time budget; unset is the default.
         _add_column(conn, "ALTER TABLE repos ADD COLUMN forge_check_seconds INTEGER")
+    if "forge_refs" not in repo_cols:
+        # Schema 38: which other refs of the forge a check judges; unset judges every ref.
+        _add_column(conn, "ALTER TABLE repos ADD COLUMN forge_refs TEXT")
     for col, kind in (
         ("compose_stack", "TEXT"),
         ("db_port_base", "INTEGER"),
