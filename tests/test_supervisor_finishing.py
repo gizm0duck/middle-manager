@@ -1095,6 +1095,86 @@ def test_resumes_sent_the_moment_a_task_reads_blocked_are_never_refused(team):
     assert refused == []
 
 
+def _hold_after_end_turn(monkeypatch, kind: str) -> tuple[threading.Event, threading.Event]:
+    """Hold the runner on its first ``kind`` event, the append right after its `end_turn`.
+
+    Returns (held, go): ``held`` is set once the runner waits there, after the
+    status is committed; it goes on when the test sets ``go``.
+    """
+    held, go = threading.Event(), threading.Event()
+    real = store.append_event
+
+    def append(conn, **kwargs):
+        if kwargs.get("kind") == kind and not held.is_set():
+            held.set()
+            assert go.wait(30), "the test never let the runner go on"
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(store, "append_event", append)
+    return held, go
+
+
+def test_a_continuation_sent_while_a_blocked_turn_is_still_ending_is_admitted(team, monkeypatch):
+    """The status reads `blocked`, the runner thread is still appending: no duplicate."""
+    sup, added = team
+    held, go = _hold_after_end_turn(monkeypatch, "question")
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="BLOCKNOTE:which endpoint?", provider="fake"
+    )["task_id"]
+    try:
+        _wait_for(held.is_set, timeout=20)
+        old = sup._threads[task_id]
+        assert _status(task_id) == "blocked" and old.is_alive()
+        before = len(store.task_runners(init_db(), task_id))
+
+        sup.resume_task(
+            task_id,
+            "use /v2",
+            continuation={"answered_question": "which endpoint?", "decision_id": None},
+            plan_gate=False,
+        )
+
+        _wait_for(lambda: len(store.task_runners(init_db(), task_id)) > before)
+        assert old.is_alive(), "the resume was admitted while the old turn was still ending"
+    finally:
+        go.set()
+    _wait_for(lambda: _status(task_id) == "worker_done" and not sup._threads[task_id].is_alive())
+    assert not old.is_alive() and not _live(task_id)
+    assert len(store.task_runners(init_db(), task_id)) == before + 1
+
+
+def test_between_the_release_and_the_status_a_resume_is_still_refused(team, monkeypatch):
+    """The two happen under one lock; a look between them finds the turn still recording."""
+    sup, added = team
+    held, go = threading.Event(), threading.Event()
+    seen = {}
+    real = store.end_turn
+
+    def end_turn(conn, **kwargs):
+        if not held.is_set():
+            task_id = kwargs["task_id"]
+            seen["status"] = store.get_task(conn, task_id)["status"]
+            seen["executions"] = [e.task_id for e in sup._executions.values()]
+            seen["refusal"] = sup._duplicate_refusal(task_id, store.live_runners(conn))
+            held.set()
+            assert go.wait(30), "the test never let the runner go on"
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(store, "end_turn", end_turn)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="BLOCKNOTE:which endpoint?", provider="fake"
+    )["task_id"]
+    try:
+        _wait_for(held.is_set, timeout=20)
+        assert sup._lock.locked(), "the ending write runs under the supervisor's lock"
+    finally:
+        go.set()
+    _wait_for(lambda: _status(task_id) == "blocked" and not sup._threads[task_id].is_alive())
+    assert seen["status"] == "in_progress"
+    assert seen["executions"] == [], "the execution is released before the status is written"
+    assert "still being recorded" in (seen["refusal"] or "")
+
+
 def test_admission_refusing_a_release_in_progress_waits_and_admits(team):
     sup, added = team
     task_id = sup.dispatch_task(repo=added.name, title="quick", provider="fake")["task_id"]

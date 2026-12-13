@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -547,6 +548,49 @@ def test_a_bare_resume_tells_the_worker_what_was_cut_short(server, source_repo) 
     _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
     client.resume_task(task_id, "do this instead")
     assert _events(task_id, "resumed")[-1]["message"] == "do this instead"
+
+
+def test_a_bare_resume_sent_while_a_stopped_turn_is_still_ending_is_admitted(
+    server, source_repo, monkeypatch
+) -> None:
+    """The status reads `worker_stopped`, the runner thread is still appending: no duplicate."""
+    srv, client = server
+    held, go = threading.Event(), threading.Event()
+    real = store.append_event
+
+    def append(conn, **kwargs):
+        # The append right after the turn's `end_turn`: held until the test says go.
+        if kwargs.get("kind") == turn_end.WORKER_STOPPED and not held.is_set():
+            held.set()
+            assert go.wait(30), "the test never let the runner go on"
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(store, "append_event", append)
+    task_id = _dispatch(client, source_repo, "NODONE NOPUSH")["task_id"]
+    try:
+        assert held.wait(20)
+        old = srv.supervisor._threads[task_id]
+        assert client.task_status(task_id)["task"]["status"] == turn_end.WORKER_STOPPED
+        assert old.is_alive()
+        before = len(store.task_runners(init_db(), task_id))
+
+        resumed = client.resume_task(task_id)
+
+        assert resumed["ok"], resumed
+        deadline = time.monotonic() + 20
+        while len(store.task_runners(init_db(), task_id)) == before:
+            assert time.monotonic() < deadline, "the resumed runner never registered"
+            time.sleep(0.05)
+        assert old.is_alive(), "the resume was admitted while the old turn was still ending"
+    finally:
+        go.set()
+    old.join(20)
+    _wait_status(client, task_id, {"worker_done", turn_end.WORKER_STOPPED})
+    deadline = time.monotonic() + 20
+    while store.live_runners_for_task(init_db(), task_id):
+        assert time.monotonic() < deadline, "the resumed turn never ended"
+        time.sleep(0.05)
+    assert len(store.task_runners(init_db(), task_id)) == before + 1
 
 
 def test_worker_stopped_is_a_real_lifecycle_status() -> None:

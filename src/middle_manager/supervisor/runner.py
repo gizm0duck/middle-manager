@@ -431,6 +431,10 @@ class RunnerGuardian:
         self.exited_at: float | None = None
         #: The supervisor's stopping flag: once it is up, no worker is started.
         self.stopping: threading.Event | None = None
+        #: The supervisor's turn ending (`Supervisor._turn_ending`): a write that
+        #: ends this turn runs inside it, which gives back the turn's execution
+        #: first, under the supervisor's lock. None for a runner on its own.
+        self.ending: Callable[[], contextlib.AbstractContextManager] | None = None
         #: Set when the worker's output has ended, or its read gave up, or the
         #: runner thread left `run` for any reason: from then on the turn limit no
         #: longer applies to it, and its watchdog ends.
@@ -633,12 +637,25 @@ class RunnerGuardian:
             return SUPERVISOR_STOPPING
         return None
 
+    def ending_write(self) -> contextlib.AbstractContextManager:
+        """The context one write that ends this turn runs in (see :attr:`ending`).
+
+        A status a resume acts on is never visible while this turn's execution
+        still holds the task: the execution is given back, then the write made,
+        under one hold of the supervisor's lock. Only that one write goes inside.
+        """
+        return self.ending() if self.ending is not None else contextlib.nullcontext()
+
     def _not_started(self, conn, spec: TaskSpec, runner_id: str, why: str) -> WorkerResult:
         """Retire a launch that never started its worker, and give back its slot."""
         from middle_manager import lifecycle
 
         self.superseded = True
-        store.update_runner(conn, runner_id, status="superseded", exit_code=-1, result_recorded=1)
+        # The slot goes back with the row's close, before any status below is written.
+        with self.ending_write():
+            store.update_runner(
+                conn, runner_id, status="superseded", exit_code=-1, result_recorded=1
+            )
         released = None
         task = store.get_task(conn, spec.task_id)
         if task is not None and task["status"] in store.REOPENED_ONLY_BY_HAND:
@@ -914,14 +931,15 @@ class RunnerGuardian:
         retired = {}
         if not store.is_runner_superseded(conn, runner_id):
             retired = {"superseded_at": store.now(), "supersede_reason": over.reason}
-        store.update_runner(
-            conn,
-            runner_id,
-            **retired,
-            status="superseded",
-            exit_code=exit_code if exit_code is not None else -1,
-            result_recorded=1,
-        )
+        with self.ending_write():
+            store.update_runner(
+                conn,
+                runner_id,
+                **retired,
+                status="superseded",
+                exit_code=exit_code if exit_code is not None else -1,
+                result_recorded=1,
+            )
         record_superseded(
             conn,
             spec,
@@ -1188,14 +1206,19 @@ class RunnerGuardian:
         # Only over the `in_progress` this turn's launch set, and only while this
         # runner is still the task's session; the row closes in the same write.
         # A merge recorded, a close or a resume in the meantime keeps its status,
-        # and the turn says only that it was superseded.
-        if not store.end_turn(
-            conn,
-            task_id=spec.task_id,
-            runner_id=runner_id,
-            status=task_status,
-            exit_code=exit_code if exit_code is not None else -1,
-        ):
+        # and the turn says only that it was superseded. The execution is given
+        # back first, under the same hold of the supervisor's lock (`ending_write`):
+        # a resume sent the moment the task reads blocked or stopped is admitted,
+        # not refused as a duplicate of a turn that is only appending its events.
+        with self.ending_write():
+            written = store.end_turn(
+                conn,
+                task_id=spec.task_id,
+                runner_id=runner_id,
+                status=task_status,
+                exit_code=exit_code if exit_code is not None else -1,
+            )
+        if not written:
             over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(conn, spec.task_id)
             return self._record_superseded(
                 conn, spec, runner_id, exit_code, session_id, result, over
