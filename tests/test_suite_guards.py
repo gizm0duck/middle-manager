@@ -23,7 +23,13 @@ from pathlib import Path
 
 import pytest
 
-from conftest import SOCKET_PATH_LIMIT, ceiling_roots, kill_if_still, make_git_repo
+from conftest import (
+    SOCKET_PATH_LIMIT,
+    ceiling_roots,
+    kill_if_still,
+    make_git_repo,
+    restore_default_sigint,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests" / "tools"))
@@ -460,3 +466,16 @@ def test_the_timing_report_totals_each_file(tmp_path) -> None:
     rows = [line.split() for line in text.splitlines() if line.startswith("tests/")]
     assert rows[0][:3] == ["tests/test_a.py", "2", "3.0"]
     assert rows[1][:3] == ["tests/test_b.py", "1", "0.1"]
+
+
+def test_a_run_started_with_sigint_ignored_gives_its_children_the_default() -> None:
+    """However the run was launched, a child process a test starts can be interrupted."""
+    probe = [sys.executable, "-c", "import signal; print(signal.getsignal(signal.SIGINT))"]
+    assert signal.getsignal(signal.SIGINT) is not signal.SIG_IGN
+    assert "SIG_IGN" not in subprocess.run(probe, capture_output=True, text=True).stdout
+    before = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        restore_default_sigint()
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    finally:
+        signal.signal(signal.SIGINT, before)

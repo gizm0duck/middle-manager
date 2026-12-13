@@ -163,6 +163,24 @@ def _drop_git_env() -> list[str]:
 _drop_git_env()
 
 
+def restore_default_sigint() -> None:
+    """Put SIGINT back to Python's own handler when the run was started with it ignored.
+
+    A shell starts a background job (`( ... ) &` from a non-interactive shell) with
+    SIGINT ignored, and every process the run starts inherits that: a test's stand-in
+    worker then never stops on the supervisor's interrupt, and the test fails on how
+    the run was launched rather than on the code. Each process of the run imports
+    this file (the run's own and every xdist worker), so each puts it back here.
+    """
+    import signal
+
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+restore_default_sigint()
+
+
 def _is_xdist_worker(config) -> bool:
     return hasattr(config, "workerinput")
 
