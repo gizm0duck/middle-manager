@@ -403,11 +403,16 @@ again.
   interrupt, is queued: the worker has exited, so there is nothing left to
   interrupt, and the steer travels with the resume that follows the recorded
   turn.
-- **The status comes with the slot.** A turn's ending gives back its execution
-  slot and writes the task's status (`blocked`, `worker_stopped`, `failed`) under
-  one hold of the supervisor's lock, the slot first. A resume sent the moment
-  the task reads so is never refused as a duplicate of the turn that wrote it,
-  though that turn's runner may still be appending its events.
+- **The status comes with the slot and its record.** A turn's ending gives back
+  its execution slot and then, in one transaction, writes the task's status
+  (`blocked`, `worker_stopped`, `failed`, `worker_done`), closes its runner row
+  and writes the events a reader of that status acts on (`worker_stopped`,
+  `worker_done`, `question`, `error`), all under one hold of the supervisor's
+  lock. A resume, an answer or a close sent the moment the task reads so is
+  never refused as a duplicate of the turn that wrote it, and finds what it
+  acts on: a bare resume the reasons the turn was cut short, an answer its
+  question. A turn whose compare-and-set lost (the task was closed, delivered
+  or resumed meanwhile) writes none of them.
 - **`finishing` belongs to the supervisor running now.** A `finishing` row whose
   owner is gone (a supervisor killed or restarted while it recorded the turn)
   is an orphan at once, not finishing: `mm health` says DEAD, `mm reconcile`

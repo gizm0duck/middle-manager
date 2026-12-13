@@ -15,6 +15,7 @@ leaves the task stopped, and then in the remote's words.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import threading
@@ -550,22 +551,27 @@ def test_a_bare_resume_tells_the_worker_what_was_cut_short(server, source_repo) 
     assert _events(task_id, "resumed")[-1]["message"] == "do this instead"
 
 
-def test_a_bare_resume_sent_while_a_stopped_turn_is_still_ending_is_admitted(
+def test_a_bare_resume_sent_while_a_stopped_turn_is_still_ending_carries_what_was_cut_short(
     server, source_repo, monkeypatch
 ) -> None:
-    """The status reads `worker_stopped`, the runner thread is still appending: no duplicate."""
+    """The status reads `worker_stopped`, the runner has not returned: admitted, not silent."""
+    from middle_manager.supervisor.runner import RunnerGuardian
+
     srv, client = server
     held, go = threading.Event(), threading.Event()
-    real = store.append_event
+    real = RunnerGuardian.ending_write
 
-    def append(conn, **kwargs):
-        # The append right after the turn's `end_turn`: held until the test says go.
-        if kwargs.get("kind") == turn_end.WORKER_STOPPED and not held.is_set():
+    @contextlib.contextmanager
+    def ending_write(self):
+        # Held once the turn's ending write has committed and the lock is given
+        # back, before the runner returns; it goes on when the test says go.
+        with real(self):
+            yield
+        if not held.is_set():
             held.set()
             assert go.wait(30), "the test never let the runner go on"
-        return real(conn, **kwargs)
 
-    monkeypatch.setattr(store, "append_event", append)
+    monkeypatch.setattr(RunnerGuardian, "ending_write", ending_write)
     task_id = _dispatch(client, source_repo, "NODONE NOPUSH")["task_id"]
     try:
         assert held.wait(20)
@@ -577,6 +583,8 @@ def test_a_bare_resume_sent_while_a_stopped_turn_is_still_ending_is_admitted(
         resumed = client.resume_task(task_id)
 
         assert resumed["ok"], resumed
+        message = _events(task_id, "resumed")[-1]["message"]
+        assert message and "commit(s) no remote holds" in message
         deadline = time.monotonic() + 20
         while len(store.task_runners(init_db(), task_id)) == before:
             assert time.monotonic() < deadline, "the resumed runner never registered"

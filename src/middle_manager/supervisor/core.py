@@ -1159,8 +1159,16 @@ class Supervisor:
         takes the same lock, never looks between the two. A look that does not
         take the lock (a resume's early check) still finds the turn's live,
         finishing row there, and is told the turn is still being recorded. The
-        block holds only the one write (``store.end_turn``, or closing the row):
-        no git, no network, no event appends. On a turn's end the provider process
+        block holds only the one transaction (``store.end_turn`` with the
+        ending's events, or closing the row): no git, no network.
+
+        Lock order: this lock first, then the database, never the reverse. The
+        write inside can wait on SQLite's busy timeout (the ``sqlite3.connect``
+        default of 5 s; `state.db.connect` sets none), and holds this lock while
+        it waits, which is safe only because no path holds an open write
+        transaction and then asks for this lock: every store helper commits
+        before it returns, and the supervisor's own raw writes commit at once.
+        Keep it so. On a turn's end the provider process
         is already reaped (and a launch that never started had none), so the slot
         freed here is one nothing uses any more; a crashed runner's slot was given
         back by `_run_task`'s backstop before, as it always was.
@@ -2648,8 +2656,15 @@ class Supervisor:
         resume or a steer took over says `retired`.
         """
         runner_id = runner.runner_id
+        from middle_manager import worker_push
+
+        # A launch refused for a reason of its own says that reason, plainly.
+        said = (
+            str(exc) if isinstance(exc, worker_push.GuardNotWritten) else f"runner crashed: {exc!r}"
+        )
         # Ended as every turn is: its execution (released already by `_run_task`'s
-        # backstop) and the status under one hold of the lock, release first.
+        # backstop) and then the status, with its `error` in the same transaction,
+        # under one hold of the lock. A lost compare-and-set writes neither.
         with self._turn_ending(execution):
             recorded_failed = store.end_turn(
                 conn,
@@ -2660,23 +2675,16 @@ class Supervisor:
                 over=store.RUNNING_STATUSES,
                 row_status="failed",
                 sole=True,
+                events=[
+                    store.NewEvent(
+                        "error",
+                        {"task_id": spec.task_id, "summary": said},
+                        run_id=spec.run_id,
+                        task_id=spec.task_id,
+                    )
+                ],
             )
         if recorded_failed:
-            from middle_manager import worker_push
-
-            # A launch refused for a reason of its own says that reason, plainly.
-            said = (
-                str(exc)
-                if isinstance(exc, worker_push.GuardNotWritten)
-                else f"runner crashed: {exc!r}"
-            )
-            store.append_event(
-                conn,
-                kind="error",
-                payload={"task_id": spec.task_id, "summary": said},
-                run_id=spec.run_id,
-                task_id=spec.task_id,
-            )
             return
         row = store.get_runner(conn, runner_id) if runner_id is not None else None
         recorded = row is not None and bool(row["result_recorded"])

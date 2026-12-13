@@ -685,11 +685,9 @@ class RunnerGuardian:
                 "the supervisor stopped before this worker started, so nothing ran; "
                 f"`mm resume {spec.task_id}` starts it once the supervisor is running"
             )
-            store.set_task_status(conn, spec.task_id, turn_end.WORKER_STOPPED)
-            store.append_event(
-                conn,
-                kind=turn_end.WORKER_STOPPED,
-                payload={
+            stopped = store.NewEvent(
+                turn_end.WORKER_STOPPED,
+                {
                     "task_id": spec.task_id,
                     "head_sha": None,
                     "session_id": spec.resume_session_id,
@@ -701,6 +699,20 @@ class RunnerGuardian:
                 run_id=spec.run_id,
                 task_id=spec.task_id,
             )
+            # The same compare-and-set as a turn's end: only over the launch's
+            # working status, with its event in the same transaction. A close or
+            # a cancel recorded since the read above keeps its status, and no
+            # `worker_stopped` is said. (The row was closed above.)
+            with self.ending_write():
+                store.end_turn(
+                    conn,
+                    task_id=spec.task_id,
+                    runner_id=None,
+                    status=turn_end.WORKER_STOPPED,
+                    exit_code=-1,
+                    over=_LAUNCHING,
+                    events=[stopped],
+                )
         return WorkerResult(status="failed", summary=f"not started: {why}")
 
     def run(
@@ -1203,34 +1215,20 @@ class RunnerGuardian:
                 uncommitted_files = turn_end.uncommitted_count(
                     conn, store.get_task(conn, spec.task_id)
                 )
-        # Only over the `in_progress` this turn's launch set, and only while this
-        # runner is still the task's session; the row closes in the same write.
-        # A merge recorded, a close or a resume in the meantime keeps its status,
-        # and the turn says only that it was superseded. The execution is given
-        # back first, under the same hold of the supervisor's lock (`ending_write`):
-        # a resume sent the moment the task reads blocked or stopped is admitted,
-        # not refused as a duplicate of a turn that is only appending its events.
-        with self.ending_write():
-            written = store.end_turn(
-                conn,
-                task_id=spec.task_id,
-                runner_id=runner_id,
-                status=task_status,
-                exit_code=exit_code if exit_code is not None else -1,
-            )
-        if not written:
-            over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(conn, spec.task_id)
-            return self._record_superseded(
-                conn, spec, runner_id, exit_code, session_id, result, over
-            )
-
         # Emit an actionable event for the manager/human loop. Every terminal event
         # carries the session it came from so a late arrival can be attributed.
+        # They are built here and written with the status, in one transaction: a
+        # reader that sees the status finds them beside it (a bare resume's
+        # reasons, the question an answer answers).
+        ending: list[store.NewEvent] = []
+
+        def say(kind: str, payload: dict) -> None:
+            ending.append(store.NewEvent(kind, payload, run_id=spec.run_id, task_id=spec.task_id))
+
         if verdict.stopped:
-            store.append_event(
-                conn,
-                kind=turn_end.WORKER_STOPPED,
-                payload={
+            say(
+                turn_end.WORKER_STOPPED,
+                {
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
                     "session_id": session_id,
@@ -1255,14 +1253,11 @@ class RunnerGuardian:
                         )
                     ),
                 },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
             )
         elif result.status == "completed":
-            store.append_event(
-                conn,
-                kind="worker_done",
-                payload={
+            say(
+                "worker_done",
+                {
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
                     "summary": (
@@ -1278,47 +1273,55 @@ class RunnerGuardian:
                         for path, reason in sorted((finalized.held if finalized else {}).items())
                     ],
                 },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
             )
         elif result.status == "blocked":
-            store.append_event(
-                conn,
-                kind="question",
-                payload={
-                    "task_id": spec.task_id,
-                    "question": result.question,
-                    "session_id": session_id,
-                },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
+            say(
+                "question",
+                {"task_id": spec.task_id, "question": result.question, "session_id": session_id},
             )
         else:
-            store.append_event(
-                conn,
-                kind="error",
-                payload={
+            say(
+                "error",
+                {
                     "task_id": spec.task_id,
                     "summary": f"{result.summary or 'the turn failed'}{blocked_line}",
                     "exit_code": exit_code,
                     "session_id": session_id,
                     "stderr": stderr[-2000:],
                 },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
             )
         if unanswered:
-            store.append_event(
-                conn,
-                kind="question",
-                payload={
+            say(
+                "question",
+                {
                     "task_id": spec.task_id,
                     "question": unanswered,
                     "session_id": session_id,
                     "turn_ended": task_status,
                 },
-                run_id=spec.run_id,
+            )
+
+        # Only over the `in_progress` this turn's launch set, and only while this
+        # runner is still the task's session; the row closes and the events above
+        # are written in the same transaction. A merge recorded, a close or a
+        # resume in the meantime keeps its status, none of those events is
+        # written, and the turn says only that it was superseded. The execution is
+        # given back first, under the same hold of the supervisor's lock
+        # (`ending_write`): a resume sent the moment the task reads blocked or
+        # stopped is admitted, not refused as a duplicate of a turn still ending.
+        with self.ending_write():
+            written = store.end_turn(
+                conn,
                 task_id=spec.task_id,
+                runner_id=runner_id,
+                status=task_status,
+                exit_code=exit_code if exit_code is not None else -1,
+                events=ending,
+            )
+        if not written:
+            over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(conn, spec.task_id)
+            return self._record_superseded(
+                conn, spec, runner_id, exit_code, session_id, result, over
             )
 
         self._proc = None
