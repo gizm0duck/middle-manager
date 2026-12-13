@@ -1133,6 +1133,156 @@ def test_resumes_sent_the_moment_a_task_reads_blocked_are_never_refused(team):
     assert refused == []
 
 
+def _hold_after_the_ending_write(monkeypatch) -> tuple[threading.Event, threading.Event]:
+    """Hold the runner once its turn's ending write has returned, before the runner returns.
+
+    Returns (held, go): ``held`` is set once the first ending write (status, closed
+    row and the ending's events, one transaction) has committed and the lock is
+    given back; the runner goes on when the test sets ``go``.
+    """
+    import contextlib
+
+    from middle_manager.supervisor.runner import RunnerGuardian
+
+    held, go = threading.Event(), threading.Event()
+    real = RunnerGuardian.ending_write
+
+    @contextlib.contextmanager
+    def ending_write(self):
+        with real(self):
+            yield
+        if not held.is_set():
+            held.set()
+            assert go.wait(30), "the test never let the runner go on"
+
+    monkeypatch.setattr(RunnerGuardian, "ending_write", ending_write)
+    return held, go
+
+
+@pytest.mark.integration
+def test_an_answer_sent_while_a_blocked_turn_is_still_ending_finds_its_question(team, monkeypatch):
+    """The status reads `blocked`, the runner has not returned: admitted, question found."""
+    sup, added = team
+    held, go = _hold_after_the_ending_write(monkeypatch)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="BLOCKNOTE:which endpoint?", provider="fake"
+    )["task_id"]
+    try:
+        _wait_for(held.is_set, timeout=20)
+        old = sup._threads[task_id]
+        assert _status(task_id) == "blocked" and old.is_alive()
+        before = len(store.task_runners(init_db(), task_id))
+
+        sup.answer_question(task_id, "use /v2", scope="task")
+
+        _wait_for(lambda: len(store.task_runners(init_db(), task_id)) > before)
+        assert len(store.task_runners(init_db(), task_id)) == before + 1
+        assert old.is_alive(), "the answer was admitted while the old turn was still ending"
+        message = _events(task_id, "resumed")[-1]["message"]
+        assert 'This answers what you were blocked on: "which endpoint?"' in message
+    finally:
+        go.set()
+    old.join(20)
+    _wait_for(lambda: _status(task_id) == "worker_done" and not sup._threads[task_id].is_alive())
+    assert not _live(task_id)
+
+
+def test_a_lost_compare_and_set_writes_none_of_the_endings_events(mm_home):
+    """A task closed before its turn's end keeps `closed`, its row stays, no event is said."""
+    task_id = _task("closed")
+    conn = init_db()
+    store.register_runner(conn, runner_id="r-late", task_id=task_id, provider="fake")
+    store.update_runner(conn, "r-late", status="running")
+    run_id = store.get_task(conn, task_id)["run_id"]
+    kinds = ("worker_stopped", "worker_done", "question", "error")
+
+    written = store.end_turn(
+        conn,
+        task_id=task_id,
+        runner_id="r-late",
+        status="blocked",
+        exit_code=0,
+        events=[
+            store.NewEvent(kind, {"task_id": task_id}, run_id=run_id, task_id=task_id)
+            for kind in kinds
+        ],
+    )
+
+    assert written is False
+    assert _status(task_id) == "closed"
+    assert store.get_runner(init_db(), "r-late")["status"] == "running"
+    assert all(_events(task_id, kind) == [] for kind in kinds)
+
+
+def test_a_close_landing_before_a_not_started_launch_is_recorded_stays_closed(mm_home, monkeypatch):
+    """The stop's `worker_stopped` is a compare-and-set: never over a close, never said."""
+    from middle_manager.providers.base import TaskSpec
+    from middle_manager.supervisor import runner as runner_mod
+
+    task_id = _task("in_progress")
+    conn = init_db()
+    store.register_runner(conn, runner_id="r-unstarted", task_id=task_id, provider="fake")
+    spec = TaskSpec(
+        task_id=task_id,
+        title="finishing",
+        instructions="",
+        worktree_path="",
+        base_sha="",
+        provider="fake",
+        run_id=store.get_task(conn, task_id)["run_id"],
+    )
+    real = store.end_turn
+    retired_first = []
+
+    def end_turn(conn, **kwargs):
+        # The row is retired; a close is recorded before the status write.
+        retired_first.append(store.get_runner(conn, "r-unstarted")["status"])
+        store.set_task_status(init_db(), task_id, "closed")
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(store, "end_turn", end_turn)
+    runner = runner_mod.RunnerGuardian(FakeProvider())
+
+    runner._not_started(conn, spec, "r-unstarted", runner_mod.SUPERVISOR_STOPPING)
+
+    assert retired_first == ["superseded"]
+    assert _status(task_id) == "closed"
+    assert _events(task_id, "worker_stopped") == []
+
+
+@pytest.mark.integration
+def test_between_the_release_and_the_status_a_resume_is_still_refused(team, monkeypatch):
+    """The two happen under one lock; a look between them finds the turn still recording."""
+    sup, added = team
+    held, go = threading.Event(), threading.Event()
+    seen = {}
+    real = store.end_turn
+
+    def end_turn(conn, **kwargs):
+        if not held.is_set():
+            task_id = kwargs["task_id"]
+            seen["status"] = store.get_task(conn, task_id)["status"]
+            seen["executions"] = [e.task_id for e in sup._executions.values()]
+            seen["refusal"] = sup._duplicate_refusal(task_id, store.live_runners(conn))
+            held.set()
+            assert go.wait(30), "the test never let the runner go on"
+        return real(conn, **kwargs)
+
+    monkeypatch.setattr(store, "end_turn", end_turn)
+    task_id = sup.dispatch_task(
+        repo=added.name, title="asks", instructions="BLOCKNOTE:which endpoint?", provider="fake"
+    )["task_id"]
+    try:
+        _wait_for(held.is_set, timeout=20)
+        assert sup._lock.locked(), "the ending write runs under the supervisor's lock"
+    finally:
+        go.set()
+    _wait_for(lambda: _status(task_id) == "blocked" and not sup._threads[task_id].is_alive())
+    assert seen["status"] == "in_progress"
+    assert seen["executions"] == [], "the execution is released before the status is written"
+    assert "still being recorded" in (seen["refusal"] or "")
+
+
 @pytest.mark.integration
 def test_admission_refusing_a_release_in_progress_waits_and_admits(team):
     sup, added = team
