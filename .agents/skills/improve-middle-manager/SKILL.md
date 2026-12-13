@@ -171,7 +171,12 @@ adds to `tests/coverage-lowered.txt` (suite, module or `collected`, reason), and
 the same entry in the pull request's table. The full baseline counts what any of
 its runs missed (three parallel, one in a single process), so in a module with N
 lines whose coverage depends on timing, a real loss of up to N lines can hide
-there; the fast suite and the ratchet are exact. A line whose coverage depends on
+there; the fast suite and the ratchet are exact. The baseline also names each
+module's missed lines and branches and the source they were measured on, so a
+failing module is printed with what it newly misses and no longer misses, and a
+warning when its source changed since (the numbers may only have shifted). When a
+test failed in the run, the check compares no coverage and says the comparison is
+not meaningful for that run: fix the test first. A line whose coverage depends on
 timing gets a test that reaches it on purpose; the baseline is never raised for
 it.
 

@@ -298,6 +298,150 @@ def test_the_fast_baseline_is_not_written_while_its_runs_disagree(tmp_path, monk
     assert written["runs"] == 2 and written["collected"] == 7
 
 
+def test_the_baseline_names_the_lines_and_branches_missed_and_the_source_measured(
+    tmp_path, monkeypatch
+) -> None:
+    import json
+
+    source = tmp_path / "src" / "middle_manager" / "a.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("x = 1\n")
+    report = tmp_path / "r.json"
+    entry = {
+        "summary": {
+            "num_statements": 10,
+            "missing_lines": 4,
+            "num_branches": 4,
+            "missing_branches": 2,
+        },
+        "missing_lines": [9, 5, 6, 7],
+        "missing_branches": [[7, -1], [5, 6]],
+    }
+    report.write_text(json.dumps({"files": {"src/middle_manager/a.py": entry}}))
+    monkeypatch.setattr(coverage_check, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_check, "BASELINE", tmp_path / "coverage-baseline.json")
+    monkeypatch.setattr(coverage_check, "collected", lambda suite: 7)
+
+    assert coverage_check.write_baseline("full", [report]) == 0
+    written = json.loads((tmp_path / "coverage-baseline.json").read_text())
+    module = written["suites"]["full"]["modules"]["middle_manager/a.py"]
+    assert module["missed_line_numbers"] == "5-7, 9"
+    assert module["missed_branch_arcs"] == "5->6, 7->-1"
+    # The id `git hash-object` gives the file, so `git log --find-object` finds it.
+    blob = subprocess.run(
+        ["git", "hash-object", str(source)], capture_output=True, text=True, check=True
+    )
+    assert module["source"] == blob.stdout.strip()
+    assert coverage_check.read_lines(module["missed_line_numbers"]) == {5, 6, 7, 9}
+    assert coverage_check.read_arcs(module["missed_branch_arcs"]) == {(5, 6), (7, -1)}
+
+
+def _recorded(missing, arcs, source=None):
+    entry = _module(len(missing), len(arcs))
+    del entry["missing"], entry["missing_branches"]
+    entry["missed_line_numbers"] = ", ".join(coverage_check.line_ranges(missing))
+    entry["missed_branch_arcs"] = ", ".join(coverage_check.arcs_text(arcs))
+    if source is not None:
+        entry["source"] = source
+    return entry
+
+
+def test_a_module_that_shifted_is_named_with_its_new_and_missing_lines_and_the_source_change(
+    tmp_path, monkeypatch
+) -> None:
+    source = tmp_path / "src" / "middle_manager" / "runner.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("measured = True\n")
+    monkeypatch.setattr(coverage_check, "ROOT", tmp_path)
+    measured = coverage_check.source_id("middle_manager/runner.py")
+    baseline = {"middle_manager/runner.py": _recorded([10, 11, 40], [(10, 12), (40, -1)], measured)}
+    current = {
+        "middle_manager/runner.py": _module(3, 3, [10, 12, 13], [(10, 12), (12, 14), (41, -1)])
+    }
+
+    failures, _notes = coverage_check.compare(baseline, current)
+    (failure,) = failures
+    head, *details = failure.splitlines()
+    assert head == "middle_manager/runner.py: 3 branches missed, baseline 2"
+    assert details == [
+        "    lines newly missed: 12-13; no longer missed: 11, 40",
+        "    branches newly missed: 12->14, 41->-1; no longer missed: 40->-1",
+    ]
+
+    # The same run against a source that has changed since: the numbers may only have moved.
+    source.write_text("measured = False  # edited since\n")
+    (failure,) = coverage_check.compare(baseline, current)[0]
+    warning = failure.splitlines()[-1]
+    assert warning.startswith("    warning: middle_manager/runner.py has changed since")
+    assert f"source {measured[:12]}, now " in warning
+    assert "may only have moved" in warning
+
+
+def test_a_baseline_that_names_no_lines_is_still_compared_by_its_counts(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(coverage_check, "ROOT", tmp_path)
+    counts_only = {"statements": 100, "missed_lines": 3, "branches": 40, "missed_branches": 1}
+    baseline = {"middle_manager/a.py": counts_only}
+    failures, _notes = coverage_check.compare(
+        baseline, {"middle_manager/a.py": _module(4, 1, [1, 2, 3, 4])}
+    )
+    (failure,) = failures
+    assert failure.splitlines() == [
+        "middle_manager/a.py: 4 lines missed, baseline 3",
+        "    the baseline names no lines for this module (it was written before it recorded"
+        " them), so only the counts compare",
+    ]
+
+
+def test_a_run_with_a_failed_test_compares_no_coverage(tmp_path, monkeypatch, capsys) -> None:
+    import json
+
+    baseline = tmp_path / "coverage-baseline.json"
+    baseline.write_text(
+        json.dumps(_baseline(full=_suite(7, **{"middle_manager/a.py": _recorded([5], [])})))
+    )
+    report = tmp_path / "r.json"
+    entry = {
+        "summary": {
+            "num_statements": 10,
+            "missing_lines": 3,
+            "num_branches": 4,
+            "missing_branches": 1,
+        },
+        "missing_lines": [5, 6, 7],
+        "missing_branches": [[5, 6]],
+    }
+    report.write_text(json.dumps({"files": {"src/middle_manager/a.py": entry}}))
+    monkeypatch.setattr(coverage_check, "ROOT", tmp_path)
+    monkeypatch.setattr(coverage_check, "BASELINE", baseline)
+    monkeypatch.setattr(coverage_check, "collected", lambda suite: 7)
+    monkeypatch.setattr(coverage_check, "run_ratchet", lambda base: ([], []))
+
+    # All tests passed: the module that misses more is a coverage failure.
+    assert coverage_check.check("full", report, "main") == 1
+    out = capsys.readouterr().out
+    assert "FAILED middle_manager/a.py: 3 lines missed, baseline 1; 1 branches" in out
+    assert out.splitlines()[-1] == "coverage check (full): failed"
+
+    # A test failed: the same run is not compared, and nothing is called a coverage failure.
+    assert coverage_check.check("full", tmp_path / "never-written.json", "main", 2) == 1
+    out = capsys.readouterr().out
+    assert "FAILED" not in out
+    assert out.splitlines() == [
+        "coverage check (full): not meaningful for this run, a test failed (exit status 2)."
+        " A failed test cuts turns short and moves branches, so no coverage was compared:"
+        " fix the failing test and run it again."
+    ]
+
+    # What does not depend on the run is still checked: fewer tests collected fails.
+    monkeypatch.setattr(coverage_check, "collected", lambda suite: 6)
+    assert coverage_check.check("full", report, "main", 2) == 1
+    out = capsys.readouterr().out
+    assert "FAILED 6 tests collected, baseline 7" in out
+    assert "a.py" not in out
+
+
 def test_a_module_that_misses_more_fails_and_one_that_misses_less_is_noted() -> None:
     baseline = {"middle_manager/a.py": _module(3, 1), "middle_manager/b.py": _module(4, 4)}
     current = {
@@ -306,7 +450,9 @@ def test_a_module_that_misses_more_fails_and_one_that_misses_less_is_noted() -> 
         "middle_manager/c.py": _module(0, 0),
     }
     failures, notes = coverage_check.compare(baseline, current)
-    assert failures == ["middle_manager/a.py: 2 branches missed, baseline 1"]
+    assert [f.splitlines()[0] for f in failures] == [
+        "middle_manager/a.py: 2 branches missed, baseline 1"
+    ]
     assert any("b.py: 1 lines missed, baseline 4 (better)" in n for n in notes)
     assert any("c.py: new" in n for n in notes)
 

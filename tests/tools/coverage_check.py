@@ -1,6 +1,6 @@
 """Check a coverage run against tests/coverage-baseline.json, or write that baseline.
 
-    coverage_check.py check SUITE REPORT [--base REF]
+    coverage_check.py check SUITE REPORT [--base REF] [--tests-exit STATUS]
     coverage_check.py ratchet [--base REF]
     coverage_check.py baseline SUITE REPORT [REPORT ...]
 
@@ -11,6 +11,18 @@ when fewer tests are collected than it records. A percentage can hold while a
 decision loses its test (code moves between modules when it is extracted), so the
 figures are counts of what is missed. In the fast suite a module the baseline does
 not have yet must miss nothing: new code is unit-tested from the start.
+
+The baseline also records, per module, which lines and branches it missed and the
+git blob id of the source it was measured on. The check still compares counts,
+because line numbers move whenever a file changes; the names explain a failure.
+A failing module is printed with the lines and branches this run misses that the
+baseline does not, and the ones it no longer misses, plus a warning when the
+module's source is not the one the baseline was measured on (then the numbers
+may only have shifted). A baseline written before it named them is read too.
+
+When a test failed in the run (``--tests-exit`` is not 0), the check does not
+compare coverage at all: a failed test cuts turns short and moves branches, so
+the comparison means nothing for that run. It says so and fails.
 
 The ratchet compares the committed baseline with the one at the merge base with
 REF (default origin/main), so a pull request cannot lower the bar by writing a new
@@ -36,6 +48,7 @@ runs, and the ratchet compares exact counts.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
 import re
@@ -64,6 +77,100 @@ def module_name(path: str) -> str | None:
     if posix.startswith("src/middle_manager/"):
         return posix[len("src/") :]
     return None
+
+
+#: How many ranges or branches a failure prints before it says how many more.
+SHOWN = 30
+
+
+def source_id(name: str) -> str | None:
+    """The git blob id of the module's source as it is now, or None without one."""
+    path = ROOT / "src" / name
+    if not path.is_file():
+        return None
+    data = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def line_ranges(lines) -> list[str]:
+    """``[5, 6, 7, 9]`` as ``["5-7", "9"]``."""
+    ranges: list[str] = []
+    start = prev = None
+    for n in [*sorted(set(lines)), None]:
+        if prev is not None and n == prev + 1:
+            prev = n
+            continue
+        if start is not None:
+            ranges.append(str(start) if start == prev else f"{start}-{prev}")
+        start = prev = n
+    return ranges
+
+
+def read_lines(text: str) -> set[int]:
+    """The line numbers of a ``"5-7, 9"`` the baseline records."""
+    lines: set[int] = set()
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        first, _, last = part.partition("-")
+        lines.update(range(int(first), int(last or first) + 1))
+    return lines
+
+
+def arcs_text(arcs) -> list[str]:
+    """Branches as coverage names them, ``5->6``; a negative target leaves the code object."""
+    return [f"{a}->{b}" for a, b in sorted({tuple(arc) for arc in arcs})]
+
+
+def read_arcs(text: str) -> set[tuple[int, int]]:
+    """The branches of a ``"5->6, 7->-1"`` the baseline records."""
+    arcs: set[tuple[int, int]] = set()
+    for part in filter(None, (p.strip() for p in text.split(","))):
+        a, _, b = part.partition("->")
+        arcs.add((int(a), int(b)))
+    return arcs
+
+
+def _shown(items: list[str]) -> str:
+    if not items:
+        return "none"
+    more = len(items) - SHOWN
+    return ", ".join(items[:SHOWN]) + (f" (and {more} more)" if more > 0 else "")
+
+
+def explain(name: str, was: dict, now: dict) -> list[str]:
+    """What a failing module misses that its baseline did not, and the reverse.
+
+    ``was`` is the module's baseline entry, ``now`` its entry in this run's report.
+    A baseline written before it named lines says so instead. A module whose
+    source is not the one the baseline was measured on gets a warning: its lines
+    may only have moved.
+    """
+    out: list[str] = []
+    if "missed_line_numbers" in was:
+        lines_before = read_lines(was["missed_line_numbers"])
+        lines_now = set(now["missing"])
+        out.append(
+            f"lines newly missed: {_shown(line_ranges(lines_now - lines_before))}; "
+            f"no longer missed: {_shown(line_ranges(lines_before - lines_now))}"
+        )
+        arcs_before = read_arcs(was.get("missed_branch_arcs", ""))
+        arcs_now = {tuple(a) for a in now["missing_branches"]}
+        out.append(
+            f"branches newly missed: {_shown(arcs_text(arcs_now - arcs_before))}; "
+            f"no longer missed: {_shown(arcs_text(arcs_before - arcs_now))}"
+        )
+    else:
+        out.append(
+            "the baseline names no lines for this module (it was written before it "
+            "recorded them), so only the counts compare"
+        )
+    measured, current = was.get("source"), source_id(name)
+    if measured and current and measured != current:
+        out.append(
+            f"warning: {name} has changed since the baseline was measured (source "
+            f"{measured[:12]}, now {current[:12]}): its lines may only have moved, so "
+            "the numbers above may be a shift rather than a loss"
+        )
+    return out
 
 
 def read_report(path: Path) -> dict[str, dict]:
@@ -128,6 +235,8 @@ def make_baseline(
             "missed_lines": len(set().union(*lines)),
             "branches": max(r["branches"] for r in runs),
             "missed_branches": len(set().union(*arcs)),
+            "missed_line_numbers": ", ".join(line_ranges(set().union(*lines))),
+            "missed_branch_arcs": ", ".join(arcs_text(set().union(*arcs))),
         }
         changing = sorted(set().union(*lines) - set.intersection(*lines))
         changing_arcs = sorted(set().union(*arcs) - set.intersection(*arcs))
@@ -143,8 +252,10 @@ def compare(
 ) -> tuple[list[str], list[str]]:
     """(failures, notes): a module that misses more than its baseline fails.
 
-    With ``new_must_miss_nothing`` (the fast suite) a module the baseline does not
-    have fails unless it misses no line and no branch. A module of the baseline
+    A failure is one line per module, followed by indented lines that say which
+    lines and branches moved and whether the source changed (`explain`). With
+    ``new_must_miss_nothing`` (the fast suite) a module the baseline does not have
+    fails unless it misses no line and no branch. A module of the baseline
     that is not in the report is named either way.
     """
     failures, notes = [], []
@@ -153,11 +264,15 @@ def compare(
         if now is None:
             notes.append(f"{name}: dropped out of the report (removed or renamed?)")
             continue
+        worse = []
         for key, label in (("missed_lines", "lines"), ("missed_branches", "branches")):
             if now[key] > was[key]:
-                failures.append(f"{name}: {now[key]} {label} missed, baseline {was[key]}")
+                worse.append(f"{now[key]} {label} missed, baseline {was[key]}")
             elif now[key] < was[key]:
                 notes.append(f"{name}: {now[key]} {label} missed, baseline {was[key]} (better)")
+        if worse:
+            details = "".join(f"\n    {line}" for line in explain(name, was, now))
+            failures.append(f"{name}: {'; '.join(worse)}{details}")
     for name in sorted(set(current) - set(baseline)):
         now = current[name]
         line = (
@@ -281,11 +396,13 @@ def run_ratchet(base: str) -> tuple[list[str], list[str]]:
 
 
 def _report(title: str, failures: list[str], notes: list[str], passed: str) -> int:
+    """Print notes, then failures, then the verdict under ``title`` (none when empty)."""
     for line in notes:
         print(f"  {line}")
     for line in failures:
         print(f"FAILED {line}")
-    print(f"{title}: " + ("failed" if failures else f"passed, {passed}"))
+    if title:
+        print(f"{title}: " + ("failed" if failures else f"passed, {passed}"))
     return 1 if failures else 0
 
 
@@ -293,14 +410,22 @@ def _load() -> dict:
     return json.loads(BASELINE.read_text()) if BASELINE.exists() else {"suites": {}}
 
 
-def check(suite: str, report: Path, base: str) -> int:
+def check(suite: str, report: Path, base: str, tests_exit: int = 0) -> int:
+    """Check one run; with a non-zero ``tests_exit`` (a test failed) compare no coverage.
+
+    The collected count and the ratchet do not depend on the run, so they are
+    checked either way.
+    """
     baseline = _load()["suites"].get(suite)
     if baseline is None:
         print(f"no {suite} baseline in {BASELINE}; run make coverage-baseline SUITE={suite}")
         return 1
-    failures, notes = compare(
-        baseline["modules"], read_report(report), new_must_miss_nothing=suite == "fast"
-    )
+    if tests_exit:
+        failures, notes = [], []
+    else:
+        failures, notes = compare(
+            baseline["modules"], read_report(report), new_must_miss_nothing=suite == "fast"
+        )
     count = collected(suite)
     if count < baseline["collected"]:
         failures.append(
@@ -310,6 +435,14 @@ def check(suite: str, report: Path, base: str) -> int:
     elif count > baseline["collected"]:
         notes.append(f"{count} tests collected, baseline {baseline['collected']}")
     ratchet_failures, ratchet_notes = run_ratchet(base)
+    if tests_exit:
+        _report("", failures + ratchet_failures, notes + ratchet_notes, "")
+        print(
+            f"coverage check ({suite}): not meaningful for this run, a test failed (exit "
+            f"status {tests_exit}). A failed test cuts turns short and moves branches, so "
+            "no coverage was compared: fix the failing test and run it again."
+        )
+        return 1
     return _report(
         f"coverage check ({suite})",
         failures + ratchet_failures,
@@ -334,12 +467,18 @@ def write_baseline(suite: str, reports: list[Path]) -> int:
         for name, arcs in varies_branches.items():
             print(f"  {name} branches {arcs}")
         return 1
+    for name, entry in modules.items():
+        measured = source_id(name)
+        if measured is not None:
+            entry["source"] = measured
     data = _load()
     data["about"] = (
         "Per module of src/middle_manager: the lines and branches missed in any baseline"
-        " run (three parallel, one in a single process), the tests collected, and what"
+        " run (three parallel, one in a single process), as counts and by name, and the"
+        " git blob id of the source they were measured on; the tests collected; and what"
         " came and went between the runs. Written by `make coverage-baseline`, checked"
-        " by `make coverage` and `make coverage-fast` (tests/tools/coverage_check.py)."
+        " by `make coverage` and `make coverage-fast` (tests/tools/coverage_check.py):"
+        " the counts are compared, the names say what moved."
     )
     data["suites"][suite] = {
         "selection": SELECTIONS[suite],
@@ -367,6 +506,12 @@ def main(argv: list[str] | None = None) -> int:
     checking.add_argument("suite", choices=sorted(SELECTIONS))
     checking.add_argument("report", type=Path)
     checking.add_argument("--base", default="origin/main")
+    checking.add_argument(
+        "--tests-exit",
+        type=int,
+        default=0,
+        help="the test run's exit status: not 0 means a test failed and no coverage is compared",
+    )
     ratcheting = commands.add_parser("ratchet", help="the baseline against the merge base's")
     ratcheting.add_argument("--base", default="origin/main")
     writing = commands.add_parser("baseline", help="write a suite's baseline from its runs")
@@ -374,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     writing.add_argument("reports", nargs="+", type=Path)
     args = parser.parse_args(argv)
     if args.command == "check":
-        return check(args.suite, args.report, args.base)
+        return check(args.suite, args.report, args.base, args.tests_exit)
     if args.command == "ratchet":
         return check_ratchet(args.base)
     return write_baseline(args.suite, args.reports)

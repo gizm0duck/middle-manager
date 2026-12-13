@@ -121,17 +121,18 @@ test-timing:
 # against tests/coverage-baseline.json: missed lines and missed branches never
 # rise, and the number of tests collected never falls; in the fast suite a module
 # the baseline does not have misses nothing. The ratchet (coverage-ratchet) runs
-# too. The check runs even when a test failed, and the target then fails. Never
-# part of `make test`.
+# too. A failing module is named with the lines and branches that moved. When a
+# test failed, the check is told the run's exit status and compares no coverage
+# (a failed test moves branches); the target then fails. Never part of `make test`.
 coverage:
 	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=full || rc=$$?; \
 	uv run python tests/tools/coverage_check.py check full $(COVERAGE_DIR)/full/coverage.json \
-		--base $(BASE) || rc=1; exit $$rc
+		--base $(BASE) --tests-exit $$rc || rc=1; exit $$rc
 
 coverage-fast:
 	@rc=0; $(MAKE) --no-print-directory coverage-data SUITE=fast || rc=$$?; \
 	uv run python tests/tools/coverage_check.py check fast $(COVERAGE_DIR)/fast/coverage.json \
-		--base $(BASE) || rc=1; exit $$rc
+		--base $(BASE) --tests-exit $$rc || rc=1; exit $$rc
 
 # The committed baseline against the one at the merge base with BASE: no module
 # misses more, no suite collects fewer tests, except where this pull request adds
