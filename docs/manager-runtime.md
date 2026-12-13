@@ -1101,8 +1101,11 @@ that see one slice with no context.
   120 seconds by default, per repository with `mm repo set <repo>
   --forge-check-seconds <30-3600|default>`, counted on the monotonic clock
   only while a check runs (the commit, mm's push with its own limit and its
-  hooks spend none of it). Every git command inside gets the smaller of 30
-  seconds and what is left; once it is spent, nothing more starts and the turn
+  hooks spend none of it). Every git command inside gets the smaller of its
+  own limit and what is left (the check's `ls-remote` and fetches keep their 5
+  minutes when that much is left, so a slow forge needs a larger budget, not
+  a different limit); once
+  it is spent, nothing more starts and the turn
   ends. The task's branch is judged first, then the default branch, then the
   tips the worker's HEAD reflog names, then the rest. A ran-out check blocks
   mm's push and delivery of the task's branch only when it ended before that
@@ -1147,7 +1150,7 @@ that see one slice with no context.
     gitlab.com only: on GitHub Enterprise and a self-hosted GitLab they are
     judged like any ref (and the forge refuses a push there);
   - the fetch by id and the deepen are not under the cap of 100 refs, but each
-    is inside the check's time budget (at most 30 seconds a command); what is
+    is inside the check's time budget (its own limit, or what is left); what is
     fetched has no size limit;
   - mm's own branch push gate switches the graft file off and reads the
     shallow file as PR 199 does (it deepens past a boundary);

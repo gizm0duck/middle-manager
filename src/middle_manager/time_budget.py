@@ -6,9 +6,11 @@ a busy forge held a turn at "finishing" for over an hour. A :class:`Budget` is a
 stopwatch on the monotonic clock that runs only while the work it limits runs
 (:meth:`Budget.running`), so what a caller does between two uses of it (the
 auto-commit, mm's own push with its own limit, a hook) neither spends it nor is
-cut by it. Inside it, every git command gets the smaller of its own limit,
-:data:`COMMAND_SECONDS` and what is left (:func:`limit`); once nothing is left, a
-command is not started at all (:class:`OutOfTime`).
+cut by it. Inside it, every git command gets the smaller of its own limit and
+what is left (:func:`limit`); once nothing is left, a command is not started at
+all (:class:`OutOfTime`). There is no smaller cap per command: a forge read that
+needs longer than some flat cap would then never succeed at any budget, and
+raising the repository's budget would not help a slow forge.
 """
 
 from __future__ import annotations
@@ -18,9 +20,6 @@ import contextvars
 import subprocess
 import time
 from collections.abc import Callable, Iterator
-
-#: The most one git command inside a running budget may take.
-COMMAND_SECONDS = 30.0
 
 
 class OutOfTime(subprocess.TimeoutExpired):
@@ -60,14 +59,14 @@ class Budget:
         return self.left() <= 0
 
     def limit(self, cap: float) -> float:
-        """The limit of one command: ``cap``, at most :data:`COMMAND_SECONDS` and what is left.
+        """The limit of one command: its own limit ``cap``, or what is left if that is less.
 
         Raises :class:`OutOfTime` when nothing is left.
         """
         left = self.left()
         if left <= 0:
             raise OutOfTime()
-        return min(float(cap), COMMAND_SECONDS, left)
+        return min(float(cap), left)
 
     @contextlib.contextmanager
     def running(self) -> Iterator[Budget]:

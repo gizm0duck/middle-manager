@@ -260,7 +260,7 @@ def _git(
             ["--literal-pathspecs", *args],
             cwd=worktree,
             input=stdin,
-            # Inside a forge check's budget, what is left of it (at most 30 s).
+            # Inside a forge check's budget, what is left of it if that is less.
             timeout=time_budget.limit(GIT_TIMEOUT_SECONDS),
             # A credential prompt would wait out the timeout inside the supervisor.
             # ``env`` adds to it (a caller that must not fetch says so, or switches

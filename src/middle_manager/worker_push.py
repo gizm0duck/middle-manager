@@ -83,8 +83,8 @@ Two layers stand in the way.
 
    The check at a turn's end and the read at a launch each run inside one time
    budget (:func:`budget_for`, :mod:`middle_manager.time_budget`), counted only
-   while a check runs; every git command in it gets the smaller of its own limit,
-   30 s and what is left. The task's branch is judged first, then the default
+   while a check runs; every git command in it gets the smaller of its own limit
+   and what is left. The task's branch is judged first, then the default
    branch, then the tips HEAD's reflog names, then the rest. A branch the budget
    did not reach leaves the check owed; other refs it did not reach are left
    unexamined (:data:`TIME_RAN_OUT`), hold nothing, and the next check goes on
@@ -1785,14 +1785,29 @@ def _refs_space(task_id: int) -> str:
 
 
 def _drop_space(worktree: str, task_id: int) -> None:
-    listed = _git(worktree, "for-each-ref", "--format=delete %(refname)", _refs_space(task_id))
-    if listed is not None and listed.returncode == 0 and listed.stdout.strip():
+    """Delete what this check fetched into mm's own refs, whether or not its budget is spent.
+
+    Both commands run outside the check's budget, each with its own fixed limit
+    (:data:`_GIT_SECONDS`): a check that ran out right after its fetch by name must
+    still not leave up to :data:`FETCH_CAP` refs in a store every slot of the
+    repository shares, pinning other people's commits it fetched on suspicion.
+    """
+    try:
+        listed = git_door.run(
+            ["for-each-ref", "--format=delete %(refname)", _refs_space(task_id)],
+            cwd=worktree,
+            timeout=_GIT_SECONDS,
+            errors="replace",
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return
+    if listed.returncode == 0 and listed.stdout.strip():
         with contextlib.suppress(Exception):
             git_door.run(
                 ["update-ref", "--stdin"],
                 cwd=worktree,
                 input=listed.stdout,
-                timeout=time_budget.limit(_GIT_SECONDS),
+                timeout=_GIT_SECONDS,
             )
 
 
@@ -1951,65 +1966,72 @@ def _judge_refs(
     state: tuple | None = None
     changed = False  # a fetch since ``state`` may have changed what the store holds
     fetched_default = False
-    for round_ in range(3):
-        if budget.out():
-            break
-        types = _types_of(worktree, [_peeled(refs, ref) for ref in todo])
-        held = _present_of(worktree, [*judged_tips, *mm, *facts.gated, *own_known, base_default])
-        # The paths already tracked come from the default branch's tip in the
-        # baseline, read as read, never from a tip being judged; with none, nothing
-        # is exempt.
-        tracked = base_default if base_default in held else None
-        state, changed = (tracked, frozenset(held)), False
-        by_tip: dict[str, _Read | _Lacking] = {}
-        for ref in todo:
-            if ref in unfetched:
-                continue
-            if isinstance(results.get(ref), _Read) and read_in.get(ref) == state:
-                continue  # read in full, from what the store still holds
+    # What a fetch below brought into mm's own refs goes however the rounds end.
+    try:
+        for round_ in range(3):
             if budget.out():
                 break
-            tip = _peeled(refs, ref)
-            if tip not in by_tip or types.get(tip) == "blob":
-                # A blob is gated under the ref's name; anything else once per tip.
-                by_tip[tip] = _read_ref(
-                    worktree, tip, types.get(tip), ref, held, tracked, rules, allowed
-                )
-            results[ref] = by_tip[tip]
-            read_in[ref] = state
-        lacking = [
-            ref
-            for ref in todo
-            if isinstance(results.get(ref), _Lacking) and may_fetch[ref] and ref not in unfetched
-        ]
-        if not lacking or round_ == 2 or budget.out():
-            break
-        names = [ref for ref in lacking if results[ref].tip_absent]
-        if len(names) > FETCH_CAP:
-            unfetched.update(names[FETCH_CAP:])
-            names = names[:FETCH_CAP]
-        ids_seen: set[str] = set()
-        if base_default and tracked is None and not fetched_default:
-            names.append(default_ref)
-            fetched_default = True
-        ids_wanted = [
-            sha
-            for ref in lacking
-            for sha in results[ref].missing
-            if not (sha in ids_seen or ids_seen.add(sha))
-        ][: FETCH_CAP * 100]
-        deepen = [ref for ref in lacking if results[ref].shallow]
-        if not (names or ids_wanted or deepen):
-            break
-        fetched = _fetch_for_gate(
-            worktree, remote, int(task["id"]), names=names, ids=ids_wanted, deepen=deepen
-        )
-        changed = changed or default_ref in names or bool(deepen)
-        if not fetched and names and not budget.out():
-            # What the fetch did not bring stays unexamined; the next check reads it.
-            still = _types_of(worktree, [_peeled(refs, r) for r in names if r in refs])
-            unfetched.update(r for r in names if r in refs and _peeled(refs, r) not in still)
-    _drop_space(worktree, int(task["id"]))
+            types = _types_of(worktree, [_peeled(refs, ref) for ref in todo])
+            held = _present_of(
+                worktree, [*judged_tips, *mm, *facts.gated, *own_known, base_default]
+            )
+            # The paths already tracked come from the default branch's tip in the
+            # baseline, read as read, never from a tip being judged; with none, nothing
+            # is exempt.
+            tracked = base_default if base_default in held else None
+            state, changed = (tracked, frozenset(held)), False
+            by_tip: dict[str, _Read | _Lacking] = {}
+            for ref in todo:
+                if ref in unfetched:
+                    continue
+                if isinstance(results.get(ref), _Read) and read_in.get(ref) == state:
+                    continue  # read in full, from what the store still holds
+                if budget.out():
+                    break
+                tip = _peeled(refs, ref)
+                if tip not in by_tip or types.get(tip) == "blob":
+                    # A blob is gated under the ref's name; anything else once per tip.
+                    by_tip[tip] = _read_ref(
+                        worktree, tip, types.get(tip), ref, held, tracked, rules, allowed
+                    )
+                results[ref] = by_tip[tip]
+                read_in[ref] = state
+            lacking = [
+                ref
+                for ref in todo
+                if isinstance(results.get(ref), _Lacking)
+                and may_fetch[ref]
+                and ref not in unfetched
+            ]
+            if not lacking or round_ == 2 or budget.out():
+                break
+            names = [ref for ref in lacking if results[ref].tip_absent]
+            if len(names) > FETCH_CAP:
+                unfetched.update(names[FETCH_CAP:])
+                names = names[:FETCH_CAP]
+            ids_seen: set[str] = set()
+            if base_default and tracked is None and not fetched_default:
+                names.append(default_ref)
+                fetched_default = True
+            ids_wanted = [
+                sha
+                for ref in lacking
+                for sha in results[ref].missing
+                if not (sha in ids_seen or ids_seen.add(sha))
+            ][: FETCH_CAP * 100]
+            deepen = [ref for ref in lacking if results[ref].shallow]
+            if not (names or ids_wanted or deepen):
+                break
+            fetched = _fetch_for_gate(
+                worktree, remote, int(task["id"]), names=names, ids=ids_wanted, deepen=deepen
+            )
+            changed = changed or default_ref in names or bool(deepen)
+            if not fetched and names and not budget.out():
+                # What the fetch did not bring stays unexamined; the next check reads it.
+                still = _types_of(worktree, [_peeled(refs, r) for r in names if r in refs])
+                unfetched.update(r for r in names if r in refs and _peeled(refs, r) not in still)
+    finally:
+        _drop_space(worktree, int(task["id"]))
     # The budget spent: every ref not read to its end is left for the next check,
     # pending, as are the refs the cap left. A ref read in full before a fetch that
     # may have changed what the store holds is not taken as read.
@@ -2723,7 +2745,7 @@ def check_all(
 
     All of it runs inside one time budget (``budget``; by default a fresh one of
     the repository's, :func:`budget_for`), counted only while this runs, and every
-    git command in it gets the smaller of its own limit, 30 s and what is left.
+    git command in it gets the smaller of its own limit and what is left.
     When it is spent the check ends: the task's branch is judged first, and only a
     branch it did not reach leaves the check owed (holding mm's push and delivery
     of it); other refs it did not reach are left unexamined (:data:`TIME_RAN_OUT`),

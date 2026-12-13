@@ -2,10 +2,10 @@
 
 On a forge with tens of thousands of refs and a default branch that moves every
 minute, the end-of-turn check once ran for over an hour: 100 refs, each with
-several fetches of up to 30 seconds, and nothing limiting the whole. Now the check
+several fetches with limits of their own, and nothing limiting the whole. Now the check
 at a turn's end and the read at a launch each run inside one budget (120 s by
 default, ``mm repo set --forge-check-seconds``), counted only while a check runs;
-every git command in it gets the smaller of its own limit, 30 s and what is left.
+every git command in it gets the smaller of its own limit and what is left.
 The task's branch is judged first, then the default branch, then the tips the
 worker's HEAD reflog names, then the rest. A branch the budget did not reach
 leaves the check owed (holding mm's push and delivery of it); other refs it did not
@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from middle_manager import repos, time_budget, turn_end, worker_push
+from middle_manager import repos, stacks, time_budget, turn_end, worker_push
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
@@ -88,19 +88,46 @@ def test_the_budget_counts_only_while_a_check_runs():
     assert time_budget.limit(300) == 300, "outside a check, a command keeps its own limit"
 
 
-def test_every_command_gets_at_most_30_seconds_and_none_once_it_is_spent():
+def test_a_command_gets_its_own_limit_or_what_is_left_and_is_not_started_once_it_is_spent():
     clock = _Clock()
     budget = time_budget.Budget(120, clock=clock)
     with budget.running():
-        assert time_budget.limit(300) == time_budget.COMMAND_SECONDS == 30
-        assert time_budget.limit(5) == 5
-        clock.now += 120
+        assert time_budget.limit(45) == 45, "its own limit when more is left"
+        assert time_budget.limit(300) == 120, "what is left when that is less"
+        clock.now += 100
+        assert time_budget.limit(45) == 20
+        clock.now += 20
         assert budget.out()
         with pytest.raises(time_budget.OutOfTime) as cut:
             time_budget.limit(300)
     assert isinstance(cut.value, subprocess.TimeoutExpired), "callers already take a cut as unread"
     assert "time ran out" in str(cut.value)
     assert time_budget.Budget(-5).seconds == 0 and time_budget.Budget(0).out()
+
+
+def test_a_forge_read_longer_than_30_seconds_but_inside_what_is_left_is_not_cut(
+    monkeypatch, tmp_path
+):
+    """No flat cap per command: a slow forge's ls-remote keeps its own limit while the
+    budget has room, so a larger budget is the way out for a slow forge."""
+    clock = _Clock()
+    limits: list[float] = []
+
+    def slow_ls_remote(args, *, cwd, timeout, **_):
+        limits.append(timeout)
+        if timeout < 45:
+            raise subprocess.TimeoutExpired(args, timeout)
+        clock.now += 45  # longer than 30 s, shorter than what is left
+        return subprocess.CompletedProcess(args, 0, "abc123\trefs/heads/main\n", "")
+
+    monkeypatch.setattr(worker_push.git_door, "run", slow_ls_remote)
+    budget = time_budget.Budget(300, clock=clock)
+    with budget.running():
+        assert worker_push.forge_refs(str(tmp_path), "origin") == {"refs/heads/main": "abc123"}
+        assert limits == [stacks.GIT_TIMEOUT_SECONDS], "its own 300 s, all of it left"
+        clock.now += 230
+        assert worker_push.forge_refs(str(tmp_path), "origin") is None
+        assert limits[-1] == 25, "what is left, once that is less than its own"
 
 
 # ---- the setting ------------------------------------------------------------ #
@@ -392,6 +419,43 @@ def test_with_a_budget_for_one_ref_the_tasks_branch_is_the_one_judged(
     line = _events(task_id, worker_push.REFS_UNEXAMINED)[-1]
     assert line["count"] == 3 and line["reasons"] == [worker_push.TIME_RAN_OUT]
     assert not _all_events(worker_push.REFS_GATED)
+
+
+@pytest.mark.integration
+def test_a_check_that_runs_out_right_after_its_fetch_by_name_leaves_none_of_mms_fetch_refs(
+    server, source_repo, monkeypatch
+):
+    _srv, client = server
+    task_id, task = _first_turn(client, source_repo, "NODONE")
+    worktree = task["worktree_path"]
+    conn = init_db()
+    launch, _found = worker_push.read_at_launch(conn, task_id)
+    _many_branches(source_repo, 5)  # moved during the turn, to tips the store lacks
+    space = worker_push._refs_space(task_id)
+    clock = _Clock()
+    real = worker_push._fetch_for_gate
+    brought: list[list[str]] = []
+
+    def then_spent(*args, **kwargs):
+        try:
+            return real(*args, **kwargs)
+        finally:
+            if kwargs.get("names"):
+                listed = _git(worktree, "for-each-ref", "--format=%(refname)", space)
+                brought.append(listed.stdout.split())
+                clock.now += 1000  # the fetch by name spent the rest of the budget
+
+    monkeypatch.setattr(worker_push, "_fetch_for_gate", then_spent)
+
+    worker_push.check_all(
+        conn, task_id, launch_refs=launch, budget=time_budget.Budget(60, clock=clock)
+    )
+
+    assert brought and len(brought[0]) == 5, "the fetch by name filled mm's own refs"
+    assert _git(worktree, "for-each-ref", space).stdout == "", "and the spent check emptied them"
+    line = _events(task_id, worker_push.REFS_UNEXAMINED)[-1]
+    assert line["reasons"] == [worker_push.TIME_RAN_OUT]
+    assert not worker_push.owed(conn, task_id)
 
 
 @pytest.mark.integration

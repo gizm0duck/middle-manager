@@ -1218,9 +1218,9 @@ def parse_forge_check_seconds(value: str | int) -> int | None:
         ) from None
     if seconds < MIN_FORGE_CHECK_SECONDS:
         raise RepoError(
-            f"--forge-check-seconds {seconds} is under {MIN_FORGE_CHECK_SECONDS}: one git "
-            "command inside the check may take that long, so a smaller budget could not judge "
-            "the task's own branch, its check would stay owed, and no task of this repository "
+            f"--forge-check-seconds {seconds} is under {MIN_FORGE_CHECK_SECONDS}: one read "
+            "of the forge can spend a budget that small, so the check could not judge the "
+            "task's own branch, its check would stay owed, and no task of this repository "
             "could be pushed or delivered"
         )
     if seconds > MAX_FORGE_CHECK_SECONDS:
