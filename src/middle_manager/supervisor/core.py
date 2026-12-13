@@ -3006,13 +3006,20 @@ class Supervisor:
         deadline = time.monotonic() + timeout
         while True:
             conn = init_db()
+            # Terminal first, events second, and the answer carries this pass's
+            # terminal, never a later look. A turn's ending writes its status and its
+            # events in one transaction (`store.end_turn`), so a run terminal at this
+            # look has every ending's events committed for the read below. Read the
+            # other way round, a turn ending between the two looks was "nothing new,
+            # all finished" at the moment a worker finished with news.
+            terminal = self._all_terminal(run_id)
             actionable = [
                 e for e in store.actionable_events(conn, run_id) if int(e["seq"]) > after_seq
             ]
             # What the user did in the Command Center belongs to no run, so it has no
             # seq to put behind a cursor: it wakes every wait once, until it is seen.
             browser = wake.unseen(conn)
-            if actionable or browser or self._all_terminal(run_id):
+            if actionable or browser or terminal:
                 wake.mark_seen(conn, [int(r["id"]) for r in browser])
                 return {
                     "run_id": run_id,
@@ -3030,7 +3037,7 @@ class Supervisor:
                         }
                         for r in browser
                     ],
-                    "all_terminal": self._all_terminal(run_id),
+                    "all_terminal": terminal,
                 }
             if time.monotonic() > deadline:
                 return {
