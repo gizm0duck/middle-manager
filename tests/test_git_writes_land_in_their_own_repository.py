@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from middle_manager import git_door, health, lifecycle, repos, stacks
+from middle_manager import git_door, health, lifecycle, process_group, repos, stacks
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
@@ -763,6 +763,8 @@ def test_the_lease_time_proof_starts_no_git_without_a_time_limit(tmp_path, mm_ho
         return real(argv, *a, **kw)
 
     monkeypatch.setattr(git_door.subprocess, "run", spy)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", spy)
     assert git_door.slot_problem(slot, base) is None
     assert timeouts and [t for t in timeouts if t[1] is None] == []
 

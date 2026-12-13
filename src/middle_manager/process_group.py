@@ -1,0 +1,162 @@
+"""Run a command with a time limit in a process group of its own, and stop it cleanly.
+
+``subprocess.run(timeout=...)`` ends a command that runs past its limit with
+SIGKILL, which no process can clean up after. git removes its ``index.lock``,
+``shallow.lock`` and ref locks when it gets SIGTERM; after SIGKILL they stay, and
+every later git command in that repository fails until a person removes them. The
+helpers git starts (ssh, ``git-remote-https``, ``upload-pack`` on a local forge)
+were never signalled at all, so they could outlive the cut.
+
+Here the command starts in a session (and so a process group) of its own, which
+its helpers join. At its limit the whole group gets SIGTERM, then
+:data:`TERM_GRACE_SECONDS` to end, then SIGKILL for whatever is left; its output is
+then waited for at most :data:`OUTPUT_SECONDS`, because a process outside the group
+can still hold the pipes. A wait interrupted any other way (Ctrl-C, ``SystemExit``,
+any exception) stops the group the same way before it re-raises: in a session of
+its own the command no longer gets the terminal's Ctrl-C.
+
+A command in a session of its own has no controlling terminal, so it can never sit
+stopped on a prompt: :func:`run` gives it no terminal on stdin and
+``GIT_TERMINAL_PROMPT=0`` unless the caller set it. A command a person runs in the
+foreground and may answer (the first clone ``mm repo add`` makes, ``mm receipt``)
+does not come here.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import signal
+import subprocess
+import time
+from collections.abc import Mapping, Sequence
+
+#: How long a cut group has, after SIGTERM, before SIGKILL. git's own cleanup on
+#: SIGTERM (removing its lock and temp files) takes milliseconds, and ssh and
+#: ``git-remote-https`` exit at once; a pre-push hook's test runner may need a moment
+#: to stop its own children. Five seconds covers those and adds little to a limit
+#: of 30 s or more: a cut that cleans up quickly ends as soon as the group is gone.
+TERM_GRACE_SECONDS = 5.0
+
+#: How long a stopped command's output is waited for. What still holds it then is
+#: outside the group (a process that left it with ``setsid``), so the pipes are
+#: closed and the caller goes on.
+OUTPUT_SECONDS = 2.0
+
+_POLL_SECONDS = 0.05
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    """Send ``sig`` to ``proc``'s group; to ``proc`` alone when the group cannot be signalled."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        with contextlib.suppress(OSError):
+            proc.send_signal(sig)
+
+
+def group_alive(pgid: int) -> bool:
+    """Whether any process is still in group ``pgid``."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop(proc: subprocess.Popen) -> tuple[str | bytes | None, str | bytes | None, bool]:
+    """End ``proc``'s group: SIGTERM, up to :data:`TERM_GRACE_SECONDS`, then SIGKILL.
+
+    ``proc`` must have been started with ``start_new_session=True``. Returns its
+    ``(stdout, stderr, held)``: ``held`` is True when something outside the group
+    still held the output :data:`OUTPUT_SECONDS` after the group ended, in which
+    case the pipes are closed and the output is ``None``.
+    """
+    _signal_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + TERM_GRACE_SECONDS
+    result: tuple | None = None
+    while True:
+        if result is None:
+            # Read the pipes while the group ends, so a process writing as it dies
+            # never blocks on a full pipe.
+            try:
+                result = proc.communicate(timeout=_POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            except (OSError, ValueError):
+                result = (None, None)
+        else:
+            time.sleep(_POLL_SECONDS)
+        proc.poll()  # reap the leader, so a group of helpers alone is seen as such
+        if not group_alive(proc.pid):
+            break
+        if time.monotonic() >= deadline:
+            _signal_group(proc, signal.SIGKILL)
+            break
+    if result is not None:
+        return result[0], result[1], False
+    try:
+        out, err = proc.communicate(timeout=OUTPUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=OUTPUT_SECONDS)
+        return None, None, isinstance(exc, subprocess.TimeoutExpired)
+    return out, err, False
+
+
+def no_prompt_env(env: Mapping[str, str] | None) -> dict[str, str]:
+    """``env`` (or this process's) with ``GIT_TERMINAL_PROMPT=0`` unless it sets it."""
+    out = dict(os.environ if env is None else env)
+    out.setdefault("GIT_TERMINAL_PROMPT", "0")
+    return out
+
+
+def run(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    cwd: str | os.PathLike | None = None,
+    env: Mapping[str, str] | None = None,
+    input: str | bytes | None = None,
+    text: bool = True,
+    errors: str | None = None,
+    capture_output: bool = True,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
+    """``subprocess.run`` in a session of its own, stopped by :func:`stop` at ``timeout``.
+
+    Cut at ``timeout``, it raises ``TimeoutExpired`` as ``subprocess.run`` does, once
+    the group has ended. Any other exception during the wait (``KeyboardInterrupt``
+    included) stops the group the same way and is re-raised.
+    """
+    pipe = subprocess.PIPE if capture_output else None
+    proc = subprocess.Popen(
+        list(argv),
+        cwd=cwd,
+        env=no_prompt_env(env),
+        stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+        stdout=pipe,
+        stderr=pipe,
+        text=text,
+        errors=errors,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        out, err, _held = stop(proc)
+        raise subprocess.TimeoutExpired(proc.args, timeout, output=out, stderr=err) from None
+    except BaseException:
+        stop(proc)
+        raise
+    if check and proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, proc.args, out, err)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)

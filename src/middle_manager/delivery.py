@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from middle_manager import compose, forge, git_door, repos
+from middle_manager import compose, forge, git_door, process_group, repos
 from middle_manager.companions import pr_tool
 from middle_manager.review import ReviewError, head_sha, is_approved_at_head
 from middle_manager.state import init_db, store
@@ -91,11 +91,13 @@ FORGE_TOOL_SECONDS = 300
 
 
 def _run(argv: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
-    """Run the forge's tool; one that does not answer in time is an ordinary failure (124)."""
+    """Run the forge's tool; one that does not answer in time is an ordinary failure (124).
+
+    It runs in a process group of its own, with no terminal to prompt on, and is
+    stopped there at its limit (SIGTERM, then SIGKILL), with the git it started.
+    """
     try:
-        return subprocess.run(
-            argv, cwd=cwd, capture_output=True, text=True, check=False, timeout=FORGE_TOOL_SECONDS
-        )
+        return process_group.run(argv, cwd=cwd, timeout=FORGE_TOOL_SECONDS)
     except subprocess.TimeoutExpired:
         name = Path(argv[0]).name if argv else "the forge's tool"
         return subprocess.CompletedProcess(
@@ -127,8 +129,8 @@ def _push(
     """Push ``refspec`` to ``remote`` from the task's worktree, through the door, within ``limit``.
 
     Run the way the end of a turn runs mm's push (``turn_end``): in a process group
-    of its own, killed with its hooks at ``limit``. A cut push comes back as an
-    ordinary failure (exit 124) that says so.
+    of its own, stopped with its hooks at ``limit`` (SIGTERM, then SIGKILL). A cut
+    push comes back as an ordinary failure (exit 124) that says so.
     """
     from middle_manager import turn_end
 

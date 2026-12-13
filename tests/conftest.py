@@ -363,11 +363,15 @@ def git_write_outside_door(argv, frame) -> str | None:
     if kind is None:
         return None
     # The code that asked for the process is the first frame outside the standard
-    # library: the door, runtime code, or a test (a test's own fake included).
+    # library and ``process_group`` (a runner, like ``subprocess``): the door,
+    # runtime code, or a test (a test's own fake included).
+    from middle_manager import process_group
+
     stdlib = os.path.dirname(os.path.realpath(subprocess.__file__))
+    runner = os.path.realpath(process_group.__file__)
     while frame is not None:
         name = os.path.realpath(frame.f_code.co_filename)
-        if os.path.dirname(name) != stdlib:
+        if os.path.dirname(name) != stdlib and name != runner:
             break
         frame = frame.f_back
     if frame is None or name == os.path.realpath(git_door.__file__):

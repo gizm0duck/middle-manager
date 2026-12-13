@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from conftest import make_git_repo
-from middle_manager import delivery, file_gate, repos, turn_end
+from middle_manager import delivery, file_gate, process_group, repos, turn_end
 from middle_manager.state import init_db, store
 
 KEY_LINE = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
@@ -460,5 +460,7 @@ def test_the_gates_git_calls_never_prompt_for_credentials(monkeypatch, tmp_path)
         return subprocess.CompletedProcess(argv, 0, b"", b"")
 
     monkeypatch.setattr(file_gate.subprocess, "run", fake_run)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", fake_run)
     file_gate._git(str(tmp_path), "ls-remote", "origin")
     assert seen["env"].get("GIT_TERMINAL_PROMPT") == "0"

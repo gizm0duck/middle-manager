@@ -35,6 +35,15 @@ within that many seconds), never as an exception its caller did not expect. A
 caller that names its own ``timeout`` keeps ``subprocess.run``'s behaviour; one
 that must have no limit at all says so with :data:`NO_LIMIT`, which the suite
 allows only where its allowlist gives a reason (``tests/test_time_limits.py``).
+
+A command with a limit runs in a process group of its own
+(:mod:`~middle_manager.process_group`): at its limit the group gets SIGTERM, which
+git cleans up after (its lock files go), then SIGKILL a few seconds later for
+whatever is left, its helpers (ssh, ``git-remote-https``) included. It never
+waits on a terminal: its stdin is not one and ``GIT_TERMINAL_PROMPT=0``. A lock it
+still left behind is named in its cut line, with the command that removes it.
+A :data:`NO_LIMIT` command stays in the caller's group, where a person can answer
+its prompt and end it with Ctrl-C.
 """
 
 from __future__ import annotations
@@ -42,7 +51,9 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
+import shlex
 import subprocess
+import time
 from collections.abc import Iterator
 
 try:
@@ -53,7 +64,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from middle_manager import time_budget
+from middle_manager import process_group, time_budget
 
 #: Commands that only read. Anything not listed here, or listed in
 #: ``_READ_SUBCOMMANDS`` with a subcommand that is not, is treated as a write.
@@ -579,7 +590,7 @@ def _locate(path: str, *, timeout: float | None = None) -> tuple[_Where | None, 
     if not os.path.isdir(path):
         return None, describe_folder(path)
     try:
-        proc = subprocess.run(
+        proc = process_group.run(
             [
                 "git",
                 "rev-parse",
@@ -777,6 +788,75 @@ def _prove_create(path: str | os.PathLike | None, verb: str, rest: list[str]) ->
     return Proof(path=real, toplevel=real, base_clone=is_base_clone(real))
 
 
+#: The lock files git leaves in a git dir when it is ended before it can clean up,
+#: besides any ``*.lock`` under ``refs/``. Each makes every later git command that
+#: needs it fail ("Unable to create '...lock': File exists") until it is removed.
+LOCK_FILES = ("index.lock", "shallow.lock", "packed-refs.lock", "HEAD.lock", "config.lock")
+
+
+def dirs_on_disk(folder: str | os.PathLike) -> list[str]:
+    """``folder``'s git dir and, when it differs, its common dir, read from disk (no git run).
+
+    A folder with a ``.git`` directory is its own; a ``.git`` file names a linked
+    worktree's git dir, whose ``commondir`` names the repository's. Empty when
+    ``folder`` has neither.
+    """
+    dot_git = os.path.join(os.fspath(folder), ".git")
+    if os.path.isdir(dot_git):
+        return [dot_git]
+    try:
+        with open(dot_git, encoding="utf-8") as handle:
+            line = handle.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return []
+    if not line.startswith("gitdir:"):
+        return []
+    git_dir = os.path.join(os.fspath(folder), line.split(":", 1)[1].strip())
+    found = [os.path.normpath(git_dir)]
+    try:
+        with open(os.path.join(git_dir, "commondir"), encoding="utf-8") as handle:
+            common = handle.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return found
+    if common:
+        found.append(os.path.normpath(os.path.join(git_dir, common)))
+    return found
+
+
+def lock_files(git_dir: str | os.PathLike) -> list[Path]:
+    """The lock files present in one git dir: :data:`LOCK_FILES` and ``refs/**/*.lock``."""
+    root = Path(git_dir)
+    found = [root / name for name in LOCK_FILES if (root / name).is_file()]
+    refs = root / "refs"
+    if refs.is_dir():
+        with contextlib.suppress(OSError):
+            found += sorted(p for p in refs.rglob("*.lock") if p.is_file())
+    return found
+
+
+def locks_left_since(folder: str | os.PathLike, started: float) -> list[Path]:
+    """Lock files in ``folder``'s git dirs made at or after ``started`` (a ``time.time()``)."""
+    left: list[Path] = []
+    for git_dir in dirs_on_disk(folder):
+        for lock in lock_files(git_dir):
+            with contextlib.suppress(OSError):
+                if lock.stat().st_mtime >= started - 1:
+                    left.append(lock)
+    return left
+
+
+def left_locks_line(locks: Sequence[Path]) -> str:
+    """What a cut command's line adds when it left lock files behind despite SIGTERM."""
+    if not locks:
+        return ""
+    names = ", ".join(str(lock) for lock in locks)
+    remove = " ".join(shlex.quote(str(lock)) for lock in locks)
+    return (
+        f"; it left {names} behind, and git in that repository fails until it is "
+        f"removed: once no git is running there, `rm {remove}` removes it"
+    )
+
+
 def _missing_folder(args: Sequence[str], cwd: str, *, text: bool) -> subprocess.CompletedProcess:
     """What ``git -C <cwd>`` gave for a folder that is gone: exit 128, naming it."""
     message = f"fatal: cannot change to '{cwd}': No such file or directory\n"
@@ -817,6 +897,13 @@ def run(
     ``subprocess.run`` honours it, ``TimeoutExpired`` and all. :data:`NO_LIMIT` is
     no limit at all.
 
+    A command with a limit (the default or a named one) runs in a process group of
+    its own with no terminal to prompt on, and is stopped there with SIGTERM, then
+    SIGKILL (:func:`process_group.stop`), at its limit and whenever its wait is
+    interrupted (Ctrl-C), which is then re-raised. A cut that left a lock file
+    behind says so in its line. A :data:`NO_LIMIT` command runs in the caller's
+    group, as a command run from a shell does.
+
     A folder that is gone fails the way ``git -C`` did (exit 128, naming it), and
     never raises. A refused write runs nothing. It comes back the way a failed git
     command does (exit 128, the refusal in stderr), so every caller's existing
@@ -852,13 +939,30 @@ def run(
         base_env = without_git_env(base_env)
     if cwd is not None and (ceiling or proof is not None):
         base_env = ceiling_env(cwd, base_env, keep_git_env=proof is None and keep_git_env)
+    folder = None if cwd is None else on_disk(cwd)
+    if isinstance(timeout, _NoLimit):
+        # No limit, so nothing to cut: the command stays in the caller's process
+        # group, where a person running it in the foreground can answer a prompt
+        # and end it with Ctrl-C (the first clone `mm repo add` makes).
+        return subprocess.run(
+            ["git", *args],
+            cwd=folder,
+            capture_output=capture_output,
+            text=text,
+            check=check,
+            timeout=None,
+            input=input,
+            errors=errors,
+            env=base_env,
+        )
     limit = named
+    started = time.time()
     try:
         if timeout is None:
             limit = default_timeout(args)
-        return subprocess.run(
+        return process_group.run(
             ["git", *args],
-            cwd=None if cwd is None else on_disk(cwd),
+            cwd=folder,
             capture_output=capture_output,
             text=text,
             check=check,
@@ -870,7 +974,11 @@ def run(
     except subprocess.TimeoutExpired as exc:
         if timeout is not None:
             raise
-        why = str(exc) if isinstance(exc, time_budget.OutOfTime) else did_not_answer(args, limit)
+        if isinstance(exc, time_budget.OutOfTime):  # never started
+            return _cut(args, str(exc), text=text, check=check)
+        why = did_not_answer(args, limit)
+        if folder is not None:
+            why += left_locks_line(locks_left_since(folder, started))
         return _cut(args, why, text=text, check=check)
 
 

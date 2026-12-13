@@ -115,6 +115,13 @@ run are `mm progress`, `mm reflect` and `mm report`, for their own task.
   no limit, and on `NO_LIMIT`, outside its allowlist, each entry with its reason.
   A failed or cut read is "unknown", never "nothing there": a caller whose empty
   answer would let a gate check nothing refuses instead.
+- **A cut ends a process group, gently first.** A call with a limit (the door's,
+  gh's, treehouse's, mm's push) runs through `middle_manager.process_group`: in
+  a session of its own with no terminal to prompt on (`GIT_TERMINAL_PROMPT=0`,
+  stdin not a terminal), and at its limit, or when its wait is interrupted, the
+  group gets SIGTERM, `TERM_GRACE_SECONDS` (5 s), then SIGKILL, so git removes
+  its lock files and its helpers end with it. A `NO_LIMIT` call stays in the
+  caller's group, where a person can answer its prompt and press Ctrl-C.
 - **The suite never writes to the checkout it runs in.** `tests/conftest.py` sets
   `GIT_CEILING_DIRECTORIES` to the session's basetemp, drops git's repository
   variables (`GIT_DIR`, `GIT_INDEX_FILE`, ...) as it starts, and fails the run if the

@@ -39,13 +39,12 @@ never pushed here: the harness records that the commits wait for review, and
 
 from __future__ import annotations
 
-import contextlib
 import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from middle_manager import git_door
+from middle_manager import git_door, process_group
 from middle_manager.state import store
 
 WORKER_STOPPED = "worker_stopped"
@@ -495,8 +494,9 @@ def push_time_limit(conn, task) -> int:
 #: How long a cut push's output may stay open after its group was killed. Then
 #: only a process outside the group can hold it (a hook's child started in a
 #: session of its own), and mm stops waiting: the runner's
-#: ``ABANDON_OUTPUT_SECONDS`` does the same for a worker's output.
-PUSH_OUTPUT_SECONDS = 2.0
+#: ``ABANDON_OUTPUT_SECONDS`` does the same for a worker's output. Every command
+#: stopped in its group waits the same (:data:`process_group.OUTPUT_SECONDS`).
+PUSH_OUTPUT_SECONDS = process_group.OUTPUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -513,14 +513,13 @@ def _run_push(
 ) -> subprocess.CompletedProcess | PushCut:
     """Run a push in its own process group; :class:`PushCut` when it was cut at ``limit``.
 
-    A cut push takes its whole group with it: the hooks it started (a pre-push
-    suite, say) would otherwise outlive it. Its output is then waited for at most
+    A cut push takes its whole group with it (:func:`process_group.stop`): SIGTERM
+    first, so git and the hooks it started (a pre-push suite, say) can clean up,
+    then SIGKILL for whatever is left. Its output is then waited for at most
     :data:`PUSH_OUTPUT_SECONDS`: what still holds it is outside the group, and the
-    pipes are closed so the turn goes on.
+    pipes are closed so the turn goes on. A wait interrupted any other way stops the
+    group the same way before it re-raises. It never waits on a terminal.
     """
-    import os
-    import signal
-
     try:
         git_door.prove(worktree, args)
     except git_door.GitWriteRefused as exc:
@@ -528,6 +527,8 @@ def _run_push(
     proc = git_door.popen(
         args,
         cwd=worktree,
+        env=process_group.no_prompt_env(None),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -537,20 +538,11 @@ def _run_push(
     try:
         out, err = proc.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
-        try:
-            proc.communicate(timeout=PUSH_OUTPUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            for stream in (proc.stdout, proc.stderr):
-                with contextlib.suppress(OSError, ValueError):
-                    stream.close()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=PUSH_OUTPUT_SECONDS)
-            return PushCut(held_output=True)
-        return PushCut()
+        _out, _err, held = process_group.stop(proc)
+        return PushCut(held_output=held)
+    except BaseException:
+        process_group.stop(proc)
+        raise
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 

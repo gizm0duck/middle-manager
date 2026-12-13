@@ -32,7 +32,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 
-from middle_manager import stacks
+from middle_manager import process_group, stacks
 from middle_manager.state import store
 
 INSTALL_HINT = "gh extension install github/gh-stack"
@@ -68,9 +68,9 @@ def _run(argv: list[str], *, cwd: str | None, slug: str | None) -> subprocess.Co
     if slug:
         env["GH_REPO"] = slug
     try:
-        return subprocess.run(
-            argv, cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=GH_SECONDS
-        )
+        # In a process group of its own, stopped there at its limit (SIGTERM, then
+        # SIGKILL) with the git it started, and never waiting on a terminal.
+        return process_group.run(argv, cwd=cwd, env=env, timeout=GH_SECONDS)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             argv, 124, "", f"gh did not answer within {GH_SECONDS} seconds"

@@ -21,7 +21,16 @@ import subprocess
 import pytest
 
 from conftest import approve_pinned, fake_delivery_push
-from middle_manager import delivery, file_gate, gh_stack, git_door, repos, stack_merge, stacks
+from middle_manager import (
+    delivery,
+    file_gate,
+    gh_stack,
+    git_door,
+    process_group,
+    repos,
+    stack_merge,
+    stacks,
+)
 from middle_manager.config import MERGE_OFF, MMConfig, save_config
 from middle_manager.state import init_db, store
 
@@ -247,6 +256,8 @@ def test_gh_stack_runs_as_the_forge_repo_because_it_has_no_repo_flag(monkeypatch
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(gh_stack.subprocess, "run", run)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", run)
     gh_stack._run(["gh", "stack", "merge", "7", "--yes", "--merge"], cwd="/base/clone", slug=SLUG)
     assert seen["env"]["GH_REPO"] == SLUG
     assert seen["cwd"] == "/base/clone"
@@ -863,6 +874,8 @@ def test_the_forge_default_branch_is_read_from_ls_remote_symref(
 
     monkeypatch.setattr(repos, "remote_url", lambda path, remote="origin": "/a/local/forge")
     monkeypatch.setattr(repos.subprocess, "run", run)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", run)
     # A folder that exists: in one that is gone the door answers 128 without git.
     assert repos.forge_default_branch(str(tmp_path), "origin") == expected
     assert asked == [["git", "ls-remote", "--symref", "origin", "HEAD"]]
@@ -1251,6 +1264,8 @@ def test_a_bitbucket_short_head_is_read_in_full_from_the_branch(monkeypatch, tmp
         )
 
     monkeypatch.setattr(git_door.subprocess, "run", run)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", run)
 
     def layer(head: str) -> Layer:
         return Layer(1, "t", "delivered", "feature", None, None, "approved", pr_head=head)

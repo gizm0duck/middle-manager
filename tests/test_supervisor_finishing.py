@@ -19,7 +19,7 @@ import time
 
 import pytest
 
-from middle_manager import repos
+from middle_manager import process_group, repos
 from middle_manager.config import MMConfig, WorkerCeiling, save_config
 from middle_manager.providers.fake import FakeProvider
 from middle_manager.state import init_db, store
@@ -936,6 +936,8 @@ def test_a_hung_end_of_turn_git_call_times_out(tmp_path, monkeypatch):
         raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
 
     monkeypatch.setattr(stacks.subprocess, "run", hung)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", hung)
     assert stacks._git(str(tmp_path), "fetch") == (124, "")
     assert calls == [stacks.GIT_TIMEOUT_SECONDS]
 
@@ -1363,6 +1365,8 @@ def test_the_shallow_fetch_before_a_push_gives_up_at_the_time_limit(tmp_path, mo
 
     monkeypatch.setattr(repos, "is_shallow", lambda _path: True)
     monkeypatch.setattr(repos.subprocess, "run", hung)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", hung)
     assert repos.prepare_shallow_push(str(tmp_path), "origin", ["main"], timeout=7) == []
     assert calls == [7]
 
