@@ -387,6 +387,7 @@ def _remote_branch(source_repo, branch: str) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
+@pytest.mark.integration
 def test_the_autocommit_names_the_held_file_and_the_turn_still_finishes(server, source_repo):
     srv, client = server
     task_id = _run_task(
@@ -410,6 +411,7 @@ def test_the_autocommit_names_the_held_file_and_the_turn_still_finishes(server, 
     assert Path(task["worktree_path"], ".env").exists()
 
 
+@pytest.mark.integration
 def test_the_rescue_push_refuses_a_branch_that_adds_a_secret_and_the_turn_stops(
     server, source_repo
 ):
@@ -431,6 +433,7 @@ def test_the_rescue_push_refuses_a_branch_that_adds_a_secret_and_the_turn_stops(
     assert _remote_branch(source_repo, task["branch"]) is None
 
 
+@pytest.mark.integration
 def test_deliver_refuses_and_the_override_is_recorded(server, source_repo, monkeypatch):
     from middle_manager.cli import main
 
@@ -485,6 +488,7 @@ def test_deliver_refuses_and_the_override_is_recorded(server, source_repo, monke
     assert "Already on the forge" not in str(again.value), "that content never left"
 
 
+@pytest.mark.integration
 def test_deliver_refuses_a_branch_the_worker_already_pushed_and_says_to_rotate(
     server, source_repo, monkeypatch
 ):
@@ -516,6 +520,7 @@ def test_deliver_refuses_a_branch_the_worker_already_pushed_and_says_to_rotate(
     assert not _events(task_id, "delivered")
 
 
+@pytest.mark.integration
 def test_an_override_on_a_lower_layer_covers_the_same_content_above_it(
     server, source_repo, monkeypatch
 ):

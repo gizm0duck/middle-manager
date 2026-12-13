@@ -357,6 +357,7 @@ def _stub_read_sources(run_dir: Path) -> None:
     (run_dir / "candidates.json").write_text(json.dumps(_read()))
 
 
+@pytest.mark.integration
 def test_a_run_on_the_demo_data_publishes_one_document(mm_home, monkeypatch) -> None:
     monkeypatch.setenv("TZ", "America/Los_Angeles")
     demo.seed(mm_home)

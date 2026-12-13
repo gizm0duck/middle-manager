@@ -59,8 +59,8 @@ def test_wait_settles_once_no_worker_is_on_the_run(mm_home, status) -> None:
     store.set_task_status(conn, task, status)
 
     waited = Supervisor().wait_actionable(run_id, timeout=5)
-    assert waited["all_terminal"] is True
-    assert "timed_out" not in waited
+    assert waited["all_terminal"] is True, waited
+    assert "timed_out" not in waited, waited
 
 
 @pytest.mark.parametrize("status", ["requested", "in_progress"])
@@ -71,7 +71,7 @@ def test_wait_keeps_waiting_while_a_worker_is_on_the_run(mm_home, status) -> Non
     store.set_task_status(conn, task, status)
 
     waited = Supervisor().wait_actionable(run_id, timeout=0.3)
-    assert waited.get("timed_out") is True
+    assert waited.get("timed_out") is True, waited
 
 
 def test_reconcile_reports_a_supervisor_error_instead_of_nothing_to_do(

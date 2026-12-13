@@ -9,11 +9,15 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
+
 from middle_manager import brief_lint, preflight, repos
 from middle_manager.providers.fake import FakeProvider
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import core
 from middle_manager.supervisor.core import Supervisor
+
+pytestmark = pytest.mark.integration
 
 BRIEF = """# Show the delivery state
 

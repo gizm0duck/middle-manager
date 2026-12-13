@@ -394,6 +394,7 @@ def test_another_config_command_repairs_an_invalid_file_it_does_not_own(mm_home)
     assert "galaxy-brain" in config_path().read_text()
 
 
+@pytest.mark.integration
 def test_an_unknown_setting_is_skipped_and_named_not_fatal(mm_home) -> None:
     """D6: an unknown key raised TypeError, which crashed `mm doctor`. An update that
     renames a setting leaves exactly this behind."""
@@ -464,6 +465,7 @@ def test_doctor_probes_run_side_by_side(mm_home, tmp_path, monkeypatch) -> None:
     assert [t["name"] for t in report["harnesses"]] == ["claude", "codex"]
 
 
+@pytest.mark.integration
 def test_a_hung_version_probe_times_out_on_its_own(mm_home, tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PATH", _tool_bin(tmp_path, slow="node"))
     monkeypatch.setattr(discovery, "VERSION_TIMEOUT_SECONDS", 3.0)

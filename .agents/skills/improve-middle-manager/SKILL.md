@@ -150,10 +150,35 @@ run` resolves a newer one, `mm hygiene check` over every commit and message
 since `BASE`, and gitleaks over the same commits. It must pass on the exact head
 you push. Paste the summary into Verification.
 
-The whole suite is slow, and one of its tests is load-sensitive, so it isn't the
-default. When a change reaches past the files its tests cover (a shared helper,
-the supervisor, the state schema), name the other test files that exercise it with
-`TESTS="tests/a.py tests/b.py"`, or run `TESTS=all`, and say which you ran.
+The whole suite isn't the default. When a change reaches past the files its tests
+cover (a shared helper, the supervisor, the state schema), name the other test
+files that exercise it with `TESTS="tests/a.py tests/b.py"`, or run `TESTS=all`
+(`make test`: the suite in parallel, then the tests marked `serial` one at a
+time), and say which you ran.
+
+A new test that starts a real supervisor, a worker or another child process, or
+waits on a real timeout, carries `@pytest.mark.integration`; one that must not
+run beside others (a real timeout a loaded machine cannot honour, a count of the
+machine's processes) carries `@pytest.mark.serial`. A test binds port 0, never a
+fixed port, and signals only a process it started. A change that removes tests
+or code a test covered runs `make coverage` (and `make coverage-fast`): missed
+lines and branches per module never rise, and a lower test count names, in the
+pull request, the test that now checks each removed one's behaviour. A new module
+misses nothing in `make coverage-fast`. A rewritten `tests/coverage-baseline.json`
+is held to the one at the merge base (`make coverage-ratchet`, part of
+`make contribution-check`): anything it lowers needs an entry the pull request
+adds to `tests/coverage-lowered.txt` (suite, module or `collected`, reason), and
+the same entry in the pull request's table. The full baseline counts what any of
+its runs missed (three parallel, one in a single process), so in a module with N
+lines whose coverage depends on timing, a real loss of up to N lines can hide
+there; the fast suite and the ratchet are exact. The baseline also names each
+module's missed lines and branches and the source they were measured on, so a
+failing module is printed with what it newly misses and no longer misses, and a
+warning when its source changed since (the numbers may only have shifted). When a
+test failed in the run, the check compares no coverage and says the comparison is
+not meaningful for that run: fix the test first. A line whose coverage depends on
+timing gets a test that reaches it on purpose; the baseline is never raised for
+it.
 
 ## Reviewing someone else's pull request
 

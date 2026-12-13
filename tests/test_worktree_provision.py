@@ -373,6 +373,7 @@ def test_an_unconfigured_repo_provisions_nothing_and_records_nothing(repo, fake_
     assert sorted(p.name for p in Path(lease.worktree_path).iterdir()) == [".git", "README.md"]
 
 
+@pytest.mark.integration
 def test_dispatch_provisions_the_worktree_before_the_worker_runs(mm_home, source_repo):
     """End to end: the real dispatch path, a real hook, a real lease."""
     import time

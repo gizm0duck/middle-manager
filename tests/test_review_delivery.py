@@ -13,6 +13,8 @@ from middle_manager.review import build_bundle, is_approved_at_head, record_revi
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def server(mm_home):

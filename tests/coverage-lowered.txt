@@ -1,0 +1,14 @@
+# Entries a pull request adds here allow its coverage baseline to be lower than
+# the one at its merge base (tests/tools/coverage_check.py ratchet). Only entries
+# the pull request itself adds count; those already here at the merge base allow
+# nothing, so this file never needs pruning. Name each entry in the pull
+# request's table too.
+#
+# One entry per line: SUITE TARGET REASON
+#   SUITE   full or fast
+#   TARGET  a module as the baseline names it (middle_manager/x.py), or
+#           "collected" for the number of tests
+#   REASON  why it is lower, and where its behaviour is now checked
+#
+# full  middle_manager/example.py  moved to middle_manager/other.py, tested there
+# fast  collected                  test_x removed; test_y checks the same decision

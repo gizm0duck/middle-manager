@@ -211,6 +211,7 @@ def test_deliver_refuses_the_same_history(mm_home, source_repo, monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_stacked_child_does_not_push_the_parents_secret(server, source_repo):
     """The parent's push is refused for `.env`. The child starts from the parent's
     unpushed head, so its push would carry the parent's commit: it is refused too."""
@@ -376,6 +377,7 @@ def test_utf16_is_outside_the_content_rule():
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_branch_that_adds_many_files_can_be_pushed(mm_home, source_repo):
     """Paths go to git in chunks, never past the OS argument limit."""
     conn, task_id, wt, branch = _lease_task(source_repo)
@@ -449,6 +451,7 @@ def test_an_allow_file_that_matches_no_caught_file_is_refused(mm_home, source_re
     assert _remote_sha(source_repo, branch) is None
 
 
+@pytest.mark.integration
 def test_an_override_holds_on_every_later_mm_push_of_the_task(mm_home, source_repo, monkeypatch):
     """The override is for that path and content, recorded, and every later push
     (rescue, `mm task push`, deliver) honours it."""
@@ -484,6 +487,7 @@ def test_HOLDS_nested_new_directory_is_held_by_the_autocommit(mm_home, tmp_path)
     assert finalized.committed == ["services/api/app.py"]
 
 
+@pytest.mark.integration
 def test_HOLDS_worker_committed_secret_is_refused_by_task_push_and_deliver(
     mm_home, source_repo, monkeypatch
 ):

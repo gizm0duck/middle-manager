@@ -131,6 +131,7 @@ def test_a_manager_command_runs_in_a_test(tmp_path, monkeypatch) -> None:
     assert cli.main(["note", "list"]) == 0
 
 
+@pytest.mark.integration
 def test_the_suite_runs_as_the_manager_inside_a_worker(tmp_path) -> None:
     """C1 re-review: a worker running this suite inherited MM_WORKER, and every manager
     command a test ran through `cli.main` or `mm` came back refused (exit 2)."""

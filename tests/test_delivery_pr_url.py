@@ -105,6 +105,7 @@ def test_extract_pr_url_finds_the_url_and_nothing_else() -> None:
     assert extract_pr_url(None) is None
 
 
+@pytest.mark.integration
 def test_plain_gh_output_is_the_url_itself(monkeypatch, approved_task) -> None:
     _stub_tool(monkeypatch, "/usr/bin/gh", {"create": (0, PR + "\n", "")})
     result = deliver(approved_task, push=True, open_pr=True)
@@ -116,6 +117,7 @@ def test_plain_gh_output_is_the_url_itself(monkeypatch, approved_task) -> None:
     assert _delivered_event(approved_task)["pushed"] is True
 
 
+@pytest.mark.integration
 def test_structured_output_with_trailing_help_yields_the_url_not_the_help(
     monkeypatch, approved_task
 ) -> None:
@@ -127,6 +129,7 @@ def test_structured_output_with_trailing_help_yields_the_url_not_the_help(
     assert [c[2] for c in calls] == ["create"]
 
 
+@pytest.mark.integration
 def test_success_without_a_readable_url_is_looked_up_by_branch(monkeypatch, approved_task):
     calls = _stub_tool(
         monkeypatch,
@@ -141,6 +144,7 @@ def test_success_without_a_readable_url_is_looked_up_by_branch(monkeypatch, appr
     assert "--json" in lookup  # plain gh is asked for machine-readable output
 
 
+@pytest.mark.integration
 def test_success_and_a_failed_lookup_is_reported_as_created_with_unknown_url(
     monkeypatch, approved_task
 ) -> None:
@@ -158,6 +162,7 @@ def test_success_and_a_failed_lookup_is_reported_as_created_with_unknown_url(
     assert event["pr_url"] is None and event["pr_exists"] is True
 
 
+@pytest.mark.integration
 def test_retry_against_an_existing_pr_records_it_instead_of_failing(monkeypatch, approved_task):
     _stub_tool(monkeypatch, "/usr/bin/gh", {"create": (1, "", GH_ALREADY_EXISTS)})
     result = deliver(approved_task, push=True, open_pr=True)
@@ -178,6 +183,7 @@ def _delivered_events(task_id: int) -> int:
     )
 
 
+@pytest.mark.integration
 def test_a_genuine_creation_failure_is_not_a_delivery(monkeypatch, approved_task) -> None:
     """No pull request means nothing a person can merge: the task stays where it was."""
     _stub_tool(monkeypatch, "/usr/bin/gh", {"create": (1, "", "GraphQL: something broke")})
@@ -195,6 +201,7 @@ def test_a_genuine_creation_failure_is_not_a_delivery(monkeypatch, approved_task
     assert _status(approved_task) == "delivered"
 
 
+@pytest.mark.integration
 def test_no_pr_tool_is_not_a_delivery_and_the_cli_exits_non_zero(
     monkeypatch, approved_task, capsys
 ) -> None:
@@ -207,6 +214,7 @@ def test_no_pr_tool_is_not_a_delivery_and_the_cli_exits_non_zero(
     assert _delivered_events(approved_task) == 0
 
 
+@pytest.mark.integration
 def test_no_pr_asked_for_is_still_a_delivery(monkeypatch, approved_task) -> None:
     monkeypatch.setattr(delivery, "_pr_tool", lambda: None)
     result = deliver(approved_task, push=True, open_pr=False)

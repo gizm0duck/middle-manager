@@ -83,6 +83,7 @@ def _orphan(conn) -> tuple[int, int]:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_no_worktree_lease_writes_failed_with_its_error(team, seen, monkeypatch):
     sup, added = team
 
@@ -96,6 +97,7 @@ def test_no_worktree_lease_writes_failed_with_its_error(team, seen, monkeypatch)
     assert _status(_last_task()) == "failed"
 
 
+@pytest.mark.integration
 def test_a_start_branch_that_fails_writes_failed_with_its_error(team, seen, monkeypatch):
     sup, added = team
 
@@ -111,6 +113,7 @@ def test_a_start_branch_that_fails_writes_failed_with_its_error(team, seen, monk
     assert _status(_last_task()) == "failed"
 
 
+@pytest.mark.integration
 def test_a_lease_preflight_refusal_writes_failed_with_its_reason(team, seen, monkeypatch):
     sup, added = team
     refusal = preflight.LeaseRefusal(message="not on the base", expected="aaa", actual="bbb")
@@ -186,7 +189,8 @@ def test_a_wait_across_the_orphan_mark_hears_its_error(mm_home, monkeypatch):
     def insert(conn, event):
         if event.kind == "error":
             inside.set()
-            looked.wait(10)  # held until the wait has looked at least once
+            # Held until the wait has looked at least once; a hold that times out fails.
+            assert looked.wait(10), "the wait never looked while the orphan mark was held"
         return real_insert(conn, event)
 
     def events(conn, run_id_):

@@ -307,6 +307,7 @@ def test_hygiene_reads_keep_the_index_a_commit_hook_names(tmp_path, monkeypatch)
     assert git(repo, "diff", "--cached", "--name-only").stdout.split() == ["notes.txt"]
 
 
+@pytest.mark.integration
 def test_a_test_run_started_with_git_dir_set_leaves_that_repository_alone(tmp_path):
     """The suite drops git's variables as it starts, so a run from a hook writes nothing there."""
     outer_repo = make_dirty_outer(tmp_path / "outer")
@@ -639,6 +640,7 @@ def test_the_door_never_raises_for_a_folder_that_is_gone(tmp_path):
     assert proc.wait() == 128
 
 
+@pytest.mark.integration
 def test_the_turn_judgement_survives_a_worktree_that_is_gone(mm_home, server, source_repo):
     import shutil
 
@@ -715,6 +717,7 @@ def test_a_pool_middle_manager_did_not_make_is_not_scanned(mm_home, source_repo,
     assert health.unusable_slots() == []
 
 
+@pytest.mark.integration
 def test_a_slot_a_live_task_holds_is_named_with_its_task_and_no_command(
     mm_home, server, source_repo, gates
 ):
@@ -813,6 +816,7 @@ def test_a_slot_whose_skip_cannot_be_recorded_still_goes_back_to_the_pool(
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_resume_into_a_slot_that_lost_its_git_starts_nothing(checkout, server, source_repo):
     _srv, client = server
     task_id = _finished(client, source_repo)

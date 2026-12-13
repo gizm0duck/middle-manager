@@ -20,6 +20,8 @@ from middle_manager.state import init_db, store
 from middle_manager.supervisor import core
 from middle_manager.supervisor.core import Supervisor
 
+pytestmark = pytest.mark.integration
+
 
 def _config(limit: int = 1, max_reasoning: str = "xhigh") -> None:
     default_reasoning = "high" if max_reasoning == "xhigh" else max_reasoning

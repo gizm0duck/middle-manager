@@ -518,7 +518,7 @@ def test_nothing_typed_or_synced_reaches_a_hook_line(conn, monkeypatch, capsys) 
         assert not any(p in line for p in planted), line
 
     woke = Supervisor().wait_actionable(run_id, timeout=0.2)
-    assert [b["subject"] for b in woke["browser"]] == subjects
+    assert [b["subject"] for b in woke["browser"]] == subjects, woke
     for entry, text in zip(woke["browser"], texts, strict=True):
         assert entry["summary"].startswith(f"The user wrote: {json.dumps(text)}")
         assert "PLANTED-" not in json.dumps(entry)

@@ -219,6 +219,7 @@ def test_twg_resolution_order(bitbucket, tmp_path, monkeypatch) -> None:
     assert forge.twg_bin() == pinned
 
 
+@pytest.mark.integration
 def test_discovery_requires_gh_by_default_and_twg_for_bitbucket(mm_home, monkeypatch) -> None:
     names = [r["name"] for r in discovery.discover()["requirements"]]
     assert "gh" in names and "twg" not in names

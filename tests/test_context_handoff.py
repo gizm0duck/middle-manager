@@ -674,6 +674,7 @@ def test_the_added_line_starts_no_mm_for_a_session_outside_the_installation(home
     assert _wait_for(started.exists)
 
 
+@pytest.mark.serial
 def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) -> None:
     bin_dir = home.parent / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -690,6 +691,7 @@ def test_the_added_line_never_fails_or_delays_the_status_line(home, tmp_path) ->
     assert time.monotonic() - began < 3
 
 
+@pytest.mark.integration
 def test_two_installations_each_add_and_recognise_their_own_line(
     home, tmp_path, monkeypatch
 ) -> None:
@@ -780,13 +782,70 @@ def _claude_only() -> dict:
     return {"harnesses": [harness], "requirements": [], "companions": []}
 
 
+def _committed(path: str, root: Path = ROOT) -> dict:
+    """The file as the tree's HEAD commits it, whatever a local edit has made of it.
+
+    `mm setup` writes a person's own status line into the checkout's
+    .claude/settings.json, so the working copy is theirs; what the repository
+    wires is what it commits. HEAD is read only when ``root`` is itself the top of
+    a repository: git looks no higher than ``root`` (the ceiling is its parent), so
+    a tree that is not a repository (an exported copy) never reads the file of a
+    repository around it. Such a tree has only the file on disk, and that is read.
+    """
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)}
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git", *args], cwd=root, capture_output=True, text=True, check=False, env=env
+        )
+
+    top = git("rev-parse", "--show-toplevel")
+    if top.returncode == 0 and Path(top.stdout.strip()).resolve() == root.resolve():
+        shown = git("show", f"HEAD:{path}")
+        shown.check_returncode()
+        return json.loads(shown.stdout)
+    return json.loads((root / path).read_text())
+
+
+def test_the_committed_file_is_heads_in_a_repository_and_the_disks_anywhere_else(
+    tmp_path,
+) -> None:
+    from conftest import make_git_repo
+
+    def write(root: Path, value: str) -> None:
+        (root / ".claude").mkdir(parents=True, exist_ok=True)
+        (root / ".claude" / "settings.json").write_text(json.dumps({"from": value}))
+
+    def git(root: Path, *args: str) -> None:
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+    # A repository: HEAD's version, not the local edit.
+    repo = Path(make_git_repo(tmp_path / "repo"))
+    write(repo, "head")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "settings")
+    write(repo, "local edit")
+    assert _committed(".claude/settings.json", repo) == {"from": "head"}
+
+    # A plain folder: the file on disk.
+    plain = tmp_path / "plain"
+    write(plain, "disk")
+    assert _committed(".claude/settings.json", plain) == {"from": "disk"}
+
+    # A folder inside another repository: its own file, never the outer one's.
+    inner = repo / "exported"
+    write(inner, "inner disk")
+    assert _committed(".claude/settings.json", inner) == {"from": "inner disk"}
+
+
 def test_the_repository_wires_every_hook_for_both_harnesses() -> None:
-    claude = json.loads((ROOT / ".claude" / "settings.json").read_text())["hooks"]
+    settings = _committed(".claude/settings.json")
+    claude = settings["hooks"]
     for event, argument in harness_hooks.CLAUDE_EVENTS.items():
         commands = [h["command"] for e in claude[event] for h in e["hooks"]]
         assert f"./bin/mm hook {argument}" in commands, event
-    assert "statusLine" not in json.loads((ROOT / ".claude" / "settings.json").read_text())
-    codex = json.loads((ROOT / ".codex" / "hooks.json").read_text())["hooks"]
+    assert "statusLine" not in settings
+    codex = _committed(".codex/hooks.json")["hooks"]
     for event, argument in harness_hooks.CODEX_EVENTS.items():
         commands = [h["command"] for e in codex[event] for h in e["hooks"]]
         assert any(c.endswith(f'bin/mm" hook {argument}') for c in commands), event
@@ -828,6 +887,7 @@ def test_setup_merges_missing_hooks_and_keeps_the_users_own(home) -> None:
     assert settings.read_text() == "{ broken"
 
 
+@pytest.mark.integration
 def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
     home, monkeypatch, capsys
 ) -> None:
@@ -847,6 +907,7 @@ def test_mm_setup_wires_hooks_and_status_line_and_doctor_lists_them(
     assert "status   [recording] mm's own status line" in report
 
 
+@pytest.mark.integration
 def test_setup_edits_a_users_status_line_only_with_statusline(
     home, monkeypatch, capsys, tmp_path
 ) -> None:

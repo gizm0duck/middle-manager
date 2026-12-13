@@ -247,6 +247,7 @@ def _queue_steer(task_id: int) -> None:
     )
 
 
+@pytest.mark.integration
 def test_an_interrupt_steer_is_refused_before_the_turn_is_interrupted(team, monkeypatch):
     """The resume an interrupt promises is gated first, so a refusal kills nothing."""
     supervisor, added = team
@@ -269,6 +270,7 @@ def test_an_interrupt_steer_is_refused_before_the_turn_is_interrupted(team, monk
     supervisor.stop_task(task_id, reason="test over")
 
 
+@pytest.mark.integration
 def test_a_disk_refusal_is_said_once_while_the_free_space_drifts(team, monkeypatch):
     supervisor, added = team
     task_id = _finished_task(supervisor, added)
@@ -294,6 +296,7 @@ def test_a_disk_refusal_is_said_once_while_the_free_space_drifts(team, monkeypat
     assert "mm config health --min-free-gb" in deferred[0]["reason"]
 
 
+@pytest.mark.integration
 def test_a_launch_into_its_own_worktree_needs_only_the_hard_floor(team, monkeypatch):
     supervisor, added = team
     task_id = _finished_task(supervisor, added)
@@ -332,6 +335,7 @@ def _without_worktree(task_id: int) -> None:
     subprocess.run(["git", "-C", base[0], "worktree", "prune"], check=True, capture_output=True)
 
 
+@pytest.mark.integration
 def test_the_persons_floor_travels_with_the_request(team, monkeypatch):
     """`MM_MIN_FREE_GB=... mm resume` works although the check runs in the supervisor."""
     supervisor, added = team
@@ -381,6 +385,7 @@ def test_the_client_sends_the_callers_floor_with_every_launch(monkeypatch):
     assert [r.get("min_free_gb") for r in sent] == ["2", "2", "2", "2", None]
 
 
+@pytest.mark.integration
 def test_the_standing_floor_is_a_config_key(team, monkeypatch):
     from middle_manager import cli
     from middle_manager.config import load_config
@@ -402,6 +407,7 @@ def test_the_standing_floor_is_a_config_key(team, monkeypatch):
     _wait_for(lambda: supervisor._active_executions() == [])
 
 
+@pytest.mark.integration
 def test_force_unreviewed_is_recorded_only_when_the_launch_is_admitted(team, monkeypatch):
     supervisor, added = team
     task_id = _finished_task(supervisor, added)
@@ -440,6 +446,7 @@ def test_a_duplicate_resume_says_live_execution_before_any_gate(team, monkeypatc
     supervisor.stop_task(task_id, reason="test over")
 
 
+@pytest.mark.integration
 def test_a_closed_task_says_closed_before_any_gate(team, monkeypatch):
     supervisor, added = team
     task_id = _finished_task(supervisor, added)
@@ -492,6 +499,7 @@ def test_the_tools_gate_names_the_config_when_that_is_what_is_empty(
     assert "mm config claude --reset" in str(exc.value)
 
 
+@pytest.mark.integration
 def test_a_codex_worker_is_not_held_to_the_claude_tools_gate(team, monkeypatch):
     supervisor, added = team
     task_id = _finished_task(supervisor, added)
@@ -505,6 +513,7 @@ def test_a_codex_worker_is_not_held_to_the_claude_tools_gate(team, monkeypatch):
     _wait_for(lambda: supervisor._active_executions() == [])
 
 
+@pytest.mark.integration
 def test_an_answer_and_a_stored_answer_meet_the_gates(team, monkeypatch):
     supervisor, added = team
     task_id = supervisor.dispatch_task(
@@ -559,6 +568,7 @@ def test_a_refused_steer_says_the_message_was_not_queued(monkeypatch, capsys):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_second_deferral_for_the_same_reason_after_a_launch_is_said(team, monkeypatch):
     """Said once per deferral: a launch between two refusals ends the first episode."""
     supervisor, added = team
@@ -586,6 +596,7 @@ def test_a_second_deferral_for_the_same_reason_after_a_launch_is_said(team, monk
     _settled(supervisor)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("value", ["0", "-3", "nan", "inf", "junk", 0, -1.0])
 def test_a_floor_override_never_removes_the_hard_floor_and_bad_values_are_refused(
     team, monkeypatch, value
@@ -607,6 +618,7 @@ def test_a_floor_override_never_removes_the_hard_floor_and_bad_values_are_refuse
     _settled(supervisor)
 
 
+@pytest.mark.integration
 def test_the_hard_floor_holds_for_a_resume_into_its_own_worktree(team, monkeypatch):
     supervisor, added = team
     task_id = _finished_task(supervisor, added)
@@ -634,6 +646,7 @@ def test_a_bad_floor_is_refused_at_the_cli_before_it_is_sent(monkeypatch):
         cli.main(["config", "health", "--min-free-gb", "-1"])
 
 
+@pytest.mark.integration
 def test_force_unreviewed_is_recorded_only_once_the_worker_launched(team, monkeypatch):
     """A refusal after admission (here the branch sync) must not record the forcing."""
     from middle_manager import stacks
@@ -664,6 +677,7 @@ def test_force_unreviewed_is_recorded_only_once_the_worker_launched(team, monkey
     _settled(supervisor)
 
 
+@pytest.mark.integration
 def test_a_plan_part_refused_by_the_supervisors_gate_stays_ready_with_the_remedy(
     team, tmp_path, monkeypatch
 ):
