@@ -416,7 +416,9 @@ def test_delivery_pushes_and_opens_the_pr_on_the_registered_forge(
 
     real_tips = file_gate.forge_tips
     monkeypatch.setattr(
-        file_gate, "forge_tips", lambda wt, _remote, branches: real_tips(wt, source, branches)
+        file_gate,
+        "forge_tips",
+        lambda wt, _remote, branches, **kw: real_tips(wt, source, branches, **kw),
     )
 
     delivery.deliver(task_id)

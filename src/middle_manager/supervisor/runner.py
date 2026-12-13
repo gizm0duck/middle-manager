@@ -1124,7 +1124,11 @@ class RunnerGuardian:
         # the tip, and gated now, whoever moved it: a secret it carried is already
         # on the forge, and the turn stops saying so instead of waiting for
         # delivery to find it. The worker's git configuration is compared too.
-        checked = _check_forge(conn, spec, self.launch_refs, self.launch_found)
+        # One time budget for the forge check of this turn's end, shared with the
+        # check mm's push makes first when this one left it owed. It counts only
+        # while a check runs: the push, its hooks and the commit spend none of it.
+        forge_budget = _turn_budget(conn, spec)
+        checked = _check_forge(conn, spec, self.launch_refs, self.launch_found, forge_budget)
         noticed = checked.branch
         for stop in checked.stopping():
             verdict.stopped = True
@@ -1159,6 +1163,7 @@ class RunnerGuardian:
                 verdict,
                 turn_over=lambda: _reason(self._turn_over(conn, spec.task_id, runner_id)),
                 gated=noticed is not None and noticed.gate in ("clean", "refused"),
+                budget=forge_budget,
             )
             if pushed is not None and pushed.over is not None:
                 over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(
@@ -1344,20 +1349,33 @@ def _reason(over: TurnOver | None) -> str | None:
     return over.reason if over is not None else None
 
 
+def _turn_budget(conn, spec: TaskSpec):
+    """The forge check's budget for one turn's end (the repository's); None if unknown."""
+    task = store.get_task(conn, spec.task_id)
+    if task is None:
+        return None
+    try:
+        return worker_push.budget_for(conn, task)
+    except Exception:  # noqa: BLE001 - the check makes its own
+        return None
+
+
 def _check_forge(
     conn,
     spec: TaskSpec,
     launch_refs: worker_push.RefsRead | None = None,
     launch_found: list | None = None,
+    budget=None,
 ):
     """:func:`worker_push.check_all` for a turn's end, with what the launch's read found.
 
-    A check that raises is recorded, owed.
+    ``budget`` is the turn's (:func:`_turn_budget`); without one the check makes
+    its own. A check that raises is recorded, owed.
     """
     found = list(launch_found or [])
     try:
         checked = worker_push.check_all(
-            conn, spec.task_id, launch_refs=launch_refs, during_turn=True
+            conn, spec.task_id, launch_refs=launch_refs, during_turn=True, budget=budget
         )
         checked.refs[:0] = found
         return checked

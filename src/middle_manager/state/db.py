@@ -12,7 +12,7 @@ from pathlib import Path
 
 from middle_manager.paths import db_path
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repos (
@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS repos (
     fetched_at TEXT,
     -- The commit whose tree the rule-file index below was last built from.
     rules_commit TEXT,
+    -- The forge check's time budget in seconds, at a turn's end and at a launch
+    -- (`mm repo set --forge-check-seconds`). NULL: the default, never stored, so a
+    -- later change of the default reaches every repository that chose none.
+    forge_check_seconds INTEGER,
     created_at TEXT NOT NULL
 );
 
@@ -833,6 +837,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # rule-file index was built from. Unset until the next sync or rules scan.
         if col not in repo_cols:
             _add_column(conn, f"ALTER TABLE repos ADD COLUMN {col} {kind}")
+    if "forge_check_seconds" not in repo_cols:
+        # Schema 37: the forge check's time budget; unset is the default.
+        _add_column(conn, "ALTER TABLE repos ADD COLUMN forge_check_seconds INTEGER")
     for col, kind in (
         ("compose_stack", "TEXT"),
         ("db_port_base", "INTEGER"),
