@@ -797,9 +797,9 @@ def test_mm_wait_returns_once_on_a_browser_request(conn) -> None:
     pages.answer_card(conn, "limit", action="answer", value="fifty")
     sup = Supervisor()
     first = sup.wait_actionable(run_id, timeout=0.2)
-    assert [b["kind"] for b in first["browser"]] == ["app_card_answered"]
+    assert [b["kind"] for b in first["browser"]] == ["app_card_answered"], first
     second = sup.wait_actionable(run_id, timeout=0.2)
-    assert second.get("timed_out")
+    assert second.get("timed_out"), second
 
 
 # --------------------------------------------------------------------------- Proposals

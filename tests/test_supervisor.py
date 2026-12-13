@@ -110,7 +110,7 @@ def test_run_and_task_snapshots_are_nonblocking(server, source_repo, capsys) -> 
 
 
 @pytest.mark.serial
-def test_wait_timeout_zero_returns_immediately(server, source_repo) -> None:
+def test_wait_timeout_zero_returns_immediately(server, source_repo, capsys) -> None:
     """The blocking primitive drains without blocking when --timeout 0."""
     from middle_manager.cli import main
 
@@ -118,8 +118,11 @@ def test_wait_timeout_zero_returns_immediately(server, source_repo) -> None:
     added = repos.add_repo(source_repo)
     run_id = client.dispatch_task(repo=added.name, title="drain")["run_id"]
     start = time.monotonic()
-    assert main(["wait", str(run_id), "--timeout", "0"]) == 0
-    assert time.monotonic() - start < 2.0  # did not sit in a long poll
+    code = main(["wait", str(run_id), "--timeout", "0"])
+    elapsed = time.monotonic() - start
+    printed = capsys.readouterr()
+    assert code == 0, printed
+    assert elapsed < 2.0, printed  # did not sit in a long poll
 
 
 def test_reconcile_reports_nothing_when_clean(server, source_repo) -> None:

@@ -584,9 +584,12 @@ def server(mm_home):
 @pytest.mark.integration
 def test_waiting_on_a_run_that_does_not_exist_is_refused_at_once(server, capsys) -> None:
     started = time.monotonic()
-    assert cli.main(["wait", "999", "--timeout", "5"]) == 1
-    assert time.monotonic() - started < 3
-    assert "run 999 not found" in capsys.readouterr().err
+    code = cli.main(["wait", "999", "--timeout", "5"])
+    elapsed = time.monotonic() - started
+    printed = capsys.readouterr()
+    assert code == 1, printed
+    assert elapsed < 3, printed
+    assert "run 999 not found" in printed.err, printed
 
 
 def test_status_prints_no_app_url_when_the_app_is_off_or_not_running(mm_home, monkeypatch):
@@ -677,7 +680,7 @@ def test_the_tick_marks_a_dead_unwatched_worker_and_wakes_wait(mm_home) -> None:
     assert store.get_task(conn, task_id)["status"] == "needs_recovery"
     assert len(_errors(conn, task_id)) == 1
     woke = server.supervisor.wait_actionable(run_id, timeout=1)
-    assert [e["kind"] for e in woke["actionable"]] == ["error"]
+    assert [e["kind"] for e in woke["actionable"]] == ["error"], woke
     snap = watch.tick(conn)
     assert (task_id, "needs_recovery") in [(r["id"], r["status"]) for r in snap["needs_me"]]
 
@@ -699,7 +702,7 @@ def test_the_tick_marks_a_finishing_row_whose_recorder_is_gone(mm_home) -> None:
     (said,) = _errors(conn, task_id)
     assert "being recorded by a supervisor that is gone" in said["summary"]
     woke = server.supervisor.wait_actionable(run_id, timeout=1)
-    assert woke["actionable"] and not woke.get("timed_out")
+    assert woke["actionable"] and not woke.get("timed_out"), woke
 
 
 def test_the_tick_never_relaunches_and_leaves_a_queued_steer_queued(mm_home) -> None:
@@ -823,7 +826,7 @@ def test_a_task_about_to_restart_by_itself_is_not_terminal(mm_home) -> None:
     try:
         assert sup._all_terminal(run_id) is False
         woke = sup.wait_actionable(run_id, timeout=0.3)
-        assert woke.get("all_terminal") is not True
+        assert woke.get("all_terminal") is not True, woke
     finally:
         release.set()
         thread.join(timeout=5)

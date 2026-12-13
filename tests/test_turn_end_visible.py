@@ -1018,10 +1018,11 @@ def test_every_wait_the_messages_name_is_the_run_and_running_it_wakes(
         held_turn_end[1].set()
         _wait_for(lambda: _status(task_id) == "worker_done")
         capsys.readouterr()
-        assert cli.main(["wait", named[0][0], "--timeout", "5"]) == 0
+        code = cli.main(["wait", named[0][0], "--timeout", "5"])
         printed = capsys.readouterr().out
-        assert "no actionable state" not in printed
-        assert "worker_done" in printed
+        assert code == 0, printed
+        assert "no actionable state" not in printed, printed
+        assert "worker_done" in printed, printed
     finally:
         held_turn_end[1].set()
         srv.stop()
