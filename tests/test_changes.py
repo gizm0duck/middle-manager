@@ -288,6 +288,7 @@ def test_what_the_user_did_in_the_tab_is_not_news(app, conn) -> None:
     assert data["badges"]["deck"] == 0, "but the badge moves"
 
 
+@pytest.mark.integration
 def test_a_routine_run_this_tab_started_is_left_out(app, conn) -> None:
     _make()
     cursor = _page_cursor(app, "/routines")

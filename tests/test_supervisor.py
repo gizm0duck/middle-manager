@@ -10,6 +10,8 @@ from middle_manager import repos
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 
+pytestmark = pytest.mark.integration
+
 
 @pytest.fixture
 def server(mm_home):
@@ -49,8 +51,14 @@ def test_dispatch_completes_via_socket(server, source_repo) -> None:
 
     assert _wait_terminal(client, task_id) == "worker_done"
 
-    waited = client.wait_actionable(run_id, timeout=5)
-    assert waited["all_terminal"] is True
+    # The task says worker_done while its runner thread may still be finishing the
+    # turn's end; the run is settled (all_terminal) only once that thread is done.
+    # The worker_done event wakes the first wait at once, so a watcher waits past it
+    # with the cursor, as `mm watch` does, until the run settles.
+    seen, deadline = 0, time.monotonic() + 20
+    while not (waited := client.wait_actionable(run_id, timeout=5, after_seq=seen))["all_terminal"]:
+        assert time.monotonic() < deadline, "the run never settled"
+        seen = max([seen, *(int(a["seq"]) for a in waited["actionable"])])
 
     rs = client.run_status(run_id)
     assert rs["usage"]["input_tokens"] == 250
@@ -101,7 +109,8 @@ def test_run_and_task_snapshots_are_nonblocking(server, source_repo, capsys) -> 
     assert "worker_done" in out
 
 
-def test_wait_timeout_zero_returns_immediately(server, source_repo) -> None:
+@pytest.mark.serial
+def test_wait_timeout_zero_returns_immediately(server, source_repo, capsys) -> None:
     """The blocking primitive drains without blocking when --timeout 0."""
     from middle_manager.cli import main
 
@@ -109,8 +118,11 @@ def test_wait_timeout_zero_returns_immediately(server, source_repo) -> None:
     added = repos.add_repo(source_repo)
     run_id = client.dispatch_task(repo=added.name, title="drain")["run_id"]
     start = time.monotonic()
-    assert main(["wait", str(run_id), "--timeout", "0"]) == 0
-    assert time.monotonic() - start < 2.0  # did not sit in a long poll
+    code = main(["wait", str(run_id), "--timeout", "0"])
+    elapsed = time.monotonic() - start
+    printed = capsys.readouterr()
+    assert code == 0, printed
+    assert elapsed < 2.0, printed  # did not sit in a long poll
 
 
 def test_reconcile_reports_nothing_when_clean(server, source_repo) -> None:

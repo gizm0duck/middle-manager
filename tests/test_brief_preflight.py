@@ -152,6 +152,7 @@ def _closed_task(added, title: str, reason: str) -> int:
     return resp["task_id"]
 
 
+@pytest.mark.integration
 def test_find_matches_an_ended_task_by_title_or_by_explicit_id(mm_home, source_repo) -> None:
     added = repos.add_repo(source_repo)
     prior = _closed_task(added, "Package the CLI", "under-delivered: no tests")
@@ -171,6 +172,7 @@ def test_find_matches_an_ended_task_by_title_or_by_explicit_id(mm_home, source_r
     assert summary.describe().endswith(": under-delivered: no tests")
 
 
+@pytest.mark.integration
 def test_a_live_or_delivered_task_with_the_same_title_is_not_a_prior_attempt(
     mm_home, source_repo
 ) -> None:
@@ -207,6 +209,7 @@ def test_the_environment_block_names_the_prior_attempt() -> None:
     assert "Prior attempt" not in environment.render(env, task_id=1, evidence_path="/e")
 
 
+@pytest.mark.integration
 def test_a_re_dispatch_carries_the_prior_attempt_into_the_worker_block(
     mm_home, source_repo, monkeypatch
 ) -> None:
@@ -260,6 +263,7 @@ def fake_client(monkeypatch):
     return sent
 
 
+@pytest.mark.integration
 def test_dispatch_lint_asks_for_a_prior_attempt_section_on_a_re_dispatch(
     mm_home, source_repo, tmp_path, fake_client, capsys
 ) -> None:
@@ -307,6 +311,7 @@ def test_dispatch_lint_asks_for_a_prior_attempt_section_on_a_re_dispatch(
     assert "no Prior attempt section" in capsys.readouterr().err
 
 
+@pytest.mark.integration
 def test_a_retitled_revision_of_the_same_brief_file_is_a_prior_attempt(
     mm_home, source_repo, tmp_path, fake_client, capsys
 ) -> None:

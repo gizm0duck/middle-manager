@@ -116,6 +116,7 @@ def _rewritten(task_id: int) -> Path:
     return Path(env["GIT_CONFIG_GLOBAL"])
 
 
+@pytest.mark.integration
 def test_a_launch_records_what_it_wrote_and_health_names_a_task_whose_file_is_gone(
     server, source_repo
 ):
@@ -147,6 +148,7 @@ def test_a_launch_records_what_it_wrote_and_health_names_a_task_whose_file_is_go
     assert worker_push.guard_status()["in_force"], "the next launch rewrites it"
 
 
+@pytest.mark.integration
 def test_with_no_supervisor_the_digest_beside_the_file_and_the_event_must_agree(
     server, source_repo
 ):
@@ -174,6 +176,7 @@ def test_a_live_worker_with_no_record_of_its_launch_counts_as_changed():
     assert "counts as changed" in str(worker_push.file_problem(9, None))
 
 
+@pytest.mark.integration
 def test_a_worker_that_rewrites_its_file_and_the_digest_is_still_caught(
     server, source_repo, gates, capsys
 ):
@@ -193,6 +196,7 @@ def test_a_worker_that_rewrites_its_file_and_the_digest_is_still_caught(
     assert "changed after its launch, and the push rule is gone" in changed["summary"]
 
 
+@pytest.mark.integration
 def test_a_file_put_back_as_it_was_is_still_a_change(server, source_repo, gates):
     _srv, client = server
     task_id = _live_worker(client, source_repo, gates)
@@ -207,6 +211,7 @@ def test_a_file_put_back_as_it_was_is_still_a_change(server, source_repo, gates)
     assert "was written again after its launch" in changed["summary"]
 
 
+@pytest.mark.integration
 def test_a_receipt_during_a_turn_never_rewrites_the_workers_file(server, source_repo, gates):
     from middle_manager import receipt
 
@@ -222,6 +227,7 @@ def test_a_receipt_during_a_turn_never_rewrites_the_workers_file(server, source_
     assert _events(task_id, worker_push.CONFIG_CHANGED)
 
 
+@pytest.mark.integration
 def test_a_file_changed_during_the_turn_is_an_event_health_shows(
     server, source_repo, gates, capsys
 ):
@@ -257,6 +263,7 @@ def test_doctors_fallback_for_a_failed_guard_check_prints(monkeypatch):
     assert said.startswith("worker push guard: NOT in force — the check itself failed: boom")
 
 
+@pytest.mark.integration
 def test_a_launch_whose_configuration_cannot_be_written_says_so_plainly(server, source_repo):
     _srv, client = server
     blocker = worker_push.config_dir()
@@ -276,6 +283,7 @@ def test_a_launch_whose_configuration_cannot_be_written_says_so_plainly(server, 
     )
 
 
+@pytest.mark.integration
 def test_a_closed_or_merged_tasks_file_is_removed(server, source_repo):
     from middle_manager import delivery, lifecycle
 
@@ -313,6 +321,7 @@ def test_a_system_level_push_rewrite_is_named(mm_home, tmp_path, monkeypatch):
 # ---- only a worker runs under it, and anything under it is refused ------------ #
 
 
+@pytest.mark.integration
 def test_mms_own_push_under_a_workers_file_is_refused_too(server, source_repo):
     """`env -u MM_WORKER -u MM_TASK_ID mm task push <id>` from a worker's shell.
 
@@ -392,6 +401,7 @@ def test_a_git_the_suite_starts_from_an_environment_built_from_nothing_is_local_
     assert proc.returncode != 0 and "not allowed" in proc.stderr
 
 
+@pytest.mark.integration
 def test_this_suite_run_by_a_worker_can_still_push_to_its_own_local_forges(mm_home, tmp_path):
     """A test of this suite whose fixtures push with plain git, run under a worker's env.
 

@@ -431,6 +431,10 @@ class RunnerGuardian:
         self.exited_at: float | None = None
         #: The supervisor's stopping flag: once it is up, no worker is started.
         self.stopping: threading.Event | None = None
+        #: The supervisor's turn ending (`Supervisor._turn_ending`): a write that
+        #: ends this turn runs inside it, which gives back the turn's execution
+        #: first, under the supervisor's lock. None for a runner on its own.
+        self.ending: Callable[[], contextlib.AbstractContextManager] | None = None
         #: Set when the worker's output has ended, or its read gave up, or the
         #: runner thread left `run` for any reason: from then on the turn limit no
         #: longer applies to it, and its watchdog ends.
@@ -633,12 +637,25 @@ class RunnerGuardian:
             return SUPERVISOR_STOPPING
         return None
 
+    def ending_write(self) -> contextlib.AbstractContextManager:
+        """The context one write that ends this turn runs in (see :attr:`ending`).
+
+        A status a resume acts on is never visible while this turn's execution
+        still holds the task: the execution is given back, then the write made,
+        under one hold of the supervisor's lock. Only that one write goes inside.
+        """
+        return self.ending() if self.ending is not None else contextlib.nullcontext()
+
     def _not_started(self, conn, spec: TaskSpec, runner_id: str, why: str) -> WorkerResult:
         """Retire a launch that never started its worker, and give back its slot."""
         from middle_manager import lifecycle
 
         self.superseded = True
-        store.update_runner(conn, runner_id, status="superseded", exit_code=-1, result_recorded=1)
+        # The slot goes back with the row's close, before any status below is written.
+        with self.ending_write():
+            store.update_runner(
+                conn, runner_id, status="superseded", exit_code=-1, result_recorded=1
+            )
         released = None
         task = store.get_task(conn, spec.task_id)
         if task is not None and task["status"] in store.REOPENED_ONLY_BY_HAND:
@@ -668,11 +685,9 @@ class RunnerGuardian:
                 "the supervisor stopped before this worker started, so nothing ran; "
                 f"`mm resume {spec.task_id}` starts it once the supervisor is running"
             )
-            store.set_task_status(conn, spec.task_id, turn_end.WORKER_STOPPED)
-            store.append_event(
-                conn,
-                kind=turn_end.WORKER_STOPPED,
-                payload={
+            stopped = store.NewEvent(
+                turn_end.WORKER_STOPPED,
+                {
                     "task_id": spec.task_id,
                     "head_sha": None,
                     "session_id": spec.resume_session_id,
@@ -684,6 +699,20 @@ class RunnerGuardian:
                 run_id=spec.run_id,
                 task_id=spec.task_id,
             )
+            # The same compare-and-set as a turn's end: only over the launch's
+            # working status, with its event in the same transaction. A close or
+            # a cancel recorded since the read above keeps its status, and no
+            # `worker_stopped` is said. (The row was closed above.)
+            with self.ending_write():
+                store.end_turn(
+                    conn,
+                    task_id=spec.task_id,
+                    runner_id=None,
+                    status=turn_end.WORKER_STOPPED,
+                    exit_code=-1,
+                    over=_LAUNCHING,
+                    events=[stopped],
+                )
         return WorkerResult(status="failed", summary=f"not started: {why}")
 
     def run(
@@ -914,14 +943,15 @@ class RunnerGuardian:
         retired = {}
         if not store.is_runner_superseded(conn, runner_id):
             retired = {"superseded_at": store.now(), "supersede_reason": over.reason}
-        store.update_runner(
-            conn,
-            runner_id,
-            **retired,
-            status="superseded",
-            exit_code=exit_code if exit_code is not None else -1,
-            result_recorded=1,
-        )
+        with self.ending_write():
+            store.update_runner(
+                conn,
+                runner_id,
+                **retired,
+                status="superseded",
+                exit_code=exit_code if exit_code is not None else -1,
+                result_recorded=1,
+            )
         record_superseded(
             conn,
             spec,
@@ -1094,7 +1124,11 @@ class RunnerGuardian:
         # the tip, and gated now, whoever moved it: a secret it carried is already
         # on the forge, and the turn stops saying so instead of waiting for
         # delivery to find it. The worker's git configuration is compared too.
-        checked = _check_forge(conn, spec, self.launch_refs, self.launch_found)
+        # One time budget for the forge check of this turn's end, shared with the
+        # check mm's push makes first when this one left it owed. It counts only
+        # while a check runs: the push, its hooks and the commit spend none of it.
+        forge_budget = _turn_budget(conn, spec)
+        checked = _check_forge(conn, spec, self.launch_refs, self.launch_found, forge_budget)
         noticed = checked.branch
         for stop in checked.stopping():
             verdict.stopped = True
@@ -1129,6 +1163,7 @@ class RunnerGuardian:
                 verdict,
                 turn_over=lambda: _reason(self._turn_over(conn, spec.task_id, runner_id)),
                 gated=noticed is not None and noticed.gate in ("clean", "refused"),
+                budget=forge_budget,
             )
             if pushed is not None and pushed.over is not None:
                 over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(
@@ -1185,29 +1220,20 @@ class RunnerGuardian:
                 uncommitted_files = turn_end.uncommitted_count(
                     conn, store.get_task(conn, spec.task_id)
                 )
-        # Only over the `in_progress` this turn's launch set, and only while this
-        # runner is still the task's session; the row closes in the same write.
-        # A merge recorded, a close or a resume in the meantime keeps its status,
-        # and the turn says only that it was superseded.
-        if not store.end_turn(
-            conn,
-            task_id=spec.task_id,
-            runner_id=runner_id,
-            status=task_status,
-            exit_code=exit_code if exit_code is not None else -1,
-        ):
-            over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(conn, spec.task_id)
-            return self._record_superseded(
-                conn, spec, runner_id, exit_code, session_id, result, over
-            )
-
         # Emit an actionable event for the manager/human loop. Every terminal event
         # carries the session it came from so a late arrival can be attributed.
+        # They are built here and written with the status, in one transaction: a
+        # reader that sees the status finds them beside it (a bare resume's
+        # reasons, the question an answer answers).
+        ending: list[store.NewEvent] = []
+
+        def say(kind: str, payload: dict) -> None:
+            ending.append(store.NewEvent(kind, payload, run_id=spec.run_id, task_id=spec.task_id))
+
         if verdict.stopped:
-            store.append_event(
-                conn,
-                kind=turn_end.WORKER_STOPPED,
-                payload={
+            say(
+                turn_end.WORKER_STOPPED,
+                {
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
                     "session_id": session_id,
@@ -1232,14 +1258,11 @@ class RunnerGuardian:
                         )
                     ),
                 },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
             )
         elif result.status == "completed":
-            store.append_event(
-                conn,
-                kind="worker_done",
-                payload={
+            say(
+                "worker_done",
+                {
                     "task_id": spec.task_id,
                     "head_sha": result.head_sha,
                     "summary": (
@@ -1255,47 +1278,55 @@ class RunnerGuardian:
                         for path, reason in sorted((finalized.held if finalized else {}).items())
                     ],
                 },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
             )
         elif result.status == "blocked":
-            store.append_event(
-                conn,
-                kind="question",
-                payload={
-                    "task_id": spec.task_id,
-                    "question": result.question,
-                    "session_id": session_id,
-                },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
+            say(
+                "question",
+                {"task_id": spec.task_id, "question": result.question, "session_id": session_id},
             )
         else:
-            store.append_event(
-                conn,
-                kind="error",
-                payload={
+            say(
+                "error",
+                {
                     "task_id": spec.task_id,
                     "summary": f"{result.summary or 'the turn failed'}{blocked_line}",
                     "exit_code": exit_code,
                     "session_id": session_id,
                     "stderr": stderr[-2000:],
                 },
-                run_id=spec.run_id,
-                task_id=spec.task_id,
             )
         if unanswered:
-            store.append_event(
-                conn,
-                kind="question",
-                payload={
+            say(
+                "question",
+                {
                     "task_id": spec.task_id,
                     "question": unanswered,
                     "session_id": session_id,
                     "turn_ended": task_status,
                 },
-                run_id=spec.run_id,
+            )
+
+        # Only over the `in_progress` this turn's launch set, and only while this
+        # runner is still the task's session; the row closes and the events above
+        # are written in the same transaction. A merge recorded, a close or a
+        # resume in the meantime keeps its status, none of those events is
+        # written, and the turn says only that it was superseded. The execution is
+        # given back first, under the same hold of the supervisor's lock
+        # (`ending_write`): a resume sent the moment the task reads blocked or
+        # stopped is admitted, not refused as a duplicate of a turn still ending.
+        with self.ending_write():
+            written = store.end_turn(
+                conn,
                 task_id=spec.task_id,
+                runner_id=runner_id,
+                status=task_status,
+                exit_code=exit_code if exit_code is not None else -1,
+                events=ending,
+            )
+        if not written:
+            over = self._turn_over(conn, spec.task_id, runner_id) or _moved_on(conn, spec.task_id)
+            return self._record_superseded(
+                conn, spec, runner_id, exit_code, session_id, result, over
             )
 
         self._proc = None
@@ -1318,20 +1349,33 @@ def _reason(over: TurnOver | None) -> str | None:
     return over.reason if over is not None else None
 
 
+def _turn_budget(conn, spec: TaskSpec):
+    """The forge check's budget for one turn's end (the repository's); None if unknown."""
+    task = store.get_task(conn, spec.task_id)
+    if task is None:
+        return None
+    try:
+        return worker_push.budget_for(conn, task)
+    except Exception:  # noqa: BLE001 - the check makes its own
+        return None
+
+
 def _check_forge(
     conn,
     spec: TaskSpec,
     launch_refs: worker_push.RefsRead | None = None,
     launch_found: list | None = None,
+    budget=None,
 ):
     """:func:`worker_push.check_all` for a turn's end, with what the launch's read found.
 
-    A check that raises is recorded, owed.
+    ``budget`` is the turn's (:func:`_turn_budget`); without one the check makes
+    its own. A check that raises is recorded, owed.
     """
     found = list(launch_found or [])
     try:
         checked = worker_push.check_all(
-            conn, spec.task_id, launch_refs=launch_refs, during_turn=True
+            conn, spec.task_id, launch_refs=launch_refs, during_turn=True, budget=budget
         )
         checked.refs[:0] = found
         return checked

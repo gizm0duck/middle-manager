@@ -371,6 +371,7 @@ def _cmd_repo(args: argparse.Namespace) -> int:
             asked = (
                 args.migrations_glob is not None
                 or args.no_ci is not None
+                or args.forge_check_seconds is not None
                 or args.forge_refs is not None
                 or any(value is not None for value in changes.values())
             )
@@ -379,6 +380,7 @@ def _cmd_repo(args: argparse.Namespace) -> int:
                     args.name,
                     migrations_glob=args.migrations_glob,
                     no_ci=args.no_ci,
+                    forge_check_seconds=args.forge_check_seconds,
                     forge_refs=args.forge_refs,
                     **changes,
                 )
@@ -3427,6 +3429,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "this repository has no CI, so `mm stack merge` may land a layer with no checks "
             "at all (otherwise no checks means CI has not reported yet); `--no-ci no` clears it"
+        ),
+    )
+    rset.add_argument(
+        "--forge-check-seconds",
+        dest="forge_check_seconds",
+        default=None,
+        metavar="SECONDS|default",
+        help=(
+            "the time budget of the forge check at each turn's end, and of the forge read at "
+            "each launch (default 120; 30 to 3600); refs it does not reach are left "
+            "unexamined and tried again by the next check; `default` (or an empty string) "
+            "goes back to the default"
         ),
     )
     rset.add_argument(

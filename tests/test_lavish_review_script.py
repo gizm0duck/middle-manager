@@ -7,13 +7,16 @@ from feedback — without a real tool and without ever blocking the caller.
 
 from __future__ import annotations
 
-import contextlib
 import os
+import signal
 import subprocess
 import time
 from pathlib import Path
 
 import pytest
+
+from conftest import kill_if_still
+from middle_manager.supervisor import procs
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -37,7 +40,9 @@ if [ "$1" = "poll" ]; then
     exit 1
   fi
   echo "annotation: tighten the header"
-  sleep 30
+  # Blocks like a real poll, for up to 30 seconds, and ends with the poller that
+  # started it: a plain `sleep 30` outlived a stopped poller, and the run.
+  for _ in $(seq 300); do kill -0 "$PPID" 2>/dev/null || exit 0; sleep 0.1; done
   exit 0
 fi
 
@@ -104,6 +109,7 @@ def test_open_waits_for_session_then_reuses_live_poller(tmp_path, env_with_fake_
     surface.write_text("<html></html>")
     env, cwd = env_with_fake_lavish, str(tmp_path)
     surface.with_name(f".{surface.name}.pid").write_text("999999")
+    poller: tuple[int | None, str | None] = (None, None)
 
     try:
         opened = _run(["open", str(surface)], env, cwd)
@@ -114,6 +120,7 @@ def test_open_waits_for_session_then_reuses_live_poller(tmp_path, env_with_fake_
         assert (tmp_path / "state" / "open-count").read_text().strip() == "2"
         pid = _poller_pid(surface)
         assert _process_is_alive(pid)
+        poller = (pid, procs.process_started(pid))
 
         reopened = _run(["open", str(surface)], env, cwd)
         assert reopened.returncode == 0, reopened.stderr
@@ -134,10 +141,9 @@ def test_open_waits_for_session_then_reuses_live_poller(tmp_path, env_with_fake_
         stopped = _run(["stop", str(surface)], env, cwd)
         assert "poller stopped" in stopped.stdout
     finally:
-        pidf = surface.with_name(f".{surface.name}.pid")
-        if pidf.exists():
-            with contextlib.suppress(ValueError, ProcessLookupError, OSError):
-                os.kill(int(pidf.read_text().splitlines()[0]), 15)
+        # Only the poller this test saw alive: the pid file may still hold the stale
+        # 999999, or a pid that is since another process's.
+        kill_if_still(*poller, signal.SIGTERM)
 
 
 @pytest.mark.parametrize("second_line", ["", "Mon Jan  1 00:00:00 2001\n"])
@@ -187,6 +193,7 @@ def test_poller_reopens_and_retries_once_after_not_found(tmp_path, env_with_fake
         _run(["stop", str(surface)], env, str(tmp_path))
 
 
+@pytest.mark.serial
 def test_open_reports_bounded_readiness_failure(tmp_path, env_with_fake_lavish):
     surface = tmp_path / "never-ready.html"
     surface.write_text("<html></html>")

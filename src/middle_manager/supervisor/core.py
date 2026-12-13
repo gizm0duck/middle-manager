@@ -696,13 +696,12 @@ class Supervisor:
                 sparse_paths=_sparse_paths(repo_row),
             )
         except LeaseError as exc:
-            store.set_task_status(conn, task_id, "failed")
-            store.append_event(
+            _fail_dispatch(
                 conn,
-                kind="error",
-                payload={"task_id": task_id, "summary": f"no worktree lease: {exc}"},
-                run_id=run_id,
-                task_id=task_id,
+                task_id,
+                run_id,
+                "error",
+                {"task_id": task_id, "summary": f"no worktree lease: {exc}"},
             )
             raise SupervisorError(f"task {task_id}: no worktree lease: {exc}") from exc
         if lease.sparse_warning:
@@ -736,13 +735,8 @@ class Supervisor:
                     local_source=_lease_worktree_for_branch(conn, base) if base else None,
                 )
             except SupervisorError as exc:
-                store.set_task_status(conn, task_id, "failed")
-                store.append_event(
-                    conn,
-                    kind="error",
-                    payload={"task_id": task_id, "summary": str(exc)},
-                    run_id=run_id,
-                    task_id=task_id,
+                _fail_dispatch(
+                    conn, task_id, run_id, "error", {"task_id": task_id, "summary": str(exc)}
                 )
                 with self._lock:
                     self._leases[task_id] = (lease, repo_row["local_path"])
@@ -761,19 +755,18 @@ class Supervisor:
             starting_sha=trust.get("starting_sha"),
         )
         if refusal is not None and "lease" not in accepted:
-            store.set_task_status(conn, task_id, "failed")
-            store.append_event(
+            _fail_dispatch(
                 conn,
-                kind="preflight_refused",
-                payload={
+                task_id,
+                run_id,
+                "preflight_refused",
+                {
                     "task_id": task_id,
                     "check": "lease",
                     "expected": refusal.expected,
                     "actual": refusal.actual,
                     "summary": refusal.message,
                 },
-                run_id=run_id,
-                task_id=task_id,
             )
             with self._lock:
                 self._leases[task_id] = (lease, repo_row["local_path"])
@@ -1140,8 +1133,42 @@ class Supervisor:
         if execution is None:
             return
         with self._lock:
-            if self._executions.get(execution.token) is execution:
-                del self._executions[execution.token]
+            self._release_locked(execution)
+
+    def _release_locked(self, execution: _Execution | None) -> None:
+        """`_release`, for a caller that already holds ``self._lock``."""
+        if execution is not None and self._executions.get(execution.token) is execution:
+            del self._executions[execution.token]
+
+    @contextlib.contextmanager
+    def _turn_ending(self, execution: _Execution | None):
+        """The context a write that ends a turn runs in: release first, then the write.
+
+        A status a resume acts on (`blocked`, `worker_stopped`, `failed`) must never
+        be visible while this turn's execution still holds the task, or a resume
+        sent the moment it reads so is refused as a duplicate. So the execution is
+        given back and the ending written under one hold of the lock, in that order:
+        whoever has seen the new status finds no execution, and admission, which
+        takes the same lock, never looks between the two. A look that does not
+        take the lock (a resume's early check) still finds the turn's live,
+        finishing row there, and is told the turn is still being recorded. The
+        block holds only the one transaction (``store.end_turn`` with the
+        ending's events, or closing the row): no git, no network.
+
+        Lock order: this lock first, then the database, never the reverse. The
+        write inside can wait on SQLite's busy timeout (the ``sqlite3.connect``
+        default of 5 s; `state.db.connect` sets none), and holds this lock while
+        it waits, which is safe only because no path holds an open write
+        transaction and then asks for this lock: every store helper commits
+        before it returns, and the supervisor's own raw writes commit at once.
+        Keep it so. On a turn's end the provider process
+        is already reaped (and a launch that never started had none), so the slot
+        freed here is one nothing uses any more; a crashed runner's slot was given
+        back by `_run_task`'s backstop before, as it always was.
+        """
+        with self._lock:
+            self._release_locked(execution)
+            yield
 
     #: How long a resume waits for a pristine release of its task to finish.
     RELEASE_WAIT_SECONDS = 10.0
@@ -2558,18 +2585,23 @@ class Supervisor:
     def _run_task(
         self, runner: RunnerGuardian, spec: TaskSpec, execution: _Execution | None = None
     ) -> None:
+        # The runner ends its turn (the status write, or closing its row) inside
+        # `_turn_ending`, which gives this execution back first, under the lock.
+        runner.ending = lambda: self._turn_ending(execution)
         try:
             try:
                 result = runner.run(spec)
             finally:
                 # The slot covers the provider process only. Follow-up bookkeeping,
                 # review waits, and checkpoint auto-resume do not retain it. It is
-                # released by identity: this execution's, never "the task's".
+                # released by identity: this execution's, never "the task's". The
+                # turn's ending released it already; this is the backstop for a
+                # runner that raised or returned before it ended its turn.
                 self._release(execution)
         except Exception as exc:  # noqa: BLE001 - record, never crash the supervisor
             conn = init_db()
             runner.interrupt()
-            self._record_crash(conn, runner, spec, exc)
+            self._record_crash(conn, runner, spec, exc, execution)
         else:
             if runner.superseded:
                 # A retired session's ending is not this task's checkpoint, but its
@@ -2599,7 +2631,14 @@ class Supervisor:
         with contextlib.suppress(Exception):
             self.retry_deferred_continuations()
 
-    def _record_crash(self, conn, runner: RunnerGuardian, spec: TaskSpec, exc: Exception) -> None:
+    def _record_crash(
+        self,
+        conn,
+        runner: RunnerGuardian,
+        spec: TaskSpec,
+        exc: Exception,
+        execution: _Execution | None = None,
+    ) -> None:
         """Record a runner that raised, with the same compare-and-set as a turn's end.
 
         `failed` is written only while this runner is still the task's session,
@@ -2610,43 +2649,48 @@ class Supervisor:
         resume or a steer took over says `retired`.
         """
         runner_id = runner.runner_id
-        if store.end_turn(
-            conn,
-            task_id=spec.task_id,
-            runner_id=runner_id,
-            status="failed",
-            exit_code=-1,
-            over=store.RUNNING_STATUSES,
-            row_status="failed",
-            sole=True,
-        ):
-            from middle_manager import worker_push
+        from middle_manager import worker_push
 
-            # A launch refused for a reason of its own says that reason, plainly.
-            said = (
-                str(exc)
-                if isinstance(exc, worker_push.GuardNotWritten)
-                else f"runner crashed: {exc!r}"
-            )
-            store.append_event(
+        # A launch refused for a reason of its own says that reason, plainly.
+        said = (
+            str(exc) if isinstance(exc, worker_push.GuardNotWritten) else f"runner crashed: {exc!r}"
+        )
+        # Ended as every turn is: its execution (released already by `_run_task`'s
+        # backstop) and then the status, with its `error` in the same transaction,
+        # under one hold of the lock. A lost compare-and-set writes neither.
+        with self._turn_ending(execution):
+            recorded_failed = store.end_turn(
                 conn,
-                kind="error",
-                payload={"task_id": spec.task_id, "summary": said},
-                run_id=spec.run_id,
                 task_id=spec.task_id,
+                runner_id=runner_id,
+                status="failed",
+                exit_code=-1,
+                over=store.RUNNING_STATUSES,
+                row_status="failed",
+                sole=True,
+                events=[
+                    store.NewEvent(
+                        "error",
+                        {"task_id": spec.task_id, "summary": said},
+                        run_id=spec.run_id,
+                        task_id=spec.task_id,
+                    )
+                ],
             )
+        if recorded_failed:
             return
         row = store.get_runner(conn, runner_id) if runner_id is not None else None
         recorded = row is not None and bool(row["result_recorded"])
         over = None if recorded else runner_mod.turn_over(conn, spec.task_id, runner_id)
         if row is not None and row["status"] in ("starting", "running"):
-            store.update_runner(
-                conn,
-                runner_id,
-                status="superseded" if over is not None else "failed",
-                exit_code=-1,
-                result_recorded=1,
-            )
+            with self._turn_ending(execution):
+                store.update_runner(
+                    conn,
+                    runner_id,
+                    status="superseded" if over is not None else "failed",
+                    exit_code=-1,
+                    result_recorded=1,
+                )
         if over is not None:
             runner.superseded = True
             runner_mod.record_superseded(conn, spec, runner_id, over, crashed=repr(exc))
@@ -2955,13 +2999,20 @@ class Supervisor:
         deadline = time.monotonic() + timeout
         while True:
             conn = init_db()
+            # Terminal first, events second, and the answer carries this pass's
+            # terminal, never a later look. A turn's ending writes its status and its
+            # events in one transaction (`store.end_turn`), so a run terminal at this
+            # look has every ending's events committed for the read below. Read the
+            # other way round, a turn ending between the two looks was "nothing new,
+            # all finished" at the moment a worker finished with news.
+            terminal = self._all_terminal(run_id)
             actionable = [
                 e for e in store.actionable_events(conn, run_id) if int(e["seq"]) > after_seq
             ]
             # What the user did in the Command Center belongs to no run, so it has no
             # seq to put behind a cursor: it wakes every wait once, until it is seen.
             browser = wake.unseen(conn)
-            if actionable or browser or self._all_terminal(run_id):
+            if actionable or browser or terminal:
                 wake.mark_seen(conn, [int(r["id"]) for r in browser])
                 return {
                     "run_id": run_id,
@@ -2979,7 +3030,7 @@ class Supervisor:
                         }
                         for r in browser
                     ],
-                    "all_terminal": self._all_terminal(run_id),
+                    "all_terminal": terminal,
                 }
             if time.monotonic() > deadline:
                 return {
@@ -3042,6 +3093,15 @@ class Supervisor:
                 )
                 conn.commit()
                 continue
+            task = store.get_task(conn, task_id)
+            what = (
+                "its turn was being recorded by a supervisor that is gone"
+                if finishing
+                else "its worker process is gone and no supervisor recorded its turn"
+            )
+            # The status and the `error` that says it are one transaction, so no
+            # reader sees `needs_recovery` without its reason: a `mm wait` between
+            # the two used to answer "nothing new, all finished".
             recovered = store.end_turn(
                 conn,
                 task_id=task_id,
@@ -3050,6 +3110,24 @@ class Supervisor:
                 exit_code=-1,
                 over=store.RUNNING_STATUSES,
                 row_status="orphaned",
+                events=[
+                    store.NewEvent(
+                        "error",
+                        {
+                            "task_id": task_id,
+                            "runner": row["id"],
+                            "reason_code": "orphan_gone",
+                            "summary": (
+                                f"task {task_id}: {what}; marked needs_recovery. Nothing "
+                                f"restarts it by itself: `mm resume {task_id}` carries on "
+                                f"(with any steer queued for it), or `mm task close "
+                                f"{task_id}` lets it go"
+                            ),
+                        },
+                        run_id=task["run_id"] if task else None,
+                        task_id=task_id,
+                    )
+                ],
             )
             if not recovered:
                 # The task moved on (closed, delivered, resumed) or another mark won:
@@ -3064,28 +3142,6 @@ class Supervisor:
                 if closed:
                     _forge_after_orphan(conn, task_id)
                 continue
-            task = store.get_task(conn, task_id)
-            what = (
-                "its turn was being recorded by a supervisor that is gone"
-                if finishing
-                else "its worker process is gone and no supervisor recorded its turn"
-            )
-            store.append_event(
-                conn,
-                kind="error",
-                payload={
-                    "task_id": task_id,
-                    "runner": row["id"],
-                    "reason_code": "orphan_gone",
-                    "summary": (
-                        f"task {task_id}: {what}; marked needs_recovery. Nothing restarts "
-                        f"it by itself: `mm resume {task_id}` carries on (with any steer "
-                        f"queued for it), or `mm task close {task_id}` lets it go"
-                    ),
-                },
-                run_id=task["run_id"] if task else None,
-                task_id=task_id,
-            )
             _forge_after_orphan(conn, task_id)
             marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
         return marked
@@ -3128,6 +3184,7 @@ class Supervisor:
                 # The status is written by the same compare-and-set as a turn's end,
                 # so a task closed, delivered or taken over meanwhile keeps its own.
                 task = store.get_task(conn, row["task_id"])
+                # The `error` is written with the status, in one transaction.
                 recovered = store.end_turn(
                     conn,
                     task_id=int(row["task_id"]),
@@ -3136,23 +3193,24 @@ class Supervisor:
                     exit_code=-1,
                     over=store.RUNNING_STATUSES,
                     row_status="orphaned",
+                    events=[
+                        store.NewEvent(
+                            "error",
+                            {
+                                "task_id": row["task_id"],
+                                "summary": "runner process vanished without a result; "
+                                "marked needs_recovery",
+                            },
+                            run_id=task["run_id"] if task else None,
+                            task_id=row["task_id"],
+                        )
+                    ],
                 )
                 if not recovered:
                     store.update_runner(conn, row["id"], status="orphaned")
                     # The task moved on meanwhile; its turn's pushes are compared anyway.
                     _forge_after_orphan(conn, int(row["task_id"]))
                 if recovered:
-                    store.append_event(
-                        conn,
-                        kind="error",
-                        payload={
-                            "task_id": row["task_id"],
-                            "summary": "runner process vanished without a result; "
-                            "marked needs_recovery",
-                        },
-                        run_id=task["run_id"] if task else None,
-                        task_id=row["task_id"],
-                    )
                     _forge_after_orphan(conn, int(row["task_id"]))
                 findings.append(
                     {
@@ -3601,22 +3659,32 @@ class Supervisor:
                 "the supervisor stopped while this launch was still being prepared, so no "
                 f"worker started; `mm resume {task_id}` starts it once the supervisor is running"
             )
-            if task["status"] in ("requested", "in_progress"):
-                store.set_task_status(conn, task_id, turn_end.WORKER_STOPPED)
-            store.append_event(
+            # The same compare-and-set as a turn's end, with its event in the same
+            # transaction: only over the launch's working status, and a task closed
+            # meanwhile keeps its status with no `worker_stopped` said over it.
+            store.end_turn(
                 conn,
-                kind=turn_end.WORKER_STOPPED,
-                payload={
-                    "task_id": task_id,
-                    "head_sha": None,
-                    "session_id": None,
-                    "summary": summary,
-                    "reasons": [summary],
-                    "unpushed": 0,
-                    "phase": "not_started",
-                },
-                run_id=task["run_id"],
                 task_id=task_id,
+                runner_id=None,
+                status=turn_end.WORKER_STOPPED,
+                exit_code=-1,
+                over=store.RUNNING_STATUSES,
+                events=[
+                    store.NewEvent(
+                        turn_end.WORKER_STOPPED,
+                        {
+                            "task_id": task_id,
+                            "head_sha": None,
+                            "session_id": None,
+                            "summary": summary,
+                            "reasons": [summary],
+                            "unpushed": 0,
+                            "phase": "not_started",
+                        },
+                        run_id=task["run_id"],
+                        task_id=task_id,
+                    )
+                ],
             )
         return tasks
 
@@ -3627,6 +3695,24 @@ _RECORDING_NOT_INTERRUPTED = (
     "(committing, pushing), so there is nothing left to interrupt: the turn is recorded "
     "and the steer travels with the resume that follows it"
 )
+
+
+def _fail_dispatch(conn, task_id: int, run_id: int, kind: str, payload: dict) -> bool:
+    """Mark a task whose dispatch could not start its worker `failed`, with the event why.
+
+    The same compare-and-set as a turn's end (`store.end_turn`, no runner): the
+    status and its event are one transaction, so no reader sees `failed` without
+    the reason, and a task closed meanwhile keeps its status and gets neither.
+    """
+    return store.end_turn(
+        conn,
+        task_id=task_id,
+        runner_id=None,
+        status="failed",
+        exit_code=-1,
+        over=store.RUNNING_STATUSES,
+        events=[store.NewEvent(kind, payload, run_id=run_id, task_id=task_id)],
+    )
 
 
 def _checked_turn_limit(value: object) -> str | None:

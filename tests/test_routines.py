@@ -177,6 +177,7 @@ def test_inputs_are_typed_and_unknown_ones_refused(mm_home) -> None:
 # --------------------------------------------------------------------------- running
 
 
+@pytest.mark.integration
 def test_script_steps_get_their_paths_and_inputs_in_the_environment(conn, monkeypatch) -> None:
     monkeypatch.setenv("SOME_SECRET_TOKEN", "do-not-pass")
     dump = (
@@ -216,6 +217,7 @@ def test_script_steps_get_their_paths_and_inputs_in_the_environment(conn, monkey
     assert json.loads((run_dir / "inputs.json").read_text())["who"].startswith("$(touch")
 
 
+@pytest.mark.integration
 def test_a_step_is_killed_at_its_timeout(conn) -> None:
     spec = _manifest(
         steps=[
@@ -230,6 +232,7 @@ def test_a_step_is_killed_at_its_timeout(conn) -> None:
     assert row["duration_s"] < 10
 
 
+@pytest.mark.integration
 def test_a_failing_step_stops_the_run_with_its_stderr_kept(conn) -> None:
     spec = _manifest(
         steps=[
@@ -244,12 +247,14 @@ def test_a_failing_step_stops_the_run_with_its_stderr_kept(conn) -> None:
     assert "nope x" in (Path(row["run_dir"]) / "logs" / "bad.stderr.txt").read_text()
 
 
+@pytest.mark.integration
 def test_an_output_missing_a_declared_field_fails(conn) -> None:
     routine = _make(scripts={"scripts/collect.py": _WRITE.format(out='{"summary": "ok"}')})
     row = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
     assert row["status"] == "failed" and "no 'items'" in row["error"]
 
 
+@pytest.mark.integration
 def test_incremental_state_survives_across_runs(conn) -> None:
     counter = (
         "import json, os, pathlib\n"
@@ -281,6 +286,7 @@ def _judgment_routine() -> routines.Routine:
     return _make(spec)
 
 
+@pytest.mark.integration
 def test_a_run_stops_at_judgment_then_finishes(conn, capsys) -> None:
     routine = _judgment_routine()
     assert cli.main(["routine", "run", "check"]) == 0
@@ -322,6 +328,7 @@ def test_a_run_stops_at_judgment_then_finishes(conn, capsys) -> None:
     assert [s["status"] for s in routines.steps_of(row)] == ["ok", "ok"]
 
 
+@pytest.mark.integration
 def test_continue_runs_the_steps_after_a_judgment(conn) -> None:
     spec = _manifest(
         steps=[
@@ -350,6 +357,7 @@ def test_continue_runs_the_steps_after_a_judgment(conn) -> None:
         routines.continue_run(conn, row["run_id"])
 
 
+@pytest.mark.integration
 def test_runs_are_recorded_with_their_history(conn, capsys) -> None:
     _make()
     assert cli.main(["routine", "run", "check", "--input", "who=ana"]) == 0
@@ -374,6 +382,7 @@ def test_one_run_at_a_time(conn) -> None:
         routines.start_run(conn, routine)
 
 
+@pytest.mark.integration
 def test_acking_a_waiting_run_drops_it_instead_of_leaving_it_waiting(conn, capsys) -> None:
     _judgment_routine()
     assert cli.main(["routine", "run", "check"]) == 0
@@ -390,6 +399,7 @@ def test_acking_a_waiting_run_drops_it_instead_of_leaving_it_waiting(conn, capsy
     assert routines.set_aside(conn, row["run_id"]) is None, "only a waiting run is dropped"
 
 
+@pytest.mark.integration
 def test_new_scaffolds_a_runnable_routine(conn, capsys) -> None:
     assert cli.main(["routine", "new", "weekly", "--title", "Weekly", "--goal", "Look."]) == 0
     folder = routines.routines_dir() / "weekly"
@@ -431,6 +441,7 @@ def test_never_is_remembered(conn) -> None:
         _offer(conn)
 
 
+@pytest.mark.integration
 def test_never_from_the_command_line_is_remembered_too(conn, mm_home) -> None:
     # `mm deck answer` loads the deck alone, not the Command Center: the routine's hook
     # must still run, or "Never" is recorded on the card and the offer comes back.
@@ -558,6 +569,7 @@ def _every_section_routine(conn):
     return routine, row
 
 
+@pytest.mark.integration
 def test_every_section_type_renders_with_hostile_text_escaped(app, conn) -> None:
     routine, row = _every_section_routine(conn)
     assert row["status"] == "succeeded", row["error"]
@@ -573,6 +585,7 @@ def test_every_section_type_renders_with_hostile_text_escaped(app, conn) -> None
     assert "rt-tone-risk" in body
 
 
+@pytest.mark.integration
 def test_a_custom_view_runs_in_a_frame_with_no_scripts(app, conn) -> None:
     routine = _make()
     (routine.folder / "view.html").write_text(
@@ -602,6 +615,7 @@ def test_running_from_the_app_needs_the_token(app, conn) -> None:
     assert routines.runs_of(conn, "check") == []
 
 
+@pytest.mark.integration
 def test_a_script_only_routine_runs_from_the_app(app, conn) -> None:
     _make()
     r = _post(app, "/api/routines/check/run", {"input.who": "ben"})
@@ -616,6 +630,7 @@ def test_a_script_only_routine_runs_from_the_app(app, conn) -> None:
     assert "Latest result" in page_ and data["run"] in page_
 
 
+@pytest.mark.integration
 def test_a_judgment_routine_from_the_app_wakes_the_manager(app, conn) -> None:
     _judgment_routine()
     data = json.loads(_post(app, "/api/routines/check/run", {}).body)
@@ -631,6 +646,7 @@ def test_a_judgment_routine_from_the_app_wakes_the_manager(app, conn) -> None:
     assert wake.pending(conn) == [], "finishing the run handles the request"
 
 
+@pytest.mark.integration
 def test_the_browser_cannot_inject_arguments_or_unknown_inputs(app, conn) -> None:
     spec = _manifest(
         steps=[{"id": "collect", "type": "script", "run": ["python3", "scripts/collect.py"]}]
@@ -657,6 +673,7 @@ def test_the_browser_cannot_inject_arguments_or_unknown_inputs(app, conn) -> Non
     assert _post(app, "/api/routines/nothing-here/run", {}).status == 404
 
 
+@pytest.mark.integration
 def test_the_nav_badge_counts_waiting_and_newly_failed_runs(app, conn) -> None:
     _judgment_routine()
     routines.advance(conn, routines.start_run(conn, routines.load("check"))["run_id"])
@@ -678,6 +695,7 @@ def test_the_trend_svg_marks_a_routine_getting_slower() -> None:
     assert "rt-trend--slower" not in cost
 
 
+@pytest.mark.integration
 def test_the_pages_render_the_demo(app, conn, mm_home) -> None:
     waiting = routine_demo.seed(conn)["waiting"]
     listing = _get(app, "/routines").body
@@ -863,6 +881,7 @@ def test_a_paused_routine_is_never_due_and_pausing_leaves_the_manifest(conn) -> 
         routines.set_paused(plain, True)
 
 
+@pytest.mark.integration
 def test_due_cli_lists_starts_and_records_the_heartbeat(conn, capsys) -> None:
     _scheduled(every="10m", inputs={"who": "ops"})
     _make(_manifest(name="plain"))
@@ -884,6 +903,7 @@ def test_due_cli_lists_starts_and_records_the_heartbeat(conn, capsys) -> None:
     assert json.loads(capsys.readouterr().out)[0]["trigger"] == "scheduled"
 
 
+@pytest.mark.integration
 def test_due_start_prints_the_judgment_the_manager_owes(conn, capsys) -> None:
     routine = _judgment_routine()
     spec = json.loads((routine.folder / "routine.json").read_text())
@@ -896,6 +916,7 @@ def test_due_start_prints_the_judgment_the_manager_owes(conn, capsys) -> None:
     assert json.loads(capsys.readouterr().out) == {"started": []}, "a waiting run holds it back"
 
 
+@pytest.mark.integration
 def test_a_scheduled_run_nobody_judged_is_missed_and_the_schedule_moves_on(conn, capsys) -> None:
     routine = _judgment_routine()
     spec = json.loads((routine.folder / "routine.json").read_text())
@@ -934,6 +955,7 @@ def test_a_scheduled_run_nobody_judged_is_missed_and_the_schedule_moves_on(conn,
     assert by_user["run_id"] in open_runs
 
 
+@pytest.mark.integration
 def test_continue_waits_for_another_run_still_running_its_scripts(conn) -> None:
     routine = _judgment_routine()
     waiting = routines.advance(conn, routines.start_run(conn, routine)["run_id"])
@@ -1023,6 +1045,7 @@ def test_the_app_shows_the_schedule_and_pauses_it(app, conn) -> None:
     assert _post(app, "/api/routines/check/delete", {}).status == 404
 
 
+@pytest.mark.integration
 def test_the_history_marks_scheduled_and_manual_runs(app, conn) -> None:
     routine = _scheduled(every="10m")
     routines.advance(conn, routines.start_run(conn, routine, started_by="schedule")["run_id"])
@@ -1039,6 +1062,7 @@ CRON_OR_RAW = re.compile(r"\*/\d|(^|\s)\*(\s|$)|\b\d+[smhd]\b")
 RUN_ID = re.compile(r"\b\d{8}-\d{6}-[0-9a-f]{4}\b")
 
 
+@pytest.mark.integration
 def test_no_cron_or_raw_interval_ever_renders(app, conn, capsys) -> None:
     _make(_manifest(schedule={"every": "10m", "between": WINDOW, "inputs": {"who": "ops"}}))
     _make(_manifest(name="hourly", schedule={"every": "1h"}))
@@ -1127,6 +1151,7 @@ def test_a_weekly_routine_missed_on_monday_runs_later_and_is_due_again_on_monday
     assert not routines.due_status(conn, routine, dt(2026, 12, 13, 18, 0, tzinfo=UTC))["due"]
 
 
+@pytest.mark.integration
 def test_a_step_can_run_this_same_middle_manager_on_this_same_home(conn) -> None:
     probe = (
         "import json, os, pathlib, subprocess, sys\n"
@@ -1143,6 +1168,7 @@ def test_a_step_can_run_this_same_middle_manager_on_this_same_home(conn) -> None
     assert conn.execute("SELECT watermark FROM watermarks WHERE key = 'probe'").fetchone()
 
 
+@pytest.mark.integration
 def test_a_users_own_routine_keeps_the_environment_it_always_had(conn) -> None:
     """Only a shipped routine's steps get MM_HOME and a PYTHONPATH naming this Middle Manager."""
     probe = (
@@ -1230,6 +1256,7 @@ def test_the_monday_after_the_clocks_go_forward_is_on_time(conn) -> None:
     assert routines.due_status(conn, routine, _la(2026, 3, 9, 7, 0))["due"]
 
 
+@pytest.mark.integration
 def test_a_script_records_the_week_it_built(conn) -> None:
     script = _WRITE.format(out='{"summary": "ok", "items": [], "period": "2026-11-30"}')
     routine = _make(
@@ -1239,6 +1266,7 @@ def test_a_script_records_the_week_it_built(conn) -> None:
     assert row["status"] == "succeeded" and row["period"] == "2026-11-30"
 
 
+@pytest.mark.integration
 def test_a_step_reads_the_week_its_run_builds(conn) -> None:
     probe = (
         "import json, os, pathlib\n"
@@ -1252,6 +1280,7 @@ def test_a_step_reads_the_week_its_run_builds(conn) -> None:
     assert row["summary"] == routines.period_of(routine.manifest["schedule"], dt.now(UTC))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("schedule", [{"every": "10m"}, {"every": "7d", "between": WEEKDAYS}])
 def test_two_heartbeats_that_both_found_it_due_start_it_once(conn, schedule) -> None:
     judged = _manifest(schedule=schedule)
@@ -1281,6 +1310,7 @@ def test_two_heartbeats_that_both_found_it_due_start_it_once(conn, schedule) -> 
     assert not list((routines.routines_dir() / "check" / "runs").iterdir())[1:], "no folder left"
 
 
+@pytest.mark.integration
 def test_a_run_folder_is_private_whatever_the_umask(conn) -> None:
     import os
 

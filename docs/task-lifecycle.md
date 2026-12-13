@@ -168,8 +168,12 @@ and one rotation to-do), shown until acknowledged for the repository; it stops a
 turn only when the commits were made in that worker's worktree (blame reads
 HEAD's reflog only; a tag on a blob or a tree stops no turn). A ref the gate
 cannot read (`forge_ref_unread`) and refs left unexamined (beyond 100 tips a
-check, or a failed fetch) hold nothing and are tried again at every check of
-the repository. A push to another repository is not seen, nor a push between
+check, a failed fetch, or the check's time budget spent) hold nothing and are
+tried again at every check of the repository. The check at a turn's end and the
+read at a launch each have one time budget (120 seconds by default, `mm repo
+set <repo> --forge-check-seconds`), counted only while the check runs: the
+task's branch is judged first, and only a branch it did not reach leaves the
+check owed and holds mm's push and delivery of it. A push to another repository is not seen, nor a push between
 turns of commits the slot does not hold, nor a secret pushed and then covered by
 a clean force-push inside one turn; contents of 64 KiB or more are sized, not
 read. The full list is in `docs/manager-runtime.md`. Claude workers are told the same thing up front in the injected command rules.
@@ -403,6 +407,16 @@ again.
   interrupt, is queued: the worker has exited, so there is nothing left to
   interrupt, and the steer travels with the resume that follows the recorded
   turn.
+- **The status comes with the slot and its record.** A turn's ending gives back
+  its execution slot and then, in one transaction, writes the task's status
+  (`blocked`, `worker_stopped`, `failed`, `worker_done`), closes its runner row
+  and writes the events a reader of that status acts on (`worker_stopped`,
+  `worker_done`, `question`, `error`), all under one hold of the supervisor's
+  lock. A resume, an answer or a close sent the moment the task reads so is
+  never refused as a duplicate of the turn that wrote it, and finds what it
+  acts on: a bare resume the reasons the turn was cut short, an answer its
+  question. A turn whose compare-and-set lost (the task was closed, delivered
+  or resumed meanwhile) writes none of them.
 - **`finishing` belongs to the supervisor running now.** A `finishing` row whose
   owner is gone (a supervisor killed or restarted while it recorded the turn)
   is an orphan at once, not finishing: `mm health` says DEAD, `mm reconcile`
@@ -421,7 +435,10 @@ again.
   push, the push) gives up after 5 minutes and reads as a failure. The push is
   the exception where a repository's pre-push hook runs the full suite
   (`--push-hook-runs-full-suite yes`): it gets an hour. A push cut at its limit
-  takes the hooks it started with it, and the remote is then asked: if it holds
+  takes the hooks it started with it; its output is then waited for at most 2
+  seconds more (a hook's child in a session of its own can still hold it), and
+  a `push_cut` event says it was cut and whether something still held its
+  output. The remote is then asked: if it holds
   the commit (a slow `post-receive` hook held only the reply), the push counts;
   if not, the turn is `worker_stopped` saying the push "did not finish". A
   runner still finishing 10 minutes after its worker exited is reported by

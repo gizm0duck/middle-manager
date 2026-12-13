@@ -139,6 +139,7 @@ def test_mm_config_health_sets_the_turn_limit_and_refuses_nonsense(mm_home, caps
     assert config.turn_limit_seconds() is None  # unchanged
 
 
+@pytest.mark.integration
 def test_dispatch_takes_a_limit_of_its_own_and_refuses_nonsense_creating_nothing(
     repo, capsys
 ) -> None:
@@ -177,6 +178,7 @@ def test_dispatch_takes_a_limit_of_its_own_and_refuses_nonsense_creating_nothing
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_turn_over_its_limit_is_stopped_committed_and_resumable_and_said_once(
     repo, monkeypatch
 ) -> None:
@@ -225,6 +227,7 @@ def test_a_turn_over_its_limit_is_stopped_committed_and_resumable_and_said_once(
     assert _status(task_id) == "worker_done"
 
 
+@pytest.mark.integration
 def test_the_configured_limit_applies_and_none_by_name_turns_it_off(repo) -> None:
     _save_config(turn_limit="1s", min_free_gb=0.0)
     supervisor = Supervisor()
@@ -241,6 +244,7 @@ def test_the_configured_limit_applies_and_none_by_name_turns_it_off(repo) -> Non
     assert _status(unlimited["task_id"]) == "worker_done"
 
 
+@pytest.mark.integration
 def test_each_turn_has_its_own_clock_from_its_launch(repo) -> None:
     """Two turns that each fit the limit pass, though together they run past it."""
     supervisor = Supervisor()
@@ -257,6 +261,7 @@ def test_each_turn_has_its_own_clock_from_its_launch(repo) -> None:
     assert not _events(task_id, turn_end.WORKER_STOPPED)
 
 
+@pytest.mark.integration
 def test_a_worker_that_ignores_the_interrupt_at_its_limit_is_killed(repo, monkeypatch) -> None:
     monkeypatch.setattr(runner, "TURN_LIMIT_GRACE_SECONDS", 1.0)
     supervisor = Supervisor()
@@ -269,6 +274,7 @@ def test_a_worker_that_ignores_the_interrupt_at_its_limit_is_killed(repo, monkey
     assert not _events(task_id, "error")
 
 
+@pytest.mark.integration
 def test_a_turn_already_finishing_at_its_limit_is_left_to_finish(repo) -> None:
     """The worker is done inside the limit; a slow commit hook crosses it. No stop."""
     local = store.get_repo(init_db(), repo)["local_path"]

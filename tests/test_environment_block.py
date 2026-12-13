@@ -490,6 +490,7 @@ def test_prepare_never_records_a_stored_evidence_dir_that_holds_tracked_files(le
     assert store.get_task_env(conn, task_id, environment.EVIDENCE_DIR_KEY) == ".mm-evidence"
 
 
+@pytest.mark.integration
 def test_doctor_names_a_stored_evidence_dir_it_will_not_use(mm_home, source_repo) -> None:
     from middle_manager.setup import doctor
 
@@ -602,6 +603,7 @@ def server(mm_home):
     srv.stop()
 
 
+@pytest.mark.integration
 def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
     server, source_repo, monkeypatch
 ) -> None:
@@ -675,6 +677,7 @@ def test_a_dispatched_claude_brief_carries_the_block_for_this_task(
     assert "environment_assigned" in kinds
 
 
+@pytest.mark.integration
 def test_two_dispatches_to_one_repo_get_different_stacks(server, source_repo, monkeypatch) -> None:
     srv, _client = server
     save_config(MMConfig(worker=WorkerCeiling("claude", "sonnet", "medium")))

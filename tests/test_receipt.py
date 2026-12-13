@@ -8,8 +8,12 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from middle_manager import cli, environment, receipt, repos
 from middle_manager.state import init_db, store
+
+pytestmark = pytest.mark.integration
 
 
 def _task(source_repo: str) -> tuple[int, Path]:

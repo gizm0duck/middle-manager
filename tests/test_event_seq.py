@@ -59,8 +59,8 @@ def test_wait_settles_once_no_worker_is_on_the_run(mm_home, status) -> None:
     store.set_task_status(conn, task, status)
 
     waited = Supervisor().wait_actionable(run_id, timeout=5)
-    assert waited["all_terminal"] is True
-    assert "timed_out" not in waited
+    assert waited["all_terminal"] is True, waited
+    assert "timed_out" not in waited, waited
 
 
 @pytest.mark.parametrize("status", ["requested", "in_progress"])
@@ -71,7 +71,7 @@ def test_wait_keeps_waiting_while_a_worker_is_on_the_run(mm_home, status) -> Non
     store.set_task_status(conn, task, status)
 
     waited = Supervisor().wait_actionable(run_id, timeout=0.3)
-    assert waited.get("timed_out") is True
+    assert waited.get("timed_out") is True, waited
 
 
 def test_reconcile_reports_a_supervisor_error_instead_of_nothing_to_do(
@@ -82,3 +82,47 @@ def test_reconcile_reports_a_supervisor_error_instead_of_nothing_to_do(
     out, err = capsys.readouterr()
     assert "nothing to reconcile" not in out
     assert "reconcile failed: boom" in err
+
+
+def test_wait_never_says_nothing_new_all_finished_when_a_turn_ends_mid_look(
+    mm_home, monkeypatch
+) -> None:
+    """A turn that ends between the events read and the terminal read is still news.
+
+    `wait_actionable` used to read the events, then whether the run was terminal,
+    in two looks. A worker whose ending committed between them was missed by the
+    first look and counted by the second: `{"actionable": [], "all_terminal": True}`,
+    "nothing new, all finished", at the moment it finished with news.
+    """
+    conn = init_db()
+    run_id = store.create_run(conn, "racing")
+    task = store.add_task(conn, run_id=run_id, title="finishing now")
+    store.set_task_status(conn, task, "in_progress")
+
+    real = store.actionable_events
+    ended = threading.Event()
+
+    def read_then_end_the_turn(conn, run_id_):
+        rows = real(conn, run_id_)
+        if not ended.is_set():
+            ended.set()  # the turn ends after this read, before the terminal read
+            own = init_db()
+            assert store.end_turn(
+                own,
+                task_id=task,
+                runner_id=None,
+                status="worker_done",
+                exit_code=0,
+                events=[store.NewEvent("worker_done", {"summary": "done"}, run_id, task)],
+            )
+            own.close()
+        return rows
+
+    monkeypatch.setattr(store, "actionable_events", read_then_end_the_turn)
+
+    waited = Supervisor().wait_actionable(run_id, timeout=5)
+
+    assert ended.is_set()
+    assert "timed_out" not in waited
+    assert [e["kind"] for e in waited["actionable"]] == ["worker_done"]
+    assert waited["all_terminal"] is True

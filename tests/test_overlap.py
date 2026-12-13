@@ -131,6 +131,7 @@ def module_repo(tmp_path):
     return str(path)
 
 
+@pytest.mark.integration
 def test_dispatch_names_the_in_flight_task_touching_the_same_module(server, module_repo) -> None:
     srv, client = server
     added = repos.add_repo(module_repo)

@@ -80,6 +80,7 @@ def test_schema_gains_stacked_on_on_fresh_and_existing_databases(mm_home) -> Non
     init_db()  # a second run must not fail on the now-present column
 
 
+@pytest.mark.integration
 def test_dispatch_with_base_starts_from_that_branch_and_records_it(server, source_repo) -> None:
     srv, client = server
     # A branch ahead of main in the origin the registered clone will fetch from.
@@ -109,6 +110,7 @@ def test_dispatch_with_base_starts_from_that_branch_and_records_it(server, sourc
     assert _git(task["worktree_path"], "rev-parse", "--abbrev-ref", "HEAD") == task["branch"]
 
 
+@pytest.mark.integration
 def test_dispatch_with_an_unknown_base_fails_plainly_and_frees_the_slot(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)
@@ -120,6 +122,7 @@ def test_dispatch_with_an_unknown_base_fails_plainly_and_frees_the_slot(server, 
     assert failed["status"] == "failed"
 
 
+@pytest.mark.integration
 def test_dispatch_warns_when_work_in_flight_already_adds_a_migration(server, source_repo) -> None:
     """Two migrations off one head leave two Alembic heads; say so before the second starts."""
     srv, client = server
@@ -147,6 +150,7 @@ def test_dispatch_warns_when_work_in_flight_already_adds_a_migration(server, sou
     assert client.task_status(second["task_id"])["task"]["id"] == second["task_id"]
 
 
+@pytest.mark.integration
 def test_dispatch_stays_quiet_when_the_work_in_flight_adds_no_migration(server, source_repo):
     srv, client = server
     added = repos.add_repo(source_repo)

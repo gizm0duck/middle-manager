@@ -127,6 +127,7 @@ def _end_of_turn(task_id):
 # ---- the gate follows the forge ------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_secret_the_worktree_never_stood_on_is_gated_and_reported(server, source_repo):
     """A commit built with commit-tree and pushed: not in HEAD's history, gated all the same."""
     from middle_manager import board
@@ -165,6 +166,7 @@ def test_a_secret_the_worktree_never_stood_on_is_gated_and_reported(server, sour
     assert not _events(task_id, worker_push.WORKER_PUSHED)
 
 
+@pytest.mark.integration
 def test_nothing_left_to_push_gates_the_forges_tip_not_head(server, source_repo, tmp_path):
     """A second clone pushed .env: the worktree has nothing to push, the forge holds the secret."""
     _srv, client = server
@@ -188,6 +190,7 @@ def test_nothing_left_to_push_gates_the_forges_tip_not_head(server, source_repo,
     ), judged.reasons
 
 
+@pytest.mark.integration
 def test_a_gated_tip_is_recorded_and_not_gated_twice(server, source_repo, monkeypatch):
     from middle_manager import file_gate
 
@@ -210,6 +213,7 @@ def test_a_gated_tip_is_recorded_and_not_gated_twice(server, source_repo, monkey
 # ---- blame follows the history -------------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_persons_push_the_worker_pulled_is_not_blamed_on_the_worker(
     server, source_repo, tmp_path
 ):
@@ -237,6 +241,7 @@ def test_a_persons_push_the_worker_pulled_is_not_blamed_on_the_worker(
     assert [e["tip"] for e in _events(task_id, worker_push.BRANCH_MOVED)] == [fix]
 
 
+@pytest.mark.integration
 def test_the_workers_own_commit_it_pushed_is_its_own(server, source_repo):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
@@ -253,6 +258,7 @@ def test_the_workers_own_commit_it_pushed_is_its_own(server, source_repo):
 # ---- every push mm makes is recorded when the forge takes it --------------- #
 
 
+@pytest.mark.integration
 def test_a_delivery_push_is_recorded_before_its_pull_request_fails(
     server, source_repo, monkeypatch, tmp_path
 ):
@@ -280,6 +286,7 @@ def test_a_delivery_push_is_recorded_before_its_pull_request_fails(
 # ---- a failed read is owed, and paid before mm's next push ---------------- #
 
 
+@pytest.mark.integration
 def test_a_failed_forge_read_is_made_before_mms_own_push(server, source_repo, monkeypatch):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
@@ -309,6 +316,7 @@ def test_a_failed_forge_read_is_made_before_mms_own_push(server, source_repo, mo
     assert len(_events(task_id, worker_push.WORKER_PUSHED)) == 1
 
 
+@pytest.mark.integration
 def test_an_owed_check_that_finds_nothing_says_so_once(server, source_repo, monkeypatch):
     _srv, client = server
     task_id, _task = _first_turn(client, source_repo)
@@ -327,15 +335,23 @@ def test_an_owed_check_that_finds_nothing_says_so_once(server, source_repo, monk
 # ---- a superseded turn, and a resume's sync --------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_superseded_turn_is_checked_too(server, source_repo, monkeypatch):
     """A steer retires the turn; what it did on the forge is read before the next turn starts."""
     monkeypatch.setattr(FakeProvider, "supports_interrupt_steer", lambda self: True, raising=False)
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
     assert client.resume_task(task_id, "HOLD:30")["ok"]
+    # The push below is the held turn's own only once that turn has read the forge
+    # at launch and started its worker. A row that is still `starting` has done
+    # neither: steered then, under load, the turn is retired before it starts and
+    # the push is read by the next turn's launch instead.
     deadline = time.monotonic() + 20
-    while not store.live_runners_for_task(init_db(), task_id):
-        assert time.monotonic() < deadline
+    while not any(
+        row["status"] == "running" and row["pid"]
+        for row in store.live_runners_for_task(init_db(), task_id)
+    ):
+        assert time.monotonic() < deadline, "the held turn's worker never started"
         time.sleep(0.05)
     mine = _commit(task["worktree_path"], "mine.txt")
     _bypass(task["worktree_path"], source_repo, f"{mine}:refs/heads/{task['branch']}")
@@ -361,6 +377,7 @@ def test_a_superseded_turn_is_checked_too(server, source_repo, monkeypatch):
         time.sleep(0.05)
 
 
+@pytest.mark.integration
 def test_a_resume_never_records_a_tip_the_worker_reset_away_as_a_cascade(server, source_repo):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
@@ -377,6 +394,7 @@ def test_a_resume_never_records_a_tip_the_worker_reset_away_as_a_cascade(server,
     assert not labelled, "the worker's own push, reset away, is no stack cascade"
 
 
+@pytest.mark.integration
 def test_a_resume_still_moves_onto_a_cascade_nobody_in_the_worktree_made(
     server, source_repo, tmp_path
 ):
@@ -402,6 +420,7 @@ def test_a_resume_still_moves_onto_a_cascade_nobody_in_the_worktree_made(
 # ---- what mm records lives in the database ---------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_hook_that_moves_mms_ref_back_does_not_hide_the_move(server, source_repo, tmp_path):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
@@ -433,6 +452,7 @@ def test_a_hook_that_moves_mms_ref_back_does_not_hide_the_move(server, source_re
     assert [e["tip"] for e in _events(task_id, worker_push.BRANCH_MOVED)] == [leaked]
 
 
+@pytest.mark.integration
 def test_mms_push_is_recorded_as_intended_before_it_is_made(server, source_repo):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
@@ -450,6 +470,7 @@ def test_mms_push_is_recorded_as_intended_before_it_is_made(server, source_repo)
     )
 
 
+@pytest.mark.integration
 def test_a_push_cut_short_after_its_intent_is_not_read_as_the_workers(server, source_repo):
     """The supervisor died between `git push` and its record: the intent covers it."""
     _srv, client = server
@@ -468,6 +489,7 @@ def test_a_push_cut_short_after_its_intent_is_not_read_as_the_workers(server, so
 # ---- a check that is owed holds mm's push ------------------------------------ #
 
 
+@pytest.mark.integration
 def test_a_tip_the_gate_could_not_read_is_owed_not_recorded(server, source_repo, monkeypatch):
     from middle_manager import file_gate
 
@@ -495,6 +517,7 @@ def test_a_tip_the_gate_could_not_read_is_owed_not_recorded(server, source_repo,
     assert not worker_push.owed(init_db(), task_id)
 
 
+@pytest.mark.integration
 def test_an_owed_check_that_fails_again_holds_mms_push(server, source_repo, monkeypatch):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
@@ -512,6 +535,7 @@ def test_an_owed_check_that_fails_again_holds_mms_push(server, source_repo, monk
     assert _forge_tip(source_repo, branch) == first
 
 
+@pytest.mark.integration
 def test_delivery_makes_an_owed_check_first_and_waits_while_it_is_owed(
     server, source_repo, monkeypatch
 ):
@@ -537,6 +561,7 @@ def test_delivery_makes_an_owed_check_first_and_waits_while_it_is_owed(
     assert event["tip"] == first and event["gate"] == "clean"
 
 
+@pytest.mark.integration
 def test_an_owed_check_is_in_status_and_health_and_the_heartbeat_says_it(
     server, source_repo, monkeypatch, capsys
 ):
@@ -564,6 +589,7 @@ def test_an_owed_check_is_in_status_and_health_and_the_heartbeat_says_it(
 # ---- what needs a person stays on screen ------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_clean_move_of_someone_elses_commits_is_one_event_and_one_heartbeat_line(
     server, source_repo, tmp_path
 ):
@@ -591,6 +617,7 @@ def test_a_clean_move_of_someone_elses_commits_is_one_event_and_one_heartbeat_li
 # ---- the slot's own configuration does not choose the forge ------------------ #
 
 
+@pytest.mark.integration
 def test_an_insteadof_in_the_slot_is_not_followed(server, source_repo, tmp_path, capsys):
     from middle_manager.cli import main
 
@@ -622,6 +649,7 @@ def test_an_insteadof_in_the_slot_is_not_followed(server, source_repo, tmp_path,
     assert turn_end.push_lease_branch(init_db(), task_id).pushed
 
 
+@pytest.mark.integration
 def test_a_push_rewrite_in_the_slot_is_not_followed_either(server, source_repo, tmp_path):
     _srv, client = server
     task_id, task = _first_turn(client, source_repo)
@@ -713,6 +741,7 @@ def test_a_rewrite_the_user_just_added_is_followed_at_once(mm_home, tmp_path, mo
 # ---- the forge's own answer, read exactly -------------------------------------- #
 
 
+@pytest.mark.integration
 def test_a_ref_whose_name_ends_in_the_tasks_branch_does_not_hide_its_tip(server, source_repo):
     """`ls-remote origin refs/heads/<b>` lists every ref ending in that name, and
     `refs/heads/a/refs/heads/<b>` sorts first: at a tip mm knows, it hid a secret."""
@@ -737,6 +766,7 @@ def _packed_ref(repo, name: bytes, sha: str) -> None:
     packed.write_bytes(packed.read_bytes() + sha.encode() + b" " + name + b"\n")
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("where", ["forge ref", "worktree reflog"])
 def test_a_name_that_is_not_utf8_does_not_make_the_check_raise(server, source_repo, where):
     """git holds ref names as bytes. A Latin-1 one, listed by the forge read or left
@@ -776,6 +806,7 @@ def test_a_name_that_is_not_utf8_does_not_make_the_check_raise(server, source_re
     assert not worker_push.owed(init_db(), task_id)
 
 
+@pytest.mark.integration
 def test_the_commits_named_are_counted_from_the_forges_default_branch(server, source_repo):
     """Not from the local tracking ref, which the worker can move onto its own tip."""
     _srv, client = server
@@ -792,6 +823,7 @@ def test_the_commits_named_are_counted_from_the_forges_default_branch(server, so
     assert "(1 commit(s) mm did not push)" in noticed.line
 
 
+@pytest.mark.integration
 def test_the_forges_default_branch_is_fetched_to_count_from_when_the_slot_lacks_it(
     server, source_repo
 ):

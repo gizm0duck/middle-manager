@@ -64,7 +64,7 @@ def test_an_older_database_gains_the_workstream_tables_and_nothing_else_changes(
     before = _schema(conn)
     repos = [tuple(r) for r in conn.execute("SELECT * FROM repos")]
     migrated = db.init_db()
-    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 36  # 36: routine_runs period, slot
+    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 38  # 38: repos.forge_refs
     after = _schema(migrated)
     # Purely additive: every table and index of 34 is there, unchanged, and the only
     # new ones are the two workstream tables and their indexes.
@@ -518,7 +518,7 @@ def test_nothing_typed_or_synced_reaches_a_hook_line(conn, monkeypatch, capsys) 
         assert not any(p in line for p in planted), line
 
     woke = Supervisor().wait_actionable(run_id, timeout=0.2)
-    assert [b["subject"] for b in woke["browser"]] == subjects
+    assert [b["subject"] for b in woke["browser"]] == subjects, woke
     for entry, text in zip(woke["browser"], texts, strict=True):
         assert entry["summary"].startswith(f"The user wrote: {json.dumps(text)}")
         assert "PLANTED-" not in json.dumps(entry)

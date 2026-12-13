@@ -23,6 +23,8 @@ from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import SupervisorServer
 from middle_manager.worktree import LeaseManager
 
+pytestmark = pytest.mark.integration
+
 
 def _git(path, *args: str) -> str:
     return subprocess.run(

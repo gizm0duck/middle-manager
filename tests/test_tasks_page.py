@@ -144,6 +144,7 @@ def test_tasks_open_on_the_loopback_host_only(app, conn) -> None:
     assert _get(app, "/tasks/999").status == 404
 
 
+@pytest.mark.integration
 def test_the_demo_has_a_task_with_a_conversation(tmp_path, monkeypatch) -> None:
     from middle_manager import cli
 

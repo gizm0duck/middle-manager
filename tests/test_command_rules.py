@@ -157,6 +157,7 @@ def _capture_dispatch(server, source_repo, monkeypatch, provider):
     return captured[0]
 
 
+@pytest.mark.integration
 def test_dispatch_gives_a_claude_worker_the_rules_naming_its_real_branch(
     server, source_repo, monkeypatch
 ):
@@ -167,6 +168,7 @@ def test_dispatch_gives_a_claude_worker_the_rules_naming_its_real_branch(
     assert f"Commit your work on `{spec.branch}`" in prompt
 
 
+@pytest.mark.integration
 def test_dispatch_gives_a_codex_worker_only_the_push_rule(server, source_repo, monkeypatch):
     spec = _capture_dispatch(server, source_repo, monkeypatch, "codex")
     prompt = CodexAdapter().worker_prompt(spec)
