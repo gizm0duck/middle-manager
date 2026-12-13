@@ -51,7 +51,7 @@ import subprocess
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from middle_manager import git_door
+from middle_manager import git_door, time_budget
 
 #: Base-name patterns of files that usually hold a secret. Last match wins; a
 #: leading ``!`` exempts (the ``.env`` templates people do commit).
@@ -260,7 +260,8 @@ def _git(
             ["--literal-pathspecs", *args],
             cwd=worktree,
             input=stdin,
-            timeout=GIT_TIMEOUT_SECONDS,
+            # Inside a forge check's budget, what is left of it (at most 30 s).
+            timeout=time_budget.limit(GIT_TIMEOUT_SECONDS),
             # A credential prompt would wait out the timeout inside the supervisor.
             # ``env`` adds to it (a caller that must not fetch says so, or switches
             # the slot's graft and shallow files off: kept, as a read may).
@@ -276,6 +277,8 @@ def _git(
             keep_git_env=True,
             text=False,
         )
+    except time_budget.OutOfTime as exc:
+        raise GateError(str(exc)) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise GateError(f"git could not list the files this push adds: {exc}") from exc
 
@@ -306,12 +309,19 @@ def _tree_blobs(
     return found
 
 
-def _commit_exists(worktree: str, ref: str) -> bool:
-    return _git(worktree, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}").returncode == 0
+def _commit_exists(worktree: str, ref: str, *, env: dict[str, str] | None = None) -> bool:
+    return (
+        _git(worktree, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", env=env).returncode == 0
+    )
 
 
 def added_blobs(
-    worktree: str, head: str, exclude: Iterable[str], *, tracked: str | None = None
+    worktree: str,
+    head: str,
+    exclude: Iterable[str],
+    *,
+    tracked: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> list[Added]:
     """Every content any commit in ``head --not exclude`` gave a file ``tracked`` lacks.
 
@@ -329,7 +339,9 @@ def added_blobs(
     """
     from middle_manager import repos
 
-    listed = _git(worktree, "rev-list", head, "--not", *[ref for ref in exclude if ref], "--")
+    listed = _git(
+        worktree, "rev-list", head, "--not", *[ref for ref in exclude if ref], "--", env=env
+    )
     if listed.returncode != 0:
         said = listed.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         raise GateError(
@@ -343,7 +355,7 @@ def added_blobs(
             f"the range reaches the shallow clone's boundary at {sorted(boundary)[0][:12]} "
             "before the forge's branch"
         )
-    return added_by(worktree, commits, tracked=tracked)
+    return added_by(worktree, commits, tracked=tracked, env=env)
 
 
 def added_by(
@@ -625,7 +637,9 @@ def recorded_overrides(conn, task) -> set[Added]:
     return allowed
 
 
-def forge_tips(worktree: str, remote: str, branches: Iterable[str]) -> dict[str, str]:
+def forge_tips(
+    worktree: str, remote: str, branches: Iterable[str], *, env: dict[str, str] | None = None
+) -> dict[str, str]:
     """``{branch: sha}`` as the forge reports them now, each commit fetched here.
 
     Asked of the forge itself (``ls-remote``), never read from a local ref: a
@@ -649,7 +663,7 @@ def forge_tips(worktree: str, remote: str, branches: Iterable[str]) -> dict[str,
             name = ref.removeprefix("refs/heads/")
             if ref.startswith("refs/heads/") and name in wanted:
                 tips[name] = sha.strip()
-        missing = [b for b, sha in tips.items() if not _commit_exists(worktree, sha)]
+        missing = [b for b, sha in tips.items() if not _commit_exists(worktree, sha, env=env)]
         if not missing:
             return tips
         shallow = repos.is_shallow(worktree)
@@ -684,6 +698,9 @@ class PushCheck:
     let_through: dict[Added, str] = field(default_factory=dict)
     #: An allow flag that covers no caught content, in words, for the caller to refuse.
     unmatched: list[str] = field(default_factory=list)
+    #: The objects the range adds that the store lacks, when that is why it was not
+    #: read (a read with lazy fetching off): for the caller to fetch in one request.
+    missing: list[str] = field(default_factory=list)
 
 
 def _deepen(worktree: str, remote: str, branch: str, commits: int) -> None:
@@ -705,14 +722,21 @@ def _deepen(worktree: str, remote: str, branch: str, commits: int) -> None:
 
 
 def _added_connected(
-    worktree: str, remote: str, default_branch: str, head: str, exclude: list[str], tracked: str
+    worktree: str,
+    remote: str,
+    default_branch: str,
+    head: str,
+    exclude: list[str],
+    tracked: str,
+    *,
+    env: dict[str, str] | None = None,
 ) -> list[Added]:
     """:func:`added_blobs`, deepening a shallow clone's default branch until it connects."""
     for step in (0, *SHALLOW_DEEPEN_STEPS):
         if step:
             _deepen(worktree, remote, default_branch, step)
         try:
-            return added_blobs(worktree, head, exclude, tracked=tracked)
+            return added_blobs(worktree, head, exclude, tracked=tracked, env=env)
         except Unconnected as exc:
             why = str(exc)
     raise GateError(
@@ -730,6 +754,7 @@ def check_task_push(
     head: str | None = None,
     allow_paths: Iterable[str] = (),
     allow_history: Iterable[str] = (),
+    env: dict[str, str] | None = None,
 ) -> PushCheck:
     """Check the commits a push of ``head`` (the worktree's HEAD by default) would carry.
 
@@ -746,6 +771,11 @@ def check_task_push(
     a path in ``allow_paths`` covers its content at the head (or its one content,
     when the head no longer has the file), and a path in ``allow_history`` covers
     each content of it that is not the head's. A range that cannot be read refuses.
+
+    ``env`` is added to every read's environment: with lazy fetching off
+    (``GIT_NO_LAZY_FETCH``), a content the store lacks is never fetched alone; the
+    check refuses, naming it in :attr:`PushCheck.missing`, for the caller to fetch
+    all of them in one request and check again.
     """
     from middle_manager import repos
 
@@ -758,17 +788,19 @@ def check_task_push(
         return PushCheck({}, {}, _unlistable("no head or no default branch on record"))
     allow_file, allow_old = set(allow_paths), set(allow_history)
     try:
-        tips = forge_tips(worktree, remote, [default_branch, plain_base or "", task["branch"]])
+        tips = forge_tips(
+            worktree, remote, [default_branch, plain_base or "", task["branch"]], env=env
+        )
         if default_branch not in tips:
             raise GateError(f"the forge ({remote}) has no {default_branch} to compare with")
         main_tip = tips[default_branch]
         exclude = [main_tip] + ([tips[plain_base]] if plain_base in tips else [])
-        added = _added_connected(worktree, remote, default_branch, head, exclude, main_tip)
+        added = _added_connected(worktree, remote, default_branch, head, exclude, main_tip, env=env)
         repo_row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
-        caught = check_added(added, worktree, rules_for(repo_row))
+        caught = check_added(added, worktree, rules_for(repo_row), env=env)
         decided = recorded_overrides(conn, task)
         undecided = {item: why for item, why in caught.items() if item not in decided}
-        at_head = _tree_blobs(worktree, head, sorted({item.path for item in caught}))
+        at_head = _tree_blobs(worktree, head, sorted({item.path for item in caught}), env=env)
         contents: dict[str, int] = {}
         for item in undecided:
             contents[item.path] = contents.get(item.path, 0) + 1
@@ -796,8 +828,12 @@ def check_task_push(
         leaked: set[str] = set()
         published = tips.get(task["branch"])
         if published:
-            out = set(_added_connected(worktree, remote, default_branch, published, exclude, ""))
+            out = set(
+                _added_connected(worktree, remote, default_branch, published, exclude, "", env=env)
+            )
             leaked = {item.path for item in blocking if item in out}
+    except Unread as exc:
+        return PushCheck({}, {}, _unlistable(str(exc)), missing=list(exc.missing))
     except GateError as exc:
         return PushCheck({}, {}, _unlistable(str(exc)))
     named: dict[str, str] = {}

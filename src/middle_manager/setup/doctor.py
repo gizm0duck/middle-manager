@@ -21,6 +21,26 @@ def _installed_version(version_str: str | None) -> str | None:
     return m.group(0) if m else None
 
 
+#: The first git that honours ``GIT_NO_LAZY_FETCH`` (git(1); release notes 2.45.0).
+LAZY_FETCH_OFF_SINCE = (2, 45, 0)
+
+
+def git_lazy_fetch_note(version_str: str | None) -> str | None:
+    """A line for a git too old to switch lazy fetching off; None otherwise or unknown."""
+    found = _SEMVER.search(version_str or "")
+    if not found:
+        return None
+    version = tuple(int(part) for part in found.group(0).split("."))
+    if version >= LAZY_FETCH_OFF_SINCE:
+        return None
+    since = ".".join(str(part) for part in LAZY_FETCH_OFF_SINCE)
+    return (
+        f"git older than {since} ignores GIT_NO_LAZY_FETCH: in a partial (blob-less) clone "
+        "the forge check then fetches each missing object on its own, slower, though "
+        "still inside its time budget"
+    )
+
+
 def _capability_drift(report: dict) -> list[dict]:
     """Compare each provider's recorded probe version with the installed CLI.
 
@@ -324,6 +344,10 @@ def render_text(data: dict) -> str:
         v = r.get("version") or ""
         detail = f" — {r['detail']}" if not r["available"] and r.get("detail") else ""
         lines.append(f"  {r['name']:<8} [{mark}] {v}{detail}")
+        if r["name"] == "git" and r["available"]:
+            note = git_lazy_fetch_note(r.get("version"))
+            if note:
+                lines.append(f"           {note}")
     lines.append("")
     lines.append("Companion tools:")
     for c in data["environment"]["companions"]:

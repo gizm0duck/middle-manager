@@ -1067,8 +1067,8 @@ that see one slice with no context.
   as git reads it in that slot; a mismatch is worked out again from scratch
   before it counts, so a rewrite the user just added is not a changed route.
   **Every other ref** of the forge is read in the same `ls-remote`, as the
-  worker launches (its own 30-second limit; compared with the last read mm
-  kept) and at the end of the turn (compared with the launch read). What moved
+  worker launches (at most 30 seconds, inside the launch's budget; compared
+  with the last read mm kept) and at the end of the turn (compared with the launch read). What moved
   **during the turn**, whose tip mm did not push, is judged from the forge:
   what the slot's object store lacks is fetched into `refs/mm/forge-refs/`
   (one fetch by name for up to 100 refs, then by id what is still missing; a
@@ -1096,7 +1096,29 @@ that see one slice with no context.
   beyond the cap or because mm's fetch failed, are one line for the
   repository and are tried again at every check of the repository while they
   are on the forge; acknowledging the line quiets it, status and health still
-  name them, and they drain at most 100 tips per check. A kept read that is
+  name them, and they drain at most 100 tips per check. **One time budget**
+  limits the whole check at a turn's end, and another the read at a launch:
+  120 seconds by default, per repository with `mm repo set <repo>
+  --forge-check-seconds <30-3600|default>`, counted on the monotonic clock
+  only while a check runs (the commit, mm's push with its own limit and its
+  hooks spend none of it). Every git command inside gets the smaller of 30
+  seconds and what is left; once it is spent, nothing more starts and the turn
+  ends. The task's branch is judged first, then the default branch, then the
+  tips the worker's HEAD reflog names, then the rest. A ran-out check blocks
+  mm's push and delivery of the task's branch only when it ended before that
+  branch was judged: the check is owed, said in status and health, and made by
+  the next check, which gets a budget of its own (mm's next push of the
+  branch, `mm deliver`, the next turn's end); a check that runs out at a turn's
+  end and leaves the branch owed holds that turn's push. Refs it did not reach
+  block nothing: they are left unexamined with the reason "time ran out" (a
+  count and at most 100 names; one line, said once, quiet after), stay pending,
+  and the next check goes on from there. On a forge whose refs move faster
+  than one budget can judge, that record never empties, and that is the stated
+  cost. No read fetches a missing object on its own (`GIT_NO_LAZY_FETCH=1`,
+  honoured from git 2.45.0; an older git fetches each one alone, slower but
+  still inside the budget, and `mm doctor` says so): what a ref lacks is
+  fetched in one request, or the ref is left unread or unexamined, never read
+  as clean. A kept read that is
   gone or altered is one `forge_refs_uncompared` event, shown until seen; a
   turn whose supervisor died is compared when its orphan is reaped, whatever
   the task's status is by then. Cost: one more `ls-remote` per launch; the
@@ -1108,9 +1130,10 @@ that see one slice with no context.
   - a ref pushed and deleted, or a secret pushed and then **covered by a
     clean force-push**, inside one turn (the leaked commit stays in the forge's
     object store, seen by nothing);
-  - refs beyond the cap, or that mm's fetch could not bring (a slot whose
-    configuration breaks `git fetch`), wait for a later check: one line says
-    how many;
+  - refs beyond the cap, that mm's fetch could not bring (a slot whose
+    configuration breaks `git fetch`), or that the check's time budget did not
+    reach, wait for a later check: one line says how many. On a forge whose
+    refs move faster than a budget can judge them, some always wait;
   - **blame reads the worktree's HEAD reflog and nothing else**: a commit
     built with `commit-tree`, made in another clone or a second worktree, a
     stash commit, commits a rebase picks, or a reflog the worker expired or
@@ -1123,8 +1146,8 @@ that see one slice with no context.
   - `refs/pull/` and `refs/merge-requests/` are skipped on github.com and
     gitlab.com only: on GitHub Enterprise and a self-hosted GitLab they are
     judged like any ref (and the forge refuses a push there);
-  - the fetch by id and the deepen are not under the cap of 100 refs, and each
-    has its own time limit (300 seconds; the deepen up to twice); what is
+  - the fetch by id and the deepen are not under the cap of 100 refs, but each
+    is inside the check's time budget (at most 30 seconds a command); what is
     fetched has no size limit;
   - mm's own branch push gate switches the graft file off and reads the
     shallow file as PR 199 does (it deepens past a boundary);

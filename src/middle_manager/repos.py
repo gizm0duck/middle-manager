@@ -1127,6 +1127,8 @@ class RepoSettings:
     no_ci: bool = False
     # Cone directories of a sparse checkout; None is a full checkout.
     sparse_paths: list[str] | None = None
+    # The forge check's time budget in seconds; None is the default.
+    forge_check_seconds: int | None = None
     # What changing the sparse setting did to the base clone, when it was changed.
     notes: list[str] = field(default_factory=list)
 
@@ -1139,6 +1141,7 @@ class RepoSettings:
             if self.no_ci
             else "  CI: expected (a stack layer with no checks at all does not merge)"
         )
+        lines.append(f"  forge check: {describe_forge_check_seconds(self.forge_check_seconds)}")
         if self.environment is not None:
             lines.extend(f"  {line}" for line in self.environment.describe())
         lines.extend(f"  {note}" for note in self.notes)
@@ -1158,6 +1161,7 @@ def get_settings(name: str) -> RepoSettings:
         environment=environment.for_repo(row),
         no_ci=has_no_ci(row),
         sparse_paths=sparse_paths_of(row),
+        forge_check_seconds=forge_check_seconds_of(row),
     )
 
 
@@ -1166,11 +1170,73 @@ def has_no_ci(row) -> bool:
     return bool(row["no_ci"]) if row is not None and "no_ci" in row.keys() else False  # noqa: SIM118
 
 
+#: The forge check's time budget (:mod:`middle_manager.worker_push`): one for the
+#: check at a turn's end and one for the read at its launch. A repository that
+#: chose none (NULL) follows this default, so a later change of it reaches them.
+DEFAULT_FORGE_CHECK_SECONDS = 120
+#: The least ``mm repo set --forge-check-seconds`` takes: one git command's limit
+#: inside the check. Less could not judge the task's own branch, and a branch never
+#: judged leaves its check owed, so no task of the repository could be delivered.
+MIN_FORGE_CHECK_SECONDS = 30
+#: The most it takes: a turn waits this long at "finishing" for the check at worst.
+MAX_FORGE_CHECK_SECONDS = 3600
+
+
+def forge_check_seconds_of(row) -> int | None:
+    """The repository's chosen forge-check budget in seconds; None when it chose none."""
+    if row is None or "forge_check_seconds" not in row.keys():  # noqa: SIM118
+        return None
+    value = row["forge_check_seconds"]
+    return int(value) if value is not None else None
+
+
+def forge_check_budget(row) -> int:
+    """The forge-check budget in seconds the repository's checks get."""
+    chosen = forge_check_seconds_of(row)
+    return DEFAULT_FORGE_CHECK_SECONDS if chosen is None else chosen
+
+
+def describe_forge_check_seconds(chosen: int | None) -> str:
+    if chosen is None:
+        return f"{DEFAULT_FORGE_CHECK_SECONDS} s at each turn's end and at each launch (default)"
+    return f"{chosen} s at each turn's end and at each launch (set for this repo)"
+
+
+def parse_forge_check_seconds(value: str | int) -> int | None:
+    """``--forge-check-seconds`` to the stored value: whole seconds, or None (the default).
+
+    An empty string or ``default`` goes back to the default.
+    """
+    word = str(value).strip().lower().removesuffix("s").strip()
+    if word in ("", "default"):
+        return None
+    try:
+        seconds = int(word)
+    except ValueError:
+        raise RepoError(
+            f"--forge-check-seconds wants whole seconds or `default`, got {value!r}"
+        ) from None
+    if seconds < MIN_FORGE_CHECK_SECONDS:
+        raise RepoError(
+            f"--forge-check-seconds {seconds} is under {MIN_FORGE_CHECK_SECONDS}: one git "
+            "command inside the check may take that long, so a smaller budget could not judge "
+            "the task's own branch, its check would stay owed, and no task of this repository "
+            "could be pushed or delivered"
+        )
+    if seconds > MAX_FORGE_CHECK_SECONDS:
+        raise RepoError(
+            f"--forge-check-seconds {seconds} is over {MAX_FORGE_CHECK_SECONDS}: a turn waits "
+            'this long at "finishing" at worst'
+        )
+    return seconds
+
+
 def set_settings(
     name: str,
     *,
     migrations_glob: str | None = None,
     no_ci: str | bool | None = None,
+    forge_check_seconds: str | int | None = None,
     **environment_fields: object,
 ) -> RepoSettings:
     """Configure a repo's settings. An empty string puts a field back on the default.
@@ -1183,6 +1249,10 @@ def set_settings(
     from middle_manager import environment
 
     conn, _row = _require_repo(name)
+    if forge_check_seconds is not None:
+        store.update_repo_fields(
+            conn, name, forge_check_seconds=parse_forge_check_seconds(forge_check_seconds)
+        )
     if migrations_glob is not None:
         store.update_repo_fields(conn, name, migrations_glob=migrations_glob.strip() or None)
     try:

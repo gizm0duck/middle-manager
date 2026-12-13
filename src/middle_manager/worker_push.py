@@ -81,10 +81,20 @@ Two layers stand in the way.
    cap, a failed fetch) a ``forge_refs_unexamined`` one: both hold nothing and are
    tried again at every check of the repository.
 
+   The check at a turn's end and the read at a launch each run inside one time
+   budget (:func:`budget_for`, :mod:`middle_manager.time_budget`), counted only
+   while a check runs; every git command in it gets the smaller of its own limit,
+   30 s and what is left. The task's branch is judged first, then the default
+   branch, then the tips HEAD's reflog names, then the rest. A branch the budget
+   did not reach leaves the check owed; other refs it did not reach are left
+   unexamined (:data:`TIME_RAN_OUT`), hold nothing, and the next check goes on
+   from there. No read fetches a missing object on its own (:data:`_NO_LAZY`).
+
    What it does not see is listed in ``docs/manager-runtime.md`` (another
    repository; between turns, what the store does not hold; a push undone inside
    one turn; blame from the reflog only; a tag on a blob or a tree stops no turn;
-   large contents sized, not read; the fetch by id and the deepen outside the cap;
+   large contents sized, not read; the fetch by id and the deepen outside the cap
+   (inside the budget);
    a worker that writes mm's database).
 """
 
@@ -98,7 +108,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from middle_manager import git_door
+from middle_manager import git_door, time_budget
 from middle_manager.state import store
 
 #: The remote-helper transport every push URL of a worker is rewritten to.
@@ -832,6 +842,11 @@ def _owe(conn, task, remote: str, why: str, *, tip: str | None = None) -> str:
         f"({why}); the check is owed, and mm does not push or deliver the branch until it "
         "is made"
     )
+    if why.startswith(TIME_RAN_OUT):
+        line += (
+            " (the next check makes it, with a budget of its own: mm's next push of the "
+            f"branch, `mm deliver {task['id']}`, or the end of its next turn)"
+        )
     store.append_event(
         conn,
         kind=FORGE_CHECK_OWED,
@@ -978,13 +993,16 @@ def _settle(conn, task, tip: str) -> None:
 def _git(worktree: str, *args: str) -> subprocess.CompletedProcess | None:
     # A ref name or reflog message need not be UTF-8 (git holds bytes): one that
     # is not reads with a replacement character, and never makes the check raise.
+    # A read never fetches a missing object on its own (:data:`_NO_LAZY`); only a
+    # fetch reaches the forge. Inside a check's budget the limit is what is left.
+    reads = {} if args[:1] == ("fetch",) else _NO_LAZY
     try:
         return git_door.run(
             [*args],
             cwd=worktree,
-            timeout=_GIT_SECONDS,
+            timeout=time_budget.limit(_GIT_SECONDS),
             # Never through the slot's graft file (see :data:`_STORE_ONLY`).
-            env={**git_door.without_git_env(os.environ), "GIT_GRAFT_FILE": _NO_FILE},
+            env={**git_door.without_git_env(os.environ), "GIT_GRAFT_FILE": _NO_FILE, **reads},
             keep_git_env=True,
             errors="replace",
         )
@@ -1156,6 +1174,29 @@ _NAMES_KEPT = 100
 #: five minutes a fetch gets. The launch goes on with the last read kept.
 LAUNCH_READ_SECONDS = 30
 
+#: Lazy fetching off for a read (git(1), ``GIT_NO_LAZY_FETCH``, honoured from git
+#: 2.45.0): in a partial clone a read of a missing object would otherwise fetch it
+#: from the forge alone, one round trip per object. A read that lacks an object
+#: says so instead, and the check fetches what it lacks in one request.
+_NO_LAZY = {"GIT_NO_LAZY_FETCH": "1"}
+
+#: Why a ref or a check was left for the next check when the budget was spent.
+TIME_RAN_OUT = "time ran out"
+
+
+def budget_for(conn, task) -> time_budget.Budget:
+    """A fresh budget for one forge check of ``task``'s repository (``mm repo set
+    --forge-check-seconds``; :data:`repos.DEFAULT_FORGE_CHECK_SECONDS` when unset)."""
+    from middle_manager import repos
+
+    row = conn.execute("SELECT * FROM repos WHERE id = ?", (task["repo_id"],)).fetchone()
+    return time_budget.Budget(repos.forge_check_budget(row))
+
+
+def _ran_out(budget: time_budget.Budget, before: str) -> str:
+    return f"{TIME_RAN_OUT}: the check's {budget.seconds:g} s budget was spent before {before}"
+
+
 #: Reads of what the slot's object store holds: never a fetch from a partial
 #: clone's promisor (only :func:`_fetch_for_gate` fetches), and never a
 #: replacement object the slot's own refs could put in front of a commit.
@@ -1202,7 +1243,7 @@ def forge_refs(
         proc = git_door.run(
             ["ls-remote", remote],
             cwd=worktree,
-            timeout=timeout or stacks.GIT_TIMEOUT_SECONDS,
+            timeout=time_budget.limit(timeout or stacks.GIT_TIMEOUT_SECONDS),
             errors="surrogateescape",
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -1363,7 +1404,9 @@ def kept_refs(conn, task_id: int) -> RefsRead | None:
     return _kept(conn, task_id)[0]
 
 
-def read_at_launch(conn, task_id: int) -> tuple[RefsRead | None, list[Noticed]]:
+def read_at_launch(
+    conn, task_id: int, *, budget: time_budget.Budget | None = None
+) -> tuple[RefsRead | None, list[Noticed]]:
     """Every ref of the forge, read as a worker launches: ``(the end's baseline, found)``.
 
     The read is compared with the last one mm kept (the end of the task's last
@@ -1374,10 +1417,24 @@ def read_at_launch(conn, task_id: int) -> tuple[RefsRead | None, list[Noticed]]:
     worker can touch the file). A kept read that is gone or altered is said once
     (:data:`REFS_UNCOMPARED`), never taken silently as a first launch. ``found`` is
     what this read reported or left unread.
+
+    The read and its compare share one time budget (``budget``, by default the
+    repository's, :func:`budget_for`), as the end of a turn's check does: refs it
+    does not reach are left for the next check (:data:`TIME_RAN_OUT`).
     """
     task = store.get_task(conn, task_id)
     if task is None or not task["worktree_path"] or not os.path.isdir(task["worktree_path"]):
         return None, []
+    if budget is None:
+        budget = budget_for(conn, task)
+    with budget.running():
+        return _read_at_launch(conn, task, budget)
+
+
+def _read_at_launch(
+    conn, task, budget: time_budget.Budget
+) -> tuple[RefsRead | None, list[Noticed]]:
+    task_id = int(task["id"])
     kept, lost = _kept(conn, task_id)
     remote, _refused = remote_for(conn, task)
     if remote is None:
@@ -1392,7 +1449,9 @@ def read_at_launch(conn, task_id: int) -> tuple[RefsRead | None, list[Noticed]]:
         keep_refs(conn, task, read, at="launch")
         return read, []
     # A kept launch read whose turn was never compared is compared now, as that turn.
-    return _compare_and_keep(conn, task, remote, refs, kept, at="launch", during_turn=kept.turn)
+    return _compare_and_keep(
+        conn, task, remote, refs, kept, at="launch", during_turn=kept.turn, budget=budget
+    )
 
 
 def _compare_and_keep(
@@ -1404,6 +1463,7 @@ def _compare_and_keep(
     *,
     at: str,
     during_turn: bool,
+    budget: time_budget.Budget,
 ) -> tuple[RefsRead, list[Noticed]]:
     """Judge every other ref against ``baseline`` and keep this read: ``(kept, found)``.
 
@@ -1411,7 +1471,9 @@ def _compare_and_keep(
     again.
     """
     with _repo_lock(task["repo_id"]):
-        judged = _judge_refs(conn, task, remote, refs, baseline, during_turn=during_turn)
+        judged = _judge_refs(
+            conn, task, remote, refs, baseline, during_turn=during_turn, budget=budget
+        )
     keep = RefsRead(dict(refs), unjudged=set(judged.unjudged), pending=set(judged.pending))
     # A ref still as a first read found it, and not judged since, stays unheld.
     keep.first = {
@@ -1442,7 +1504,7 @@ def _git_store(
             args,
             cwd=worktree,
             input=input,
-            timeout=_GIT_SECONDS,
+            timeout=time_budget.limit(_GIT_SECONDS),
             env={**git_door.without_git_env(os.environ), **_STORE_ONLY},
             keep_git_env=True,
             errors="replace",
@@ -1687,7 +1749,7 @@ def _fetch_for_gate(
                 args,
                 cwd=worktree,
                 input=feed,
-                timeout=stacks.GIT_TIMEOUT_SECONDS,
+                timeout=time_budget.limit(stacks.GIT_TIMEOUT_SECONDS),
                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                 errors="replace",
             )
@@ -1727,7 +1789,10 @@ def _drop_space(worktree: str, task_id: int) -> None:
     if listed is not None and listed.returncode == 0 and listed.stdout.strip():
         with contextlib.suppress(Exception):
             git_door.run(
-                ["update-ref", "--stdin"], cwd=worktree, input=listed.stdout, timeout=_GIT_SECONDS
+                ["update-ref", "--stdin"],
+                cwd=worktree,
+                input=listed.stdout,
+                timeout=time_budget.limit(_GIT_SECONDS),
             )
 
 
@@ -1757,7 +1822,14 @@ def _by_worker(worktree: str, tip: str, new: list[str], made: set[str]) -> tuple
 
 
 def _judge_refs(
-    conn, task, remote: str, refs: dict[str, str], baseline: RefsRead, *, during_turn: bool
+    conn,
+    task,
+    remote: str,
+    refs: dict[str, str],
+    baseline: RefsRead,
+    *,
+    during_turn: bool,
+    budget: time_budget.Budget,
 ) -> _Judged:
     """Every other ref that is new or moved since ``baseline``, judged once per repository.
 
@@ -1782,6 +1854,13 @@ def _judge_refs(
     acknowledges it for the repository); it stops this turn only when the commits
     are this worker's own, and so does one already said by another task's check. A
     clean ref is reported only when its commits are this worker's own.
+
+    The check's ``budget`` limits all of it: the likeliest finding is judged first
+    (the default branch, then the tips this worker's HEAD reflog names, then the
+    rest), and when it is spent every ref not yet judged is left unexamined with
+    the reason :data:`TIME_RAN_OUT`, kept pending so the next check goes on from
+    there. Nothing is fetched one object at a time: the reads never fetch, and what
+    they lack is fetched in one request (:func:`_fetch_for_gate`).
     """
     from middle_manager import file_gate, repos
 
@@ -1819,6 +1898,13 @@ def _judge_refs(
         return out
     mm = _mm_pushed(conn, ids)
     made = _made_here(worktree)
+    if budget.out():
+        # Spent before any ref was judged: every one is left for the next check.
+        out.pending |= set(candidates)
+        _settle_unexamined(
+            conn, task, remote, retry, set(candidates) | (retry & set(refs)), timed=True
+        )
+        return out
     todo: list[str] = []
     for ref in candidates:
         tip = _peeled(refs, ref)
@@ -1836,17 +1922,18 @@ def _judge_refs(
     if not todo:
         _settle_unexamined(conn, task, remote, retry, (retry & set(refs)) - out.read)
         return out
-    # One cap over what a check gates: at most FETCH_CAP distinct tips (this
-    # worker's own first); every ref on a tip is read with it, once.
-    tips_in_order = list(
-        dict.fromkeys(sorted((_peeled(refs, ref) for ref in todo), key=lambda tip: tip not in made))
-    )
+    # The likeliest finding first: the default branch, then the tips this worker's
+    # HEAD reflog names, then the rest (sorted is stable: ls-remote's order after).
+    default = repos.recorded_default_branch(conn, task["repo_id"])
+    default_ref = f"refs/heads/{default}"
+    todo.sort(key=lambda ref: (ref != default_ref, _peeled(refs, ref) not in made))
+    # One cap over what a check gates: at most FETCH_CAP distinct tips, in that
+    # order; every ref on a tip is read with it, once.
+    tips_in_order = list(dict.fromkeys(_peeled(refs, ref) for ref in todo))
     over = set(tips_in_order[FETCH_CAP:])
     unfetched: set[str] = {ref for ref in todo if _peeled(refs, ref) in over}
     todo = [ref for ref in todo if ref not in unfetched]
 
-    default = repos.recorded_default_branch(conn, task["repo_id"])
-    default_ref = f"refs/heads/{default}"
     base_default = None
     if default_ref in baseline.refs and default_ref not in baseline.unjudged:
         base_default = baseline.refs[default_ref]
@@ -1858,18 +1945,30 @@ def _judge_refs(
     judged_tips = baseline.judged_tips(skip, own)
     own_known = known_tips(conn, int(task["id"]))
     results: dict[str, _Read | _Lacking] = {}
+    # What the store held when each ref was read: a ref read in full is read again
+    # only once a fetch changed that (the default branch's tip, a deepened range).
+    read_in: dict[str, tuple] = {}
+    state: tuple | None = None
+    changed = False  # a fetch since ``state`` may have changed what the store holds
     fetched_default = False
     for round_ in range(3):
+        if budget.out():
+            break
         types = _types_of(worktree, [_peeled(refs, ref) for ref in todo])
         held = _present_of(worktree, [*judged_tips, *mm, *facts.gated, *own_known, base_default])
         # The paths already tracked come from the default branch's tip in the
         # baseline, read as read, never from a tip being judged; with none, nothing
         # is exempt.
         tracked = base_default if base_default in held else None
+        state, changed = (tracked, frozenset(held)), False
         by_tip: dict[str, _Read | _Lacking] = {}
         for ref in todo:
             if ref in unfetched:
                 continue
+            if isinstance(results.get(ref), _Read) and read_in.get(ref) == state:
+                continue  # read in full, from what the store still holds
+            if budget.out():
+                break
             tip = _peeled(refs, ref)
             if tip not in by_tip or types.get(tip) == "blob":
                 # A blob is gated under the ref's name; anything else once per tip.
@@ -1877,12 +1976,13 @@ def _judge_refs(
                     worktree, tip, types.get(tip), ref, held, tracked, rules, allowed
                 )
             results[ref] = by_tip[tip]
+            read_in[ref] = state
         lacking = [
             ref
             for ref in todo
             if isinstance(results.get(ref), _Lacking) and may_fetch[ref] and ref not in unfetched
         ]
-        if not lacking or round_ == 2:
+        if not lacking or round_ == 2 or budget.out():
             break
         names = [ref for ref in lacking if results[ref].tip_absent]
         if len(names) > FETCH_CAP:
@@ -1904,16 +2004,34 @@ def _judge_refs(
         fetched = _fetch_for_gate(
             worktree, remote, int(task["id"]), names=names, ids=ids_wanted, deepen=deepen
         )
-        if not fetched and names:
+        changed = changed or default_ref in names or bool(deepen)
+        if not fetched and names and not budget.out():
             # What the fetch did not bring stays unexamined; the next check reads it.
             still = _types_of(worktree, [_peeled(refs, r) for r in names if r in refs])
             unfetched.update(r for r in names if r in refs and _peeled(refs, r) not in still)
     _drop_space(worktree, int(task["id"]))
+    # The budget spent: every ref not read to its end is left for the next check,
+    # pending, as are the refs the cap left. A ref read in full before a fetch that
+    # may have changed what the store holds is not taken as read.
+    timed: set[str] = set()
+    if budget.out():
+        for ref in todo:
+            result = results.get(ref)
+            if ref in unfetched:
+                continue
+            if isinstance(result, _Read):
+                if read_in.get(ref) != state or changed:
+                    timed.add(ref)
+            elif result is None or may_fetch[ref]:
+                timed.add(ref)
+        unfetched |= timed
 
     gated: dict[str, dict] = {}
     gated_refs = 0
     recorded: set[tuple[str, int]] = set()
     for ref in todo:
+        if ref in unfetched:
+            continue  # not examined: pending, below
         tip = _peeled(refs, ref)
         result = results.get(ref)
         if isinstance(result, _Read):
@@ -1937,8 +2055,6 @@ def _judge_refs(
             out.unjudged.add(ref)  # moved between turns to what the store does not hold
             continue
         out.pending.add(ref)
-        if ref in unfetched:
-            continue
         out.read.add(ref)  # unread: its own fact, read again at every check
         found = _record_unread(conn, task, remote, refs, facts, ref, tip, result, made)
         if found is not None:
@@ -1964,7 +2080,7 @@ def _judge_refs(
             task_id=task["id"],
         )
     left = ((retry & set(refs)) - out.read) | unfetched
-    _settle_unexamined(conn, task, remote, retry, left)
+    _settle_unexamined(conn, task, remote, retry, left, timed=budget.out())
     if unfetched:
         out.found += _unexamined(conn, task, remote, refs, sorted(unfetched), made)
     return out
@@ -2005,6 +2121,10 @@ def _record_read(conn, task, remote, refs, baseline, facts, ref, tip, result: _R
         return None  # nothing the forge, mm or a check had not already held: gated
     in_history, by_worker = (False, False)
     if object_kind == "commit":
+        by_worker = bool(set(result.new) & made) or tip in made
+        if not (by_worker or result.refused):
+            return None  # someone else's commits, clean: gated, and not this worker's to report
+        # Asked only of a ref that is said: three git commands a ref, inside the budget.
         in_history, by_worker = _by_worker(worktree, tip, result.new, made)
     was = baseline.refs.get(ref)
     where = _where(remote, ref)
@@ -2247,8 +2367,8 @@ def _unexamined(conn, task, remote, refs, names: list[str], made) -> list[Notice
             refusal="not examined",
             line=(
                 f"task {task['id']}: this worker's {_where(remote, ref)} moved on the forge and "
-                "was not examined (beyond the cap of one check, or mm's fetch failed); every "
-                "check of the repository tries it again"
+                "was not examined (beyond the cap of one check, mm's fetch failed, or the "
+                "check's time ran out); every check of the repository tries it again"
             ),
             ref=ref,
         )
@@ -2291,17 +2411,31 @@ def _repo_unexamined(conn, repo_id) -> set[str]:
     return {str(n) for n in payload.get("refs") or []}
 
 
-def _settle_unexamined(conn, task, remote, before: set[str], left: set[str]) -> None:
+def _settle_unexamined(
+    conn, task, remote, before: set[str], left: set[str], *, timed: bool = False
+) -> None:
     """Record the repository's unexamined refs when they change.
 
     A new one is said (one line, shown until acknowledged for the repository); a
     set that only shrank is recorded quietly; an empty one settles it. Status and
     health name the refs until a check of the repository examines them
     (:func:`unexamined_refs`): the acknowledgement quiets the line, never the retry.
+
+    ``timed``: the check's budget was spent (:data:`TIME_RAN_OUT`). On a forge whose
+    refs move faster than one budget can judge them the set never empties: it is
+    said once, and while it stays a matter of time each change is recorded quietly.
+    The record stays bounded either way: the event keeps a count and at most
+    :data:`_NAMES_KEPT` names, and the file of names is replaced, never added to.
+    The refs hold no task's push or delivery.
     """
     if left == before:
         return
     repo_id = task["repo_id"]
+    last = _latest_unexamined(conn, repo_id)
+    was_timed = False
+    if last is not None and last["kind"] == REFS_UNEXAMINED:
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            was_timed = TIME_RAN_OUT in (json.loads(last["payload"]).get("reasons") or [])
     if not left:
         store.append_event(
             conn,
@@ -2318,12 +2452,14 @@ def _settle_unexamined(conn, task, remote, before: set[str], left: set[str]) -> 
         path.parent.mkdir(parents=True, exist_ok=True)
         _replace(path, data)
     shown = ", ".join(_shown(n) for n in names[:5]) + (", ..." if len(names) > 5 else "")
+    why = f"{TIME_RAN_OUT} before the check reached them, " if timed else ""
     line = (
         f"repository {_repo_name(conn, repo_id)}: {len(names)} ref(s) of {remote} moved on the "
-        f"forge and are not examined (beyond the {FETCH_CAP} tips one check gates, or mm's "
-        f"fetch failed): {shown}. Every check of the repository tries them again"
+        f"forge and are not examined ({why}beyond the {FETCH_CAP} tips one check gates, or "
+        f"mm's fetch failed): {shown}. The check of them is still owed: every check of the "
+        "repository tries them again. They hold no task's push or delivery"
     )
-    quiet = left <= before
+    quiet = left <= before or (timed and was_timed)
     store.append_event(
         conn,
         kind=REFS_UNEXAMINED,
@@ -2333,6 +2469,7 @@ def _settle_unexamined(conn, task, remote, before: set[str], left: set[str]) -> 
             "for": "repository",
             "count": len(names),
             "refs": names[:_NAMES_KEPT],
+            "reasons": [TIME_RAN_OUT] if timed else [],
             "digest": _digest(data),
             "quiet": quiet,
             "line": line,
@@ -2421,9 +2558,13 @@ def _uncompared(conn, task, lost: str | None = None) -> None:
 
 
 def _judge_branch(
-    conn, task, remote: str, tip: str, refs: dict[str, str]
+    conn, task, remote: str, tip: str, refs: dict[str, str], budget: time_budget.Budget
 ) -> tuple[Noticed | None, bool]:
-    """The task's branch at ``tip`` on the forge: ``(what was noticed, whether it is new)``."""
+    """The task's branch at ``tip`` on the forge: ``(what was noticed, whether it is new)``.
+
+    A tip the budget ran out before reading leaves the check owed (and is "new":
+    an owed check is not settled by it).
+    """
     from middle_manager import file_gate, repos
 
     task_id = int(task["id"])
@@ -2431,6 +2572,9 @@ def _judge_branch(
     known = known_tips(conn, task_id)
     if not tip or tip in known:
         return None, False
+    if budget.out():
+        _owe(conn, task, remote, _ran_out(budget, f"it judged {tip[:8]}"), tip=tip)
+        return None, True
     # The commits named are counted from the forge's default branch, from the same
     # read, fetched with the tip when the slot lacks it.
     default = repos.recorded_default_branch(conn, task["repo_id"])
@@ -2455,7 +2599,16 @@ def _judge_branch(
         in_history=in_history,
         by_worker=in_history and not pulled,
     )
-    check_ = file_gate.check_task_push(conn, task, worktree=worktree, remote=remote, head=tip)
+    # Lazy fetching off (:data:`_NO_LAZY`): what the gate must read and the store
+    # lacks comes back named, and is fetched in one request, then read.
+    check_ = file_gate.check_task_push(
+        conn, task, worktree=worktree, remote=remote, head=tip, env=_NO_LAZY
+    )
+    if check_.missing and not budget.out():
+        _fetch_for_gate(worktree, remote, task_id, ids=check_.missing)
+        check_ = file_gate.check_task_push(
+            conn, task, worktree=worktree, remote=remote, head=tip, env=_NO_LAZY
+        )
     where = f"{remote}/{branch}"
     count = f"{len(commits)}{'+' if len(commits) >= _COMMITS_NAMED else ''}"
     moved = (
@@ -2493,6 +2646,11 @@ def _judge_branch(
             f"it as leaked and rotate it{todo}; removing the commit does not take it back"
             f"\n{check_.refusal}"
         )
+    elif budget.out() and (check_.refusal or not _present(worktree, tip)):
+        # The budget was spent before the gate read it: owed, as a forge that could
+        # not be read leaves it, and the next check makes it.
+        _owe(conn, task, remote, _ran_out(budget, f"the gate read {tip[:8]}"), tip=tip)
+        return None, True
     elif check_.refusal or not _present(worktree, tip):
         # Not read, so not recorded: the check stays owed, and mm's own push and
         # delivery of the branch wait for it.
@@ -2539,6 +2697,7 @@ def check_all(
     *,
     launch_refs: RefsRead | None = None,
     during_turn: bool | None = None,
+    budget: time_budget.Budget | None = None,
 ) -> Checked:
     """Did anything move on the forge outside mm? One read of every ref, judged.
 
@@ -2561,6 +2720,14 @@ def check_all(
     The route to the forge is compared with the one mm recorded first: a slot that
     resolves it elsewhere is not followed (one event, and the turn stops). A forge
     that cannot be read leaves the check owed.
+
+    All of it runs inside one time budget (``budget``; by default a fresh one of
+    the repository's, :func:`budget_for`), counted only while this runs, and every
+    git command in it gets the smaller of its own limit, 30 s and what is left.
+    When it is spent the check ends: the task's branch is judged first, and only a
+    branch it did not reach leaves the check owed (holding mm's push and delivery
+    of it); other refs it did not reach are left unexamined (:data:`TIME_RAN_OUT`),
+    hold nothing, and the next check goes on from there.
     """
     task = store.get_task(conn, task_id)
     if task is None:
@@ -2568,6 +2735,21 @@ def check_all(
     worktree, branch = task["worktree_path"], task["branch"]
     if not worktree or not branch or not os.path.isdir(worktree):
         return Checked()
+    if budget is None:
+        budget = budget_for(conn, task)
+    with budget.running():
+        return _check_all(conn, task, launch_refs, during_turn, budget)
+
+
+def _check_all(
+    conn,
+    task,
+    launch_refs: RefsRead | None,
+    during_turn: bool | None,
+    budget: time_budget.Budget,
+) -> Checked:
+    task_id = int(task["id"])
+    worktree, branch = task["worktree_path"], task["branch"]
     remote, refused = remote_for(conn, task)
     if remote is None:
         return Checked(
@@ -2577,14 +2759,21 @@ def check_all(
         )
     refs = forge_refs(worktree, remote)
     if refs is None:
-        _owe(conn, task, remote, "ls-remote failed or timed out")
+        why = (
+            _ran_out(budget, "the forge's refs were read")
+            if budget.out()
+            else "ls-remote failed or timed out"
+        )
+        _owe(conn, task, remote, why)
         if launch_refs is not None:
             # The turn keeps its launch read: the next read that succeeds is
             # compared against it as this turn's own, with the fetch.
             keep_refs(conn, task, launch_refs, at="launch")
         return Checked()
     was_owed = owed(conn, task_id)
-    noticed, new = _judge_branch(conn, task, remote, refs.get(f"refs/heads/{branch}", ""), refs)
+    noticed, new = _judge_branch(
+        conn, task, remote, refs.get(f"refs/heads/{branch}", ""), refs, budget
+    )
     baseline, lost = (launch_refs, None) if launch_refs is not None else _kept(conn, task_id)
     if during_turn is None:
         during_turn = launch_refs is not None or (baseline is not None and baseline.turn)
@@ -2594,7 +2783,7 @@ def check_all(
         keep_refs(conn, task, RefsRead.first_read(refs), at="check")
     else:
         _kept_read, others = _compare_and_keep(
-            conn, task, remote, refs, baseline, at="check", during_turn=during_turn
+            conn, task, remote, refs, baseline, at="check", during_turn=during_turn, budget=budget
         )
     if was_owed and not new:
         _settle(conn, task, refs.get(f"refs/heads/{branch}", ""))
@@ -2616,18 +2805,20 @@ def notice(conn, task_id: int) -> Noticed | None:
     return checked if checked is not None and checked.by_worker else None
 
 
-def before_push(conn, task) -> Noticed | None:
+def before_push(conn, task, *, budget: time_budget.Budget | None = None) -> Noticed | None:
     """Before mm pushes the task's branch: a check left owed is made first.
 
     Otherwise mm's push would move the branch over what the forge holds now, and
     that tip would never be compared with what mm recorded. A check that is still
-    owed afterwards (the forge or a tip could not be read again) holds the push,
-    however many times it fails: what comes back stops it.
+    owed afterwards (the forge or a tip could not be read again, or ``budget`` is
+    spent) holds the push, however many times it fails: what comes back stops it.
+    ``budget`` is the end of a turn's own, shared with its check; any other push
+    (delivery, a later push by mm) gets a fresh one.
     """
     task_id = int(task["id"])
     if not owed(conn, task_id):
         return None
-    made = check_all(conn, task_id)
+    made = check_all(conn, task_id, budget=budget)
     # Another ref holds mm's push only for a refused file the worker's own commits
     # put on the forge; one the gate could not read holds nothing (it is in view
     # until a check reads it).

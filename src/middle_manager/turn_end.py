@@ -39,6 +39,7 @@ never pushed here: the harness records that the commits wait for review, and
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 from dataclasses import dataclass, field
@@ -50,6 +51,9 @@ from middle_manager.state import store
 WORKER_STOPPED = "worker_stopped"
 PUSHED_BY_MANAGER = "pushed_by_manager"
 PUSH_HELD_FOR_REVIEW = "push_held_for_review"
+#: mm's push of a lease branch was cut at its time limit (and whether something
+#: outside its process group still held its output when mm stopped waiting).
+PUSH_CUT = "push_cut"
 
 
 @dataclass
@@ -463,11 +467,31 @@ def push_time_limit(conn, task) -> int:
     return stacks.GIT_TIMEOUT_SECONDS
 
 
-def _run_push(worktree: str, args: list[str], limit: float) -> subprocess.CompletedProcess | None:
-    """Run a push in its own process group; None when it was cut at ``limit``.
+#: How long a cut push's output may stay open after its group was killed. Then
+#: only a process outside the group can hold it (a hook's child started in a
+#: session of its own), and mm stops waiting: the runner's
+#: ``ABANDON_OUTPUT_SECONDS`` does the same for a worker's output.
+PUSH_OUTPUT_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class PushCut:
+    """A push cut at its limit: its group was killed."""
+
+    #: Something outside the group still held the push's output after
+    #: :data:`PUSH_OUTPUT_SECONDS`, so the pipes were closed without it.
+    held_output: bool = False
+
+
+def _run_push(
+    worktree: str, args: list[str], limit: float
+) -> subprocess.CompletedProcess | PushCut:
+    """Run a push in its own process group; :class:`PushCut` when it was cut at ``limit``.
 
     A cut push takes its whole group with it: the hooks it started (a pre-push
-    suite, say) would otherwise outlive it.
+    suite, say) would otherwise outlive it. Its output is then waited for at most
+    :data:`PUSH_OUTPUT_SECONDS`: what still holds it is outside the group, and the
+    pipes are closed so the turn goes on.
     """
     import os
     import signal
@@ -492,8 +516,16 @@ def _run_push(worktree: str, args: list[str], limit: float) -> subprocess.Comple
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             proc.kill()
-        proc.communicate()
-        return None
+        try:
+            proc.communicate(timeout=PUSH_OUTPUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            for stream in (proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=PUSH_OUTPUT_SECONDS)
+            return PushCut(held_output=True)
+        return PushCut()
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
@@ -535,7 +567,7 @@ def _remote_tip(worktree: str, remote: str, branch: str) -> str | None:
     return None if tips is None else tips[branch]
 
 
-def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
+def push_lease_branch(conn, task_id: int, *, turn_over=None, budget=None) -> PushResult:
     """Push a task's worktree head to its own lease branch. Never forces.
 
     The branch is named after the task and nothing else writes to it, so this is
@@ -551,6 +583,10 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     longer the task's (or None). It is asked again before each outward step, the
     fetch and the push with its hooks: a task closed or delivered meanwhile gets
     nothing pushed onto its branch.
+
+    ``budget`` is the forge check's (:class:`middle_manager.time_budget.Budget`)
+    when this is the end of a turn: a check left owed is made inside what is left
+    of it, never with a new one; spent, the check stays owed and the push is held.
     """
     from middle_manager import lifecycle, stacks
 
@@ -664,7 +700,7 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     # A forge read that failed at a turn's end left a check owed: it is made before
     # this push moves the branch, or what was there would never be compared. One
     # still owed afterwards holds the push.
-    early = worker_push.before_push(conn, task)
+    early = worker_push.before_push(conn, task, budget=budget)
     if early is not None and early.stops_turn:
         return PushResult(
             task_id=task_id, pushed=False, branch=branch, remote=remote, sha=sha, stderr=early.line
@@ -680,7 +716,33 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
     # leaves mm's own commit to be read as a move outside mm.
     worker_push.intend_tip(conn, task, sha, by="mm", remote=remote)
     proc = _run_push(worktree, ["push", remote, f"{sha}:refs/heads/{branch}"], limit)
-    if proc is None:
+    if proc is None or isinstance(proc, PushCut):
+        held = isinstance(proc, PushCut) and proc.held_output
+        cut = (
+            f"mm's push of {(sha or '')[:8]} to {remote}/{branch} was cut at its {limit} s limit"
+            + (
+                "; something outside its process group (a hook's child in a session of its "
+                f"own) still held its output, and mm stopped waiting for it after "
+                f"{PUSH_OUTPUT_SECONDS:g} s"
+                if held
+                else ""
+            )
+        )
+        store.append_event(
+            conn,
+            kind=PUSH_CUT,
+            payload={
+                "task_id": task_id,
+                "branch": branch,
+                "remote": remote,
+                "head_sha": sha,
+                "limit": limit,
+                "held_output": held,
+                "summary": cut,
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
         # Cut at the limit: the remote may have taken it all the same (a slow
         # post-receive hook holds the reply, not the update), so it is asked.
         landed = _remote_tip(worktree, remote, branch)
@@ -701,6 +763,11 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
                 stderr=(
                     f"git push did not finish in {limit} s, and {remote}/{branch} {where}, "
                     f"not {(sha or '')[:8]}"
+                    + (
+                        "; something outside its process group still held its output"
+                        if held
+                        else ""
+                    )
                 ),
                 timed_out=True,
             )
@@ -734,7 +801,13 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None) -> PushResult:
 
 
 def rescue_unpushed(
-    conn, task_id: int, verdict: StopVerdict, *, turn_over=None, gated: bool = False
+    conn,
+    task_id: int,
+    verdict: StopVerdict,
+    *,
+    turn_over=None,
+    gated: bool = False,
+    budget=None,
 ) -> tuple[StopVerdict, PushResult | None]:
     """Push for a worker that said it finished, and judge the turn again.
 
@@ -775,7 +848,7 @@ def rescue_unpushed(
             verdict.stopped = True
             verdict.reasons.append(refused)
         return verdict, None
-    pushed = push_lease_branch(conn, task_id, turn_over=turn_over)
+    pushed = push_lease_branch(conn, task_id, turn_over=turn_over, budget=budget)
     if pushed.over is not None:
         return verdict, pushed
     if pushed.pushed:
