@@ -380,12 +380,18 @@ def test_docker_raising_outright_never_reaches_the_caller(repo, monkeypatch):
 
 
 @pytest.fixture
-def docker_ls(monkeypatch):
-    """A fake ``docker compose ls`` whose project list the test sets."""
-    state: dict = {"projects": [], "returncode": 0}
+def docker_ls(repo, monkeypatch):
+    """A fake ``docker compose ls`` whose project list the test sets.
+
+    The registered repository declares a compose stack: without one, no stack can
+    be mm's and docker is not asked (see the tests at the end of this file).
+    """
+    repos.set_settings(repo.name, compose_stack="yes")
+    state: dict = {"projects": [], "returncode": 0, "calls": 0}
 
     def run(argv):
         if "ls" in argv:
+            state["calls"] += 1
             return subprocess.CompletedProcess(
                 argv, state["returncode"], json.dumps(state["projects"]), ""
             )
@@ -477,3 +483,55 @@ def test_open_deliveries_do_not_fill_the_stale_stack_ceiling(repo, docker_ls, mo
         store.update_task_fields(conn, task_id, merged_sha="a" * 40, merged_at="2026-12-01")
     with pytest.raises(health.DispatchHealthError, match="mm worktree prune"):
         health.require_dispatch_capacity()
+
+
+# --------------------------------------------------------------------------- #
+# Docker is asked only when a stack can be mm's, and once per `mm health`
+# --------------------------------------------------------------------------- #
+
+
+def _docker_with(monkeypatch, projects: list[dict]) -> dict:
+    """A fake docker whose ``compose ls`` lists ``projects`` and counts how often it was asked."""
+    state = {"calls": 0}
+
+    def run(argv):
+        state["calls"] += 1
+        return subprocess.CompletedProcess(argv, 0, json.dumps(projects), "")
+
+    monkeypatch.setattr(compose, "docker_bin", lambda: "/usr/local/bin/docker")
+    monkeypatch.setattr(compose, "_run", run)
+    return state
+
+
+def test_docker_is_not_asked_when_no_stack_can_be_mms(repo, monkeypatch, capsys):
+    """No repository declares a compose stack and no task recorded one: nothing to ask."""
+    done = _task(repo, status="closed")
+    docker = _docker_with(monkeypatch, [{"Name": f"task_{done}", "Status": "running(1)"}])
+
+    assert compose.prunable_stacks() == []
+    main(["health"])
+
+    assert docker["calls"] == 0
+    assert "none left over from finished tasks" in capsys.readouterr().out
+
+
+def test_a_task_that_recorded_its_stack_opens_the_gate(repo, monkeypatch):
+    """A stack a task named in its notes is mm's even when its repository declares none."""
+    done = _task(repo, status="closed")
+    compose.record_project(done, f"task_{done}")
+    docker = _docker_with(monkeypatch, [{"Name": f"task_{done}", "Status": "running(1)"}])
+
+    assert [s["task_id"] for s in compose.prunable_stacks()] == [done]
+    assert docker["calls"] == 1
+
+
+def test_health_asks_docker_once(repo, docker_ls, capsys):
+    done = _task(repo, status="closed")
+    docker_ls["projects"] = [{"Name": f"task_{done}", "Status": "running(1)"}]
+
+    main(["health", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert [s["task_id"] for s in payload["prunable_compose_stacks"]] == [done]
+    assert payload["dispatch"]["stale_stacks"] == 1
+    assert docker_ls["calls"] == 1

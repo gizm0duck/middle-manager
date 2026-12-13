@@ -278,6 +278,24 @@ def list_stacks() -> list[dict]:
     return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
 
+def stacks_in_use(conn: sqlite3.Connection) -> bool:
+    """Whether a compose stack can be this installation's at all.
+
+    True when a registered repository declares a compose stack, or a task recorded
+    the compose project it runs (:func:`record_project`). Otherwise no stack is
+    mm's, and asking docker (about 0.1 s a call) is time `mm health` spends for
+    nothing.
+    """
+    return (
+        conn.execute(
+            "SELECT 1 FROM repos WHERE COALESCE(compose_stack, '') != '' "
+            "UNION ALL SELECT 1 FROM task_env WHERE key = ? LIMIT 1",
+            (COMPOSE_PROJECT_KEY,),
+        ).fetchone()
+        is not None
+    )
+
+
 def prunable_stacks(conn: sqlite3.Connection | None = None) -> list[dict]:
     """Running stacks named for a task that is over. Never raises.
 
@@ -287,11 +305,16 @@ def prunable_stacks(conn: sqlite3.Connection | None = None) -> list[dict]:
 
     This is the disk-and-network equivalent of a prunable worktree slot: nothing
     will use it again, and it is holding a network out of a pool of 33.
+
+    Docker is asked only when a stack can be mm's (:func:`stacks_in_use`), and
+    within :data:`COMPOSE_TIMEOUT`.
     """
     from middle_manager.worktree.reclaim import awaiting_merge
 
     try:
         conn = conn or init_db()
+        if not stacks_in_use(conn):
+            return []
         out: list[dict] = []
         for stack in list_stacks():
             project = str(stack.get("Name") or "")

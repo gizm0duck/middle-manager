@@ -2087,7 +2087,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     entries = health.check(quiet_after=quiet_after)
     tools = health.claude_tool_profile()
     stacks = compose.prunable_stacks()
-    dispatch = health.dispatch_snapshot()
+    dispatch = health.dispatch_snapshot(stacks=stacks)
     plans = plan_review.all_awaiting()
     drift = health.capability_drift()
     deaths = health.supervisor_thread_deaths()

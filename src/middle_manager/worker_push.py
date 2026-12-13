@@ -889,7 +889,8 @@ def owed_checks(conn) -> list[dict]:
     nothing, but stay in view until a check reads them.
     """
     rows = conn.execute(
-        "SELECT DISTINCT task_id FROM events WHERE kind = ? AND task_id IS NOT NULL",
+        "SELECT DISTINCT task_id FROM events WHERE kind = ? AND task_id IS NOT NULL "
+        "ORDER BY task_id",
         (FORGE_CHECK_OWED,),
     ).fetchall()
     out = []

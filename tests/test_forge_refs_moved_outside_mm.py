@@ -1525,7 +1525,7 @@ def test_a_schema_37_database_gains_the_forge_refs_column_and_nothing_else(mm_ho
         table: [c[1] for c in migrated.execute(f"PRAGMA table_info({table})").fetchall()]
         for (table,) in migrated.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     }
-    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 38
+    assert db.schema_version(migrated) == db.SCHEMA_VERSION == 39
     assert {t: set(c) for t, c in after.items()} == {t: set(c) for t, c in before.items()}
     row = migrated.execute("SELECT * FROM repos WHERE name = 'acmecorp'").fetchone()
     assert row["forge_refs"] is None and repos.forge_refs_of(row) == "all"
