@@ -29,12 +29,16 @@ def _cmd_hygiene_check(args: argparse.Namespace) -> int:
     from middle_manager import hygiene
 
     staged = args.staged or not (args.range or args.message_file or args.text_file)
-    findings = hygiene.check(
-        staged=staged,
-        revision_range=args.range,
-        message_file=args.message_file,
-        text_files=args.text_file,
-    )
+    try:
+        findings = hygiene.check(
+            staged=staged,
+            revision_range=args.range,
+            message_file=args.message_file,
+            text_files=args.text_file,
+        )
+    except hygiene.Unreadable as exc:
+        print(f"hygiene: {exc}", file=sys.stderr)
+        return 1
     if not findings:
         if not args.quiet:
             print("hygiene: no private information found")

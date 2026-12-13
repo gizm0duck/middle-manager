@@ -270,13 +270,33 @@ def added_lines(diff: str) -> list[tuple[str, int, str]]:
     return out
 
 
+class Unreadable(Exception):
+    """git could not show what the check reads, so nothing was checked."""
+
+
+def _read(args: list[str], cwd: str | None) -> str:
+    """git's output for ``args``; :class:`Unreadable` when it fails or is cut at its limit.
+
+    An empty answer from a failed read is not "nothing to check": the check would
+    pass having read nothing.
+    """
+    proc = git_door.run(args, cwd=cwd, ceiling=False, keep_git_env=True)
+    if proc.returncode != 0:
+        said = (proc.stderr or "").strip().splitlines()
+        raise Unreadable(
+            f"git {args[0]} could not be read, so nothing was checked: "
+            + (said[-1] if said else f"exit {proc.returncode}")
+        )
+    return proc.stdout
+
+
 def diff_for(*, staged: bool, revision_range: str | None, cwd: str | None) -> str:
     args = ["diff", "--no-color", "--unified=0", "--no-ext-diff"]
     if revision_range:
         args.append(revision_range)
     elif staged:
         args.append("--cached")
-    return git_door.run(args, cwd=cwd, ceiling=False, keep_git_env=True).stdout
+    return _read(args, cwd)
 
 
 def changed_paths(*, staged: bool, revision_range: str | None, cwd: str | None) -> list[str]:
@@ -286,8 +306,7 @@ def changed_paths(*, staged: bool, revision_range: str | None, cwd: str | None) 
         args.append(revision_range)
     elif staged:
         args.append("--cached")
-    proc = git_door.run(args, cwd=cwd, ceiling=False, keep_git_env=True)
-    return [line for line in proc.stdout.splitlines() if line.strip()]
+    return [line for line in _read(args, cwd).splitlines() if line.strip()]
 
 
 def _template_parts(path: str) -> tuple[str, ...] | None:
@@ -381,11 +400,9 @@ def host_findings(lines: list[tuple[str, int, str]]) -> list[Finding]:
 
 
 def messages_for(revision_range: str, cwd: str | None) -> list[tuple[str, int, str]]:
-    proc = git_door.run(
-        ["log", "--format=%H%x00%B%x01", revision_range], cwd=cwd, ceiling=False, keep_git_env=True
-    )
+    shown = _read(["log", "--format=%H%x00%B%x01", revision_range], cwd)
     lines: list[tuple[str, int, str]] = []
-    for entry in proc.stdout.split("\x01"):
+    for entry in shown.split("\x01"):
         if "\x00" not in entry:
             continue
         sha, body = entry.strip("\n").split("\x00", 1)

@@ -1488,7 +1488,7 @@ def _compare_and_keep(
     not from the last time the ref was judged.
     """
     judged_refs, outside = _in_scope(conn, task, refs)
-    with _repo_lock(task["repo_id"]):
+    with _repo_lock(conn, task):
         judged = _judge_refs(
             conn,
             task,
@@ -2593,21 +2593,47 @@ def _shown(name: str) -> str:
     return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
+#: How long a check waits for another check of the same repository to finish.
+REPO_LOCK_SECONDS = 60
+
+#: The event a check records when it went on without the repository's lock.
+REPO_LOCK_NOT_TAKEN = "forge_refs_lock_not_taken"
+
+
 @contextlib.contextmanager
-def _repo_lock(repo_id):
+def _repo_lock(conn, task):
     """One check of a repository's other refs at a time (any process): read and write as one.
 
     Two turns ending together would each read the repository's facts before the
-    other wrote them, and say one refused file twice.
+    other wrote them, and say one refused file twice. The wait has an end:
+    :data:`REPO_LOCK_SECONDS`, then the check goes on without the lock (the worst
+    that costs is a refused file said twice) and records that it did.
     """
-    import fcntl
-
     fd = None
+    held = False
     with contextlib.suppress(OSError):
-        path = config_dir().parent / "forge-refs" / f"repo-{repo_id}.lock"
+        path = config_dir().parent / "forge-refs" / f"repo-{task['repo_id']}.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        held = time_budget.flock_within(fd, REPO_LOCK_SECONDS)
+    if fd is not None and not held:
+        with contextlib.suppress(Exception):
+            store.append_event(
+                conn,
+                kind=REPO_LOCK_NOT_TAKEN,
+                payload={
+                    "task_id": int(task["id"]),
+                    "repo_id": task["repo_id"],
+                    "seconds": REPO_LOCK_SECONDS,
+                    "summary": (
+                        f"task {task['id']}: another check of this repository's refs held "
+                        f"its lock for over {REPO_LOCK_SECONDS} s, so this check went on "
+                        "without it; a refused file may be said twice"
+                    ),
+                },
+                run_id=task["run_id"],
+                task_id=int(task["id"]),
+            )
     try:
         yield
     finally:
