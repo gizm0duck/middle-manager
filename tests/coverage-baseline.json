@@ -3,8 +3,8 @@
   "fast": {
    "selection": "not live and not integration",
    "python": "3.12.14",
-   "runs": 3,
-   "collected": 2216,
+   "runs": 4,
+   "collected": 2234,
    "modules": {
     "middle_manager/__init__.py": {
      "statements": 3,
@@ -158,15 +158,15 @@
     },
     "middle_manager/command_center/routine_templates.py": {
      "statements": 441,
-     "missed_lines": 33,
+     "missed_lines": 34,
      "branches": 124,
-     "missed_branches": 12
+     "missed_branches": 13
     },
     "middle_manager/command_center/routines.py": {
      "statements": 1417,
-     "missed_lines": 394,
+     "missed_lines": 391,
      "branches": 550,
-     "missed_branches": 187
+     "missed_branches": 184
     },
     "middle_manager/command_center/routines_page.py": {
      "statements": 513,
@@ -715,10 +715,10 @@
      "missed_branches": 12
     },
     "middle_manager/state/store.py": {
-     "statements": 279,
-     "missed_lines": 43,
-     "branches": 54,
-     "missed_branches": 20
+     "statements": 298,
+     "missed_lines": 46,
+     "branches": 56,
+     "missed_branches": 19
     },
     "middle_manager/supervisor/__init__.py": {
      "statements": 3,
@@ -739,14 +739,14 @@
      "missed_branches": 0
     },
     "middle_manager/supervisor/core.py": {
-     "statements": 1517,
-     "missed_lines": 671,
+     "statements": 1527,
+     "missed_lines": 662,
      "branches": 576,
-     "missed_branches": 340
+     "missed_branches": 336
     },
     "middle_manager/supervisor/procs.py": {
      "statements": 64,
-     "missed_lines": 25,
+     "missed_lines": 23,
      "branches": 16,
      "missed_branches": 10
     },
@@ -757,8 +757,8 @@
      "missed_branches": 7
     },
     "middle_manager/supervisor/runner.py": {
-     "statements": 616,
-     "missed_lines": 375,
+     "statements": 627,
+     "missed_lines": 381,
      "branches": 212,
      "missed_branches": 177
     },
@@ -841,13 +841,14 @@
      "missed_branches": 20
     }
    },
-   "varies": {}
+   "varies": {},
+   "varies_branches": {}
   },
   "full": {
    "selection": "not live",
    "python": "3.12.14",
-   "runs": 3,
-   "collected": 2782,
+   "runs": 4,
+   "collected": 2805,
    "modules": {
     "middle_manager/__init__.py": {
      "statements": 3,
@@ -995,21 +996,21 @@
     },
     "middle_manager/command_center/routine_demo.py": {
      "statements": 75,
-     "missed_lines": 1,
+     "missed_lines": 0,
      "branches": 14,
      "missed_branches": 2
     },
     "middle_manager/command_center/routine_templates.py": {
      "statements": 441,
-     "missed_lines": 31,
+     "missed_lines": 32,
      "branches": 124,
-     "missed_branches": 11
+     "missed_branches": 12
     },
     "middle_manager/command_center/routines.py": {
      "statements": 1417,
-     "missed_lines": 152,
+     "missed_lines": 151,
      "branches": 550,
-     "missed_branches": 103
+     "missed_branches": 102
     },
     "middle_manager/command_center/routines_page.py": {
      "statements": 513,
@@ -1373,7 +1374,7 @@
     },
     "middle_manager/probes/scenarios.py": {
      "statements": 171,
-     "missed_lines": 132,
+     "missed_lines": 130,
      "branches": 40,
      "missed_branches": 32
     },
@@ -1558,10 +1559,10 @@
      "missed_branches": 12
     },
     "middle_manager/state/store.py": {
-     "statements": 279,
+     "statements": 298,
      "missed_lines": 17,
-     "branches": 54,
-     "missed_branches": 13
+     "branches": 56,
+     "missed_branches": 12
     },
     "middle_manager/supervisor/__init__.py": {
      "statements": 3,
@@ -1582,10 +1583,10 @@
      "missed_branches": 0
     },
     "middle_manager/supervisor/core.py": {
-     "statements": 1517,
-     "missed_lines": 101,
+     "statements": 1527,
+     "missed_lines": 99,
      "branches": 576,
-     "missed_branches": 65
+     "missed_branches": 63
     },
     "middle_manager/supervisor/procs.py": {
      "statements": 64,
@@ -1600,14 +1601,14 @@
      "missed_branches": 5
     },
     "middle_manager/supervisor/runner.py": {
-     "statements": 616,
+     "statements": 627,
      "missed_lines": 46,
      "branches": 212,
-     "missed_branches": 27
+     "missed_branches": 26
     },
     "middle_manager/supervisor/server.py": {
      "statements": 291,
-     "missed_lines": 28,
+     "missed_lines": 25,
      "branches": 74,
      "missed_branches": 6
     },
@@ -1686,16 +1687,22 @@
    },
    "varies": {
     "middle_manager/supervisor/core.py": [
-     2030,
-     2749
+     1107
     ],
     "middle_manager/supervisor/server.py": [
-     243,
-     247,
-     248
+     307,
+     308
+    ]
+   },
+   "varies_branches": {
+    "middle_manager/supervisor/core.py": [
+     [
+      1106,
+      1107
+     ]
     ]
    }
   }
  },
- "about": "Per module of src/middle_manager: the most lines and branches any baseline run missed, and the tests collected. Written by `make coverage-baseline`, checked by `make coverage` and `make coverage-fast` (tests/tools/coverage_check.py)."
+ "about": "Per module of src/middle_manager: the lines and branches missed in any baseline run (three parallel, one in a single process), the tests collected, and what came and went between the runs. Written by `make coverage-baseline`, checked by `make coverage` and `make coverage-fast` (tests/tools/coverage_check.py)."
 }
