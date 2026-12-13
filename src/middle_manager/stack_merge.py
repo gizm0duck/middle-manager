@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import time
 from dataclasses import dataclass, field
 
@@ -476,7 +475,7 @@ def _full_head(layer, *, cwd) -> str | None:
     from middle_manager.repos import FORGE_REMOTE
 
     for remote in (FORGE_REMOTE, "origin"):
-        proc = _ls_remote(cwd, remote, layer.branch)
+        proc = git_door.run(["ls-remote", remote, f"refs/heads/{layer.branch}"], cwd=cwd)
         tip = _full((proc.stdout or "").split("\t", 1)[0]) if proc.returncode == 0 else None
         if tip and tip.startswith(raw):
             return tip
@@ -495,20 +494,6 @@ def forge_head(conn, task) -> str | None:
         return None
     layer = SimpleNamespace(pr_head=pr.get("headRefOid"), branch=task["branch"])
     return _full_head(layer, cwd=cwd or task["worktree_path"])
-
-
-def _ls_remote(cwd: str, remote: str, branch: str) -> subprocess.CompletedProcess:
-    """One branch's tip on ``remote``, within :data:`git_door.FORGE_READ_SECONDS`.
-
-    Cut at that limit, it is an ordinary failure (exit 124): the tip is unread.
-    """
-    args = ["ls-remote", remote, f"refs/heads/{branch}"]
-    try:
-        return git_door.run(args, cwd=cwd, timeout=git_door.FORGE_READ_SECONDS)
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(
-            args, git_door.CUT_EXIT, "", git_door.did_not_answer(args, git_door.FORGE_READ_SECONDS)
-        )
 
 
 def _worktree_head(worktree: str | None) -> str | None:
@@ -645,7 +630,7 @@ def _default_tip(cwd: str | None, remote: str, branch: str) -> str | None:
     """
     if not cwd:
         return None
-    proc = _ls_remote(cwd, remote, branch)
+    proc = git_door.run(["ls-remote", remote, f"refs/heads/{branch}"], cwd=cwd)
     tip = _full((proc.stdout or "").split("\t", 1)[0]) if proc.returncode == 0 else None
     if tip:
         git_door.run(["fetch", "--quiet", remote, branch], cwd=cwd)

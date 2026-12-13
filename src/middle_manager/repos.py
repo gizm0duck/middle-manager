@@ -27,7 +27,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from middle_manager import git_door, time_budget
+from middle_manager import git_door
 from middle_manager.memory import seed_repo_memory
 from middle_manager.paths import ensure_layout, repos_dir
 from middle_manager.state import init_db, store
@@ -231,15 +231,11 @@ def forge_default_branch(local_path: str, remote: str) -> str | None:
     it still named ``feat/repo-picker`` when GitHub's default was ``main``. None
     when the remote cannot be reached or names no HEAD.
     """
-    try:
-        proc = git_door.run(
-            ["ls-remote", "--symref", remote, "HEAD"],
-            cwd=local_path,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            timeout=time_budget.limit(git_door.FORGE_READ_SECONDS),
-        )
-    except subprocess.TimeoutExpired:
-        return None
+    proc = git_door.run(
+        ["ls-remote", "--symref", remote, "HEAD"],
+        cwd=local_path,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
     if proc.returncode != 0:
         return None
     for line in proc.stdout.splitlines():
@@ -851,8 +847,8 @@ def read_forge_branch(path: str, remote: str, branch: str) -> ForgeBranch:
     that is still not connected at the deepest try forks too far below the boundary.
     It stays cut there, as its own fresh starting point.
 
-    Every call has a time limit: the ``ls-remote`` of the one ref
-    :data:`git_door.FORGE_READ_SECONDS`, each fetch the door's limit for its waiter.
+    Every call has the door's limit for a forge read: its waiter's (30 s in the
+    heartbeat's tick), otherwise 300 s or what is left of a running time budget.
     One cut at its limit, or one that failed, leaves the branch ``unread``: never
     read as a branch the forge does not have.
     """
@@ -869,11 +865,7 @@ def read_forge_branch(path: str, remote: str, branch: str) -> ForgeBranch:
         if rc == 0 and sha:
             return ForgeBranch(sha)
         return ForgeBranch(None, err or "FETCH_HEAD is not a commit")
-    rc, out, err = _git_ok(
-        ["ls-remote", remote, f"refs/heads/{branch}"],
-        cwd=path,
-        timeout=git_door.FORGE_READ_SECONDS,
-    )
+    rc, out, err = _git_ok(["ls-remote", remote, f"refs/heads/{branch}"], cwd=path)
     if rc != 0:
         return ForgeBranch(None, err or f"git ls-remote {remote} failed")
     words = out.split()

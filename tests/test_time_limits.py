@@ -280,15 +280,21 @@ def test_a_branch_read_from_a_hanging_forge_returns_inside_the_limit_as_unread(
     assert got.unread and not got.absent
 
 
-def test_a_shallow_clones_one_ref_read_is_cut_at_its_own_limit(tmp_path, source_repo, monkeypatch):
+def test_a_shallow_clones_one_ref_read_waits_as_long_as_its_waiter_allows(
+    tmp_path, source_repo, monkeypatch
+):
+    """30 s only inside the heartbeat's tick; a turn's end or a dispatch waits the default."""
     clone = str(tmp_path / "shallow")
     subprocess.run(
         ["git", "clone", "-q", "--depth", "1", f"file://{source_repo}", clone], check=True
     )
     _hanging_forge(clone, tmp_path)
-    monkeypatch.setattr(git_door, "FORGE_READ_SECONDS", 1)
+    monkeypatch.setattr(git_door, "DEFAULT_TIMEOUT_SECONDS", 2)
+    with git_door.forge_reads_within(1):
+        got = repos.read_forge_branch(clone, "origin", "main")
+    assert got.unread and "did not answer within 1 seconds" in got.why
     got = repos.read_forge_branch(clone, "origin", "main")
-    assert got.unread and "did not finish in 1 s" in got.why
+    assert got.unread and "did not answer within 2 seconds" in got.why
 
 
 def test_a_branch_the_forge_does_not_have_is_absent_not_unread(tmp_path, source_repo):
@@ -407,6 +413,28 @@ def test_a_turns_end_reads_the_forges_copy_of_its_branch_once(server, source_rep
     assert _settle(client, task_id) == "worker_done"
     assert len(_events(task_id, turn_end.PUSHED_BY_MANAGER)) == 1
     assert reads == [store.get_task(init_db(), task_id)["branch"]]
+
+
+@pytest.mark.integration
+def test_a_turn_whose_worktree_head_could_not_be_read_records_it_as_unknown(
+    server, source_repo, monkeypatch
+):
+    """A cut or failed read of the worktree's own head counts nothing: unknown, never zero."""
+    _srv, client = server
+    real = stacks._git
+
+    def head_cut(worktree, *args):
+        if args == ("rev-parse", "HEAD"):
+            return 124, ""
+        return real(worktree, *args)
+
+    monkeypatch.setattr(stacks, "_git", head_cut)
+    name = repos.add_repo(source_repo).name
+    task_id = client.dispatch_task(repo=name, title="t", instructions="NOPUSH")["task_id"]
+    assert _settle(client, task_id) == turn_end.WORKER_STOPPED
+    [stopped] = _events(task_id, turn_end.WORKER_STOPPED)
+    assert "the worktree's head could not be read" in stopped["unpushed_unknown"]
+    assert "did not answer within" in stopped["unpushed_unknown"]
 
 
 @pytest.mark.integration

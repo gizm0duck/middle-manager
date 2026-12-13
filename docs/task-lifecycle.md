@@ -433,8 +433,8 @@ again.
   status. Every git call at the end of a turn
   (commit, add, status, the worktree checks, the read of the task's branch on
   the forge, the shallow clone's fetch before a push, the push) gives up after
-  5 minutes and reads as a failure; an `ls-remote` of one branch gives up after
-  30 seconds. A read of the branch on the forge that failed or was cut is not
+  5 minutes and reads as a failure; only the heartbeat's tick cuts its forge
+  reads sooner, at 30 seconds. A read of the branch on the forge that failed or was cut is not
   "nothing unpushed": the turn tries mm's push all the same, and when that fails
   too it is `worker_stopped` with `unpushed_unknown` saying why it could not
   tell. The turn's end reads the branch on the forge once: the push reuses that

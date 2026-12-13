@@ -194,8 +194,10 @@ _CREATES = frozenset({"init", "clone"})
 #: admission slot, for good.
 DEFAULT_TIMEOUT_SECONDS = 300
 
-#: The limit of one forge read that cannot wait long: an ``ls-remote`` of one ref,
-#: or any read of the forge made from the heartbeat's tick (:func:`forge_reads_within`).
+#: The limit of a forge read made from the heartbeat's tick (:func:`forge_reads_within`),
+#: which looks at the forge again at its next tick. Nowhere else: a turn's end, a
+#: dispatch or a delivery waits the default, or what is left of its budget, because a
+#: read cut early is a stale answer there.
 FORGE_READ_SECONDS = 30
 
 #: The exit status of a command cut at the door's own limit (``timeout(1)``'s).

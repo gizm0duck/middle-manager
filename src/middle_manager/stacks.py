@@ -112,6 +112,10 @@ def branch_state(
     made earlier in the same piece of work, reused instead of asking the forge again.
     """
     rc, local = _git(worktree, "rev-parse", "HEAD")
+    if rc == 124:
+        raise StackError(
+            f"git rev-parse HEAD did not answer within {GIT_TIMEOUT_SECONDS} seconds in {worktree}"
+        )
     if rc != 0:
         raise StackError(f"{worktree} is not a readable git worktree")
     got = read if read is not None else read_forge_branch(worktree, remote, branch)
@@ -237,8 +241,10 @@ def unpushed(conn, task, *, read: ForgeBranch | None = None) -> Unpushed:
         # The forge cannot be asked through this slot: what no remote holds is
         # still counted, so nothing reads as pushed that may not be.
         state = None
-    except StackError:
-        return Unpushed()
+    except StackError as exc:
+        # The worktree's own head could not be read (failed, or cut at its limit):
+        # nothing can be counted, and that is unknown, never "nothing unpushed".
+        return Unpushed(unread=f"the worktree's head could not be read ({exc})")
     if state is not None and state.on_remote:
         return Unpushed(state.ahead, read=state.read)
     unread = state.unread if state is not None else ""
