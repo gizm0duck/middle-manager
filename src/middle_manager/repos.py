@@ -1145,10 +1145,10 @@ class RepoSettings:
         )
         lines.append(f"  forge check: {describe_forge_check_seconds(self.forge_check_seconds)}")
         lines.append(
-            "  forge refs checked at each turn's end: the task's branch and the default "
-            "branch only (set with --forge-refs own; a push to any other ref is not seen)"
+            "  forge check judges: the task's branch and the default branch only (set with "
+            "--forge-refs own; a worker's push to any other ref is not seen)"
             if self.forge_refs == "own"
-            else "  forge refs checked at each turn's end: every ref"
+            else "  forge check judges: every ref that moved (default)"
         )
         if self.environment is not None:
             lines.extend(f"  {line}" for line in self.environment.describe())

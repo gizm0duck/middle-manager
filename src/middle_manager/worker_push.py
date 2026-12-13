@@ -1931,7 +1931,9 @@ def _judge_refs(
 
     ``outside`` names the refs on the forge that a ``--forge-refs own`` repository
     leaves out of ``refs``: one still unread, pending or unexamined is settled as no
-    longer read (never as gone from the forge), and never waits for a read.
+    longer read (never as gone from the forge), and never waits for a read. They are
+    left out on purpose, so they are never candidates: no budget that runs out
+    writes them to the repository's unexamined record or says them as owed.
     """
     from middle_manager import file_gate, repos
 
