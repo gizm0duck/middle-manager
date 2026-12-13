@@ -143,6 +143,45 @@ def test_owed_checks_are_listed_by_task_as_before(mm_home):
     assert [entry["task_id"] for entry in worker_push.owed_checks(conn)] == [first, second]
 
 
+def test_unexamined_repositories_are_listed_in_the_order_first_recorded(mm_home):
+    """Repository 2's record came first, so it is listed first, whatever the index order."""
+    conn = init_db()
+    run_id = store.create_run(conn, "acmecorp work")
+    first, second = (store.add_task(conn, run_id=run_id, title=t) for t in ("one", "two"))
+    for task_id, repo_id in ((second, 2), (first, 1)):
+        store.append_event(
+            conn,
+            kind=worker_push.REFS_UNEXAMINED,
+            payload={"repo_id": repo_id, "for": "repository", "summary": f"repo {repo_id}"},
+            run_id=run_id,
+            task_id=task_id,
+        )
+
+    assert [entry["task_id"] for entry in worker_push.unexamined_refs(conn)] == [second, first]
+
+
+def test_worktrees_back_are_noted_in_the_order_their_absence_was_said(mm_home, tmp_path):
+    conn = init_db()
+    run_id = store.create_run(conn, "acmecorp work")
+    first, second = (store.add_task(conn, run_id=run_id, title=t) for t in ("one", "two"))
+    said = [(second, tmp_path / "b"), (first, tmp_path / "a")]
+    for task_id, folder in said:
+        folder.mkdir()
+        store.append_event(
+            conn,
+            kind=watch.WORKTREE_MISSING_EVENT,
+            payload={"task_id": task_id, "path": str(folder)},
+            task_id=task_id,
+        )
+
+    watch.note_worktrees_back(conn, [])
+
+    back = conn.execute(
+        "SELECT task_id FROM events WHERE kind = ? ORDER BY id", (watch.WORKTREE_BACK_EVENT,)
+    ).fetchall()
+    assert [row["task_id"] for row in back] == [second, first]
+
+
 def test_the_pool_look_resolves_each_path_once_and_asks_git_once_per_slot(
     mm_home, source_repo, tmp_path, monkeypatch
 ):

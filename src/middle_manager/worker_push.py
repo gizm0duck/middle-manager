@@ -563,8 +563,9 @@ def _watched_tasks(conn) -> tuple[set[int], set[int]]:
 
             marks = ",".join("?" for _ in TERMINAL_STATUSES)
             rows = conn.execute(
-                f"SELECT DISTINCT e.task_id FROM events e JOIN tasks t ON t.id = e.task_id "
-                f"WHERE e.kind = ? AND t.status NOT IN ({marks})",
+                f"SELECT e.task_id FROM events e JOIN tasks t ON t.id = e.task_id "
+                f"WHERE e.kind = ? AND t.status NOT IN ({marks}) "
+                "GROUP BY e.task_id ORDER BY MIN(e.id)",
                 (CONFIG_WRITTEN, *TERMINAL_STATUSES),
             ).fetchall()
             found.update(int(row["task_id"]) for row in rows)
@@ -2715,7 +2716,8 @@ def unexamined_refs(conn) -> list[dict]:
     """Each repository's refs no check has examined yet, for status, health, heartbeat."""
     out = []
     repos_seen = conn.execute(
-        "SELECT DISTINCT json_extract(payload, '$.repo_id') AS repo_id FROM events WHERE kind = ?",
+        "SELECT json_extract(payload, '$.repo_id') AS repo_id FROM events WHERE kind = ? "
+        "GROUP BY repo_id ORDER BY MIN(id)",
         (REFS_UNEXAMINED,),
     ).fetchall()
     for repo in repos_seen:

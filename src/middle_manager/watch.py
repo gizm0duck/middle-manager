@@ -1448,8 +1448,8 @@ def note_worktrees_back(conn: sqlite3.Connection, missing: list[dict[str, Any]])
 
     gone = {(item["task_id"], item["path"]) for item in missing}
     rows = conn.execute(
-        "SELECT DISTINCT task_id, json_extract(payload, '$.path') AS path FROM events "
-        "WHERE kind = ?",
+        "SELECT task_id, json_extract(payload, '$.path') AS path FROM events "
+        "WHERE kind = ? GROUP BY task_id, path ORDER BY MIN(id)",
         (WORKTREE_MISSING_EVENT,),
     ).fetchall()
     for row in rows:
