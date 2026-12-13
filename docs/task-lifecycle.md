@@ -167,9 +167,12 @@ about the repository, said once by its content (`forge_ref_moved_outside_mm`
 and one rotation to-do), shown until acknowledged for the repository; it stops a
 turn only when the commits were made in that worker's worktree (blame reads
 HEAD's reflog only; a tag on a blob or a tree stops no turn). A ref the gate
-cannot read (`forge_ref_unread`) and refs left unexamined (beyond 100 tips a
-check, a failed fetch, or the check's time budget spent) hold nothing and are
-tried again at every check of the repository. The check at a turn's end and the
+cannot read (`forge_ref_unread`) and refs left unexamined (a failed fetch, or
+the check's time budget spent) hold nothing and are tried again at every check
+of the repository; a check judges in batches, batch after batch until its budget
+runs out, and when the count rose at the end of three turns in a row, each check
+spending its whole budget, one line says the check is not keeping up and names
+`--forge-check-seconds` and `--forge-refs own`. The check at a turn's end and the
 read at a launch each have one time budget (120 seconds by default, `mm repo
 set <repo> --forge-check-seconds`), counted only while the check runs: the
 task's branch is judged first, and only a branch it did not reach leaves the

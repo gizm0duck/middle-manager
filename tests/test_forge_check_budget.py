@@ -350,8 +350,8 @@ def test_500_moved_refs_on_a_slow_forge_end_the_turn_inside_the_budget_and_the_n
     shown = [worker_push.describe_owed(e) for e in worker_push.owed_checks(conn)]
     assert any("forge refs unexamined" in s and "still owed" in s for s in shown)
 
-    # The next check goes on from there and finishes, its own budget the default.
-    monkeypatch.setattr(worker_push, "FETCH_CAP", 1000)
+    # The next check goes on from there and finishes, batch after batch inside its
+    # own budget, the default.
     _set_budget(added.name, None)
     worker_push.check_all(conn, task_id)
 

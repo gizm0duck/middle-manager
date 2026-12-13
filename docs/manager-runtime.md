@@ -1092,11 +1092,16 @@ that see one slice with no context.
   one. A clean move is reported once, only when the commits are the worker's;
   a clean tag on a tree or a blob is not reported. A ref the gate still cannot
   read is one `forge_ref_unread` line: it holds no push or delivery, every
-  check reads it again, and it says what clears it. Refs left unexamined,
-  beyond the cap or because mm's fetch failed, are one line for the
-  repository and are tried again at every check of the repository while they
-  are on the forge; acknowledging the line quiets it, status and health still
-  name them, and they drain at most 100 tips per check. **One time budget**
+  check reads it again, and it says what clears it. A check judges in batches
+  of distinct tips (100 in the first; a batch that took under a quarter of
+  what was left is followed by one twice its size, up to 400): each batch is
+  read, what it lacks is fetched (one fetch by name, at most one batch), and
+  it is read again, batch after batch until the refs or the budget run out, so
+  the budget is the only bound on how much a check judges. Refs left
+  unexamined, because the budget ran out or mm's fetch failed, are one line
+  for the repository and are tried again at every check of the repository
+  while they are on the forge; acknowledging the line quiets it, and status
+  and health still name them. **One time budget**
   limits the whole check at a turn's end, and another the read at a launch:
   120 seconds by default, per repository with `mm repo set <repo>
   --forge-check-seconds <30-3600|default>`, counted on the monotonic clock
@@ -1115,9 +1120,18 @@ that see one slice with no context.
   end and leaves the branch owed holds that turn's push. Refs it did not reach
   block nothing: they are left unexamined with the reason "time ran out" (a
   count and at most 100 names; one line, said once, quiet after), stay pending,
-  and the next check goes on from there. On a forge whose refs move faster
-  than one budget can judge, that record never empties, and that is the stated
-  cost. No read fetches a missing object on its own (`GIT_NO_LAZY_FETCH=1`,
+  and the next check goes on from there: the batch the budget cut and those it
+  never started, while the batches before it stay judged. On a forge whose
+  refs move faster than one budget can judge, that record never empties, and
+  that is the stated cost; when the count rose at the end of three turns in a
+  row, each check spending its whole budget, status and health say once, for
+  the repository, that its forge check is not keeping up
+  (`forge_check_not_keeping_up`), and name the two ways out: a larger
+  `--forge-check-seconds`, or `--forge-refs own` and what it gives up. Only a
+  turn's end counts toward the three, against the count the last one left (a
+  launch read judges the record without the turn's moves). `mm task seen-push`
+  on any task of the repository quiets that line, never the retry, and it
+  clears when the record empties; a later run of three says it again. No read fetches a missing object on its own (`GIT_NO_LAZY_FETCH=1`,
   honoured from git 2.45.0; an older git fetches each one alone, slower but
   still inside the budget, and `mm doctor` says so): what a ref lacks is
   fetched in one request, or the ref is left unread or unexamined, never read
@@ -1149,10 +1163,11 @@ that see one slice with no context.
   - a ref pushed and deleted, or a secret pushed and then **covered by a
     clean force-push**, inside one turn (the leaked commit stays in the forge's
     object store, seen by nothing);
-  - refs beyond the cap, that mm's fetch could not bring (a slot whose
-    configuration breaks `git fetch`), or that the check's time budget did not
-    reach, wait for a later check: one line says how many. On a forge whose
-    refs move faster than a budget can judge them, some always wait;
+  - refs that mm's fetch could not bring (a slot whose configuration breaks
+    `git fetch`), or that the check's time budget did not reach, wait for a
+    later check: one line says how many. On a forge whose refs move faster
+    than a budget can judge them, some always wait, and a line says the check
+    is not keeping up;
   - **blame reads the worktree's HEAD reflog and nothing else**: a commit
     built with `commit-tree`, made in another clone or a second worktree, a
     stash commit, commits a rebase picks, or a reflog the worker expired or

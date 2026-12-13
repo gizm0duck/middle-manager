@@ -64,22 +64,27 @@ Two layers stand in the way.
    Every other ref is read in the same ``ls-remote``, which reads all of them,
    once as the worker launches (:data:`LAUNCH_READ_SECONDS`) and once at the end
    of the turn (:func:`check_all`). What moved during the turn and whose tip mm
-   did not push is judged from the forge: what the slot's store lacks is fetched
-   into ``refs/mm/forge-refs/`` (by name, at most :data:`FETCH_CAP` refs; then by
-   id what is still missing; a shallow range is deepened), history is read with
+   did not push is judged from the forge, in batches of distinct tips
+   (:data:`FETCH_CAP` in the first, up to :data:`BATCH_MAX`), batch after batch
+   until they or the check's budget run out: what the slot's store lacks is
+   fetched into ``refs/mm/forge-refs/`` (by name, one name per tip of the batch;
+   then by id what is still missing; a shallow range is deepened), history is read with
    the slot's graft and shallow files and replace refs off, and clean means every
    added content was read (or sized, from 64 KiB). A turn whose end read failed is
    compared at the next read that succeeds, as that turn. Between turns only what
    the store holds is read. Nothing is skipped by name but ``refs/pull/`` and
    ``refs/merge-requests/`` on github.com and gitlab.com. One check of a
-   repository runs at a time and gates at most :data:`FETCH_CAP` distinct tips,
-   each once; a ref is gated once per repository, and a refused file said once by
+   repository runs at a time and gates each distinct tip once; a ref is gated
+   once per repository, and a refused file said once by
    its content: one ``forge_ref_moved_outside_mm`` fact about the repository, one
    to-do, shown until a person acknowledges it. It stops a turn only when the
    commits were made in that worker's worktree (HEAD's reflog; asked per task). A
    ref still unread is a ``forge_ref_unread`` fact, and refs left unexamined (the
-   cap, a failed fetch) a ``forge_refs_unexamined`` one: both hold nothing and are
-   tried again at every check of the repository.
+   budget spent, a failed fetch) a ``forge_refs_unexamined`` one: both hold nothing
+   and are tried again at every check of the repository. When that count rose at
+   the end of :data:`BEHIND_AFTER` turns in a row, each check spending its whole
+   budget, one ``forge_check_not_keeping_up`` line says so, once, with the two
+   ways out.
 
    The check at a turn's end and the read at a launch each run inside one time
    budget (:func:`budget_for`, :mod:`middle_manager.time_budget`), counted only
@@ -103,10 +108,8 @@ Two layers stand in the way.
    What it does not see is listed in ``docs/manager-runtime.md`` (another
    repository; between turns, what the store does not hold; a push undone inside
    one turn; blame from the reflog only; a tag on a blob or a tree stops no turn;
-   large contents sized, not read; the fetch by id and the deepen outside the cap
-   (inside the budget);
-   a worker that writes mm's database; with ``--forge-refs own``, every ref but
-   the task's branch and the default branch).
+   large contents sized, not read; a worker that writes mm's database; with
+   ``--forge-refs own``, every ref but the task's branch and the default branch).
 """
 
 from __future__ import annotations
@@ -169,11 +172,15 @@ REF_UNREAD = "forge_ref_unread"
 REF_UNREAD_SETTLED = "forge_ref_unread_settled"
 #: Every (ref, tip) one check read and gated, clean or not: not gated again.
 REFS_GATED = "forge_refs_gated"
-#: Refs that moved during a turn and were not fetched (beyond the cap, or the
-#: fetch failed): how many, said once; the next check reads them again.
+#: Refs that moved during a turn and were not examined (the check's time ran out,
+#: or the fetch failed): how many, said once; the next check reads them again.
 REFS_UNEXAMINED = "forge_refs_unexamined"
 #: A repository's unexamined refs were all read, settled or gone: out of view.
 REFS_UNEXAMINED_SETTLED = "forge_refs_unexamined_settled"
+#: A repository's unexamined refs rose at the end of several turns in a row, each
+#: check spending its whole budget: its forge check is not keeping up. Said once
+#: until they empty.
+FORGE_CHECK_BEHIND = "forge_check_not_keeping_up"
 #: A refused file on another ref was already said for the repository, and the
 #: commits that carried it are this task's worker's own: it is named.
 REF_BLAMED = "forge_ref_blamed"
@@ -188,6 +195,7 @@ REPORTED = (
     REF_MOVED,
     REFS_UNCOMPARED,
     REFS_UNEXAMINED,
+    FORGE_CHECK_BEHIND,
 )
 
 #: The events whose commit is a tip of the task's branch that mm put there or
@@ -1173,10 +1181,17 @@ _RESERVED = {
     "gitlab.com": ("refs/merge-requests/",),
 }
 
-#: One check gates at most this many distinct tips, and fetches by name at most
-#: this many refs; beyond it, one line says how many moved unexamined, and every
-#: later check of the repository reads them again.
+#: A check judges the refs it gates in batches of distinct tips, batch after batch
+#: until they or its time budget run out: this many in the first. Each batch is read,
+#: what it lacks fetched (one fetch by name, one name per tip), and read again, so
+#: one fetch never takes more than a batch, and a batch the budget cuts loses only
+#: its own refs to the next check.
 FETCH_CAP = 100
+
+#: A batch that took under a quarter of what was left of the budget is followed by
+#: one twice its size, up to this many tips: on a forge where each connection costs
+#: more than the reads it brings, fewer and larger fetches.
+BATCH_MAX = 400
 
 #: An event names at most this many refs (and says how many there are).
 _NAMES_KEPT = 100
@@ -1840,7 +1855,7 @@ def _drop_space(worktree: str, task_id: int) -> None:
 
     Both commands run outside the check's budget, each with its own fixed limit
     (:data:`_GIT_SECONDS`): a check that ran out right after its fetch by name must
-    still not leave up to :data:`FETCH_CAP` refs in a store every slot of the
+    still not leave the refs of every batch it fetched in a store every slot of the
     repository shares, pinning other people's commits it fetched on suspicion.
     """
     try:
@@ -1906,10 +1921,14 @@ def _judge_refs(
     judged like any other ref. Its range is every commit its tip has that no ref
     the baseline holds as read, no commit mm pushed and no tip already gated has.
 
-    During a turn (``during_turn``: the end read against the launch read) a ref
-    whose tip, range or contents the store lacks is fetched from the forge: one
-    fetch by name for all of them, up to :data:`FETCH_CAP` (beyond it, or when the
-    fetch fails, one line says how many moved unexamined), then by id what is still
+    The refs are judged in batches of distinct tips, in the order below:
+    :data:`FETCH_CAP` in the first, and a batch that took under a quarter of what
+    was left is followed by one twice its size, up to :data:`BATCH_MAX`. Batch
+    after batch runs until the tips or the budget run out; the budget is the only
+    bound on a check. During a turn (``during_turn``: the end read against the
+    launch read) a ref whose tip, range or contents the store lacks is fetched from
+    the forge: one fetch by name for the batch (one name per tip; when the fetch
+    fails, one line says how many moved unexamined), then by id what is still
     missing below a commit the store holds, and a shallow range is deepened. What
     still cannot be read is unread (:data:`REF_UNREAD`): a repository fact, shown
     until a check reads it, and fetched again at every check. Between turns
@@ -1926,8 +1945,9 @@ def _judge_refs(
     (the default branch, then the tips this worker's HEAD reflog names, then the
     rest), and when it is spent every ref not yet judged is left unexamined with
     the reason :data:`TIME_RAN_OUT`, kept pending so the next check goes on from
-    there. Nothing is fetched one object at a time: the reads never fetch, and what
-    they lack is fetched in one request (:func:`_fetch_for_gate`).
+    there: the batch it cut and those it never started; refs of a batch that
+    finished stay judged. Nothing is fetched one object at a time: the reads never
+    fetch, and what they lack is fetched in one request (:func:`_fetch_for_gate`).
 
     ``outside`` names the refs on the forge that a ``--forge-refs own`` repository
     leaves out of ``refs``: one still unread, pending or unexamined is settled as no
@@ -1957,7 +1977,7 @@ def _judge_refs(
         if judgeable(ref) and ref not in refs:
             why = _OUT_OF_SCOPE if ref in outside else "it is gone from the forge"
             _settle_unread(conn, task, facts, ref, why)
-    # Left unexamined by any check of the repository (the cap, a failed fetch), or
+    # Left unexamined by any check of the repository (time ran out, a failed fetch), or
     # unread: tried again at every check of the repository while on the forge.
     retry = _repo_unexamined(conn, task["repo_id"])
     again = (retry | set(facts.unread)) & set(refs)
@@ -1968,7 +1988,7 @@ def _judge_refs(
         and (moved(ref) or ref in baseline.pending or ref in baseline.unjudged or ref in again)
     ]
     if not candidates:
-        _settle_unexamined(conn, task, remote, retry, retry & set(refs))
+        _settle_unexamined(conn, task, remote, retry, retry & set(refs), turn_end=during_turn)
         return out
     mm = _mm_pushed(conn, ids)
     made = _made_here(worktree)
@@ -1976,7 +1996,14 @@ def _judge_refs(
         # Spent before any ref was judged: every one is left for the next check.
         out.pending |= set(candidates)
         _settle_unexamined(
-            conn, task, remote, retry, set(candidates) | (retry & set(refs)), timed=True
+            conn,
+            task,
+            remote,
+            retry,
+            set(candidates) | (retry & set(refs)),
+            timed=True,
+            seconds=budget.seconds,
+            turn_end=during_turn,
         )
         return out
     todo: list[str] = []
@@ -1994,19 +2021,19 @@ def _judge_refs(
             continue
         todo.append(ref)
     if not todo:
-        _settle_unexamined(conn, task, remote, retry, (retry & set(refs)) - out.read)
+        _settle_unexamined(
+            conn, task, remote, retry, (retry & set(refs)) - out.read, turn_end=during_turn
+        )
         return out
     # The likeliest finding first: the default branch, then the tips this worker's
     # HEAD reflog names, then the rest (sorted is stable: ls-remote's order after).
     default = repos.recorded_default_branch(conn, task["repo_id"])
     default_ref = f"refs/heads/{default}"
     todo.sort(key=lambda ref: (ref != default_ref, _peeled(refs, ref) not in made))
-    # One cap over what a check gates: at most FETCH_CAP distinct tips, in that
-    # order; every ref on a tip is read with it, once.
+    # Batches of distinct tips, in that order, until the tips or the budget run out:
+    # every ref on a tip is read with it, once.
     tips_in_order = list(dict.fromkeys(_peeled(refs, ref) for ref in todo))
-    over = set(tips_in_order[FETCH_CAP:])
-    unfetched: set[str] = {ref for ref in todo if _peeled(refs, ref) in over}
-    todo = [ref for ref in todo if ref not in unfetched]
+    unfetched: set[str] = set()
 
     base_default = None
     if default_ref in baseline.refs and default_ref not in baseline.unjudged:
@@ -2025,12 +2052,16 @@ def _judge_refs(
     state: tuple | None = None
     changed = False  # a fetch since ``state`` may have changed what the store holds
     fetched_default = False
-    # What a fetch below brought into mm's own refs goes however the rounds end.
-    try:
+    # The refs of every batch the budget let finish: judged, whatever happens after.
+    done: set[str] = set()
+
+    def judge_batch(batch: list[str]) -> None:
+        """Read, fetch what is lacking, read again: at most three rounds, one batch."""
+        nonlocal state, changed, fetched_default
         for round_ in range(3):
             if budget.out():
-                break
-            types = _types_of(worktree, [_peeled(refs, ref) for ref in todo])
+                return
+            types = _types_of(worktree, [_peeled(refs, ref) for ref in batch])
             held = _present_of(
                 worktree, [*judged_tips, *mm, *facts.gated, *own_known, base_default]
             )
@@ -2040,7 +2071,7 @@ def _judge_refs(
             tracked = base_default if base_default in held else None
             state, changed = (tracked, frozenset(held)), False
             by_tip: dict[str, _Read | _Lacking] = {}
-            for ref in todo:
+            for ref in batch:
                 if ref in unfetched:
                     continue
                 if isinstance(results.get(ref), _Read) and read_in.get(ref) == state:
@@ -2057,17 +2088,20 @@ def _judge_refs(
                 read_in[ref] = state
             lacking = [
                 ref
-                for ref in todo
+                for ref in batch
                 if isinstance(results.get(ref), _Lacking)
                 and may_fetch[ref]
                 and ref not in unfetched
             ]
             if not lacking or round_ == 2 or budget.out():
-                break
-            names = [ref for ref in lacking if results[ref].tip_absent]
-            if len(names) > FETCH_CAP:
-                unfetched.update(names[FETCH_CAP:])
-                names = names[:FETCH_CAP]
+                return
+            # One name for each distinct tip the store lacks: a fetch by name takes
+            # at most the batch's tips, however many refs share them.
+            absent = [ref for ref in lacking if results[ref].tip_absent]
+            first: dict[str, str] = {}
+            for ref in absent:
+                first.setdefault(_peeled(refs, ref), ref)
+            names = list(first.values())
             ids_seen: set[str] = set()
             if base_default and tracked is None and not fetched_default:
                 names.append(default_ref)
@@ -2080,25 +2114,44 @@ def _judge_refs(
             ][: FETCH_CAP * 100]
             deepen = [ref for ref in lacking if results[ref].shallow]
             if not (names or ids_wanted or deepen):
-                break
+                return
             fetched = _fetch_for_gate(
                 worktree, remote, int(task["id"]), names=names, ids=ids_wanted, deepen=deepen
             )
             changed = changed or default_ref in names or bool(deepen)
-            if not fetched and names and not budget.out():
+            if not fetched and absent and not budget.out():
                 # What the fetch did not bring stays unexamined; the next check reads it.
-                still = _types_of(worktree, [_peeled(refs, r) for r in names if r in refs])
-                unfetched.update(r for r in names if r in refs and _peeled(refs, r) not in still)
+                still = _types_of(worktree, [_peeled(refs, r) for r in absent])
+                unfetched.update(r for r in absent if _peeled(refs, r) not in still)
+
+    # What a fetch below brought into mm's own refs goes however the batches end,
+    # after the last one and outside the budget.
+    try:
+        size, start = FETCH_CAP, 0
+        while start < len(tips_in_order) and not budget.out():
+            tips = set(tips_in_order[start : start + size])
+            start += size
+            batch = [ref for ref in todo if _peeled(refs, ref) in tips]
+            before = budget.left()
+            judge_batch(batch)
+            if budget.out():
+                break  # this batch is the one the budget cut: judged ref by ref below
+            done.update(batch)
+            # A batch that took under a quarter of what is left is followed by a
+            # larger one (up to BATCH_MAX): fewer fetches where each one costs most.
+            if before - budget.left() < budget.left() / 4:
+                size = min(size * 2, max(BATCH_MAX, FETCH_CAP))
     finally:
         _drop_space(worktree, int(task["id"]))
     # The budget spent: every ref not read to its end is left for the next check,
-    # pending, as are the refs the cap left. A ref read in full before a fetch that
-    # may have changed what the store holds is not taken as read.
+    # pending. Refs of a batch that finished stay judged; in the batch it cut, a ref
+    # read in full before a fetch that may have changed what the store holds is not
+    # taken as read; a batch never started is not read at all.
     timed: set[str] = set()
     if budget.out():
         for ref in todo:
             result = results.get(ref)
-            if ref in unfetched:
+            if ref in unfetched or ref in done:
                 continue
             if isinstance(result, _Read):
                 if read_in.get(ref) != state or changed:
@@ -2149,7 +2202,7 @@ def _judge_refs(
             payload={
                 "task_id": task["id"],
                 "repo_id": task["repo_id"],
-                # Every distinct tip read (at most FETCH_CAP), under its first ref.
+                # Every distinct tip read, under its first ref.
                 "gated": list(gated.values()),
                 "refs": gated_refs,
                 "summary": (
@@ -2161,7 +2214,16 @@ def _judge_refs(
             task_id=task["id"],
         )
     left = ((retry & set(refs)) - out.read) | unfetched
-    _settle_unexamined(conn, task, remote, retry, left, timed=budget.out())
+    _settle_unexamined(
+        conn,
+        task,
+        remote,
+        retry,
+        left,
+        timed=budget.out(),
+        seconds=budget.seconds,
+        turn_end=during_turn,
+    )
     if unfetched:
         out.found += _unexamined(conn, task, remote, refs, sorted(unfetched), made)
     return out
@@ -2448,8 +2510,8 @@ def _unexamined(conn, task, remote, refs, names: list[str], made) -> list[Notice
             refusal="not examined",
             line=(
                 f"task {task['id']}: this worker's {_where(remote, ref)} moved on the forge and "
-                "was not examined (beyond the cap of one check, mm's fetch failed, or the "
-                "check's time ran out); every check of the repository tries it again"
+                "was not examined (the check's time ran out, or mm's fetch failed); every "
+                "check of the repository tries it again"
             ),
             ref=ref,
         )
@@ -2471,7 +2533,7 @@ def _latest_unexamined(conn, repo_id):
 
 
 def _repo_unexamined(conn, repo_id) -> set[str]:
-    """The refs of the repository no check has examined yet (the cap, a failed fetch).
+    """The refs of the repository no check has examined yet (time ran out, a failed fetch).
 
     Kept in a file whose digest the last ``forge_refs_unexamined`` event holds; a
     file that is not what mm wrote falls back to the names the event keeps.
@@ -2493,7 +2555,15 @@ def _repo_unexamined(conn, repo_id) -> set[str]:
 
 
 def _settle_unexamined(
-    conn, task, remote, before: set[str], left: set[str], *, timed: bool = False
+    conn,
+    task,
+    remote,
+    before: set[str],
+    left: set[str],
+    *,
+    timed: bool = False,
+    seconds: float = 0.0,
+    turn_end: bool = False,
 ) -> None:
     """Record the repository's unexamined refs when they change.
 
@@ -2502,21 +2572,38 @@ def _settle_unexamined(
     health name the refs until a check of the repository examines them
     (:func:`unexamined_refs`): the acknowledgement quiets the line, never the retry.
 
-    ``timed``: the check's budget was spent (:data:`TIME_RAN_OUT`). On a forge whose
-    refs move faster than one budget can judge them the set never empties: it is
-    said once, and while it stays a matter of time each change is recorded quietly.
-    The record stays bounded either way: the event keeps a count and at most
-    :data:`_NAMES_KEPT` names, and the file of names is replaced, never added to.
-    The refs hold no task's push or delivery.
+    ``timed``: the check spent its whole budget (``seconds``; :data:`TIME_RAN_OUT`).
+    On a forge whose refs move faster than one budget can judge them the set never
+    empties: it is said once, and while it stays a matter of time each change is
+    recorded quietly. When the count rose at :data:`BEHIND_AFTER` turn-end checks
+    in a row (``turn_end``), each of which spent its whole budget, one more line
+    says the check is not keeping up and names the two ways out
+    (:func:`_say_behind`). Only a turn's end counts, against the count the last
+    one left: a launch read or a check between turns judges what the record holds
+    without the turn's new moves, so its count falls even on a forge that is
+    falling behind; it neither adds to nor breaks the run. The record stays
+    bounded either way: the event keeps a count and at most :data:`_NAMES_KEPT`
+    names, and the file of names is replaced, never added to. The refs hold no
+    task's push or delivery.
     """
-    if left == before:
-        return
     repo_id = task["repo_id"]
     last = _latest_unexamined(conn, repo_id)
-    was_timed = False
+    said: dict = {}
     if last is not None and last["kind"] == REFS_UNEXAMINED:
-        with contextlib.suppress(TypeError, ValueError, AttributeError):
-            was_timed = TIME_RAN_OUT in (json.loads(last["payload"]).get("reasons") or [])
+        with contextlib.suppress(TypeError, ValueError):
+            said = json.loads(last["payload"])
+        said = said if isinstance(said, dict) else {}
+    was_timed = TIME_RAN_OUT in (said.get("reasons") or [])
+    # Turn-end checks in a row at which the count rose and the whole budget was
+    # spent, and the count the last of them left.
+    rising = int(said.get("rising") or 0)
+    turn_count = int(said.get("turn_count") or 0)
+    now_rising, now_count = rising, turn_count
+    if turn_end:
+        now_rising = rising + 1 if timed and len(left) > turn_count else 0
+        now_count = len(left)
+    if left == before and (now_rising, now_count) == (rising, turn_count):
+        return
     if not left:
         store.append_event(
             conn,
@@ -2533,12 +2620,12 @@ def _settle_unexamined(
         path.parent.mkdir(parents=True, exist_ok=True)
         _replace(path, data)
     shown = ", ".join(_shown(n) for n in names[:5]) + (", ..." if len(names) > 5 else "")
-    why = f"{TIME_RAN_OUT} before the check reached them, " if timed else ""
+    why = f"{TIME_RAN_OUT} before the check reached them, or" if timed else "because"
     line = (
         f"repository {_repo_name(conn, repo_id)}: {len(names)} ref(s) of {remote} moved on the "
-        f"forge and are not examined ({why}beyond the {FETCH_CAP} tips one check gates, or "
-        f"mm's fetch failed): {shown}. The check of them is still owed: every check of the "
-        "repository tries them again. They hold no task's push or delivery"
+        f"forge and are not examined ({why} mm's fetch failed): {shown}. The check of them "
+        "is still owed: every check of the repository tries them again. They hold no task's "
+        "push or delivery"
     )
     quiet = left <= before or (timed and was_timed)
     store.append_event(
@@ -2551,10 +2638,72 @@ def _settle_unexamined(
             "count": len(names),
             "refs": names[:_NAMES_KEPT],
             "reasons": [TIME_RAN_OUT] if timed else [],
+            "rising": now_rising,
+            "turn_count": now_count,
             "digest": _digest(data),
             "quiet": quiet,
             "line": line,
             "summary": "" if quiet else line,
+        },
+        run_id=task["run_id"],
+        task_id=task["id"],
+    )
+    if now_rising >= BEHIND_AFTER:
+        _say_behind(conn, task, len(names), seconds)
+
+
+#: Turn-end checks in a row whose unexamined count rose, each spending its whole
+#: budget, before `mm health` says a repository's forge check is not keeping up.
+BEHIND_AFTER = 3
+
+
+def _behind_said(conn, repo_id) -> bool:
+    """Whether the not-keeping-up line was said since the repository's record last emptied."""
+    row = conn.execute(
+        "SELECT MAX(CASE WHEN kind = ? THEN id END) AS said, "
+        "MAX(CASE WHEN kind = ? THEN id END) AS settled FROM events "
+        "WHERE kind IN (?, ?) AND json_extract(payload, '$.repo_id') = ?",
+        (
+            FORGE_CHECK_BEHIND,
+            REFS_UNEXAMINED_SETTLED,
+            FORGE_CHECK_BEHIND,
+            REFS_UNEXAMINED_SETTLED,
+            repo_id,
+        ),
+    ).fetchone()
+    return bool(row and row["said"] and (row["settled"] is None or row["said"] > row["settled"]))
+
+
+def _say_behind(conn, task, count: int, seconds: float) -> None:
+    """Say once, for the repository, that its forge check is not keeping up.
+
+    Said once until the record empties (:func:`_behind_said`); shown in status and
+    health until `mm task seen-push` for the repository, or until the record
+    empties. The acknowledgement quiets the line, never the retry: every check
+    still tries the refs again.
+    """
+    repo_id = task["repo_id"]
+    if _behind_said(conn, repo_id):
+        return
+    name = _repo_name(conn, repo_id)
+    line = (
+        f"repository {name}: its forge check is not keeping up: the refs it leaves unexamined "
+        f"rose at the end of {BEHIND_AFTER} turns in a row, each check spending its whole "
+        f"{seconds:g} s budget ({count} now). Two ways out: a larger budget (`mm repo set {name} "
+        "--forge-check-seconds <seconds>`, up to 3600), or judging only the task's branch and "
+        f"the default branch (`mm repo set {name} --forge-refs own`), which gives up seeing a "
+        "worker's push to any other branch or tag on this repository"
+    )
+    store.append_event(
+        conn,
+        kind=FORGE_CHECK_BEHIND,
+        payload={
+            "task_id": task["id"],
+            "repo_id": repo_id,
+            "for": "repository",
+            "count": count,
+            "seconds": seconds,
+            "summary": line,
         },
         run_id=task["run_id"],
         task_id=task["id"],
@@ -3028,7 +3177,8 @@ def unseen(conn) -> list[dict]:
     """Every reported event no later ``worker_push_seen`` covers.
 
     A task's own event is covered by a later one of that task; a fact about the
-    repository by a later one of any task of that repository.
+    repository by a later one of any task of that repository. A repository's
+    not-keeping-up line also clears once its unexamined record empties.
     """
     marks = ",".join("?" for _ in REPORTED)
     rows = conn.execute(
@@ -3049,6 +3199,14 @@ def unseen(conn) -> list[dict]:
             repo_id = json.loads(row["payload"]).get("repo_id")
             if repo_id is not None:
                 seen_repo[int(repo_id)] = int(row["id"])
+    emptied: dict[int, int] = {}
+    for row in conn.execute(
+        "SELECT id, payload FROM events WHERE kind = ? ORDER BY id", (REFS_UNEXAMINED_SETTLED,)
+    ).fetchall():
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            repo_id = json.loads(row["payload"]).get("repo_id")
+            if repo_id is not None:
+                emptied[int(repo_id)] = int(row["id"])
     out = []
     for row in rows:
         try:
@@ -3056,6 +3214,11 @@ def unseen(conn) -> list[dict]:
         except (TypeError, ValueError):
             payload = {}
         if not isinstance(payload, dict) or _said_once(row["kind"], payload):
+            continue
+        if (
+            row["kind"] == FORGE_CHECK_BEHIND
+            and emptied.get(int(payload["repo_id"]), 0) > row["id"]
+        ):
             continue
         if _repo_fact(payload):
             if seen_repo.get(int(payload["repo_id"]), 0) > row["id"]:
@@ -3085,6 +3248,7 @@ _HEADINGS = {
     REF_MOVED: "forge ref moved outside mm",
     REFS_UNCOMPARED: "forge refs not compared",
     REFS_UNEXAMINED: "forge refs not examined",
+    FORGE_CHECK_BEHIND: "forge check not keeping up",
 }
 
 

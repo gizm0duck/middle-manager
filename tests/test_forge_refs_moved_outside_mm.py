@@ -890,11 +890,14 @@ def test_a_default_branch_merge_the_worker_pulled_in_is_not_its_own(server, sour
 
 
 @pytest.mark.integration
-def test_beyond_the_fetch_cap_one_line_says_how_many_and_the_next_check_reads_them(
+def test_beyond_one_batch_the_same_check_takes_the_next_and_reads_them_all(
     server, source_repo, tmp_path, monkeypatch
 ):
+    """The cap is per fetch, not per check: with batches of one tip, two moved refs
+    are two batches of one check, and the second ref's refused file is found by it."""
     _srv, client = server
     monkeypatch.setattr(worker_push, "FETCH_CAP", 1)
+    monkeypatch.setattr(worker_push, "BATCH_MAX", 1)
 
     def act(worktree):
         _teammate_branch(source_repo, "teammate/a", "a.txt", "x\n")
@@ -902,13 +905,12 @@ def test_beyond_the_fetch_cap_one_line_says_how_many_and_the_next_check_reads_th
 
     task_id, status, _task = _during_a_turn(client, source_repo, tmp_path, act)
 
-    [line] = _events(task_id, worker_push.REFS_UNEXAMINED)
-    assert line["count"] == 1 and line["refs"] == ["refs/heads/teammate/b"]
+    assert not _events(task_id, worker_push.REFS_UNEXAMINED)
     assert status == "worker_done"
-    monkeypatch.setattr(worker_push, "FETCH_CAP", 100)
-    _next_turn(client, task_id)
     [moved] = _all_events(worker_push.REF_MOVED)
     assert moved["ref"] == "refs/heads/teammate/b" and moved["gate"] == "refused"
+    [gated] = _all_events(worker_push.REFS_GATED)
+    assert gated["refs"] == 2
 
 
 # ---- verdict 47 ------------------------------------------------------------- #
@@ -1166,12 +1168,21 @@ def test_two_thousand_refs_on_one_commit_are_gated_once_and_the_turn_ends_quickl
 
 
 @pytest.mark.integration
-def test_beyond_the_cap_of_distinct_tips_the_rest_wait_and_events_name_at_most_a_hundred(
+def test_each_fetch_by_name_takes_at_most_one_batch_of_distinct_tips_and_the_check_reads_all(
     server, source_repo, tmp_path, monkeypatch
 ):
     _srv, client = server
     monkeypatch.setattr(worker_push, "FETCH_CAP", 2)
-    monkeypatch.setattr(worker_push, "_NAMES_KEPT", 3)
+    monkeypatch.setattr(worker_push, "BATCH_MAX", 2)
+    names: list[list[str]] = []
+    real = worker_push._fetch_for_gate
+
+    def spy(*args, **kwargs):
+        if kwargs.get("names"):
+            names.append(list(kwargs["names"]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(worker_push, "_fetch_for_gate", spy)
 
     def act(worktree):
         for n in range(6):
@@ -1179,10 +1190,10 @@ def test_beyond_the_cap_of_distinct_tips_the_rest_wait_and_events_name_at_most_a
 
     task_id, _status, _task = _during_a_turn(client, source_repo, tmp_path, act)
 
+    assert [len(batch) for batch in names] == [2, 2, 2]
     [gated] = _all_events(worker_push.REFS_GATED)
-    assert len(gated["gated"]) == 2
-    [line] = _events(task_id, worker_push.REFS_UNEXAMINED)
-    assert line["count"] == 4 and len(line["refs"]) == 3
+    assert len(gated["gated"]) == 6
+    assert not _events(task_id, worker_push.REFS_UNEXAMINED)
 
 
 def test_mms_fetch_for_the_gate_always_has_a_time_limit(source_repo, monkeypatch):
