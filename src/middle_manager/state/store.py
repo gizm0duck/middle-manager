@@ -637,8 +637,30 @@ def end_turn(
     ``events`` are the ending's own events (`worker_stopped`, `worker_done`,
     `question`, `error`): written in the same transaction, so a reader that sees
     the status finds what it acts on beside it (a bare resume's reasons, the
-    question an answer answers). A lost compare-and-set writes none of them.
+    question an answer answers). A lost compare-and-set writes none of them, and
+    a failure part way (an event that will not serialize, say) writes nothing
+    and leaves no transaction open to hold the database's write lock.
     """
+    try:
+        return _end_turn(
+            conn, task_id, runner_id, status, exit_code, over, row_status, sole, events
+        )
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _end_turn(
+    conn: sqlite3.Connection,
+    task_id: int,
+    runner_id: str | None,
+    status: str,
+    exit_code: int,
+    over: tuple[str, ...],
+    row_status: str,
+    sole: bool,
+    events: Sequence[NewEvent],
+) -> bool:
     marks = ",".join("?" for _ in over)
     sql = (
         f"UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status IN ({marks}) "
