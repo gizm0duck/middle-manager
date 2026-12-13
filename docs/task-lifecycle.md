@@ -431,8 +431,18 @@ again.
   is gone, is marked `needs_recovery`, through the same compare-and-set as a
   turn's end, so a task closed, delivered or taken over meanwhile keeps its
   status. Every git call at the end of a turn
-  (commit, add, status, the worktree checks, the shallow clone's fetch before a
-  push, the push) gives up after 5 minutes and reads as a failure. The push is
+  (commit, add, status, the worktree checks, the read of the task's branch on
+  the forge, the shallow clone's fetch before a push, the push) gives up after
+  5 minutes and reads as a failure; only the heartbeat's tick cuts its forge
+  reads sooner, at 30 seconds. A read of the branch on the forge that failed or was cut is not
+  "nothing unpushed": the turn tries mm's push all the same, and when that fails
+  too it is `worker_stopped` with `unpushed_unknown` saying why it could not
+  tell. The turn's end reads the branch on the forge once: the push reuses that
+  read, and after mm's own push the forge holds the commit it pushed. A `git
+  status` that cannot list the new files commits nothing (the secret-file gate
+  would have checked nothing) and stops the turn saying so. The check of the
+  forge's other refs waits at most a minute for another check of the same
+  repository (`forge_refs_lock_not_taken` records going on without it). The push is
   the exception where a repository's pre-push hook runs the full suite
   (`--push-hook-runs-full-suite yes`): it gets an hour. A push cut at its limit
   takes the hooks it started with it; its output is then waited for at most 2

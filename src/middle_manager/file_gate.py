@@ -701,6 +701,10 @@ class PushCheck:
     #: The objects the range adds that the store lacks, when that is why it was not
     #: read (a read with lazy fetching off): for the caller to fetch in one request.
     missing: list[str] = field(default_factory=list)
+    #: The forge's tip of every branch the gate asked about, "" for one it has none
+    #: of, read moments ago, each commit fetched here: a clean push's caller reuses
+    #: it (``repos.prepare_shallow_push``) instead of asking the forge again.
+    tips: dict[str, str] = field(default_factory=dict)
 
 
 def _deepen(worktree: str, remote: str, branch: str, commits: int) -> None:
@@ -788,9 +792,8 @@ def check_task_push(
         return PushCheck({}, {}, _unlistable("no head or no default branch on record"))
     allow_file, allow_old = set(allow_paths), set(allow_history)
     try:
-        tips = forge_tips(
-            worktree, remote, [default_branch, plain_base or "", task["branch"]], env=env
-        )
+        asked = [b for b in (default_branch, plain_base or "", task["branch"]) if b]
+        tips = forge_tips(worktree, remote, asked, env=env)
         if default_branch not in tips:
             raise GateError(f"the forge ({remote}) has no {default_branch} to compare with")
         main_tip = tips[default_branch]
@@ -824,7 +827,8 @@ def check_task_push(
         ]
         blocking = {item: why for item, why in undecided.items() if item not in let_through}
         if not blocking:
-            return PushCheck(caught, undecided, None, let_through, unmatched)
+            read = {branch: tips.get(branch, "") for branch in asked}
+            return PushCheck(caught, undecided, None, let_through, unmatched, tips=read)
         leaked: set[str] = set()
         published = tips.get(task["branch"])
         if published:

@@ -219,12 +219,12 @@ def _clone_forge_from(source: str, monkeypatch) -> list[list[str]]:
     real_git = repos._git
     clones: list[list[str]] = []
 
-    def fake_git(args, cwd=None):
+    def fake_git(args, cwd=None, **kw):
         if args[:2] == ["clone", "--quiet"]:
             clones.append(list(args))
-            real_git(["clone", "--quiet", source, args[-1]], cwd=cwd)
+            real_git(["clone", "--quiet", source, args[-1]], cwd=cwd, **kw)
             return real_git(["remote", "set-url", "origin", args[-2]], cwd=args[-1])
-        return real_git(args, cwd=cwd)
+        return real_git(args, cwd=cwd, **kw)
 
     monkeypatch.setattr(repos, "_git", fake_git)
     return clones
@@ -311,10 +311,10 @@ def test_add_from_a_url_records_that_url_as_the_forge(tmp_path, mm_home, monkeyp
     source = _make_source_repo(tmp_path / "source")
     real_git = repos._git
 
-    def fake_git(args, cwd=None):
+    def fake_git(args, cwd=None, **kw):
         if args[:2] == ["clone", "--quiet"]:
-            return real_git(["clone", "--quiet", source, args[-1]], cwd=cwd)
-        return real_git(args, cwd=cwd)
+            return real_git(["clone", "--quiet", source, args[-1]], cwd=cwd, **kw)
+        return real_git(args, cwd=cwd, **kw)
 
     monkeypatch.setattr(repos, "_git", fake_git)
     added = repos.add_repo(GITHUB_URL)

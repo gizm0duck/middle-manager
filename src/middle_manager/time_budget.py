@@ -11,6 +11,8 @@ what is left (:func:`limit`); once nothing is left, a command is not started at
 all (:class:`OutOfTime`). There is no smaller cap per command: a forge read that
 needs longer than some flat cap would then never succeed at any budget, and
 raising the repository's budget would not help a slow forge.
+
+:func:`flock_within` is the same rule for a lock: a wait for it has an end.
 """
 
 from __future__ import annotations
@@ -99,3 +101,33 @@ def limit(cap: float) -> float:
     """``cap`` outside a running budget; inside one, :meth:`Budget.limit`."""
     budget = _CURRENT.get()
     return float(cap) if budget is None else budget.limit(cap)
+
+
+#: How often :func:`flock_within` asks for the lock again while it waits.
+LOCK_POLL_SECONDS = 0.05
+
+
+def flock_within(
+    fd: int,
+    seconds: float,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Take an exclusive ``flock`` on ``fd``, waiting at most ``seconds``. Whether it was taken.
+
+    ``flock(LOCK_EX)`` alone waits for as long as the holder holds it, and a holder
+    that hangs holds it for good.
+    """
+    import fcntl
+
+    deadline = clock() + max(0.0, float(seconds))
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            left = deadline - clock()
+            if left <= 0:
+                return False
+            sleep(min(LOCK_POLL_SECONDS, left))

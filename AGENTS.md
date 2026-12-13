@@ -106,6 +106,15 @@ run are `mm progress`, `mm reflect` and `mm report`, for their own task.
   (`git_door.GIT_LOCAL_ENV`). `tests/test_git_door.py` fails on a git argv
   anywhere else in `src/`, and the suite fails any test in which runtime code
   starts a git write without the door.
+- **Every wait has an end.** `git_door.run` with no `timeout` gets the door's
+  default (300 s; a forge read gets its waiter's limit, 30 s in the heartbeat's
+  tick, and what is left of a running time budget) and a call cut there comes
+  back as an ordinary failure, exit 124, never an exception. "No limit" is
+  `git_door.NO_LIMIT`, passed on purpose. `tests/test_time_limits.py` fails on a
+  `subprocess` call, a wait, a `communicate`, a `join` or a blocking `flock` with
+  no limit, and on `NO_LIMIT`, outside its allowlist, each entry with its reason.
+  A failed or cut read is "unknown", never "nothing there": a caller whose empty
+  answer would let a gate check nothing refuses instead.
 - **The suite never writes to the checkout it runs in.** `tests/conftest.py` sets
   `GIT_CEILING_DIRECTORIES` to the session's basetemp, drops git's repository
   variables (`GIT_DIR`, `GIT_INDEX_FILE`, ...) as it starts, and fails the run if the

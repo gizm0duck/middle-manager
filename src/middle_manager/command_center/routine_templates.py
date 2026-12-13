@@ -66,7 +66,6 @@ and a shipped one stays removed.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -327,14 +326,27 @@ def _state(entry: Any) -> str:
     return INSTALLED
 
 
+#: How long an install waits for another to let go of the routines folder.
+LOCK_SECONDS = 60
+
+
 @contextlib.contextmanager
 def _locked() -> Iterator[None]:
-    """Hold an exclusive lock on the routines folder, so installs never interleave."""
+    """Hold an exclusive lock on the routines folder, so installs never interleave.
+
+    Raises ``TimeoutError`` (an ``OSError``) when another install holds it for
+    over :data:`LOCK_SECONDS`.
+    """
+    from middle_manager import time_budget
+
     folder = routines.routines_dir()
     folder.mkdir(parents=True, exist_ok=True)
     fd = os.open(folder, os.O_RDONLY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not time_budget.flock_within(fd, LOCK_SECONDS):
+            raise TimeoutError(
+                f"another install or removal held the routines folder for over {LOCK_SECONDS} s"
+            )
         yield
     finally:
         os.close(fd)

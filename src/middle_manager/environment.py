@@ -168,7 +168,13 @@ def parse_evidence_dir(value: str | None, *, repo_path: str | None = None) -> st
         problem = f"write it in normal form ({normal!r})"
     if not problem and repo_path:
         proc = git_door.run(["ls-files", "-z", "--", normal], cwd=repo_path)
-        if proc.returncode == 0 and proc.stdout.strip("\0"):
+        if proc.returncode != 0:
+            # Not knowing is not "nothing tracked": prune deletes what is under it.
+            said = (proc.stderr or "").strip().splitlines()
+            problem = "git could not say whether the repository tracks files there" + (
+                f" ({said[-1]})" if said else ""
+            )
+        elif proc.stdout.strip("\0"):
             problem = "the repository tracks files there, and those are work, not receipts"
     if problem:
         raise RepoEnvironmentError(f"--evidence-dir {raw!r} refused: {problem}")

@@ -112,14 +112,32 @@ def _extract_tar(archive: Path, dest: Path) -> None:
         tf.extractall(dest, filter="data")
 
 
+#: How long one ``npm install`` of a companion tool may take.
+NPM_INSTALL_SECONDS = 900
+
+
 def _npm_install(name: str, version: str, prefix: Path) -> None:
     prefix.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        ["npm", "install", "--prefix", str(prefix), "--no-audit", "--no-fund", f"{name}@{version}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [
+                "npm",
+                "install",
+                "--prefix",
+                str(prefix),
+                "--no-audit",
+                "--no-fund",
+                f"{name}@{version}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=NPM_INSTALL_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        raise ProvisionError(
+            f"npm install {name}@{version} did not finish within {NPM_INSTALL_SECONDS} seconds"
+        ) from None
     if proc.returncode != 0:
         raise ProvisionError(f"npm install {name}@{version} failed: {proc.stderr.strip()[:300]}")
 

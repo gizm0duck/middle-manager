@@ -386,10 +386,10 @@ class _Killed(BaseException):
 def _interrupt_before_update_ref(monkeypatch):
     real = repos._git
 
-    def killed(args, cwd=None):
+    def killed(args, cwd=None, **kw):
         if args and args[0] == "update-ref":
             raise _Killed
-        return real(args, cwd=cwd)
+        return real(args, cwd=cwd, **kw)
 
     monkeypatch.setattr(repos, "_git", killed)
     with pytest.raises(_Killed):
@@ -781,7 +781,7 @@ def _fake_pool(tmp_path, base: Path, monkeypatch, *, bad: int):
     held: dict[str, str] = {}
     counter = iter(range(1, 10_000))
 
-    def fake(argv, cwd):
+    def fake(argv, cwd, **_kw):
         if argv[1] == "get":
             for path in slots:
                 if str(path) not in held:

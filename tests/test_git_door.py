@@ -364,7 +364,7 @@ def test_a_treehouse_slot_without_git_is_skipped_and_never_leased(
     handed = [(bad, "lease-bad"), (good, "lease-good")]
     calls = []
 
-    def fake_treehouse(argv, cwd):
+    def fake_treehouse(argv, cwd, **_kw):
         calls.append(argv)
         if argv[1] == "get":
             path, lease_id = handed.pop(0)
@@ -399,7 +399,9 @@ def test_a_treehouse_slot_of_another_repository_is_skipped(
     monkeypatch.setattr(
         lease_mod,
         "_run_treehouse",
-        lambda argv, cwd: f'{{"path": "{stray}", "lease_id": "x"}}' if argv[1] == "get" else "",
+        lambda argv, cwd, **_kw: (
+            f'{{"path": "{stray}", "lease_id": "x"}}' if argv[1] == "get" else ""
+        ),
     )
     with pytest.raises(lease_mod.LeaseError, match="no usable worktree after 2 slots"):
         LeaseManager("treehouse").acquire(repo_path=source_repo, task_id=None)

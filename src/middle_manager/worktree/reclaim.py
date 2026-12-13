@@ -133,9 +133,18 @@ def _git(args: list[str], cwd: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout.strip()
 
 
+#: How long ``du`` may take over one slot before the size is counted by a walk.
+DU_SECONDS = 300
+
+
 def directory_size(path: str) -> int:
     """Bytes on disk under ``path``. Uses ``du`` and falls back to a walk."""
-    proc = subprocess.run(["du", "-sk", path], capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(
+            ["du", "-sk", path], capture_output=True, text=True, check=False, timeout=DU_SECONDS
+        )
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess(["du"], 124, "", "")
     if proc.returncode == 0 and proc.stdout.strip():
         try:
             return int(proc.stdout.split()[0]) * 1024

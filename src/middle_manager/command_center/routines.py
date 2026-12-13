@@ -1428,6 +1428,10 @@ def _argv_for(step: dict[str, Any]) -> list[str]:
     return run
 
 
+#: How long a script step killed at its timeout is waited for once SIGKILL is sent.
+KILLED_WAIT_SECONDS = 10
+
+
 def _run_script(
     routine: Routine, row: sqlite3.Row, step: dict[str, Any], previous: str
 ) -> dict[str, Any]:
@@ -1460,7 +1464,8 @@ def _run_script(
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=KILLED_WAIT_SECONDS)
             err.write(f"\n[mm] killed after its {step['timeout']} s timeout\n".encode())
             result.update(
                 status="timed_out",

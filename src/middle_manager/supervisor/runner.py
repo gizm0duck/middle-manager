@@ -55,8 +55,9 @@ class Finalized:
     #: New files held back because they look like secrets or are over the size
     #: cap, each with the reason. Also in ``excluded``; never a refusal.
     held: dict[str, str] = field(default_factory=dict)
-    #: Set when the worktree is not a repository of its own (``git_door.prove``):
-    #: nothing was staged or committed, and this says where and what was found.
+    #: Set when the worktree is not a repository of its own (``git_door.prove``),
+    #: or git could not list what it holds (:class:`autocommit.Unreadable`): nothing
+    #: was staged or committed, and this says where and what was found.
     refusal: str = ""
 
     def held_sentence(self) -> str:
@@ -108,6 +109,12 @@ def _finalize_worktree(spec: TaskSpec, summary: str) -> Finalized:
             refused=exc.staged,
             error=exc.error,
         )
+    except autocommit.Unreadable as exc:
+        # Not knowing which files are new is not "none": the secret-file gate would
+        # check nothing. Nothing is committed, nor pushed, and the turn says why.
+        head = _git(["rev-parse", "HEAD"], cwd=spec.worktree_path)
+        why = f"the auto-commit could not run: {exc}"
+        return Finalized(head_sha=head or None, error=why, refusal=why)
     except OSError as exc:
         # Anything else that stops the staging is a refused safety commit too:
         # the turn stops with the reason instead of escaping the runner.
@@ -346,7 +353,13 @@ def operation_in_progress(worktree: str | None) -> tuple[str, str, str] | None:
     for marker, what, how in _OPERATIONS:
         path = _git(["rev-parse", "--git-path", marker], worktree)
         if not path:
-            continue
+            # git could not say where the marker would be: an operation in progress
+            # is not ruled out, so the worktree is left as it is.
+            return (
+                "an operation git could not rule out",
+                "",
+                "`git status` in the worktree says which one, if any",
+            )
         full = path if os.path.isabs(path) else os.path.join(worktree, path)
         if os.path.exists(full):
             return what, marker, how
@@ -1039,8 +1052,14 @@ class RunnerGuardian:
         if in_operation is not None:
             what, marker, how = in_operation
             held_operation = (
-                f"{what} was in progress in the worktree ({marker} exists), so nothing was "
-                f"auto-committed or pushed; finish it or abandon it ({how}) before you commit"
+                (
+                    f"{what} was in progress in the worktree ({marker} exists)"
+                    if marker
+                    else "git could not say whether a merge, a rebase or a cherry-pick was in "
+                    "progress in the worktree"
+                )
+                + ", so nothing was auto-committed or pushed; finish it or abandon it "
+                f"({how}) before you commit"
             )
         if result.status == "completed" or over_limit:
             verdict = turn_end.why_stopped(conn, spec.task_id)
@@ -1058,7 +1077,10 @@ class RunnerGuardian:
             )
             left = turn_end.left_in_worktree(conn, task_row)
             verdict.unpushed = left.unpushed
-            if left.unpushed:
+            verdict.unread = left.unread
+            if left.unread:
+                verdict.reasons.append(turn_end.unread_reason(left.unread))
+            elif left.unpushed:
                 verdict.reasons.append(turn_end.unpushed_reason(left.unpushed))
             if left.uncommitted:
                 verdict.reasons.append(turn_end.uncommitted_line(left.uncommitted))
@@ -1240,6 +1262,7 @@ class RunnerGuardian:
                     "summary": f"{verdict.summary}{blocked_line}{held_line}",
                     "reasons": verdict.reasons,
                     "unpushed": verdict.unpushed,
+                    "unpushed_unknown": verdict.unread or None,
                     "phase": verdict.phase,
                     "background_command": verdict.background_command,
                     "expected_phase": verdict.expected_phase,
