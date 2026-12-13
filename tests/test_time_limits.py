@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from middle_manager import git_door, repos, stacks, time_budget, turn_end
+from middle_manager import git_door, process_group, repos, stacks, time_budget, turn_end
 from middle_manager.state import init_db, store
 
 SRC = Path(git_door.__file__).resolve().parent
@@ -174,6 +174,8 @@ def _limits_given(monkeypatch) -> list[float | None]:
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(git_door.subprocess, "run", fake_run)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", fake_run)
     return given
 
 
@@ -593,6 +595,8 @@ def _times_out(monkeypatch, tool: str) -> None:
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
     monkeypatch.setattr(subprocess, "run", hung)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", hung)
 
 
 def test_gh_that_does_not_answer_is_an_ordinary_failure(monkeypatch):

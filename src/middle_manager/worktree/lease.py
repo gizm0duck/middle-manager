@@ -30,7 +30,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from middle_manager import git_door
+from middle_manager import git_door, process_group
 from middle_manager.companions import companion_bin, has_companion
 from middle_manager.paths import worktree_pools_dir
 from middle_manager.state import init_db, store
@@ -112,19 +112,17 @@ TREEHOUSE_RETURN_SECONDS = 60
 
 
 def _run_treehouse(argv: list[str], cwd: str, *, timeout: float = TREEHOUSE_RETURN_SECONDS) -> str:
-    """Run treehouse; a failure, or no answer within ``timeout``, is a :class:`LeaseError`."""
+    """Run treehouse; a failure, or no answer within ``timeout``, is a :class:`LeaseError`.
+
+    treehouse runs git (a ``get`` fetches ``origin`` first), so it runs in a process
+    group of its own, with no terminal to prompt on, and at its limit the group is
+    stopped (SIGTERM, then SIGKILL) and its git with it.
+    """
     # Prefer the provisioned copy under .mm/tools/bin; fall back to PATH. The argv
     # builders stay pure (argv[0] == "treehouse") so only the executable is swapped.
     resolved = companion_bin(argv[0]) or argv[0]
     try:
-        proc = subprocess.run(
-            [resolved, *argv[1:]],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
+        proc = process_group.run([resolved, *argv[1:]], cwd=cwd, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise TreehouseCut(
             f"{' '.join(argv[:2])} did not answer within {timeout:g} seconds"

@@ -1742,6 +1742,18 @@ base clone that has lost its `.git` is refused, never the repository above it. W
 get the Middle Manager checkout as a git ceiling too, so a worker's git never walks
 up into it.
 
+A git, gh or treehouse call with a time limit runs in a process group of its own,
+with no terminal to prompt on, and is stopped there at its limit: SIGTERM, which
+git cleans up after (its `index.lock`, `shallow.lock` and ref locks go), then
+SIGKILL 5 s later for whatever is left, ssh and other helpers included. A cut that
+still left a lock says so in its "did not answer" line, with the command that
+removes it. `mm health` names a lock file older than 10 minutes in a registered
+repository's base clone or a live worktree while no git runs in that repository,
+with the `rm` that removes it: check first that no git is running there, and ask
+the user before you run it. Nothing removes a lock by itself. A call with no limit
+(the first clone `mm repo add` makes) stays in the caller's group, where the
+person running it can answer a prompt and press Ctrl-C.
+
 An installation update and a gating test run never overlap. The test suite records
 the Middle Manager checkout's HEAD, branch and status when it starts and fails the
 run if any of them moved by the end, and an update's pull moves HEAD. So an update

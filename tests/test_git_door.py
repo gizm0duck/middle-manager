@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from middle_manager import git_door
+from middle_manager import git_door, process_group
 from middle_manager.state import init_db, store
 from middle_manager.worktree import LeaseManager
 
@@ -208,6 +208,8 @@ def test_a_proof_whose_probe_hangs_refuses_or_times_out_like_its_command(tmp_pat
         raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout"))
 
     monkeypatch.setattr(git_door.subprocess, "run", hung)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", hung)
     with pytest.raises(git_door.GitWriteRefused) as exc:
         git_door.prove(tmp_path, ["commit"])
     assert "did not answer" in exc.value.found

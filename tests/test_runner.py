@@ -145,7 +145,8 @@ def test_a_close_landing_as_the_worker_starts_stops_it_at_once(
 
     def popen_then_close(*args, **kwargs):
         proc = real_popen(*args, **kwargs)
-        if kwargs.get("start_new_session"):  # the worker itself, not a git call
+        # The worker itself, not a git call (one with a time limit has a session too).
+        if kwargs.get("start_new_session") and os.path.basename(args[0][0]) != "git":
             store.set_task_status(init_db(), task_id, "closed")
         return proc
 
@@ -176,7 +177,8 @@ def test_a_merge_recorded_as_the_worker_starts_keeps_delivered(
 
     def popen_then_deliver(*args, **kwargs):
         proc = real_popen(*args, **kwargs)
-        if kwargs.get("start_new_session"):  # the worker itself, not a git call
+        # The worker itself, not a git call (one with a time limit has a session too).
+        if kwargs.get("start_new_session") and os.path.basename(args[0][0]) != "git":
             store.set_task_status(init_db(), task_id, "delivered")
         return proc
 

@@ -2094,6 +2094,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     unproven = health.unproven_workers()
     stopped_work = health.stopped_with_uncommitted_work()
     slots = health.unusable_slots()
+    locks = health.stale_git_locks()
     forgeless = health.repos_without_forge()
     advisories = health.usage_advisories(unfinished=True)
     from middle_manager import daemon, watch, worker_push
@@ -2122,6 +2123,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "unproven_workers": unproven,
                     "stopped_with_uncommitted_work": stopped_work,
                     "unusable_slots": slots,
+                    "stale_git_locks": locks,
                     "worker_push_guard": push_guard,
                     "worker_pushes_unseen": worker_pushes,
                     "forge_checks_owed": forge_owed,
@@ -2158,6 +2160,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_stopped_work(entry))
     for entry in slots:
         print(health.describe_unusable_slot(entry))
+    for entry in locks:
+        print(health.describe_stale_git_lock(entry))
     for repo in forgeless:
         said = health.describe_repo_without_forge(
             repo["name"], repo["waiting"], repo["registered_as"]

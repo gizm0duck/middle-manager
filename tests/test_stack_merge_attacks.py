@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from middle_manager import gh_stack, git_door, review, stack_merge, stacks
+from middle_manager import gh_stack, git_door, process_group, review, stack_merge, stacks
 from middle_manager.state import init_db, store
 from test_gh_stack import FakeGh, _events, _install, _no_sleep, _stack
 
@@ -312,6 +312,8 @@ def test_C4_bitbucket_push_between_the_reread_and_the_merge(
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(git_door.subprocess, "run", run)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", run)
     # The fake heads and bases are in no repository; where each range starts is not asked.
     monkeypatch.setattr(stack_merge, "_contains", lambda *_args: True, raising=False)
     result = stack_merge.merge_stack(ids[0], all_layers=True, sleep=_no_sleep)

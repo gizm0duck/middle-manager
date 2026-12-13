@@ -645,6 +645,172 @@ def describe_unusable_slot(entry: dict[str, Any]) -> str:
     )
 
 
+#: How old a git lock file must be before ``mm health`` names it. The door gives a
+#: git command 5 minutes unless its caller names a limit (``git_door.DEFAULT_TIMEOUT_SECONDS``)
+#: and stops a cut one within seconds, and the commands that may run longer (a push)
+#: hold no lock for long, so a lock a running mm git holds is younger than this. Twice
+#: the door's default also leaves room for a git a person started by hand, and the
+#: lock is named only when no git runs in that repository at all.
+STALE_LOCK_MINUTES = 10
+
+
+def git_folders_in_use() -> list[str] | None:
+    """The working folders of the git processes running now; None when they cannot be read.
+
+    Read with ``ps`` and, for each git process, ``/proc/<pid>/cwd`` where there is a
+    ``/proc`` and ``lsof`` elsewhere. ``git fsmonitor--daemon`` is left out: it runs
+    for as long as a repository is watched and holds none of these locks.
+    """
+    import shutil
+
+    try:
+        listed = subprocess.run(
+            ["ps", "-axo", "pid=,args="], capture_output=True, text=True, check=False, timeout=10
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if listed.returncode != 0:
+        return None
+    pids: list[int] = []
+    for line in listed.stdout.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        argv = args.split()
+        program = os.path.basename(argv[0]) if argv else ""
+        if not (program == "git" or program.startswith("git-")) or not pid.isdigit():
+            continue
+        if "fsmonitor--daemon" in argv:
+            continue
+        pids.append(int(pid))
+    if not pids:
+        return []
+    if os.path.isdir("/proc/self"):
+        folders = []
+        for pid in pids:
+            try:
+                folders.append(os.readlink(f"/proc/{pid}/cwd"))
+            except FileNotFoundError:
+                continue  # it ended since ps listed it
+            except OSError:
+                return None
+        return folders
+    lsof = shutil.which("lsof")
+    if lsof is None:
+        return None
+    try:
+        found = subprocess.run(
+            [lsof, "-a", "-d", "cwd", "-Fn", "-p", ",".join(str(pid) for pid in pids)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return [line[1:] for line in found.stdout.splitlines() if line.startswith("n")]
+
+
+def _repository_git_dirs(base: str, leases: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """``(git dir, what it is)`` for a base clone and its live worktrees, and their folders.
+
+    The base clone's own git dir, each linked worktree's (``<base>/.git/worktrees/<name>``)
+    whose folder still exists, and the git dir of each active lease of the repository
+    that is a clone of its own. Read from disk; no git runs.
+    """
+    dirs: dict[str, tuple[str, str]] = {}
+    folders = [base]
+    for git_dir in git_door.dirs_on_disk(base):
+        dirs.setdefault(os.path.realpath(git_dir), (git_dir, "its base clone"))
+    common = os.path.join(base, ".git")
+    try:
+        linked = sorted(os.scandir(os.path.join(common, "worktrees")), key=lambda e: e.name)
+    except OSError:
+        linked = []
+    for entry in linked:
+        try:
+            with open(os.path.join(entry.path, "gitdir"), encoding="utf-8") as handle:
+                folder = os.path.dirname(handle.readline().strip())
+        except (OSError, UnicodeDecodeError):
+            continue
+        if folder and os.path.isdir(folder):
+            folders.append(folder)
+            dirs.setdefault(os.path.realpath(entry.path), (entry.path, f"its worktree {folder}"))
+    for folder in leases:
+        if not os.path.isdir(folder):
+            continue
+        folders.append(folder)
+        for git_dir in git_door.dirs_on_disk(folder):
+            dirs.setdefault(os.path.realpath(git_dir), (git_dir, f"its worktree {folder}"))
+    return list(dirs.values()), folders
+
+
+def stale_git_locks(
+    conn: sqlite3.Connection | None = None, *, now: float | None = None
+) -> list[dict[str, Any]]:
+    """Lock files older than :data:`STALE_LOCK_MINUTES` in a registered repository.
+
+    Each registered repository's base clone and its live worktrees are looked at
+    (``git_door.LOCK_FILES`` and ``refs/**/*.lock``). A lock is named only when no
+    git process runs in any of that repository's folders: one that does may hold it.
+    When the running processes cannot be read, the lock is named and says so. Read
+    only: nothing here removes a lock.
+    """
+    import time
+
+    conn = conn or init_db()
+    now = time.time() if now is None else now
+    in_use = git_folders_in_use()
+    running = None if in_use is None else [os.path.realpath(f) for f in in_use]
+    leases: dict[int, list[str]] = {}
+    for lease in store.active_leases(conn):
+        if lease["repo_id"] is not None and lease["worktree_path"]:
+            leases.setdefault(lease["repo_id"], []).append(lease["worktree_path"])
+    found: list[dict[str, Any]] = []
+    for repo in store.list_repos(conn):
+        base = repo["local_path"]
+        if not base or not os.path.isdir(base):
+            continue
+        dirs, folders = _repository_git_dirs(base, leases.get(repo["id"], []))
+        if running is not None:
+            roots = [os.path.realpath(f) for f in folders]
+            if any(r == root or r.startswith(root + os.sep) for r in running for root in roots):
+                continue
+        for git_dir, where in dirs:
+            for lock in git_door.lock_files(git_dir):
+                try:
+                    age = now - lock.stat().st_mtime
+                except OSError:
+                    continue
+                if age < STALE_LOCK_MINUTES * 60:
+                    continue
+                found.append(
+                    {
+                        "repo": repo["name"],
+                        "where": where,
+                        "lock": str(lock),
+                        "age_minutes": int(age // 60),
+                        "git_running": None if running is None else False,
+                        "remove": f"rm {shlex.quote(str(lock))}",
+                    }
+                )
+    return found
+
+
+def describe_stale_git_lock(entry: dict[str, Any]) -> str:
+    """One line per stale lock: where, how old, and the command that removes it."""
+    seen = (
+        "mm could not read which git processes are running"
+        if entry.get("git_running") is None
+        else "no git is running in that repository now"
+    )
+    return (
+        f"git lock in {entry['repo']} ({entry['where']}): {entry['lock']} is "
+        f"{entry['age_minutes']} minutes old and {seen}; every git command that needs it "
+        "fails until it is removed. Check first that no git is running there "
+        f"(`ps -ax | grep git`), then remove it with `{entry['remove']}`; nothing removes "
+        "it unasked."
+    )
+
+
 def describe_stopped_work(entry: dict[str, Any]) -> str:
     from middle_manager import turn_end
 

@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from middle_manager import repos
+from middle_manager import process_group, repos
 from middle_manager.providers.base import TaskSpec
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import autocommit
@@ -448,6 +448,8 @@ def _failing_rules_call(monkeypatch, *, result=None, raises=None):
         return real(cmd, *args, **kwargs)
 
     monkeypatch.setattr(autocommit.subprocess, "run", run)
+    # Every call with a limit runs in a process group of its own.
+    monkeypatch.setattr(process_group, "run", run)
 
 
 def _nothing_staged_or_committed(worktree, before):

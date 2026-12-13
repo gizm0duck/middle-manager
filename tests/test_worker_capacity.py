@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -330,8 +331,9 @@ def test_every_pre_run_failure_releases_the_slot_and_keeps_the_traceback(
             real_popen = subprocess.Popen
 
             def popen(*args, **kwargs):
-                # Only the worker launch starts its own session; git calls do not.
-                if kwargs.get("start_new_session"):
+                # The worker launch starts its own session; so does a git call with a
+                # time limit (process_group), which is not the launch.
+                if kwargs.get("start_new_session") and os.path.basename(args[0][0]) != "git":
                     explode()
                 return real_popen(*args, **kwargs)
 
