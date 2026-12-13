@@ -85,8 +85,25 @@ def _lookup_pr_url(tool: str, branch: str, forge_slug: str | None, cwd: str) -> 
     return extract_pr_url(proc.stdout)
 
 
+#: How long one call of the forge's own tool (``gh``, ``gh-axi``) may take: the limit
+#: every other forge call of a delivery has (``stacks.GIT_TIMEOUT_SECONDS``).
+FORGE_TOOL_SECONDS = 300
+
+
 def _run(argv: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+    """Run the forge's tool; one that does not answer in time is an ordinary failure (124)."""
+    try:
+        return subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, check=False, timeout=FORGE_TOOL_SECONDS
+        )
+    except subprocess.TimeoutExpired:
+        name = Path(argv[0]).name if argv else "the forge's tool"
+        return subprocess.CompletedProcess(
+            argv,
+            git_door.CUT_EXIT,
+            "",
+            f"{name} did not answer within {FORGE_TOOL_SECONDS} seconds",
+        )
 
 
 def _prove_worktree(task_id: int, worktree: str) -> None:
@@ -104,14 +121,53 @@ def _prove_worktree(task_id: int, worktree: str) -> None:
         ) from None
 
 
-def _push(worktree: str, remote: str, refspec: str) -> subprocess.CompletedProcess:
-    """Push ``refspec`` to ``remote`` from the task's worktree, through the door."""
-    return git_door.run(["push", remote, refspec], cwd=worktree)
+def _push(
+    worktree: str, remote: str, refspec: str, *, limit: float = git_door.DEFAULT_TIMEOUT_SECONDS
+) -> subprocess.CompletedProcess:
+    """Push ``refspec`` to ``remote`` from the task's worktree, through the door, within ``limit``.
+
+    Run the way the end of a turn runs mm's push (``turn_end``): in a process group
+    of its own, killed with its hooks at ``limit``. A cut push comes back as an
+    ordinary failure (exit 124) that says so.
+    """
+    from middle_manager import turn_end
+
+    args = ["push", remote, refspec]
+    proc = turn_end._run_push(worktree, args, limit)
+    if isinstance(proc, turn_end.PushCut):
+        why = (
+            f"git push did not finish within {limit:g} seconds, and was stopped with its hooks"
+            + (
+                "; something outside its process group still held its output"
+                if proc.held_output
+                else ""
+            )
+        )
+        return subprocess.CompletedProcess(args, git_door.CUT_EXIT, "", why)
+    return proc
 
 
-def _git_lines(worktree: str, *args: str) -> list[str]:
+def _push_seconds(conn, task) -> int:
+    """The limit of delivery's push: the end of a turn's rule (``turn_end.push_time_limit``)."""
+    from middle_manager import turn_end
+
+    return turn_end.push_time_limit(conn, task)
+
+
+def _git_lines(worktree: str, *args: str, needed: bool = False) -> list[str]:
+    """The lines git prints; ``[]`` when it fails, or a :class:`DeliveryError` when ``needed``.
+
+    ``needed`` is for a read whose empty answer would let a gate check nothing: a
+    failed or cut read there is not "no commits".
+    """
     proc = git_door.run(list(args), cwd=worktree)
     if proc.returncode != 0:
+        if needed:
+            said = (proc.stderr or "").strip().splitlines()
+            raise DeliveryError(
+                f"git {args[0]} could not be read, so whether this branch carries another "
+                f"task's commits is unknown: {said[-1] if said else f'exit {proc.returncode}'}"
+            )
         return []
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
@@ -131,10 +187,19 @@ def _patch_ids(worktree: str, commits: set[str]) -> dict[str, str]:
     if not commits:
         return {}
     shown = git_door.run(["log", "-p", "--no-color", "--no-walk", *sorted(commits)], cwd=worktree)
-    if shown.returncode != 0 or not shown.stdout:
-        return {}
-    ids = git_door.run(["patch-id", "--stable"], cwd=worktree, input=shown.stdout)
-    if ids.returncode != 0:
+    ids = (
+        git_door.run(["patch-id", "--stable"], cwd=worktree, input=shown.stdout)
+        if shown.returncode == 0 and shown.stdout
+        else shown
+    )
+    if shown.returncode != 0 or ids.returncode != 0:
+        # No patch ids is not "no copies": a copied commit would go unseen.
+        said = (ids.stderr or "").strip().splitlines()
+        raise DeliveryError(
+            "the commits' patches could not be read, so whether this branch carries copies of "
+            f"another task's commits is unknown: {said[-1] if said else 'git failed'}"
+        )
+    if not shown.stdout:
         return {}
     pairs = (line.split() for line in ids.stdout.splitlines())
     return {pair[0]: pair[1] for pair in pairs if len(pair) == 2}
@@ -173,7 +238,9 @@ def _own_commits(
     ):
         if ref:
             excluded.append(ref)
-    return set(_git_lines(worktree, "rev-list", head, *(f"^{ref}" for ref in excluded)))
+    return set(
+        _git_lines(worktree, "rev-list", head, *(f"^{ref}" for ref in excluded), needed=True)
+    )
 
 
 def composition_tasks(conn, task, *, remote: str, base: str | None, head: str) -> list[dict]:
@@ -202,7 +269,7 @@ def composition_tasks(conn, task, *, remote: str, base: str | None, head: str) -
     # A shallow root is the clone's own boundary, not anyone's work, and its patch
     # is the whole tree (see ``repos.shallow_roots``).
     roots = repos.shallow_roots(worktree)
-    proposed = set(_git_lines(worktree, "rev-list", f"{base_sha}..{head}")) - roots
+    proposed = set(_git_lines(worktree, "rev-list", f"{base_sha}..{head}", needed=True)) - roots
     if not proposed:
         return []
     rows = conn.execute(
@@ -483,10 +550,20 @@ def deliver(
         if early is not None and early.stops_turn:
             raise DeliveryError(early.line)
         repos.prepare_shallow_push(
-            worktree, remote, [base or repos.recorded_default_branch(conn, task["repo_id"]), branch]
+            worktree,
+            remote,
+            [base or repos.recorded_default_branch(conn, task["repo_id"]), branch],
+            listed=check.tips,
         )
         worker_push.intend_tip(conn, task, head, by="mm deliver", remote=remote)
-        proc = _push(worktree, remote, f"{head}:refs/heads/{branch}")
+        proc = _push(
+            worktree, remote, f"{head}:refs/heads/{branch}", limit=_push_seconds(conn, task)
+        )
+        if proc.returncode == git_door.CUT_EXIT:
+            raise DeliveryError(
+                f"{proc.stderr.strip()}; whether {remote}/{branch} took it is unknown, and "
+                f"`mm deliver {task_id}` again pushes it or finds it there"
+            )
         if proc.returncode != 0:
             raise DeliveryError(f"git push failed: {proc.stderr.strip()}")
         pushed = True

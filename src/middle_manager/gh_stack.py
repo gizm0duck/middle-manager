@@ -57,11 +57,24 @@ def _gh() -> str | None:
     return companion_bin("gh")
 
 
+#: How long one ``gh stack`` call may take: a delivery's or a merge's other forge
+#: calls have the same (``delivery.FORGE_TOOL_SECONDS``).
+GH_SECONDS = 300
+
+
 def _run(argv: list[str], *, cwd: str | None, slug: str | None) -> subprocess.CompletedProcess:
+    """Run ``gh``; one that does not answer in time is an ordinary failure (124), said so."""
     env = dict(os.environ)
     if slug:
         env["GH_REPO"] = slug
-    return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+    try:
+        return subprocess.run(
+            argv, cwd=cwd, env=env, capture_output=True, text=True, check=False, timeout=GH_SECONDS
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv, 124, "", f"gh did not answer within {GH_SECONDS} seconds"
+        )
 
 
 def available() -> bool:

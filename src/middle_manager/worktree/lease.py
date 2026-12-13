@@ -25,6 +25,7 @@ import contextlib
 import json
 import os
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,13 +95,40 @@ def _parse_lease_json(text: str) -> dict:
     return data
 
 
-def _run_treehouse(argv: list[str], cwd: str) -> str:
+class TreehouseCut(LeaseError):
+    """treehouse did not answer within its limit: an ordinary lease failure, said so."""
+
+
+#: How long one ``treehouse get`` may take. It fetches ``origin`` before it hands
+#: out a slot (mm does not pass ``--no-fetch``), so it waits on the forge.
+TREEHOUSE_GET_SECONDS = 300
+
+#: How long one lease may spend asking treehouse for slots, over every attempt.
+#: The supervisor thread serving the dispatch waits on it, holding an admission slot.
+TREEHOUSE_LEASE_SECONDS = 600
+
+#: How long a ``treehouse return`` (local) may take.
+TREEHOUSE_RETURN_SECONDS = 60
+
+
+def _run_treehouse(argv: list[str], cwd: str, *, timeout: float = TREEHOUSE_RETURN_SECONDS) -> str:
+    """Run treehouse; a failure, or no answer within ``timeout``, is a :class:`LeaseError`."""
     # Prefer the provisioned copy under .mm/tools/bin; fall back to PATH. The argv
     # builders stay pure (argv[0] == "treehouse") so only the executable is swapped.
     resolved = companion_bin(argv[0]) or argv[0]
-    proc = subprocess.run(
-        [resolved, *argv[1:]], cwd=cwd, capture_output=True, text=True, check=False
-    )
+    try:
+        proc = subprocess.run(
+            [resolved, *argv[1:]],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise TreehouseCut(
+            f"{' '.join(argv[:2])} did not answer within {timeout:g} seconds"
+        ) from None
     if proc.returncode != 0:
         # Update banners go to stderr; only surface it on failure.
         raise LeaseError(f"{' '.join(argv)} failed: {proc.stderr.strip()}")
@@ -261,9 +289,27 @@ class LeaseManager:
         """
         holder = f"mm-task-{task_id or 'adhoc'}"
         skipped: list[tuple[str, str]] = []
+        deadline = time.monotonic() + TREEHOUSE_LEASE_SECONDS
         try:
             for _attempt in range(MAX_SLOT_ATTEMPTS):
-                data = _parse_lease_json(_run_treehouse(_th_acquire_argv(holder), cwd=repo_path))
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise LeaseError(
+                        f"no usable worktree within {TREEHOUSE_LEASE_SECONDS} s of asking "
+                        f"treehouse ({len(skipped)} slot(s) skipped)"
+                    )
+                try:
+                    answer = _run_treehouse(
+                        _th_acquire_argv(holder),
+                        cwd=repo_path,
+                        timeout=min(TREEHOUSE_GET_SECONDS, left),
+                    )
+                except TreehouseCut as exc:
+                    raise LeaseError(
+                        f"{exc}; it fetches origin first, so the forge may be slow. A slot "
+                        f"it was handing out may still be leased to {holder}"
+                    ) from None
+                data = _parse_lease_json(answer)
                 problem = git_door.slot_problem(data["path"], repo_path)
                 if problem is None:
                     return data["path"], data["lease_id"]
