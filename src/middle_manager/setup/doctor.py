@@ -237,6 +237,7 @@ def collect() -> dict:
         "capability_drift": _capability_drift(report),
         "repos": _repo_forges(),
         **_supervisor_checks(),
+        "heartbeat": _heartbeat(),
         "context_handoff": _context_handoff(),
         "unusable_slots": _unusable_slots(),
         "worker_push_guard": _worker_push_guard(),
@@ -278,6 +279,23 @@ def _unusable_slots() -> list[dict]:
         return []
 
 
+def _heartbeat() -> str | None:
+    """Is the heartbeat running and ticking (see ``watch.heartbeat_line``)? One line.
+
+    Not a failed check: the heartbeat pauses itself when nothing is in flight, so
+    its absence then is said plainly; with work waiting, the line says so loudly.
+    """
+    try:
+        from middle_manager import watch
+        from middle_manager.state import init_db
+
+        if not db_path().exists():  # no state yet, so no work waits: nothing is created
+            return watch.heartbeat_line(busy=False)
+        return watch.heartbeat_report(init_db())
+    except Exception:  # noqa: BLE001 - doctor reports; it never fails on this check
+        return None
+
+
 def _supervisor_checks() -> dict:
     """Is a supervisor running, and does it serve this code? From one ping.
 
@@ -314,6 +332,8 @@ def render_text(data: dict) -> str:
         lines.append("supervisor: [FAILED] not running — `mm supervisor start`")
     elif "supervisor_not_running" in data:
         lines.append("supervisor: [ok] answering")
+    if data.get("heartbeat"):
+        lines.append(data["heartbeat"])
     cfg = data["config"]
     if cfg["present"]:
         state = "valid" if cfg.get("valid") else f"INVALID ({cfg.get('error')})"

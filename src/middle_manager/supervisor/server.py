@@ -347,7 +347,10 @@ class SupervisorServer:
         """
         self._pass = (time.monotonic(), "starting")
         try:
-            for tick in (self._tick_assessments, self._tick_health, self._tick_memory):
+            # The clocks first: a sleep is recorded before health judges a worker's
+            # silence, so a wake never makes a live worker read quiet.
+            ticks = (self._tick_awake, self._tick_assessments, self._tick_health, self._tick_memory)
+            for tick in ticks:
                 if self._stop.is_set() or self.supervisor._stopping.is_set():
                     return
                 tick()
@@ -367,6 +370,21 @@ class SupervisorServer:
             return None
         began, step = current
         return {"step": step, "seconds": round(time.monotonic() - began, 1)}
+
+    def _tick_awake(self) -> None:
+        """Record once that the machine slept since the last pass (see awake.py).
+
+        A step of the maintenance pass. It reads two clocks and a small file under a
+        lock it waits at most half a second for; it calls nothing outside this process.
+        """
+        self._step("noticing whether the machine slept")
+        try:
+            from middle_manager import awake
+            from middle_manager.state import init_db
+
+            awake.note(init_db(), by="supervisor")
+        except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
+            return
 
     def _tick_assessments(self) -> None:
         """Prepare due reviews while the supervisor is alive, without a model call.

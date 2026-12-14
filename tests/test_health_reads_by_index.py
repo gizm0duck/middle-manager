@@ -20,7 +20,7 @@ from collections import Counter
 
 import pytest
 
-from middle_manager import git_door, health, repos, watch, worker_push
+from middle_manager import awake, git_door, health, repos, watch, worker_push
 from middle_manager.state import db, init_db, store
 
 REPO_ID = 1
@@ -42,6 +42,7 @@ def _seeded() -> sqlite3.Connection:
         (worker_push.REF_UNREAD, {"repo_id": REPO_ID, "ref": "refs/heads/x"}),
         (worker_push.REF_UNREAD_SETTLED, {"repo_id": REPO_ID, "ref": "refs/heads/x"}),
         ("merged_unchecked_head", {"pr": 7, "merged_head": "a" * 40}),
+        (awake.SLEPT_EVENT, {"until": "2026-12-10T08:36:00+00:00", "seconds": 60}),
     ):
         store.append_event(conn, kind=kind, payload=payload, run_id=run_id, task_id=task_id)
     # The rest of the history: the kinds a long-lived installation has most of.
@@ -60,6 +61,8 @@ READS = {
     "watch.standing_unchecked_merges": watch.standing_unchecked_merges,
     "worker_push._behind_said": lambda conn: worker_push._behind_said(conn, REPO_ID),
     "health.slots_maybe_held": health.slots_maybe_held,
+    "awake.last_sleep": awake.last_sleep,
+    "awake.news_since": lambda conn: awake.news_since(conn, 0, upto=2**62),
 }
 
 

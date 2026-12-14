@@ -33,11 +33,12 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from middle_manager import board, companions, git_door, health, process_group
+from middle_manager import awake, board, companions, git_door, health, process_group
 from middle_manager.paths import mm_home, run_dir
 from middle_manager.state import init_db
 
@@ -1055,6 +1056,7 @@ def tick(
     settled_prs: dict[str, dict[str, Any]] | None = None,
     announce: bool = True,
     looks: ForgeLooks | None = None,
+    step: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """One snapshot of team state, plus the events that arrived since ``since_event_id``.
 
@@ -1064,14 +1066,23 @@ def tick(
     long-running watch passes it, because only its log is the announcement channel.
     Without it the tick is a look (`--once`): it reports state and takes no news
     away from the heartbeat. ``looks`` is the long-running heartbeat's memory of the
-    forge (:class:`ForgeLooks`); without it every branch is asked about.
+    forge (:class:`ForgeLooks`); without it every branch is asked about. ``step`` is
+    told the name of each step as it starts (:class:`TickSteps`), so a slow tick
+    names the step that was slow and a stuck one the step it is stuck in.
     """
+    step = step or (lambda name: None)
     conn = conn or init_db()
-    now = now or datetime.now(UTC)
-    in_flight = health.check(conn, now=now)
+    mono = None  # read with the wall clock, so a sleep no pass has recorded is not silence
+    if now is None:
+        wall, mono = awake.clocks()
+        now = datetime.fromtimestamp(wall, UTC)
+    step("reading worker health")
+    in_flight = health.check(conn, now=now, mono=mono)
     for entry in in_flight:
         entry["phase"] = _latest_phase(conn, entry["task_id"])
+    step("asking the forge about pull requests")
     prs, forge_news = _pr_states(conn, settled=settled_prs, looks=looks, now=now)
+    step("recording merges")
     # The deck's merge card reads the last look at each pull request (its checks,
     # and whether it has merged or closed) from state, never from the forge.
     from middle_manager import merge_card
@@ -1131,6 +1142,7 @@ def tick(
     # path, once what they wait on has happened (see plan_parts.py). The supervisor
     # advances plans on its own tick too, so the news is read from the events either
     # call left (below, with the event scan), not from this call's return value.
+    step("starting plan parts")
     try:
         from middle_manager import plan_parts
 
@@ -1142,6 +1154,7 @@ def tick(
     # The supervisor retires on its own tick too, so what retired is read from the
     # events either left, not from this call's return value. A note that merely
     # expired is named once, so the manager can renew it.
+    step("retiring notes")
     expired: list[dict[str, Any]] = []
     try:
         from middle_manager import memory_items
@@ -1153,6 +1166,7 @@ def tick(
         expired = []
     # Memory is swept for stale notes and conflicting learnings at most once every
     # SWEEP_DAYS; what it finds goes on the deck (see memory_sweep.py).
+    step("sweeping memory")
     memory_news: list[str] = []
     try:
         from middle_manager import memory_sweep
@@ -1162,6 +1176,7 @@ def tick(
         memory_news = []
     # A change in capability drift leaves an event, said below by this watch's cursor;
     # a look (`--once`) reports the drift that stands instead.
+    step("probing harness versions")
     capability_news: list[str] = []
     try:
         if announce:
@@ -1172,6 +1187,7 @@ def tick(
         capability_news = []
     # A worktree removed under a task is noted once, before the events are read, so
     # this tick says it; a look says each one that stands.
+    step("looking for missing worktrees")
     missing: list[dict[str, Any]] = []
     try:
         missing = missing_worktrees(conn)
@@ -1180,6 +1196,7 @@ def tick(
             note_missing_worktrees(conn, missing)
     except Exception:  # noqa: BLE001 - a missing folder must never take the heartbeat down
         missing = []
+    step("reading events and news")
     marks = ",".join("?" for _ in NEEDS_ME)
     needs_me = [
         {**dict(r), "recent": _needs_me_recent(r["since"], now)}
@@ -1198,7 +1215,11 @@ def tick(
     ).fetchall():
         last_id = int(row["id"])
         kind = str(row["kind"])
-        if kind.startswith(NOISE_PREFIXES) or kind in (health.DRIFT_EVENT, WORKTREE_MISSING_EVENT):
+        if kind.startswith(NOISE_PREFIXES) or kind in (
+            health.DRIFT_EVENT,
+            WORKTREE_MISSING_EVENT,
+            awake.SLEPT_EVENT,
+        ):
             continue  # each has its own line, so it isn't counted twice
         if kind == "runner_superseded" and row["reason_code"] == "task_over":
             # The close, delivery or cancel that ended the task was the news.
@@ -1244,6 +1265,13 @@ def tick(
             gone = []
     else:
         gone = [describe_missing_worktree(item) for item in missing]
+    try:
+        slept = awake.news_since(conn, since_event_id, upto=last_id)
+    except sqlite3.Error:  # a news line must never take the heartbeat down
+        slept = []
+    step("asking whether the supervisor answers")
+    supervisor = supervisor_down()
+    step("reading usage, requests and routines")
     snapshot = {
         "at": now.isoformat(timespec="seconds"),
         "in_flight": in_flight,
@@ -1255,7 +1283,8 @@ def tick(
         "recorded_merges": recorded_merges,
         "unrecorded_merges": unrecorded,
         "worktrees_gone": gone,
-        "supervisor": supervisor_down(),
+        "supervisor": supervisor,
+        "slept": slept,
         "plans": plan_news,
         "over_limit": over_limit,
         "branch_moves": branch_moves,
@@ -1767,6 +1796,8 @@ def render(snapshot: dict[str, Any]) -> str:
     needs = _needs_words(snapshot)
     new = ", ".join(f"{k}×{v}" for k, v in sorted(snapshot["new_events"].items())) or "none"
     line = f"TEAM {when} — {first}{in_flight} | needs me: {needs}"
+    if snapshot.get("slept"):
+        line += " | " + "; ".join(snapshot["slept"])
     segments = [s for s in (describe_pr(e) for e in snapshot.get("prs", [])) if s]
     if segments:
         line += " | prs: " + "; ".join(segments)
@@ -1882,6 +1913,398 @@ def acquire_owner_lock() -> int:
     os.ftruncate(fd, 0)
     os.write(fd, str(os.getpid()).encode())
     return fd
+
+
+# --------------------------------------------------------------------------- #
+# The tick record: when the heartbeat last ticked, so a hung one is named
+# --------------------------------------------------------------------------- #
+
+#: Between ticks, how many intervals of awake time since the last finished tick make
+#: a live heartbeat stale (and never less than an interval and a minute,
+#: :data:`BETWEEN_TICKS_MARGIN_SECONDS`): it sleeps one interval between ticks, so
+#: anything past that is a heartbeat that is not waking up.
+STALE_INTERVALS = 3
+BETWEEN_TICKS_MARGIN_SECONDS = 60.0
+
+#: The longest time limit any call a tick makes runs under (a local git read through
+#: the door's default). Inside a tick, progress made with no outside call under way
+#: is given this long before it is called hung. Tied to the limits themselves by
+#: :func:`tick_call_limits` and its test, so a longer one added later fails a test.
+LONGEST_TICK_CALL_SECONDS = 300.0
+
+#: Inside a tick, how long past a call's own limit before the heartbeat is hung: a
+#: cut command takes up to this long to stop (``process_group.stop``), and the
+#: margin covers what a tick does between calls.
+CUT_GRACE_SECONDS = process_group.TERM_GRACE_SECONDS + 2 * process_group.OUTPUT_SECONDS
+IN_TICK_MARGIN_SECONDS = 60.0
+
+#: How long a stop (`--stop`, or `--detach` replacing a hung heartbeat) waits before it
+#: kills the heartbeat: long enough for it to stop the tool groups it started
+#: (``process_group.stop`` sends SIGKILL to a group within its grace), so none is left
+#: running on after it.
+REPLACE_GRACE_SECONDS = CUT_GRACE_SECONDS + 1.0
+
+#: A tick shorter than this is never called slow, whatever its interval: a script
+#: or a test that ticks every fraction of a second is not told so on every tick.
+SLOW_TICK_FLOOR_SECONDS = 5.0
+
+
+def tick_call_limits() -> dict[str, float]:
+    """The time limit of each kind of outside call a tick can make, by what it is.
+
+    :data:`LONGEST_TICK_CALL_SECONDS` must be the largest of these (a test says so).
+    """
+    from middle_manager import compose, delivery, forge, repos, worker_push
+    from middle_manager.supervisor import version
+
+    return {
+        "gh (pull requests)": float(GH_TIMEOUT_SECONDS),
+        "git through the door, no limit named": float(git_door.DEFAULT_TIMEOUT_SECONDS),
+        "git write proof": float(git_door.PROOF_TIMEOUT_SECONDS),
+        "git fetch inside a tick": float(git_door.FORGE_READ_SECONDS),
+        "git remote read": float(repos.REMOTE_READ_SECONDS),
+        "git ref update on a merge": float(worker_push._GIT_SECONDS),
+        "twg (Bitbucket)": float(forge.TWG_TIMEOUT_SECONDS),
+        "merge commit lookup (Bitbucket)": float(forge.EXPAND_SECONDS),
+        "forge tool on a delivery": float(delivery.FORGE_TOOL_SECONDS),
+        "docker compose": float(compose.COMPOSE_TIMEOUT),
+        "treehouse status": float(health.TREEHOUSE_STATUS_SECONDS),
+        "supervisor ping": float(version.PING_TIMEOUT_SECONDS),
+    }
+
+
+def between_ticks_window(interval: float) -> float:
+    """How long after its last finished tick a heartbeat with no tick under way is hung."""
+    return max(STALE_INTERVALS * interval, interval + BETWEEN_TICKS_MARGIN_SECONDS)
+
+
+def _mono() -> float:
+    """The monotonic clock staleness is judged by (a seam for tests)."""
+    return time.monotonic()
+
+
+def tick_path() -> Path:
+    """When the heartbeat last finished a tick, and how far the tick under way has got.
+
+    Kept beside the cursor and written on every tick, quiet or not: a quiet
+    heartbeat prints nothing, so its log cannot tell quiet from hung (issue #103).
+    """
+    return run_dir() / "watch.tick"
+
+
+def _write_tick_record(record: dict[str, Any]) -> None:
+    path = tick_path()
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        tmp.replace(path)
+
+
+def read_tick_record() -> dict[str, Any] | None:
+    """The heartbeat's tick record, or None when there is none to trust."""
+    try:
+        record = json.loads(tick_path().read_text(encoding="utf-8"))
+        pid, interval = int(record["pid"]), float(record["interval"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if interval <= 0:
+        return None
+
+    def pair(value: object) -> dict[str, Any] | None:
+        if not isinstance(value, dict):
+            return None
+        try:
+            return {**value, "wall": float(value["wall"]), "mono": float(value["mono"])}
+        except (ValueError, TypeError, KeyError):
+            return None
+
+    return {
+        "pid": pid,
+        "interval": interval,
+        "last": pair(record.get("last")),
+        "current": pair(record.get("current")),
+    }
+
+
+class TickSteps:
+    """The steps of the heartbeat's ticks: how long each took, and how far it has got.
+
+    Each step start, and each outside call's start and end (:meth:`mark`, told by
+    ``process_group``), is written to the tick record (:func:`tick_path`) as the
+    tick's newest progress, with the time limit it runs under; so a tick that never
+    ends is named with the step it is stuck in, and a slow tick that is still inside
+    its limits is not taken for a hung one. Each finished tick is written there
+    too. ``mono`` and ``wall`` are the clocks (passed in by tests).
+    """
+
+    def __init__(self, *, interval: float, mono=time.monotonic, wall=time.time) -> None:
+        self.interval = float(interval)
+        self._mono, self._wall = mono, wall
+        self.pid = os.getpid()
+        self.last: dict[str, float] | None = None
+        self.began: float | None = None
+        self.taken: dict[str, float] = {}
+        self._step: tuple[str, float] | None = None
+        self._mark: dict[str, Any] | None = None
+
+    def _record(self) -> None:
+        current = None
+        if self._step is not None:
+            name, began = self._step
+            current = {
+                "wall": self._wall(),
+                "mono": began,
+                "began": self.began,
+                "step": name,
+                "mark": self._mark,
+            }
+        _write_tick_record(
+            {"pid": self.pid, "interval": self.interval, "last": self.last, "current": current}
+        )
+
+    def start(self) -> None:
+        self.taken = {}
+        self.began = self._mono()
+        self._step = None
+        self("starting")
+
+    def __call__(self, name: str) -> None:
+        mono = self._mono()
+        self._close(mono)
+        self._step = (name, mono)
+        self._mark = {"mono": mono, "limit": None, "call": None}
+        self._record()
+
+    def mark(self, argv: list[str] | None, timeout: float | None) -> None:
+        """An outside call starts under ``timeout`` (``argv``), or one has ended (None)."""
+        if self._step is None:
+            return  # between ticks: nothing to say
+        call = None
+        if argv:
+            call = " ".join([os.path.basename(str(argv[0])), *map(str, argv[1:2])])
+        self._mark = {"mono": self._mono(), "limit": timeout, "call": call}
+        self._record()
+
+    def _close(self, mono: float) -> None:
+        if self._step is not None:
+            name, began = self._step
+            self.taken[name] = self.taken.get(name, 0.0) + max(0.0, mono - began)
+            self._step = None
+            self._mark = None
+
+    def finish(self) -> float:
+        """End the tick: record it as the last one, and return how long it took."""
+        mono = self._mono()
+        self._close(mono)
+        self.last = {"wall": self._wall(), "mono": mono}
+        self._record()
+        return max(0.0, mono - (self.began if self.began is not None else mono))
+
+    def slow_line(self, seconds: float) -> str | None:
+        """One line naming the slowest step, when the tick ran past its interval."""
+        if seconds <= max(self.interval, SLOW_TICK_FLOOR_SECONDS) or not self.taken:
+            return None
+        name, slowest = max(self.taken.items(), key=lambda item: item[1])
+        return (
+            f"slow tick: this tick took {_duration(seconds)}, over its "
+            f"{_duration(self.interval)} interval; the slow step was {name} "
+            f"({_duration(slowest)})"
+        )
+
+
+def _duration(seconds: float) -> str:
+    """``40 s``, ``6 min 10 s``, ``2 h 3 min``."""
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    minutes, rest = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} min {rest} s" if rest else f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+
+
+def _progress(current: dict[str, Any]) -> tuple[float, float, str | None]:
+    """The tick's newest progress: when (monotonic), the limit it runs under, the call."""
+    mark = current.get("mark")
+    try:
+        limit = mark.get("limit") if isinstance(mark, dict) else None
+        return (
+            float(mark["mono"]) if isinstance(mark, dict) else float(current["mono"]),
+            float(limit) if limit is not None else LONGEST_TICK_CALL_SECONDS,
+            mark.get("call") if isinstance(mark, dict) else None,
+        )
+    except (KeyError, TypeError, ValueError):
+        return float(current["mono"]), LONGEST_TICK_CALL_SECONDS, None
+
+
+def staleness(pid: int, *, mono: float | None = None) -> dict[str, Any] | None:
+    """Whether the live heartbeat ``pid`` is hung, and how; None when it is not.
+
+    All in awake time (the monotonic clock, which stands still while the machine
+    sleeps), so a sleep never makes a heartbeat stale:
+
+    - in a tick, it is hung only when its newest progress (the start of a step, or
+      of an outside call or its end) is older than the limit that progress runs
+      under, plus :data:`CUT_GRACE_SECONDS` and :data:`IN_TICK_MARGIN_SECONDS`;
+      progress with no outside call under way runs under
+      :data:`LONGEST_TICK_CALL_SECONDS`. A slow tick inside its limits is not hung,
+      however many intervals it has run;
+    - between ticks, it is hung when its last tick ended at least
+      max(:data:`STALE_INTERVALS` intervals, an interval and
+      :data:`BETWEEN_TICKS_MARGIN_SECONDS`) ago.
+
+    None too when it cannot be judged: no record, or one another process left (a
+    heartbeat from older code writes none), or one from before a restart of the
+    machine. Reads one file and calls nothing outside this process.
+    """
+    record = read_tick_record()
+    if record is None or record["pid"] != pid:
+        return None
+    mono = _mono() if mono is None else mono
+    interval, last, current = record["interval"], record["last"], record["current"]
+    since = last or (
+        {"mono": float(current.get("began") or current["mono"]), "wall": None} if current else None
+    )
+    if since is None:
+        return None
+    quiet = mono - since["mono"]
+    found: dict[str, Any] = {"pid": pid}
+    if current is not None:
+        at, limit, call = _progress(current)
+        still = mono - at
+        if still < 0 or still <= limit + CUT_GRACE_SECONDS + IN_TICK_MARGIN_SECONDS:
+            return None
+        found.update(
+            step=current.get("step"),
+            still_seconds=int(still),
+            limit_seconds=int(limit),
+            call=call,
+        )
+    elif quiet < between_ticks_window(interval):
+        return None
+    found.update(
+        intervals=int(max(0.0, quiet) / interval),
+        awake_seconds=int(max(0.0, quiet)),
+        last_tick=(
+            datetime.fromtimestamp(since["wall"], UTC).isoformat(timespec="seconds")
+            if since.get("wall") is not None
+            else None
+        ),
+    )
+    return found
+
+
+def slow_tick(pid: int, *, mono: float | None = None) -> dict[str, Any] | None:
+    """The tick under way, when it has run past its interval: its step and how long."""
+    record = read_tick_record()
+    if record is None or record["pid"] != pid or record["current"] is None:
+        return None
+    current = record["current"]
+    try:
+        began = float(current.get("began") or current["mono"])
+    except (TypeError, ValueError):
+        return None
+    running = (_mono() if mono is None else mono) - began
+    if running <= record["interval"]:
+        return None
+    return {
+        "step": current.get("step"),
+        "running_seconds": int(running),
+        "interval": record["interval"],
+    }
+
+
+def describe_slow(slow: dict[str, Any]) -> str:
+    """``in a slow tick: 6 min so far, ...``: running past its interval, inside its limits."""
+    return (
+        f"in a slow tick: {awake.span(slow['running_seconds'])} so far, past its "
+        f'{_duration(slow["interval"])} interval, in step "{slow.get("step")}"; '
+        "each call is still inside its time limit, so it is not hung"
+    )
+
+
+def describe_stale(stale: dict[str, Any]) -> str:
+    """``alive but no tick for 4 intervals (pid 4242; ...)``: the heartbeat that hung."""
+    detail = [f"pid {stale['pid']}", f"{awake.span(stale['awake_seconds'])} awake"]
+    if stale.get("last_tick"):
+        detail[-1] += f" since its last tick at {stale['last_tick'][11:16]} UTC"
+    else:
+        detail[-1] += " and it has not finished a tick"
+    if stale.get("step"):
+        call = f"{stale['call']}, " if stale.get("call") else ""
+        detail.append(
+            f"no progress for {awake.span(stale['still_seconds'])} in step "
+            f'"{stale["step"]}" ({call}limited to {_duration(stale["limit_seconds"])})'
+        )
+    return f"alive but no tick for {stale['intervals']} intervals ({'; '.join(detail)})"
+
+
+def heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
+    """Is the heartbeat running and ticking, and is anything listening to it?
+
+    Loud only when it matters. ``busy`` is workers in flight or waiting; ``duties``
+    is the work only a tick moves (:func:`duties`). Either makes a missing or hung
+    heartbeat a stall. With neither, a heartbeat that is not running is said
+    plainly: it pauses itself when idle, and nothing is missed. Every case without
+    a ticking heartbeat names `mm watch --detach`, which starts one (and replaces
+    one that has stopped ticking).
+    """
+    from middle_manager import daemon
+
+    # Only a pid proven to be the watch (or the listener) is reported; a stale
+    # pid file is removed and said, never reported as running (see daemon.recorded).
+    found = daemon.recorded("watch")
+    listener = daemon.recorded(FOLLOWER)
+    if found.unproven is not None:
+        # Neither running nor not running can be said of a pid nothing can prove.
+        extra = f"; {listener.note()}" if listener.note() else ""
+        return f"heartbeat: unknown — {found.note()}{extra}"
+    notes = "".join(f"; {n}" for n in (found.note(), listener.note()) if n)
+    beat = found.pid
+    owed = busy or bool(duties)
+    why = f" ({'; '.join(duties)})" if duties and not busy else ""
+    fix = "arm `mm watch --follow` in your harness so its ticks wake you"
+    if beat is None:
+        if listener.pid is not None:
+            # A listener with no heartbeat refuses a second `--follow`; it is already
+            # armed, and only the heartbeat it follows needs starting.
+            return (
+                f"heartbeat: not running{why} — `mm watch --detach` starts it; the listener "
+                f"(pid {listener.pid}) is already armed and wakes you on its ticks{notes}"
+            )
+        if owed:
+            return (
+                f"heartbeat: NOT RUNNING while work waits on its ticks{why}: no merge, "
+                "finished turn or dead worker is recorded until it runs — "
+                f"`mm watch --detach` starts it; {fix}{notes}"
+            )
+        return (
+            "heartbeat: not running, and nothing is in flight, so nothing is missed "
+            f"(`mm watch --detach` starts it){notes}"
+        )
+    stale = staleness(beat)
+    if stale is not None:
+        return f"heartbeat: {describe_stale(stale)} — `mm watch --detach` replaces it{notes}"
+    # A tick past its interval that is still inside its limits is slow, not hung:
+    # said, with nothing to replace.
+    slow = slow_tick(beat)
+    running = f"heartbeat: running (pid {beat})" + (f", {describe_slow(slow)}" if slow else "")
+    if listener.pid is not None:
+        return f"{running}, listener armed{notes}"
+    if owed:
+        return f"{running}, but nothing is listening to the heartbeat{why} — {fix}{notes}"
+    return f"{running}, no listener{notes}"
+
+
+def heartbeat_report(conn: sqlite3.Connection) -> str:
+    """:func:`heartbeat_line` for this home's state: what `mm health` and `mm doctor` say."""
+    marks = ",".join("?" for _ in (*board.IN_FLIGHT, *NEEDS_ME))
+    busy = conn.execute(
+        f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1", (*board.IN_FLIGHT, *NEEDS_ME)
+    ).fetchone()
+    return heartbeat_line(busy=busy is not None, duties=duties(conn))
 
 
 def _read_cursor() -> int | None:
@@ -2018,6 +2441,7 @@ def run(
     sleep=time.sleep,
     clock=None,
     detached: bool = False,
+    mono=None,
 ) -> int:
     """Print a tick now and then every ``interval`` seconds until interrupted.
 
@@ -2038,10 +2462,18 @@ def run(
     ticks to the same log, so `mm status`, `--detach`, `--stop` and `--follow` all
     find it. ``--once`` is a look: it takes no lock, moves no cursor, does none of
     the tick-driven work and marks nothing said.
+
+    Every tick of a long-running watch is recorded in :func:`tick_path`, quiet or
+    not, so a heartbeat that is alive but has stopped ticking is named by `mm
+    status`, `mm health` and `mm doctor` and replaced by `mm watch --detach`. A tick
+    that runs past its interval says so in one line naming its slow step. Each tick
+    also looks at the clocks (``awake.note``) and says once when the machine slept.
+    ``clock`` (the wall time, as a datetime) and ``mono`` (the monotonic clock) are
+    for tests.
     """
     out = out or sys.stdout  # resolved per call so harness capture sees the ticks
     if once:
-        return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, None)
+        return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, None, mono)
     from middle_manager import daemon
 
     if not detached:
@@ -2053,12 +2485,25 @@ def run(
     lock_fd = None if detached else acquire_owner_lock()
     me = os.getpid()
     tee: TextIO | None = None
+    # A stop (`--stop`, or `--detach` replacing a hung heartbeat) is SIGTERM. Read as
+    # Ctrl-C, it ends the command a tick waits on through `process_group.run`, which
+    # stops that command's whole group: nothing the heartbeat started runs on after it.
+    import signal
+
+    def _terminate(*_args) -> None:
+        raise KeyboardInterrupt
+
+    previous_term = None
+    with contextlib.suppress(ValueError):  # not the main thread: leave signals alone
+        previous_term = signal.signal(signal.SIGTERM, _terminate)
     try:
         daemon.write_pid_file("watch")
         if not detached:
             tee = open(daemon.log_path("watch"), "a", encoding="utf-8")  # noqa: SIM115
-        return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee)
+        return _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee, mono)
     finally:
+        if previous_term is not None:
+            signal.signal(signal.SIGTERM, previous_term)
         if tee is not None:
             tee.close()
         if daemon.running_pid("watch") == me:
@@ -2144,7 +2589,7 @@ def pr_recheck_seconds() -> float:
         return DEFAULT_PR_RECHECK_SECONDS
 
 
-def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int:
+def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee, mono=None) -> int:
     conn = init_db()
     newest = max_event_id(conn)
     # A first heartbeat reports the current state, not the whole event history; a
@@ -2170,6 +2615,16 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
     looks = None if once else ForgeLooks(recheck=pr_recheck_seconds(), tick_interval=interval)
     if looks is not None:
         looks.said = standing_said
+    mono = mono or time.monotonic
+    # The wall time of the tick under way: the clock is read once a tick (a test's
+    # clock advances on every read), and the real one is read when it is not given.
+    now: list[datetime | None] = [None]
+
+    def wall() -> float:
+        return now[0].timestamp() if now[0] is not None else time.time()
+
+    # A look records no tick: only the heartbeat's ticks say it is alive.
+    steps = None if once else TickSteps(interval=interval, mono=mono, wall=wall)
 
     def emit(snapshot: dict[str, Any], text: str) -> None:
         line = json.dumps(snapshot, default=str) if as_json else text
@@ -2179,19 +2634,33 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
                 stream.flush()
 
     while True:
+        now[0] = clock() if clock else None
+        if steps is not None:
+            steps.start()
+            # The machine's sleep is looked for first, so this tick's health already
+            # counts a worker's silence from the wake, and says the sleep once.
+            steps("noticing whether the machine slept")
+            with contextlib.suppress(sqlite3.Error):
+                awake.note(conn, by="heartbeat", wall=wall(), mono=mono())
         # A forge read the tick waits on gets 30 s, not the door's 300: a pull
         # request it could not read is looked at again at the next re-check, and a
         # tick that waits five minutes on one read is a heartbeat that is not ticking.
-        with git_door.forge_reads_within(git_door.FORGE_READ_SECONDS):
+        progress = (
+            process_group.progress(steps.mark) if steps is not None else contextlib.nullcontext()
+        )
+        with git_door.forge_reads_within(git_door.FORGE_READ_SECONDS), progress:
             snapshot = tick(
                 conn,
                 since_event_id=since,
                 previous_prs=previous,
                 settled_prs=settled,
-                now=clock() if clock else None,
+                now=now[0],
                 announce=not once,
                 looks=looks,
+                step=steps,
             )
+        if steps is not None:
+            steps("pacing and saying the line")
         since = snapshot["last_event_id"]
         previous = pr_index(snapshot["prs"])
         settled = settled_index(settled, snapshot["prs"])
@@ -2238,4 +2707,10 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee) -> int
         # Only after the line is out is its news counted as said.
         _write_cursor(since)
         _write_said(standing_said, usage)
+        if steps is not None:
+            # Recorded quiet or not, so a quiet heartbeat is never taken for a hung one.
+            took = steps.finish()
+            slow = steps.slow_line(took)
+            if slow:
+                emit({"at": snapshot["at"], "slow_tick": slow}, f"TEAM {_when(snapshot)} — {slow}")
         sleep(interval)
