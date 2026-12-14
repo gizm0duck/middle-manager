@@ -14,7 +14,7 @@ import os
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from middle_manager import decisions, git_door, lifecycle, process_group
 from middle_manager.config import ConfigError, load_config
@@ -85,6 +85,14 @@ class _Execution:
     task_id: int | None
     #: Set once the execution has a runner thread; until then it is pending.
     bound: bool = False
+
+
+@dataclass
+class _SteerLock:
+    """One task's steer-delivery lock, and how many deliveries hold or wait for it."""
+
+    lock: threading.RLock = field(default_factory=threading.RLock)
+    users: int = 0
 
 
 def _adapter_for(provider: str):
@@ -441,10 +449,16 @@ class Supervisor:
         self._side_threads: list[threading.Thread] = []
         #: Runner rows already reported as stuck finishing, so it is said once.
         self._stuck_said: set[str] = set()
-        #: Held while queued steers are read and launched, so two deliveries of
-        #: the same queue (a turn's end, a retry, a steer that found no turn) never
-        #: both read it before either launch names what it carried.
-        self._steer_delivery = threading.RLock()
+        #: One lock per task, held while that task's queued steers are read and
+        #: launched, so two deliveries of the same queue (a turn's end, a retry, a
+        #: steer that found no turn) never both read it before either launch names
+        #: what it carried. Another task's delivery never waits on it: a resume that
+        #: leases and fetches for one task once held a steer for every other task
+        #: for minutes. A task's entry lives only while a delivery for it is in
+        #: flight (see `_steer_delivery`), so the map never outgrows the deliveries
+        #: running at once.
+        self._steer_locks: dict[int, _SteerLock] = {}
+        self._steer_locks_guard = threading.Lock()
 
     # ------------------------------------------------------------------ #
     # Dispatch
@@ -2460,8 +2474,29 @@ class Supervisor:
         conn = init_db()
         self._deliver_pending_steers(conn, spec.task_id, spec.run_id)
 
+    @contextlib.contextmanager
+    def _steer_delivery(self, task_id: int):
+        """Hold ``task_id``'s steer-delivery lock; no other task's delivery waits on it.
+
+        The entry is made by the first delivery for the task and dropped by the
+        last one to leave, so a task with nothing being delivered holds nothing.
+        """
+        with self._steer_locks_guard:
+            entry = self._steer_locks.get(task_id)
+            if entry is None:
+                entry = self._steer_locks[task_id] = _SteerLock()
+            entry.users += 1
+        try:
+            with entry.lock:
+                yield
+        finally:
+            with self._steer_locks_guard:
+                entry.users -= 1
+                if entry.users == 0:
+                    del self._steer_locks[task_id]
+
     def _deliver_pending_steers(self, conn, task_id: int, run_id: int | None) -> dict | None:
-        with self._steer_delivery:
+        with self._steer_delivery(task_id):
             return self._deliver_pending_steers_locked(conn, task_id, run_id)
 
     def _deliver_if_no_turn(self, conn, task_id: int) -> dict | None:
@@ -2472,7 +2507,7 @@ class Supervisor:
         read and the steer's write; then nobody would send it. So the queue is
         looked at again once the steer is written.
         """
-        with self._steer_delivery:
+        with self._steer_delivery(task_id):
             task = store.get_task(conn, task_id)
             if task is None or task["status"] in lifecycle.TERMINAL_STATUSES:
                 return None
