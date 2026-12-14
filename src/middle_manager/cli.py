@@ -2267,7 +2267,8 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 else f"cleared run/watch.pid; pid {pid} was not signalled"
             )
             return 0
-        found = daemon.stop("watch")
+        # Long enough for the heartbeat to stop the tool groups it started first.
+        found = daemon.stop("watch", grace=watch.REPLACE_GRACE_SECONDS)
         if found.pid:
             print(f"watch stopped (pid {found.pid})")
         elif found.unproven is None:

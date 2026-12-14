@@ -39,6 +39,7 @@ Prefer the reversible repair over stopping to ask.
 - **Heartbeat missing or hung** → `mm status`, `mm health` and `mm doctor` say
   `heartbeat: NOT RUNNING` while work waits, or `alive but no tick for N intervals`
   with its pid and step; `mm watch --detach` starts one, or replaces the hung one.
+  A heartbeat "in a slow tick" is working inside its limits: leave it running.
 - **A command hangs or a path clearly isn't working** → stop it and take the better
   route (the right script or skill) instead of waiting it out. A frozen turn is a
   bug, not patience.

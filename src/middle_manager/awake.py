@@ -25,7 +25,10 @@ process; a sleep while neither ran is recorded by the first pass after, as long
 as the pair is recent enough in awake time to place the wake
 (:data:`PLACEABLE_AWAKE_SECONDS`). A wall clock set backwards is not a sleep, and
 a monotonic clock that went backwards means the machine restarted: the pair is
-taken afresh and nothing is recorded.
+taken afresh and nothing is recorded. A wall clock stepped forward by more than
+a minute (set by hand, or a large network time correction) reads as a sleep of
+that step: there is no telling the two apart from these clocks, and the cost is
+one line and a quiet clock started again early.
 """
 
 from __future__ import annotations

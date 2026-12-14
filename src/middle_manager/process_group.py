@@ -40,7 +40,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 #: How long a cut group has, after SIGTERM, before SIGKILL. git's own cleanup on
 #: SIGTERM (removing its lock and temp files) takes milliseconds, and ssh and
@@ -243,6 +243,41 @@ def stop_running(*, last: bool = False) -> list[dict[str, object]]:
     return stopped
 
 
+#: Told of each command :func:`run` starts and ends, while one is set (:func:`progress`):
+#: ``(argv, timeout)`` as it starts, ``(None, None)`` once it has ended. The heartbeat
+#: sets it, so its tick record carries the limit of the call it waits on (watch.py).
+_PROGRESS: Callable[[Sequence[str] | None, float | None], None] | None = None
+
+
+@contextlib.contextmanager
+def progress(hook: Callable[[Sequence[str] | None, float | None], None]) -> Iterator[None]:
+    """Tell ``hook`` of every command :func:`run` starts and ends inside the block."""
+    global _PROGRESS
+    before, _PROGRESS = _PROGRESS, hook
+    try:
+        yield
+    finally:
+        _PROGRESS = before
+
+
+@contextlib.contextmanager
+def marked(argv: Sequence[str], timeout: float) -> Iterator[None]:
+    """Tell the :func:`progress` hook, if any, that ``argv`` runs under ``timeout`` now.
+
+    A hook that fails is ignored: telling never stops a command.
+    """
+    hook = _PROGRESS
+    if hook is not None:
+        with contextlib.suppress(Exception):
+            hook(list(argv), float(timeout))
+    try:
+        yield
+    finally:
+        if hook is not None:
+            with contextlib.suppress(Exception):
+                hook(None, None)
+
+
 def no_prompt_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """``env`` (or this process's) with ``GIT_TERMINAL_PROMPT=0`` unless it sets it."""
     out = dict(os.environ if env is None else env)
@@ -273,6 +308,22 @@ def run(
     """
     if closed():
         raise NotStarted(list(argv))
+    with marked(argv, timeout):
+        return _run(argv, timeout, cwd, env, input, text, errors, capture_output, check)
+
+
+def _run(
+    argv: Sequence[str],
+    timeout: float,
+    cwd: str | os.PathLike | None,
+    env: Mapping[str, str] | None,
+    input: str | bytes | None,
+    text: bool,
+    errors: str | None,
+    capture_output: bool,
+    check: bool,
+) -> subprocess.CompletedProcess:
+    """:func:`run`'s start and wait, once the start is told to the progress hook."""
     pipe = subprocess.PIPE if capture_output else None
     proc = subprocess.Popen(
         list(argv),

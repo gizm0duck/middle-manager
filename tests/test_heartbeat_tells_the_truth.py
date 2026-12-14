@@ -20,6 +20,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -259,20 +260,138 @@ def _old_tick(pid: int, *, intervals: float, step: str | None = None) -> None:
         steps(step)
 
 
-def test_staleness_is_three_intervals_of_awake_time(conn) -> None:
-    steps = watch.TickSteps(interval=300, mono=lambda: 1000.0, wall=lambda: _ts(DOZE))
-    steps.start()
-    steps.finish()
-    assert watch.staleness(os.getpid(), mono=1000.0 + 2.9 * 300) is None
-    stale = watch.staleness(os.getpid(), mono=1000.0 + 3 * 300)
-    assert stale is not None and stale["intervals"] == 3
-    assert watch.describe_stale(stale) == (
-        f"alive but no tick for 3 intervals (pid {os.getpid()}; 15 min awake since its "
+def test_between_ticks_a_heartbeat_is_stale_past_its_window(conn) -> None:
+    """(c) No tick under way: stale at max(3 intervals, an interval and a minute)."""
+    for interval, window in ((300, 900), (10, 70)):
+        steps = watch.TickSteps(interval=interval, mono=lambda: 1000.0, wall=lambda: _ts(DOZE))
+        steps.start()
+        steps.finish()
+        assert watch.between_ticks_window(interval) == window
+        assert watch.staleness(os.getpid(), mono=1000.0 + window - 1) is None
+        stale = watch.staleness(os.getpid(), mono=1000.0 + window)
+        assert stale is not None and stale["intervals"] == window // interval
+    assert watch.describe_stale(watch.staleness(os.getpid(), mono=1000.0 + 900)) == (
+        f"alive but no tick for 90 intervals (pid {os.getpid()}; 15 min awake since its "
         "last tick at 02:23 UTC)"
     )
     # Another process's record says nothing about this one; nor does one from before a restart.
     assert watch.staleness(os.getpid() + 1, mono=1000.0 + 9 * 300) is None
     assert watch.staleness(os.getpid(), mono=10.0) is None
+
+
+def test_in_a_tick_only_progress_older_than_its_limit_and_grace_is_stale(conn) -> None:
+    """(b) In a tick, hung is no progress past the limit the newest mark runs under."""
+    clock = {"mono": 1000.0}
+    steps = watch.TickSteps(interval=10, mono=lambda: clock["mono"], wall=lambda: _ts(DOZE))
+    steps.start()
+    steps("asking the forge about pull requests")
+    steps.mark(["/usr/local/bin/gh", "api", "graphql"], watch.GH_TIMEOUT_SECONDS)
+    allowed = watch.GH_TIMEOUT_SECONDS + watch.CUT_GRACE_SECONDS + watch.IN_TICK_MARGIN_SECONDS
+    # Many intervals into the tick, inside the call's limit: slow, not hung.
+    assert watch.staleness(os.getpid(), mono=1000.0 + allowed) is None
+    slow = watch.slow_tick(os.getpid(), mono=1000.0 + allowed)
+    assert slow is not None and slow["step"] == "asking the forge about pull requests"
+    stale = watch.staleness(os.getpid(), mono=1000.0 + allowed + 1)
+    assert stale is not None
+    assert (stale["step"], stale["call"], stale["limit_seconds"]) == (
+        "asking the forge about pull requests",
+        "gh api",
+        30,
+    )
+    assert 'no progress for 1 min in step "asking the forge about pull requests" (gh api, ' in (
+        watch.describe_stale(stale)
+    )
+    # The call ended: what follows runs under the longest limit any call of a tick has.
+    clock["mono"] = 1020.0
+    steps.mark(None, None)
+    longest = (
+        watch.LONGEST_TICK_CALL_SECONDS + watch.CUT_GRACE_SECONDS + watch.IN_TICK_MARGIN_SECONDS
+    )
+    assert watch.staleness(os.getpid(), mono=1020.0 + longest) is None
+    assert watch.staleness(os.getpid(), mono=1020.0 + longest + 1) is not None
+
+
+def test_the_longest_limit_is_the_longest_of_the_limits_a_tick_calls_under() -> None:
+    """(d) A longer limit added to a tick's calls later fails here, not in a hung heartbeat."""
+    limits = watch.tick_call_limits()
+    assert max(limits.values()) == watch.LONGEST_TICK_CALL_SECONDS
+    assert watch.REPLACE_GRACE_SECONDS > watch.CUT_GRACE_SECONDS  # its tools stop first
+
+
+def test_process_group_tells_the_heartbeat_each_call_and_its_limit(conn) -> None:
+    from middle_manager import process_group
+
+    told: list[tuple] = []
+    with process_group.progress(lambda argv, limit: told.append((argv, limit))):
+        process_group.run(["true"], timeout=7)
+    process_group.run(["true"], timeout=7)  # outside the block: nobody is told
+    assert told == [(["true"], 7.0), (None, None)]
+
+
+def _five_repositories(conn, tmp_path: Path) -> None:
+    for n in range(5):
+        _a_branch_the_forge_is_asked_about(conn, tmp_path, name=f"widgets-{n}")
+
+
+def test_a_slow_forge_inside_its_limits_is_never_stale_and_never_replaced(
+    conn, tmp_path, monkeypatch, capsys
+) -> None:
+    """(a) Interval 10 s, five repositories answering in 25 s each: a 125 s tick that
+    is working the whole time is never called hung, `--detach` says it runs, and the
+    `--follow` that starts it replaces nothing."""
+    from middle_manager import process_group
+
+    _five_repositories(conn, tmp_path)
+    clock = {"mono": 5000.0, "sleeps": 0}
+    monkeypatch.setattr(watch, "_mono", lambda: clock["mono"])
+    monkeypatch.setattr(daemon, "stop", lambda *a, **k: pytest.fail("a slow heartbeat was stopped"))
+    args = cli.build_parser().parse_args(["watch", "--detach"])
+    lines: list[str] = []
+    asked: list[int] = []
+
+    def slow_gh(argv, cwd=None):
+        with process_group.marked(["gh", *argv[:1]], watch.GH_TIMEOUT_SECONDS):
+            for _ in range(5):
+                clock["mono"] += 5.0
+                assert watch.staleness(os.getpid()) is None
+                lines.append(watch.heartbeat_line(busy=True))
+        asked.append(1)
+        assert watch.staleness(os.getpid()) is None
+        if len(asked) == 3:
+            assert cli._detach_watch(args) == 0
+            assert f"a watch is already running (pid {os.getpid()})" in capsys.readouterr().out
+            follow = io.StringIO()
+            assert cli._follow_watch(args, sleep=lambda s: None, out=follow, polls=1) == 0
+            assert "replaced" not in follow.getvalue()
+        return (watch.NO_TOOL, "")
+
+    def sleep(seconds: float) -> None:
+        clock["sleeps"] += 1
+        clock["mono"] += seconds
+        assert watch.staleness(os.getpid()) is None
+        if clock["sleeps"] >= 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(watch, "_run_gh", slow_gh)
+    out = io.StringIO()
+    with pytest.raises(KeyboardInterrupt):
+        watch.run(interval=10, out=out, sleep=sleep, mono=lambda: clock["mono"])
+    assert len(asked) == 5
+    assert all("replaces it" not in line and "no tick" not in line for line in lines)
+    assert any("in a slow tick" in line and "it is not hung" in line for line in lines)
+    assert "slow tick: this tick took 2 min 5 s, over its 10 s interval" in out.getvalue()
+
+
+def test_a_look_counts_a_sleep_no_pass_has_recorded_yet(conn) -> None:
+    """`mm watch --once` reads the clocks itself, so it passes the monotonic read on too."""
+    _in_flight(conn, heard=datetime.now(UTC) - timedelta(hours=6))
+    wall, mono = awake.clocks()
+    awake.pair_path().parent.mkdir(parents=True, exist_ok=True)
+    awake.pair_path().write_text(
+        json.dumps({"wall": wall - 6 * 3600 - 60, "mono": mono - 60}), encoding="utf-8"
+    )
+    (entry,) = watch.tick(conn, announce=False)["in_flight"]
+    assert entry["verdict"] == "alive"
 
 
 def test_a_quiet_heartbeat_is_not_reported(conn) -> None:
@@ -370,27 +489,48 @@ def test_with_no_heartbeat_and_work_in_flight_each_command_says_so_loudly(conn, 
 #: A heartbeat in a process of its own, whose monotonic clock reads 1000 s behind, so
 #: its first tick already reads as old: nothing here waits for intervals to pass.
 HEARTBEAT = """
-import sys, threading, time
-from middle_manager import watch
+import sys, time
+from middle_manager import companions, watch
 watch.supervisor_down = lambda: None
-if sys.argv[1] == "forge-never-answers":
-    watch._run_gh = lambda args, cwd=None: threading.Event().wait() or (127, "")
-else:
+if sys.argv[1] == "answers":
     watch._run_gh = lambda args, cwd=None: (127, "")
+else:  # the real seam, with a stand-in `gh` that never answers
+    companions.companion_bin = lambda name: sys.argv[1]
 real = time.monotonic
 watch.run(interval=300, mono=lambda: real() - 1000)
 """
 
 
+def _never_answers(tmp_path: Path) -> tuple[Path, Path]:
+    """A stand-in `gh` that writes its pid and never answers, and where it writes it."""
+    pid_file = tmp_path / "gh.pid"
+    tool = tmp_path / "bin" / "gh"
+    tool.parent.mkdir(parents=True)
+    tool.write_text(f"#!/bin/sh\necho $$ > {pid_file}\nexec sleep 600\n", encoding="utf-8")
+    tool.chmod(0o755)
+    return tool, pid_file
+
+
+def _gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
 def _start_heartbeat(mm_home: Path, case: str) -> subprocess.Popen:
     env = dict(os.environ, MM_HOME=str(mm_home), PYTHONPATH=_SRC)
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         [sys.executable, "-c", HEARTBEAT, case],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    # Reaped as it exits, as a detached heartbeat is: a zombie still answers signal 0.
+    threading.Thread(target=proc.wait, daemon=True).start()
+    return proc
 
 
 def _until(predicate, what: str, timeout: float = 20.0) -> None:
@@ -402,26 +542,26 @@ def _until(predicate, what: str, timeout: float = 20.0) -> None:
     raise AssertionError(f"timed out waiting for {what}")
 
 
-def _a_branch_the_forge_is_asked_about(conn, tmp_path: Path) -> None:
-    clone = tmp_path / "clones" / "widgets"
+def _a_branch_the_forge_is_asked_about(conn, tmp_path: Path, name: str = "widgets") -> None:
+    clone = tmp_path / "clones" / name
     clone.mkdir(parents=True)
     repo_id = store.add_repo(
         conn,
-        name="widgets",
-        origin="https://example.com/acmecorp/widgets.git",
+        name=name,
+        origin=f"https://example.com/acmecorp/{name}.git",
         local_path=str(clone),
         default_branch="main",
         base_sha=None,
     )
     run_id = store.create_run(conn, "ship it")
-    task_id = store.add_task(conn, run_id=run_id, title="widgets", repo_id=repo_id)
-    worktree = tmp_path / "wt" / "widgets"
+    task_id = store.add_task(conn, run_id=run_id, title=name, repo_id=repo_id)
+    worktree = tmp_path / "wt" / name
     worktree.mkdir(parents=True)
-    store.update_task_fields(conn, task_id, branch="mm/widgets", worktree_path=str(worktree))
+    store.update_task_fields(conn, task_id, branch=f"mm/{name}", worktree_path=str(worktree))
     store.set_task_status(conn, task_id, "delivered")
 
 
-def _detach_replaces(proc: subprocess.Popen, monkeypatch, capsys) -> str:
+def _detach_replaces(proc: subprocess.Popen, monkeypatch, capsys, *, grace: float) -> str:
     started: list[str] = []
 
     def detach(name, body):
@@ -429,7 +569,7 @@ def _detach_replaces(proc: subprocess.Popen, monkeypatch, capsys) -> str:
         return 4343, daemon.log_path(name)
 
     monkeypatch.setattr(daemon, "detach", detach)
-    monkeypatch.setattr(watch, "REPLACE_GRACE_SECONDS", 0.5)
+    monkeypatch.setattr(watch, "REPLACE_GRACE_SECONDS", grace)
     args = cli.build_parser().parse_args(["watch", "--detach"])
     assert cli._detach_watch(args) == 0
     proc.wait(timeout=20)
@@ -442,22 +582,20 @@ def test_a_heartbeat_stuck_on_a_forge_that_never_answers_is_named_and_replaced(
     conn, mm_home, tmp_path, monkeypatch, capsys
 ) -> None:
     _a_branch_the_forge_is_asked_about(conn, tmp_path)
-    proc = _start_heartbeat(mm_home, "forge-never-answers")
+    tool, pid_file = _never_answers(tmp_path)
+    proc = _start_heartbeat(mm_home, str(tool))
     try:
-        _until(
-            lambda: (
-                (watch.read_tick_record() or {}).get("current", {}).get("step")
-                == "asking the forge about pull requests"
-            ),
-            "the heartbeat to be inside its forge read",
-        )
+        _until(lambda: pid_file.exists() and pid_file.read_text().strip(), "the forge call")
+        gh = int(pid_file.read_text())
         line = watch.heartbeat_line(busy=False)
         assert f"heartbeat: alive but no tick for 3 intervals (pid {proc.pid};" in line
         assert "it has not finished a tick" in line
-        assert 'in step "asking the forge about pull requests"' in line
-        out = _detach_replaces(proc, monkeypatch, capsys)
+        assert 'in step "asking the forge about pull requests" (gh api, limited to 30 s)' in line
+        out = _detach_replaces(proc, monkeypatch, capsys, grace=watch.REPLACE_GRACE_SECONDS)
         assert f"replaced the heartbeat: pid {proc.pid} was alive but no tick for 3" in out
         assert "watch started detached (pid 4343)" in out
+        # The heartbeat stopped the tool group it started, so nothing runs on after it.
+        _until(lambda: _gone(gh), "the stand-in forge's group to be stopped", timeout=10)
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -476,7 +614,7 @@ def test_a_stopped_heartbeat_process_is_named_and_replaced(
         os.kill(proc.pid, signal.SIGSTOP)
         line = watch.heartbeat_line(busy=True)
         assert f"heartbeat: alive but no tick for 3 intervals (pid {proc.pid};" in line
-        out = _detach_replaces(proc, monkeypatch, capsys)
+        out = _detach_replaces(proc, monkeypatch, capsys, grace=0.5)
         assert f"replaced the heartbeat: pid {proc.pid} was alive but no tick" in out
     finally:
         if proc.poll() is None:
