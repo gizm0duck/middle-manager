@@ -2427,14 +2427,19 @@ def branch_motions(
     Read from the last look (``merge_card.observed``: state, ci, checked_at) and the
     delivery event, never from the forge. A branch is in motion when:
 
+    - it was delivered within :data:`FIRST_LOOK_OWED_SECONDS` and no look has been
+      taken since that delivery (none at all, or only one older than it: a follow-up
+      delivered to an open pull request starts a new run the old look never saw).
+      This is asked before the old look's state is read;
     - it was seen merged and the merge is not on the record, unless a tick has
       already said it cannot record it (a ``merged_unchecked_head`` event: the head
       that merged was never reviewed, so a person records it);
-    - it was last seen open with its checks still running (``ci`` is ``pending``);
-    - it was delivered within :data:`FIRST_LOOK_OWED_SECONDS` and no look has seen
-      it yet.
+    - it was last seen open with its checks still running: ``ci`` is ``pending``, or
+      it is ``none`` or ``unknown`` while the delivery is within
+      :data:`FRESH_WINDOW_SECONDS` (checks a forge has not registered yet). Past that
+      window, a pull request with no checks waits on a person.
 
-    The last two hold only on a forge a tick can read: a repository whose remotes
+    All three hold only on a forge a tick can read: a repository whose remotes
     are all on this machine (``repos.has_no_forge``) is never asked. Everything else
     waits on a person: a pull request seen open with its checks finished, green or
     red, waits on its merge; one seen closed, on a close; an undelivered finished
@@ -2467,17 +2472,41 @@ def branch_motions(
         task_id = int(row["id"])
         seen = merge_card.observed(conn, task_id)
         state = str(seen.get("state") or "").upper()
+        ci = str(seen.get("ci") or "")
         motion: str | None = None
-        if state == "MERGED":
-            motion = None if row["refused"] else MOTION_MERGED
-        elif state == "OPEN":
-            motion = MOTION_CHECKS if str(seen.get("ci") or "") == "pending" else None
-        elif not seen.get("checked_at") and _recently_delivered(
-            row["delivered_at"], wall, FIRST_LOOK_OWED_SECONDS
+        if not _looked_since(seen.get("checked_at"), row["delivered_at"]) and (
+            _recently_delivered(row["delivered_at"], wall, FIRST_LOOK_OWED_SECONDS)
         ):
             motion = MOTION_FIRST_LOOK
+        elif state == "MERGED":
+            motion = None if row["refused"] else MOTION_MERGED
+        elif state == "OPEN" and (
+            ci == "pending"
+            or (ci in ("none", "unknown") and _recently_delivered(row["delivered_at"], wall))
+        ):
+            motion = MOTION_CHECKS
         motions[task_id] = motion if motion is not None and readable(row) else None
     return motions
+
+
+def _looked_since(checked_at: object, delivered_at: object) -> bool:
+    """Was a look taken at or after the delivery? No look is not; no delivery is any look."""
+    if not checked_at:
+        return False
+    if not delivered_at:
+        return True
+    try:
+        looked = datetime.fromisoformat(str(checked_at))
+        delivered = datetime.fromisoformat(str(delivered_at))
+    except ValueError:
+        return True  # unreadable: the look stands, as before a follow-up was known
+    if looked.tzinfo is None:
+        looked = looked.replace(tzinfo=UTC)
+    if delivered.tzinfo is None:
+        delivered = delivered.replace(tzinfo=UTC)
+    # A look is kept to the second (``record_observation``): one in the delivery's own
+    # second is after it.
+    return looked >= delivered.replace(microsecond=0)
 
 
 def unsettled_branches(conn: sqlite3.Connection, *, now: datetime | None = None) -> list[int]:

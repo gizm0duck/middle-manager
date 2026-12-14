@@ -63,9 +63,16 @@ def _needs_me_only(conn) -> None:
 
 
 def _delivered(
-    conn, branch: str, *, ago: timedelta, look: dict | None = None, repo_id: int | None = None
+    conn,
+    branch: str,
+    *,
+    ago: timedelta,
+    look: dict | None = None,
+    repo_id: int | None = None,
+    looked_ago: timedelta = timedelta(0),
 ) -> int:
-    """A task delivered ``ago`` with a pull request, and the heartbeat's last look at it."""
+    """A task delivered ``ago`` with a pull request, and the heartbeat's last look at it,
+    taken ``looked_ago``."""
     task_id = _task(conn, f"shipped {branch}", "delivered", branch=branch, days_ago=3)
     if repo_id is not None:
         store.update_task_fields(conn, task_id, repo_id=repo_id)
@@ -77,8 +84,22 @@ def _delivered(
     )
     conn.commit()
     if look is not None:
-        merge_card.record_observation(conn, task_id, {"pr": 7, **look})
+        merge_card.record_observation(
+            conn, task_id, {"pr": 7, **look}, now=datetime.now(UTC) - looked_ago
+        )
     return task_id
+
+
+def _deliver_again(conn, task_id: int, *, ago: timedelta) -> None:
+    """A follow-up turn delivered to the same pull request ``ago``."""
+    store.append_event(conn, kind="delivered", payload={"pr_exists": True}, task_id=task_id)
+    when = (datetime.now(UTC) - ago).isoformat()
+    conn.execute(
+        "UPDATE events SET created_at = ? WHERE id = (SELECT MAX(id) FROM events "
+        "WHERE task_id = ? AND kind = 'delivered')",
+        (when, task_id),
+    )
+    conn.commit()
 
 
 def _branch_waiting(conn) -> None:
@@ -238,6 +259,42 @@ def _delivered_a_month_ago_unseen(conn, tmp_path) -> None:
     _delivered(conn, "mm/old", ago=MONTH)
 
 
+# R1(a): checks a forge has not registered yet, seen on the first look after delivery.
+def _no_checks_yet(conn, tmp_path) -> None:
+    _delivered(conn, "mm/new", ago=timedelta(minutes=2), look={"state": "OPEN", "ci": "none"})
+
+
+def _checks_unknown_yet(conn, tmp_path) -> None:
+    _delivered(conn, "mm/new", ago=timedelta(minutes=2), look={"state": "OPEN", "ci": "unknown"})
+
+
+def _no_checks_past_the_window(conn, tmp_path) -> None:
+    _delivered(conn, "mm/new", ago=timedelta(minutes=31), look={"state": "OPEN", "ci": "none"})
+
+
+# R1(b): a follow-up delivered to an open pull request after its last look.
+def _delivered_again_after_a_green_look(conn, tmp_path) -> None:
+    task_id = _delivered(
+        conn,
+        "mm/follow-up",
+        ago=timedelta(days=3),
+        look={"state": "OPEN", "ci": "pass"},
+        looked_ago=timedelta(hours=2),
+    )
+    _deliver_again(conn, task_id, ago=HOUR)
+
+
+def _delivered_again_then_looked_at_green(conn, tmp_path) -> None:
+    _delivered_again_after_a_green_look(conn, tmp_path)
+    merge_card.record_observation(
+        conn, 1, {"pr": 7, "state": "OPEN", "ci": "pass"}, now=datetime.now(UTC)
+    )
+
+
+CHECKS_RUNNING = "1 pull request(s) with checks running"
+FIRST_LOOK = "1 branch(es) delivered in the last day, not yet looked at"
+
+
 @pytest.mark.parametrize(
     ("state", "duty"),
     [
@@ -260,6 +317,13 @@ def _delivered_a_month_ago_unseen(conn, tmp_path) -> None:
             id="delivered-an-hour-ago-unseen",
         ),
         pytest.param(_delivered_a_month_ago_unseen, None, id="delivered-a-month-ago-unseen"),
+        pytest.param(_no_checks_yet, CHECKS_RUNNING, id="2-min-after-delivery-ci-none"),
+        pytest.param(_checks_unknown_yet, CHECKS_RUNNING, id="2-min-after-delivery-ci-unknown"),
+        pytest.param(_no_checks_past_the_window, None, id="31-min-after-delivery-ci-none"),
+        pytest.param(_delivered_again_after_a_green_look, FIRST_LOOK, id="green-then-delivered"),
+        pytest.param(
+            _delivered_again_then_looked_at_green, None, id="green-delivered-then-looked-green"
+        ),
     ],
 )
 def test_a_branch_is_owed_a_tick_only_while_a_tick_can_still_move_it(
