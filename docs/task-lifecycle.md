@@ -445,7 +445,12 @@ again.
   pushing and judging the turn. A runner nobody here is finishing, whose process
   is gone, is marked `needs_recovery`, through the same compare-and-set as a
   turn's end, so a task closed, delivered or taken over meanwhile keeps its
-  status. Every git call at the end of a turn
+  status. The supervisor's own once-a-minute mark and a launch of the same task
+  happen in one order, under the lock admission takes: a resume admitted first
+  (still leasing, no runner row of its own yet) means the mark writes nothing,
+  and a resume whose checks straddled a mark written first is refused with "task
+  N was just marked for recovery ... Run `mm reconcile`, then `mm resume N`",
+  never started over it. Every git call at the end of a turn
   (commit, add, status, the worktree checks, the read of the task's branch on
   the forge, the shallow clone's fetch before a push, the push) gives up after
   5 minutes and reads as a failure; only the heartbeat's tick cuts its forge

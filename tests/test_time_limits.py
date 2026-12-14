@@ -1167,6 +1167,9 @@ def test_mm_health_learns_the_launches_in_progress_from_the_supervisors_ping(
     srv = SupervisorServer(socket_path=str(mm_home / "unused.sock"))
     srv.supervisor._executions["leasing"] = core._Execution(token="leasing", task_id=7)
     srv.supervisor._executions["running"] = core._Execution(token="running", task_id=8, bound=True)
+    # The ping reads a copy republished on every change, never the dict under the lock.
+    with srv.supervisor._lock:
+        srv.supervisor._publish_launching_locked()
     ping = srv._dispatch({"cmd": "ping"})
     assert ping["launching"] == [7]
 
