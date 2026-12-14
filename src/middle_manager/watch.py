@@ -34,6 +34,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -2241,15 +2242,52 @@ def describe_stale(stale: dict[str, Any]) -> str:
     return f"alive but no tick for {stale['intervals']} intervals ({'; '.join(detail)})"
 
 
-def heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
+@dataclass(frozen=True)
+class Owed:
+    """What this home's state owes the heartbeat's ticks (see :func:`ticks_owed`)."""
+
+    in_flight: bool = False
+    duties: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return self.in_flight or bool(self.duties)
+
+
+def ticks_owed(conn: sqlite3.Connection) -> Owed:
+    """Is anything owed a tick right now? The one test the line and the heartbeat share.
+
+    Owed is a worker in flight (only a tick records its finished turn or its death)
+    or a duty only a tick moves (:func:`duties`: a branch waiting to merge, a merge to
+    record, an approved plan with parts to start, a scheduled routine). A task that
+    waits on a person (``NEEDS_ME``) is owed nothing by itself: a tick cannot answer
+    it, and `mm status` lists it whether a heartbeat runs or not. When it has
+    something a tick moves, :func:`duties` names that.
+
+    `mm status`, `mm health` and `mm doctor` call it to decide whether a missing
+    heartbeat, or one nobody listens to, is said loudly; a heartbeat run with
+    ``--exit-when-idle`` calls it before it exits. So a state in which a running
+    heartbeat would exit as idle never reads as work waiting on a missing one.
+
+    It is not :func:`is_idle`, which asks whether a tick has anything to *say* and
+    keeps the heartbeat talking or quiet: that one is false for a day after a task
+    starts needing a person and true while a branch waits to merge with its checks
+    green, so it would count needs-me tasks and hide a duty.
+    """
+    marks = ",".join("?" for _ in board.IN_FLIGHT)
+    in_flight = conn.execute(
+        f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1", board.IN_FLIGHT
+    ).fetchone()
+    return Owed(in_flight=in_flight is not None, duties=tuple(duties(conn)))
+
+
+def heartbeat_line(*, owed: Owed) -> str:
     """Is the heartbeat running and ticking, and is anything listening to it?
 
-    Loud only when it matters. ``busy`` is workers in flight or waiting; ``duties``
-    is the work only a tick moves (:func:`duties`). Either makes a missing or hung
-    heartbeat a stall. With neither, a heartbeat that is not running is said
-    plainly: it pauses itself when idle, and nothing is missed. Every case without
-    a ticking heartbeat names `mm watch --detach`, which starts one (and replaces
-    one that has stopped ticking).
+    Loud only when something is owed a tick (:func:`ticks_owed`): then a missing or
+    hung heartbeat, or one nobody listens to, is a stall. Otherwise a heartbeat that
+    is not running is said plainly: nothing in flight or owed is missed. Every case
+    without a ticking heartbeat names `mm watch --detach`, which starts one (and
+    replaces one that has stopped ticking).
     """
     from middle_manager import daemon
 
@@ -2263,8 +2301,7 @@ def heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
         return f"heartbeat: unknown — {found.note()}{extra}"
     notes = "".join(f"; {n}" for n in (found.note(), listener.note()) if n)
     beat = found.pid
-    owed = busy or bool(duties)
-    why = f" ({'; '.join(duties)})" if duties and not busy else ""
+    why = f" ({'; '.join(owed.duties)})" if owed.duties and not owed.in_flight else ""
     fix = "arm `mm watch --follow` in your harness so its ticks wake you"
     if beat is None:
         if listener.pid is not None:
@@ -2299,12 +2336,9 @@ def heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
 
 
 def heartbeat_report(conn: sqlite3.Connection) -> str:
-    """:func:`heartbeat_line` for this home's state: what `mm health` and `mm doctor` say."""
-    marks = ",".join("?" for _ in (*board.IN_FLIGHT, *NEEDS_ME))
-    busy = conn.execute(
-        f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1", (*board.IN_FLIGHT, *NEEDS_ME)
-    ).fetchone()
-    return heartbeat_line(busy=busy is not None, duties=duties(conn))
+    """:func:`heartbeat_line` for this home's state: what `mm status`, `mm health` and `mm
+    doctor` say."""
+    return heartbeat_line(owed=ticks_owed(conn))
 
 
 def _read_cursor() -> int | None:
@@ -2452,7 +2486,8 @@ def run(
     own. The process stays alive through all of it, deliberately: the manager
     runs this under a persistent monitor, and a silent process keeps that monitor
     armed with nothing to re-arm. ``--exit-when-idle`` is the opt-out for scripts
-    that want a process that ends.
+    that want a process that ends; it ends only when nothing is owed a tick
+    (:func:`ticks_owed`).
 
     A long-running watch is the only one for its ``MM_HOME`` (``acquire_owner_lock``;
     ``detached`` when the detached launcher already took it and its stdout is the
@@ -2686,7 +2721,9 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee, mono=N
             emit(snapshot, line)
             return 0
         idle_ticks = idle_ticks + 1 if snapshot["idle"] else 0
-        if idle_ticks >= 2 and exit_when_idle:
+        # Quiet is not done: a duty only a tick moves keeps a script's heartbeat
+        # running, by the same test that makes its absence loud.
+        if idle_ticks >= 2 and exit_when_idle and not ticks_owed(conn):
             emit(
                 snapshot,
                 f"TEAM {_when(snapshot)} — {_idle_words(snapshot)}; watch exiting "

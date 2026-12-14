@@ -2963,13 +2963,6 @@ def _status_app_line(ping: dict | None) -> str:
     return f"app:     not running ({ping.get('app_error') or 'it did not start'})"
 
 
-def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
-    """Is the heartbeat running and ticking, and is anything listening to it?"""
-    from middle_manager import watch
-
-    return watch.heartbeat_line(busy=busy, duties=duties)
-
-
 def _cmd_status_needs_me() -> int:
     """Every task waiting on the user, oldest wait first: the heartbeat names only a day's."""
     from datetime import UTC, datetime
@@ -3039,7 +3032,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(f"tasks:   {running} in flight, {waiting} waiting on me")
         from middle_manager import watch as _watch
 
-        print(_heartbeat_line(busy=bool(running or waiting), duties=_watch.duties(conn)))
+        print(_watch.heartbeat_report(conn))
         from middle_manager import awake
 
         slept = awake.recent_sleep_line(conn)
@@ -4368,7 +4361,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "for scripts: exit on the second idle tick instead of going quiet and "
-            "waiting for the team to have news again"
+            "waiting for the team to have news again, unless a worker is in flight or "
+            "a duty only a tick moves stands (a branch waiting to merge, say)"
         ),
     )
     watch_cmd.add_argument(
