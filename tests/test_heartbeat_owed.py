@@ -8,22 +8,31 @@ though a tick cannot answer one. An alarm that is always on teaches the reader t
 ignore it. Now one test, `watch.ticks_owed`, decides it: a worker in flight, or a
 duty only a tick moves (`watch.duties`). The line asks it, and a heartbeat run with
 `--exit-when-idle` asks it before it exits, so the two never disagree.
+
+Then the same home printed the loud line over 23 branches "waiting to merge": months-old
+deliveries whose pull requests had closed, or whose forge could not be read, and a
+finished branch never delivered. No tick could move any of them. A branch is a duty
+now only while it is in motion (`watch.branch_motions`), and the rest wait on a
+person: `mm health` names them in one plain line.
 """
 
 from __future__ import annotations
 
 import io
+import json
+import subprocess
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from middle_manager import cli, daemon, health, watch
+from conftest import make_git_repo
+from middle_manager import cli, daemon, health, merge_card, watch
 from middle_manager.setup import doctor
 from middle_manager.state import init_db, store
 
 PLAIN = "heartbeat: not running, and nothing is in flight, so nothing is missed"
 LOUD = "heartbeat: NOT RUNNING while work waits on its ticks"
-WAITING = "1 branch(es) waiting to merge"
+WAITING = "1 pull request(s) with checks running"
 
 
 @pytest.fixture
@@ -53,8 +62,27 @@ def _needs_me_only(conn) -> None:
     _task(conn, "a question for you", "blocked", days_ago=3)
 
 
+def _delivered(
+    conn, branch: str, *, ago: timedelta, look: dict | None = None, repo_id: int | None = None
+) -> int:
+    """A task delivered ``ago`` with a pull request, and the heartbeat's last look at it."""
+    task_id = _task(conn, f"shipped {branch}", "delivered", branch=branch, days_ago=3)
+    if repo_id is not None:
+        store.update_task_fields(conn, task_id, repo_id=repo_id)
+    store.append_event(conn, kind="delivered", payload={"pr_exists": True}, task_id=task_id)
+    when = (datetime.now(UTC) - ago).isoformat()
+    conn.execute(
+        "UPDATE events SET created_at = ? WHERE task_id = ? AND kind = 'delivered'",
+        (when, task_id),
+    )
+    conn.commit()
+    if look is not None:
+        merge_card.record_observation(conn, task_id, {"pr": 7, **look})
+    return task_id
+
+
 def _branch_waiting(conn) -> None:
-    _task(conn, "shipped", "delivered", branch="mm/landing", days_ago=3)
+    _delivered(conn, "mm/landing", ago=timedelta(days=3), look={"state": "OPEN", "ci": "pending"})
 
 
 def _in_flight(conn) -> None:
@@ -146,3 +174,150 @@ def test_the_heartbeat_exits_as_idle_exactly_when_its_absence_is_said_plainly(
     line = watch.heartbeat_report(conn)  # the heartbeat has ended: no pid is recorded
     assert exits is not owed
     assert (LOUD in line) is owed and (PLAIN in line) is not owed, line
+
+
+# --------------------------------------------------------------------------- #
+# Verdict 70: a branch owes a tick only while a tick can still move it
+# --------------------------------------------------------------------------- #
+
+HOUR, MONTH = timedelta(hours=1), timedelta(days=30)
+
+
+def _forge_less_repo(conn, tmp_path) -> int:
+    """A registration whose only remote is a checkout on this machine: no forge to ask."""
+    checkout = make_git_repo(tmp_path / "checkout")
+    clone = tmp_path / "clones" / "widgets"
+    clone.parent.mkdir(parents=True)
+    subprocess.run(["git", "clone", "-q", checkout, str(clone)], check=True, capture_output=True)
+    return store.add_repo(
+        conn,
+        name="widgets",
+        origin=checkout,
+        local_path=str(clone),
+        default_branch="main",
+        base_sha=None,
+        forge_url=None,
+    )
+
+
+def _unrecorded_merge(conn, tmp_path) -> None:
+    _delivered(conn, "mm/merged", ago=MONTH, look={"state": "MERGED", "ci": "none"})
+
+
+def _checks_running(conn, tmp_path) -> None:
+    _delivered(conn, "mm/running", ago=MONTH, look={"state": "OPEN", "ci": "pending"})
+
+
+def _open_green(conn, tmp_path) -> None:
+    _delivered(conn, "mm/green", ago=HOUR, look={"state": "OPEN", "ci": "pass"})
+
+
+def _open_red(conn, tmp_path) -> None:
+    _delivered(conn, "mm/red", ago=HOUR, look={"state": "OPEN", "ci": "fail"})
+
+
+def _closed(conn, tmp_path) -> None:
+    _delivered(conn, "mm/closed", ago=HOUR, look={"state": "CLOSED", "ci": "pass"})
+
+
+def _unreadable_forge(conn, tmp_path) -> None:
+    # In motion by its last look, but no tick can ask its forge again.
+    repo_id = _forge_less_repo(conn, tmp_path)
+    _delivered(conn, "mm/local", ago=HOUR, look={"state": "OPEN", "ci": "pending"}, repo_id=repo_id)
+
+
+def _undelivered_worker_done(conn, tmp_path) -> None:
+    _task(conn, "finished, never delivered", "worker_done", branch="mm/finished", days_ago=40)
+
+
+def _delivered_an_hour_ago_unseen(conn, tmp_path) -> None:
+    _delivered(conn, "mm/fresh", ago=HOUR)
+
+
+def _delivered_a_month_ago_unseen(conn, tmp_path) -> None:
+    _delivered(conn, "mm/old", ago=MONTH)
+
+
+@pytest.mark.parametrize(
+    ("state", "duty"),
+    [
+        pytest.param(
+            _unrecorded_merge,
+            "merged on the forge, not recorded in mm: task 1",
+            id="unrecorded-merge",
+        ),
+        pytest.param(
+            _checks_running, "1 pull request(s) with checks running", id="open-checks-running"
+        ),
+        pytest.param(_open_green, None, id="open-green"),
+        pytest.param(_open_red, None, id="open-red"),
+        pytest.param(_closed, None, id="closed"),
+        pytest.param(_unreadable_forge, None, id="unreadable-forge"),
+        pytest.param(_undelivered_worker_done, None, id="undelivered-worker-done"),
+        pytest.param(
+            _delivered_an_hour_ago_unseen,
+            "1 branch(es) delivered in the last day, not yet looked at",
+            id="delivered-an-hour-ago-unseen",
+        ),
+        pytest.param(_delivered_a_month_ago_unseen, None, id="delivered-a-month-ago-unseen"),
+    ],
+)
+def test_a_branch_is_owed_a_tick_only_while_a_tick_can_still_move_it(
+    conn, tmp_path, state, duty
+) -> None:
+    """Each tracked branch state: owed or not, the line loud or plain, and a heartbeat run
+    with `--exit-when-idle` staying or exiting, all by the one test. The forge does not
+    answer, so the last look is all any tick has."""
+    state(conn, tmp_path)
+    owed = duty is not None
+    assert watch.ticks_owed(conn) == watch.Owed(duties=(duty,) if owed else ())
+    assert watch.unsettled_branches(conn) == ([] if owed else [1])
+    exits = _exits_when_idle(conn)
+    line = watch.heartbeat_report(conn)
+    assert exits is not owed
+    assert (LOUD in line) is owed and (PLAIN in line) is not owed, line
+
+
+def test_health_names_the_branches_waiting_on_a_person_in_one_plain_line(conn, capsys) -> None:
+    """The 23 of verdict 70: no tick moves them, so the heartbeat's line stays plain, and
+    `mm health` says once how many wait, which, and how each is settled."""
+    closed = _delivered(conn, "mm/closed", ago=MONTH, look={"state": "CLOSED", "ci": "pass"})
+    green = _delivered(conn, "mm/green", ago=HOUR, look={"state": "OPEN", "ci": "pass"})
+    old = _delivered(conn, "mm/old", ago=MONTH)
+    finished = _task(conn, "never delivered", "worker_done", branch="mm/finished", days_ago=40)
+    assert not watch.ticks_owed(conn)
+
+    cli.main(["health"])
+    out = capsys.readouterr().out.splitlines()
+    assert any(PLAIN in line for line in out), out
+    said = [line for line in out if line.startswith("branches:")]
+    assert said == [
+        f"branches: 4 tracked branches wait on a person, not on a tick "
+        f"(t{closed}, t{green}, t{old}, t{finished}): settle each with "
+        "`mm deliver <id> --merged <sha>` once it has merged, or "
+        '`mm task close <id> --reason "..."`; a running heartbeat still asks the forge '
+        "about each"
+    ]
+    assert not any("NOT RUNNING" in line for line in out), out
+
+    # A branch in motion beside them makes the heartbeat's line loud, never this one.
+    _branch_waiting(conn)
+    cli.main(["health"])
+    out = capsys.readouterr().out.splitlines()
+    assert any(LOUD in line for line in out), out
+    assert [line for line in out if line.startswith("branches:")] == said
+
+    cli.main(["health", "--json"])
+    report = json.loads(capsys.readouterr().out)
+    assert report["branches_waiting_on_a_person"] == [closed, green, old, finished]
+
+
+def test_the_plain_line_names_the_oldest_and_counts_the_rest() -> None:
+    line = health.describe_unsettled(list(range(1, 14)))
+    assert line is not None
+    assert line.startswith(
+        "13 tracked branches wait on a person, not on a tick "
+        "(t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 and 3 more)"
+    ), line
+    assert health.describe_unsettled([5]).startswith("1 tracked branch waits on a person")
+    assert health.describe_unsettled([]) is None

@@ -189,17 +189,19 @@ def test_status_says_when_nothing_is_listening_while_work_is_in_flight(conn, mon
 
 
 def test_status_counts_work_only_a_tick_moves(conn, monkeypatch) -> None:
-    """D1: with no worker in flight, a branch waiting to merge still needs the tick that
-    records its merge; a silent heartbeat is a stall then too."""
+    """D1: with no worker in flight, a branch just delivered still needs the tick that
+    takes its first look; a silent heartbeat is a stall then too."""
     run_id = store.create_run(conn, "ship it")
     task_id = store.add_task(conn, run_id=run_id, title="delivered")
     store.update_task_fields(conn, task_id, branch="mm/landing")
+    store.append_event(conn, kind="delivered", payload={"pr_exists": True}, task_id=task_id)
     store.set_task_status(conn, task_id, "delivered")
-    assert watch.duties(conn) == ["1 branch(es) waiting to merge"]
+    first_look = "1 branch(es) delivered in the last day, not yet looked at"
+    assert watch.duties(conn) == [first_look]
 
     monkeypatch.setattr(daemon, "recorded", _proven("watch"))
     line = watch.heartbeat_line(owed=watch.ticks_owed(conn))
-    assert "nothing is listening to the heartbeat (1 branch(es) waiting to merge)" in line
+    assert f"nothing is listening to the heartbeat ({first_look})" in line
     assert "mm watch --follow" in line
 
 
@@ -360,7 +362,7 @@ def test_status_counts_only_what_a_tick_can_still_move(conn) -> None:
     open_pr = store.add_task(conn, run_id=run_id, title="open")
     store.update_task_fields(conn, open_pr, branch="mm/open")
     store.set_task_status(conn, open_pr, "delivered")
-    merge_card.record_observation(conn, open_pr, {"pr": 10, "state": "OPEN", "ci": "pass"})
+    merge_card.record_observation(conn, open_pr, {"pr": 10, "state": "OPEN", "ci": "pending"})
     conn.execute(
         "INSERT INTO plan_parts (plan_id, part, position, state, updated_at) "
         "VALUES (?, 'b', 1, 'waiting', ?)",
@@ -368,6 +370,6 @@ def test_status_counts_only_what_a_tick_can_still_move(conn) -> None:
     )
     conn.commit()
     assert watch.duties(conn) == [
-        "1 branch(es) waiting to merge",
+        "1 pull request(s) with checks running",
         "1 plan(s) with parts to start or finish",
     ]

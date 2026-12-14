@@ -206,7 +206,10 @@ def test_a_merge_at_a_head_nobody_reviewed_is_said_once_and_not_recorded(
     assert f"NOT RECORDED: task {task_id} PR #779" in line
     assert f"`mm deliver {task_id} --merged {MERGE}`" in line
     assert watch.is_idle(second) is False
-    assert any(f"task {task_id}" in duty for duty in watch.duties(conn))
+    # Said, it waits on a person, not on a tick: no longer a duty, and `mm status` and
+    # `mm health` say it on every look until it is recorded.
+    assert not any(f"task {task_id}" in duty for duty in watch.duties(conn))
+    assert any(f"task {task_id}" in said for said in watch.standing_unchecked_merges(conn))
 
 
 def test_a_merge_at_a_head_mms_own_update_made_is_recorded(home, tmp_path, monkeypatch):
@@ -1272,12 +1275,13 @@ def test_a_blocked_task_its_thread_is_about_to_answer_is_not_all_terminal(
         _settle(task_id)
 
 
-def test_the_quiet_line_names_a_merge_that_stands_not_recorded_and_a_script_waits_on_it(
+def test_the_quiet_line_names_a_merge_that_stands_not_recorded_and_a_script_exits_naming_it(
     home, tmp_path, monkeypatch
 ) -> None:
     """Verdict 31: the hourly pacing makes a tick with no reminder due idle, but the line
-    that says so must not claim plain "idle" while one stands; and a merge to record is
-    owed a tick, so `--exit-when-idle` does not exit while it stands."""
+    that says so must not claim plain "idle" while one stands. A merge the tick has said
+    it will not record waits on a person, not a tick (verdict 70), so `--exit-when-idle`
+    exits, and its exit line still names it."""
     conn = home
     monkeypatch.setattr(watch, "supervisor_down", lambda: None)
     task_id = _task(conn, tmp_path, "harness/standing", "delivered")
@@ -1297,16 +1301,11 @@ def test_the_quiet_line_names_a_merge_that_stands_not_recorded_and_a_script_wait
     assert quiet, out.getvalue()
     assert "idle; 1 merge stands not recorded, see `mm status`" in quiet[0], quiet[0]
 
-    # A merge to record is a duty (watch.ticks_owed), so a script's heartbeat does not
-    # exit while it stands: it goes quiet, and its quiet line still names it.
-    assert watch.ticks_owed(conn).duties == (
-        f"merged on the forge, not recorded in mm: task {task_id}",
-    )
+    # Said once as NOT RECORDED, it is no duty (watch.ticks_owed): a script's heartbeat
+    # exits, and its exit line still names it.
+    assert not watch.ticks_owed(conn)
     out = io.StringIO()
     naps.clear()
-    with pytest.raises(KeyboardInterrupt):
-        watch.run(interval=300, out=out, sleep=sleep, exit_when_idle=True)
-    lines = out.getvalue().splitlines()
-    assert not any("watch exiting" in line for line in lines), lines
-    quiet = [line for line in lines if "watch quiet" in line]
-    assert quiet and "idle; 1 merge stands not recorded, see `mm status`" in quiet[0], lines
+    assert watch.run(interval=300, out=out, sleep=sleep, exit_when_idle=True) == 0
+    last = out.getvalue().splitlines()[-1]
+    assert "idle; 1 merge stands not recorded, see `mm status`; watch exiting" in last, last
