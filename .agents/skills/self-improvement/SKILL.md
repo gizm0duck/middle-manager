@@ -33,7 +33,12 @@ Prefer the reversible repair over stopping to ask.
   (`mm supervisor start`, detached — never a harness background task), confirm with `mm supervisor status`.
 - **Half-alive runners or stuck tasks** → `mm health` to see who's dead, quiet, or
   planless; `mm reconcile` for dead runners; `mm task <id>` then steer/resume for the
-  quiet ones. Then continue.
+  quiet ones. Then continue. Silence is awake time: a machine that slept (`mm
+  status` and `mm health` show a sleep that ended in the last hour) makes no worker
+  quiet, so a wake is no reason to interrupt anyone.
+- **Heartbeat missing or hung** → `mm status`, `mm health` and `mm doctor` say
+  `heartbeat: NOT RUNNING` while work waits, or `alive but no tick for N intervals`
+  with its pid and step; `mm watch --detach` starts one, or replaces the hung one.
 - **A command hangs or a path clearly isn't working** → stop it and take the better
   route (the right script or skill) instead of waiting it out. A frozen turn is a
   bug, not patience.

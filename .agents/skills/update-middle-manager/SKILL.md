@@ -59,7 +59,8 @@ Stop all three, with the code you are about to replace:
 
 1. The listener: end the `mm watch --follow` you armed as your harness background
    monitor (its harness task). `mm status` must no longer say "listener armed".
-2. The heartbeat: `mm watch --stop`. `mm status` must say `heartbeat: not running`.
+2. The heartbeat: `mm watch --stop`. `mm status` must say the heartbeat is not
+   running (`heartbeat: not running`, or `heartbeat: NOT RUNNING` while work waits).
 3. The supervisor: `mm supervisor stop`. `mm supervisor status` must say no
    supervisor. The Command Center runs inside the supervisor, so this stops it
    too. An app started on its own with `mm app serve` is not the supervisor's:

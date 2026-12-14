@@ -6,7 +6,8 @@ in-flight task without a model call:
 
 - ``alive``  — process up and it spoke within the quiet threshold;
 - ``quiet``  — process up but silent for longer than the threshold (probably stuck:
-  a hung tool, a wedged prompt, a worker waiting on something nobody will give it);
+  a hung tool, a wedged prompt, a worker waiting on something nobody will give it).
+  Silence is awake time: a machine's sleep is not silence (see ``awake.py``);
 - ``dead``   — no live runner process for an in-flight task (crash, kill, machine
   restart) — ``mm reconcile`` turns this into ``needs_recovery``.
 
@@ -387,11 +388,23 @@ def check(
     *,
     quiet_after: timedelta | None = None,
     now: datetime | None = None,
+    mono: float | None = None,
 ) -> list[dict[str, Any]]:
-    """One health entry per in-flight task, oldest silence first."""
+    """One health entry per in-flight task, oldest silence first.
+
+    Silence is awake time: it is counted from the later of the worker's last event
+    and the machine's last wake (``awake.last_wake``), so a sleep never makes a
+    worker quiet. ``mono`` is the monotonic clock read with ``now``; read here when
+    ``now`` is not given, it lets a sleep no pass has recorded yet count as well.
+    """
+    from middle_manager import awake
+
     conn = conn or init_db()
     quiet_after = quiet_after or timedelta(minutes=DEFAULT_QUIET_MINUTES)
-    now = now or datetime.now(UTC)
+    if now is None:
+        wall, mono = awake.clocks()
+        now = datetime.fromtimestamp(wall, UTC)
+    woke = awake.last_wake(conn, now=now, mono=mono)
     repos = {r["id"]: r["name"] for r in store.list_repos(conn)}
     marks = ",".join("?" for _ in IN_FLIGHT)
     rows = conn.execute(
@@ -404,7 +417,8 @@ def check(
         pid = runner["pid"] if runner else None
         alive = _pid_alive(pid)
         heard = last_heard(conn, task["id"])
-        silent = (now - heard) if heard else None
+        since = max(heard, woke) if heard and woke else heard
+        silent = max(now - since, timedelta(0)) if since else None
         finishing = store.finishing_since(runner, now=now)
         if finishing is not None:
             # The worker exited and its runner is recording the turn (commit,
@@ -427,7 +441,7 @@ def check(
                 "pid": pid,
                 "process_alive": alive,
                 "last_heard": heard.isoformat(timespec="seconds") if heard else None,
-                "silent_seconds": int(silent.total_seconds()) if silent else None,
+                "silent_seconds": int(silent.total_seconds()) if silent is not None else None,
                 "finishing_since": (
                     runner["phase_at"] if finishing is not None and runner is not None else None
                 ),

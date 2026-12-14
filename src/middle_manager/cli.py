@@ -2134,10 +2134,15 @@ def _cmd_health(args: argparse.Namespace) -> int:
     worker_pushes = worker_push.unseen(_init_db())
     forge_owed = worker_push.owed_checks(_init_db())
 
-    # A heartbeat or listener left by older code: neither proven nor provably gone.
-    heartbeat = [
+    # Running and ticking, hung, or not running at all, with the command that fixes it;
+    # a heartbeat or listener left by older code is named in the same line.
+    heartbeat = watch.heartbeat_report(_init_db())
+    unproven_beat = [
         r.note() for r in (daemon.recorded("watch"), daemon.recorded(watch.FOLLOWER)) if r.unproven
     ]
+    from middle_manager import awake
+
+    slept = awake.recent_sleep_line(_init_db())
     unrecorded = watch.standing_unchecked_merges(_init_db())
     if args.json:
         print(
@@ -2161,7 +2166,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "supervisor_outdated": outdated,
                     "supervisor_not_running": down,
                     "supervisor_long_pass": long_pass,
-                    "heartbeat_unproven": heartbeat,
+                    "heartbeat": heartbeat,
+                    "heartbeat_unproven": unproven_beat,
+                    "last_sleep": slept,
                     "merges_not_recorded": unrecorded,
                     "repos_without_forge": forgeless,
                     "usage_advisories": advisories,
@@ -2186,8 +2193,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_thread_death(death))
     for entry in unproven:
         print(health.describe_unproven_worker(entry, supervisor_outdated=bool(outdated)))
-    for line in heartbeat:
-        print(line)
+    print(heartbeat)
+    if slept:
+        print(f"sleep: {slept}")
     for entry in stopped_work:
         print(health.describe_stopped_work(entry))
     for entry in slots:
@@ -2299,7 +2307,15 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _detach_watch(args: argparse.Namespace, *, quiet: bool = False) -> int:
-    """Start the one durable heartbeat for this MM_HOME, or name the one already running."""
+    """Start the one durable heartbeat for this MM_HOME, or name the one already running.
+
+    A heartbeat that is alive but has not ticked for ``watch.STALE_INTERVALS``
+    intervals of awake time is replaced, and that is said even when ``quiet``: on
+    2026-09-23 and 2026-10-06 a hung heartbeat made this refuse to start a new one,
+    and a person found it about 45 minutes later each time (issue #103). Only a pid
+    proven to be the heartbeat is stopped (``daemon.recorded``); an unproven one is
+    reported and left alone, as before.
+    """
     from middle_manager import daemon, watch
 
     def already(pid: int | None) -> int:
@@ -2313,8 +2329,29 @@ def _detach_watch(args: argparse.Namespace, *, quiet: bool = False) -> int:
 
     found = daemon.recorded("watch")
     if found.pid is not None:
-        return already(found.pid)
-    if found.unproven is not None:
+        stale = watch.staleness(found.pid)
+        if stale is None:
+            return already(found.pid)
+        stopped = daemon.stop("watch", grace=watch.REPLACE_GRACE_SECONDS)
+        if stopped.pid != found.pid:
+            # No longer proven to be that heartbeat: nothing was signalled.
+            print(
+                f"watch did not start: pid {found.pid} was {watch.describe_stale(stale)}, "
+                "but it could not be proven to be the heartbeat when it was to be stopped"
+                + (f" ({stopped.note()})" if stopped.note() else "")
+                + "; `mm status` says what runs now",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"replaced the heartbeat: pid {found.pid} was {watch.describe_stale(stale)}, "
+            "so it was stopped; a new one starts now"
+        )
+        # Its lock is let go as it exits; the start below asks for it again.
+        deadline = time.monotonic() + watch.REPLACE_GRACE_SECONDS
+        while watch.heartbeat_running() and time.monotonic() < deadline:
+            time.sleep(0.05)
+    elif found.unproven is not None:
         # A heartbeat from older code holds no lock: starting one now would run a
         # second heartbeat beside it, saying everything twice.
         print(f"watch did not start: {found.note()}", file=sys.stderr)
@@ -2926,44 +2963,10 @@ def _status_app_line(ping: dict | None) -> str:
 
 
 def _heartbeat_line(*, busy: bool, duties: list[str] | None = None) -> str:
-    """Is the heartbeat running, and is anything listening to it? Loud only when it matters.
+    """Is the heartbeat running and ticking, and is anything listening to it?"""
+    from middle_manager import watch
 
-    ``busy`` is workers in flight or waiting; ``duties`` is the work only a tick moves
-    (``watch.duties``). Either makes a silent heartbeat a stall, and the one fix is
-    `mm watch --follow`: it starts the heartbeat if needed and wakes you on its ticks.
-    """
-    from middle_manager import daemon, watch
-
-    # Only a pid proven to be the watch (or the listener) is reported; a stale
-    # pid file is removed and said, never reported as running (see daemon.recorded).
-    found = daemon.recorded("watch")
-    listener = daemon.recorded(watch.FOLLOWER)
-    if found.unproven is not None:
-        # Neither running nor not running can be said of a pid nothing can prove.
-        extra = f"; {listener.note()}" if listener.note() else ""
-        return f"heartbeat: unknown — {found.note()}{extra}"
-    notes = "".join(f"; {n}" for n in (found.note(), listener.note()) if n)
-    beat = found.pid
-    owed = busy or bool(duties)
-    why = f" ({'; '.join(duties)})" if duties and not busy else ""
-    fix = "arm `mm watch --follow` in your harness so its ticks wake you"
-    if beat is None:
-        if listener.pid is not None:
-            # A listener with no heartbeat refuses a second `--follow`; it is already
-            # armed, and only the heartbeat it follows needs starting.
-            return (
-                f"heartbeat: not running{why} — `mm watch --detach` starts it; the listener "
-                f"(pid {listener.pid}) is already armed and wakes you on its ticks{notes}"
-            )
-        return "heartbeat: not running" + (f"{why} — {fix}" if owed else "") + notes
-    if listener.pid is not None:
-        return f"heartbeat: running (pid {beat}), listener armed{notes}"
-    if owed:
-        return (
-            f"heartbeat: running (pid {beat}), but nothing is listening to the heartbeat"
-            f"{why} — {fix}{notes}"
-        )
-    return f"heartbeat: running (pid {beat}), no listener{notes}"
+    return watch.heartbeat_line(busy=busy, duties=duties)
 
 
 def _cmd_status_needs_me() -> int:
@@ -3036,6 +3039,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
         from middle_manager import watch as _watch
 
         print(_heartbeat_line(busy=bool(running or waiting), duties=_watch.duties(conn)))
+        from middle_manager import awake
+
+        slept = awake.recent_sleep_line(conn)
+        if slept:
+            print(f"sleep:   {slept}")
         for said in _watch.standing_unchecked_merges(conn):
             print(f"merge:   {said}")
         nxt = board.next_steps(conn)
