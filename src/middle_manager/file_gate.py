@@ -667,6 +667,13 @@ def forge_tips(
         if not missing:
             return tips
         shallow = repos.is_shallow(worktree)
+        if shallow is None:
+            # A depth in a full clone makes it shallow; none in a shallow one pulls in
+            # history. Unknown is not guessed: the gate refuses, saying why.
+            raise GateError(
+                f"the forge's {', '.join(missing)} could not be fetched to compare: whether "
+                "the worktree is a shallow clone could not be read"
+            )
         fetched = _git(
             worktree,
             "fetch",

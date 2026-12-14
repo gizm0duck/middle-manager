@@ -782,31 +782,27 @@ def stale_git_locks(
     """Lock files older than :data:`STALE_LOCK_MINUTES` in a registered repository.
 
     Each registered repository's base clone and its live worktrees are looked at
-    (``git_door.LOCK_FILES`` and ``refs/**/*.lock``). A lock is named only when no
-    git process runs in any of that repository's folders: one that does may hold it.
-    When the running processes cannot be read, the lock is named and says so. Read
+    (``git_door.LOCK_FILES`` and ``refs/**/*.lock``), reading only files. A lock is
+    named only when no git process runs in any of that repository's folders: one
+    that does may hold it. The running processes (``ps``, and ``lsof`` on a Mac)
+    are read only when an old lock was found, so a health check with none costs no
+    process listing. When they cannot be read, the lock is named and says so. Read
     only: nothing here removes a lock.
     """
     import time
 
     conn = conn or init_db()
     now = time.time() if now is None else now
-    in_use = git_folders_in_use()
-    running = None if in_use is None else [os.path.realpath(f) for f in in_use]
     leases: dict[int, list[str]] = {}
     for lease in store.active_leases(conn):
         if lease["repo_id"] is not None and lease["worktree_path"]:
             leases.setdefault(lease["repo_id"], []).append(lease["worktree_path"])
-    found: list[dict[str, Any]] = []
+    old: list[tuple[list[str], dict[str, Any]]] = []
     for repo in store.list_repos(conn):
         base = repo["local_path"]
         if not base or not os.path.isdir(base):
             continue
         dirs, folders = _repository_git_dirs(base, leases.get(repo["id"], []))
-        if running is not None:
-            roots = [os.path.realpath(f) for f in folders]
-            if any(r == root or r.startswith(root + os.sep) for r in running for root in roots):
-                continue
         for git_dir, where in dirs:
             for lock in git_door.lock_files(git_dir):
                 try:
@@ -815,17 +811,112 @@ def stale_git_locks(
                     continue
                 if age < STALE_LOCK_MINUTES * 60:
                     continue
-                found.append(
-                    {
-                        "repo": repo["name"],
-                        "where": where,
-                        "lock": str(lock),
-                        "age_minutes": int(age // 60),
-                        "git_running": None if running is None else False,
-                        "remove": f"rm {shlex.quote(str(lock))}",
-                    }
-                )
+                entry = {
+                    "repo": repo["name"],
+                    "where": where,
+                    "lock": str(lock),
+                    "age_minutes": int(age // 60),
+                    "git_running": None,
+                    "remove": f"rm {shlex.quote(str(lock))}",
+                }
+                old.append((folders, entry))
+    if not old:
+        return []
+    in_use = git_folders_in_use()
+    if in_use is None:
+        return [entry for _folders, entry in old]
+    running = [os.path.realpath(f) for f in in_use]
+    found: list[dict[str, Any]] = []
+    for folders, entry in old:
+        roots = [os.path.realpath(f) for f in folders]
+        if any(r == root or r.startswith(root + os.sep) for r in running for root in roots):
+            continue
+        found.append({**entry, "git_running": False})
     return found
+
+
+#: How long ``mm health`` keeps asking about a slot a cut ``treehouse get`` may have
+#: left leased. A slot still held after that is an orphan ``mm worktree list`` shows.
+MAYBE_HELD_DAYS = 7
+
+
+def slots_maybe_held(
+    conn: sqlite3.Connection | None = None, *, now: datetime | None = None
+) -> list[dict[str, Any]]:
+    """Slots a cut ``treehouse get`` may have left leased, as treehouse sees them now.
+
+    Each holder the lease could not settle after its cut (treehouse did not answer,
+    or a slot would not go back) is asked about again here, one ``treehouse status``
+    per base clone, only while such a record is newer than :data:`MAYBE_HELD_DAYS`:
+    a slot still leased to that holder that no lease row records is named with the
+    command that hands it back, and a holder treehouse cannot be asked about is
+    named with how to look. Nothing is returned from here.
+    """
+    from middle_manager.worktree import lease
+
+    conn = conn or init_db()
+    since = ((now or datetime.now(UTC)) - timedelta(days=MAYBE_HELD_DAYS)).isoformat()
+    rows = conn.execute(
+        "SELECT payload FROM events WHERE kind = ? AND created_at >= ? ORDER BY id",
+        (lease.SLOT_MAYBE_HELD_EVENT, since),
+    ).fetchall()
+    asked: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        repo_path, holder = payload.get("repo_path"), payload.get("holder")
+        if isinstance(repo_path, str) and isinstance(holder, str):
+            asked.setdefault(repo_path, {})[holder] = payload.get("task_id")
+    found: list[dict[str, Any]] = []
+    for repo_path, holders in asked.items():
+        try:
+            held = lease.held_unrecorded(repo_path, set(holders))
+        except lease.LeaseError as exc:
+            found.extend(
+                {"task_id": task, "holder": holder, "repo_path": repo_path, "why": str(exc)}
+                for holder, task in holders.items()
+            )
+            continue
+        for slot in held:
+            found.append(
+                {
+                    "task_id": holders.get(slot["lease_holder"]),
+                    "holder": slot["lease_holder"],
+                    "repo_path": repo_path,
+                    "path": slot["path"],
+                    "lease_id": slot["lease_id"],
+                    "return": shlex.join(
+                        [
+                            "treehouse",
+                            "return",
+                            slot["path"],
+                            "--force",
+                            "--if-lease-id",
+                            slot["lease_id"],
+                        ]
+                    ),
+                }
+            )
+    return found
+
+
+def describe_slot_maybe_held(entry: dict[str, Any]) -> str:
+    """One line per slot a cut ``treehouse get`` left leased, or may have."""
+    if entry.get("return"):
+        return (
+            f"worktree slot {entry['path']} is leased to {entry['holder']} by a `treehouse get` "
+            "that was cut, and no lease records it; hand it back with "
+            f"`{entry['return']}` (run in {entry['repo_path']})"
+        )
+    return (
+        f"a `treehouse get` for {entry['holder']} was cut, and treehouse cannot say now "
+        f"whether it left a slot leased ({entry['why']}); look with `treehouse status` in "
+        f"{entry['repo_path']}, and hand back a slot leased to {entry['holder']} that "
+        "`mm worktree list` does not show with `treehouse return <path> --force "
+        "--if-lease-id <lease id>`"
+    )
 
 
 def describe_stale_git_lock(entry: dict[str, Any]) -> str:

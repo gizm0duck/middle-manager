@@ -893,7 +893,9 @@ def run(
     none: a command cut there, or a write whose proof's git did not answer, comes
     back the way a failed git command does (exit :data:`CUT_EXIT`, a line saying
     git did not answer within that many seconds), and with ``check=True`` raises
-    what a failed command raises. A ``timeout`` the caller names is honoured as
+    what a failed command raises, except a write whose proof was cut: that raises
+    :class:`ProofCut` (a :class:`GitWriteRefused`), not ``CalledProcessError``,
+    because nothing ran. A ``timeout`` the caller names is honoured as
     ``subprocess.run`` honours it, ``TimeoutExpired`` and all. :data:`NO_LIMIT` is
     no limit at all.
 

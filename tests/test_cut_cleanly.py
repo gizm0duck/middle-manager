@@ -336,6 +336,53 @@ def test_a_helper_that_outlives_its_leader_gets_the_rest_of_the_grace_then_sigki
     _gone(_recorded(record))
 
 
+@pytest.mark.integration
+def test_stop_running_ends_every_group_still_running_and_names_it(tmp_path, monkeypatch):
+    """What a stopping supervisor calls: no command it started outlives it."""
+    import threading
+
+    polite = _stand_in(tmp_path / "polite", "exec sleep 30")
+    stubborn = _stand_in(tmp_path / "stubborn", "trap '' TERM\nsleep 30")
+    monkeypatch.setattr(process_group, "TERM_GRACE_SECONDS", 0.5)
+    results: dict[str, subprocess.CompletedProcess] = {}
+
+    def run(name):
+        results[name] = process_group.run([str(tmp_path / name)], cwd=tmp_path, timeout=120)
+
+    threads = [threading.Thread(target=run, args=(n,)) for n in ("polite", "stubborn")]
+    for thread in threads:
+        thread.start()
+    _recorded(polite), _recorded(stubborn)
+
+    stopped = process_group.stop_running()
+
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    named = {Path(str(s["command"])).name: s for s in stopped}
+    assert set(named) == {"polite", "stubborn"}
+    assert named["polite"]["killed"] is False and named["stubborn"]["killed"] is True
+    assert named["polite"]["cwd"] == str(tmp_path)
+    assert results["polite"].returncode == -signal.SIGTERM
+    assert results["stubborn"].returncode == -signal.SIGKILL
+    _gone(_recorded(polite) + _recorded(stubborn))
+    # Finished, they are no longer counted: a second stop finds nothing.
+    assert process_group.stop_running() == []
+
+
+def test_a_treehouse_stopped_by_a_signal_is_a_cut_not_a_failure(monkeypatch):
+    from middle_manager.worktree import lease as lease_mod
+
+    monkeypatch.setattr(lease_mod, "companion_bin", lambda _name: None)
+    monkeypatch.setattr(
+        process_group,
+        "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, -signal.SIGTERM, "", ""),
+    )
+    with pytest.raises(lease_mod.TreehouseCut, match="was stopped by signal 15"):
+        lease_mod._run_treehouse(["treehouse", "get"], cwd="/", timeout=5)
+
+
 def test_a_group_that_cannot_be_signalled_falls_back_to_its_leader(monkeypatch):
     proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
     try:
@@ -657,6 +704,24 @@ def test_health_leaves_a_lock_alone_while_git_runs_in_that_repository(registered
     monkeypatch.setattr(health, "git_folders_in_use", lambda: None)
     [entry] = health.stale_git_locks()
     assert "could not read which git processes are running" in health.describe_stale_git_lock(entry)
+
+
+def test_health_reads_the_process_list_only_when_an_old_lock_exists(registered, monkeypatch):
+    """Files first: with no old lock, ``ps`` (and ``lsof`` on a Mac) are never run."""
+    _base, _worktree, git_dir = registered
+    asked: list[str] = []
+
+    def listed():
+        asked.append("ps")
+        return []
+
+    monkeypatch.setattr(health, "git_folders_in_use", listed)
+    _aged(git_dir / "index.lock", 60)  # fresh: not old enough to name
+    assert health.stale_git_locks() == []
+    assert asked == []
+    lock = _aged(git_dir / "index.lock", 3600)
+    assert [e["lock"] for e in health.stale_git_locks()] == [str(lock)]
+    assert asked == ["ps"]
 
 
 def test_a_running_git_is_found_in_its_folder(tmp_path):

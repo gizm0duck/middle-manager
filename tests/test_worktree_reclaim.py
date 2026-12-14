@@ -704,6 +704,39 @@ def test_disk_refusal_says_so_when_there_is_nothing_to_reclaim(repo):
     assert "nothing to reclaim right now" in str(exc.value)
 
 
+def test_a_du_cut_at_its_limit_is_an_unknown_size_and_walks_nothing(repo, monkeypatch, capsys):
+    """A cut ``du`` never falls back to a walk with no limit: the size is unknown."""
+    from middle_manager.worktree import reclaim
+
+    _lease_a_task(repo, status="delivered")
+    real_run = subprocess.run
+    walked: list[str] = []
+
+    def du_cut(argv, **kwargs):
+        if argv[0] == "du":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(reclaim.subprocess, "run", du_cut)
+    monkeypatch.setattr(reclaim.os, "walk", lambda path, **kw: walked.append(path) or iter(()))
+
+    [entry] = list_worktrees()
+    assert entry.size_bytes is None and entry.reclaimable is True
+    assert walked == []
+    assert human_bytes(entry.size_bytes) == "unknown"
+
+    # Every caller handles unknown: the list, the refusal hint and prune's totals.
+    assert main(["worktree", "list"]) == 0
+    listed = capsys.readouterr().out
+    assert "unknown" in listed and "at least 0 B (1 size unknown) prunable" in listed
+    with pytest.raises(preflight.PreflightError) as exc:
+        preflight.check_disk(floor_gb=10**9)
+    assert "would reclaim at least 0 B (1 size unknown)" in str(exc.value)
+    res = prune(dry_run=True)
+    assert res["reclaimed_bytes"] == 0 and res["reclaimed_unknown"] == 1
+    assert walked == []
+
+
 def test_prune_never_takes_a_slot_a_resumable_task_still_names(repo):
     """Task 158 (issue #58): lease released on failure, slot still on disk, task
     still resumable — prune called it an orphan and removed it."""

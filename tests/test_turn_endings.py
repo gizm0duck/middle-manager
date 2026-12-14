@@ -15,6 +15,7 @@ real runner and supervisor with a worker that puts the turn in that state:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -489,3 +490,48 @@ def test_an_old_turns_watchdog_never_signals_the_turn_that_replaced_it(repo, mon
     assert len(stopped) == 1 and stopped[0]["over_limit"]
     assert took >= replaced_at + 3.5
     assert not _events(task_id, "error")
+
+
+# --------------------------------------------------------------------------- #
+# The drain stops the commands the supervisor started
+# --------------------------------------------------------------------------- #
+
+
+def test_a_push_still_running_when_the_drain_ends_is_stopped_and_the_turn_says_not_pushed(
+    repo, mm_home, source_repo
+) -> None:
+    """A turn's-end push whose forge hangs: waited for inside the drain, then stopped
+    (its whole group, the forge's hook with it), recorded as not pushed, and named."""
+    marker = mm_home / "hook.pid"
+    hook = Path(source_repo) / ".git" / "hooks" / "pre-receive"
+    hook.write_text(f"#!/bin/sh\necho $$ > {marker}\nexec sleep 60\n")
+    hook.chmod(0o755)
+    supervisor = Supervisor()
+    supervisor.STOP_DRAIN_SECONDS = 1.0
+    task_id = supervisor.dispatch_task(repo=repo, title="slow forge", instructions="x")["task_id"]
+    hook_pid: int | None = None
+    try:
+        _wait_for(lambda: marker.exists() and marker.read_text().strip(), what="the push")
+        hook_pid = int(marker.read_text())
+        drained = supervisor.shutdown()
+        assert drained["unfinished"] == [], drained
+        [stopped] = drained["stopped_commands"]
+        assert str(stopped["command"]).startswith("git push")
+        assert not _alive(hook_pid), "the forge's hook outlived the stop"
+        assert _status(task_id) == turn_end.WORKER_STOPPED
+        [said] = _events(task_id, turn_end.WORKER_STOPPED)
+        assert any("stopped by signal" in reason for reason in said["reasons"]), said
+        assert _events(task_id, turn_end.PUSHED_BY_MANAGER) == []
+        line = cli._drained(drained)
+        assert "stopped 1 command(s)" in line and "`git push" in line
+        [recorded] = [
+            json.loads(r["payload"])
+            for r in init_db().execute(
+                "SELECT payload FROM events WHERE kind = 'supervisor_stopped_commands'"
+            )
+        ]
+        assert recorded["commands"][0]["command"] == stopped["command"]
+    finally:
+        if hook_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(hook_pid, signal.SIGKILL)

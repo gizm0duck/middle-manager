@@ -53,6 +53,10 @@ PUSH_HELD_FOR_REVIEW = "push_held_for_review"
 #: mm's push of a lease branch was cut at its time limit (and whether something
 #: outside its process group still held its output when mm stopped waiting).
 PUSH_CUT = "push_cut"
+#: A done turn whose forge branch could not be read left no commit of its own (its
+#: head is the task's recorded base), so mm pushed nothing: a push would only have
+#: put an empty branch on the forge.
+PUSH_SKIPPED_NO_COMMITS = "push_skipped_no_commits"
 
 
 @dataclass
@@ -536,13 +540,19 @@ def _run_push(
         start_new_session=True,
     )
     try:
-        out, err = proc.communicate(timeout=limit)
+        with process_group.tracked(proc, proc.args, worktree):
+            out, err = proc.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
         _out, _err, held = process_group.stop(proc)
         return PushCut(held_output=held)
     except BaseException:
         process_group.stop(proc)
         raise
+    if proc.returncode < 0:
+        # Ended by a signal (the supervisor's stop ends the groups it started): not
+        # pushed as far as mm knows, and said so in the result.
+        said = f"git push was stopped by signal {-proc.returncode} before it finished"
+        err = "\n".join(part for part in ((err or "").rstrip(), said) if part)
     return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
@@ -855,6 +865,12 @@ def rescue_unpushed(
     refused file stops the turn, in the gate's own words (it is on the forge;
     rotate it). ``gated`` says the end of the turn already gated the forge's tip
     (:func:`middle_manager.worker_push.check`), so it is not read twice.
+
+    A forge branch that could not be read is not "nothing to push", with one
+    exception: a head that is still the task's recorded base has no commit of its
+    own, so there is nothing to put on the forge whatever it holds. That turn is
+    not pushed (a push would only make an empty branch there), and is judged as one
+    with nothing left to push.
     """
     from middle_manager import stacks
 
@@ -872,7 +888,32 @@ def rescue_unpushed(
         else stacks.Unpushed()
     )
     unpushed = left.count
-    if unpushed <= 0 and not left.unread:
+    no_commits = (
+        unpushed <= 0 and bool(left.unread) and task is not None and _at_recorded_base(task)
+    )
+    if no_commits:
+        store.append_event(
+            conn,
+            kind=PUSH_SKIPPED_NO_COMMITS,
+            payload={
+                "task_id": task_id,
+                "branch": task["branch"],
+                "base_sha": task["base_sha"],
+                "unread": left.unread,
+                "summary": (
+                    f"the worker left no commit on {task['branch']} (its head is still the "
+                    f"recorded base {str(task['base_sha'])[:8]}), so nothing was pushed; the "
+                    f"forge's copy of the branch could not be read ({left.unread})"
+                ),
+            },
+            run_id=task["run_id"],
+            task_id=task_id,
+        )
+        if verdict.unread:
+            verdict.reasons = [r for r in verdict.reasons if r != unread_reason(verdict.unread)]
+        verdict.unread = ""
+        verdict.stopped = bool(verdict.reasons)
+    if unpushed <= 0 and (no_commits or not left.unread):
         refused = None if gated or task is None else _gate_published(conn, task)
         if refused:
             verdict.stopped = True
@@ -909,6 +950,21 @@ def rescue_unpushed(
         f"{tried}:\n{pushed.stderr}"
     )
     return verdict, pushed
+
+
+def _at_recorded_base(task) -> bool:
+    """Whether the task's worktree head is still its recorded base: no commit of its own."""
+    from middle_manager import stacks
+
+    base = task["base_sha"]
+    worktree = task["worktree_path"]
+    if not base or not worktree:
+        return False
+    try:
+        head = git_door.run(["rev-parse", "HEAD"], cwd=worktree, timeout=stacks.GIT_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        return False
+    return head.returncode == 0 and head.stdout.strip() == base
 
 
 def _gate_published(conn, task) -> str | None:

@@ -76,7 +76,8 @@ class WorktreeEntry:
     exists: bool = True
     dirty: bool = False
     unpushed_commits: int = 0
-    size_bytes: int = 0
+    #: None when ``du`` was cut at its limit: the size is unknown, never zero.
+    size_bytes: int | None = 0
     reclaimable: bool = False
     reason: str = ""
     backend: str = "git"
@@ -133,18 +134,23 @@ def _git(args: list[str], cwd: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout.strip()
 
 
-#: How long ``du`` may take over one slot before the size is counted by a walk.
+#: How long ``du`` may take over one slot. A ``du`` cut there leaves the size unknown.
 DU_SECONDS = 300
 
 
-def directory_size(path: str) -> int:
-    """Bytes on disk under ``path``. Uses ``du`` and falls back to a walk."""
+def directory_size(path: str) -> int | None:
+    """Bytes on disk under ``path``; None when ``du`` was cut at its limit.
+
+    ``du`` that fails outright (not installed, say) falls back to a walk. One cut at
+    :data:`DU_SECONDS` does not: a walk of the same tree would be slower than ``du``
+    and have no limit at all, so the size is unknown instead.
+    """
     try:
         proc = subprocess.run(
             ["du", "-sk", path], capture_output=True, text=True, check=False, timeout=DU_SECONDS
         )
     except subprocess.TimeoutExpired:
-        proc = subprocess.CompletedProcess(["du"], 124, "", "")
+        return None
     if proc.returncode == 0 and proc.stdout.strip():
         try:
             return int(proc.stdout.split()[0]) * 1024
@@ -158,6 +164,24 @@ def directory_size(path: str) -> int:
             except OSError:
                 continue
     return total
+
+
+def known_bytes(sizes) -> tuple[int, int]:
+    """``(total of the sizes that are known, how many are unknown)``."""
+    sizes = list(sizes)
+    return sum(s for s in sizes if s is not None), sum(1 for s in sizes if s is None)
+
+
+def human_total(sizes) -> str:
+    """A total for people: "4.0 GB", or "at least 4.0 GB (2 sizes unknown)"."""
+    return human_known(*known_bytes(sizes))
+
+
+def human_known(total: int, unknown: int | None) -> str:
+    """``total`` bytes for people, saying how many sizes it leaves out when any."""
+    if not unknown:
+        return human_bytes(total)
+    return f"at least {human_bytes(total)} ({unknown} size{'' if unknown == 1 else 's'} unknown)"
 
 
 def _inspect(entry: WorktreeEntry) -> WorktreeEntry:
@@ -681,11 +705,16 @@ def list_worktrees(repo: str | None = None, *, include_orphans: bool = True) -> 
 
 
 def reclaimable_bytes(repo: str | None = None) -> int:
-    """How much `mm worktree prune` would free right now. Never raises."""
+    """How much `mm worktree prune` would free right now, counting known sizes. Never raises."""
+    return reclaimable_space(repo)[0]
+
+
+def reclaimable_space(repo: str | None = None) -> tuple[int, int]:
+    """``(bytes prune would free, reclaimable slots whose size is unknown)``. Never raises."""
     try:
-        return sum(e.size_bytes for e in list_worktrees(repo) if e.reclaimable)
+        return known_bytes(e.size_bytes for e in list_worktrees(repo) if e.reclaimable)
     except Exception:  # noqa: BLE001 - an inventory failure must not break a caller
-        return 0
+        return 0, 0
 
 
 def _reopened(conn: sqlite3.Connection, entry: WorktreeEntry, *, record: bool) -> str:
@@ -833,6 +862,10 @@ def prune(repo: str | None = None, *, dry_run: bool = False) -> dict:
         if torn_down:
             stacks.append(torn_down)
 
+    reclaimed, reclaimed_unknown = known_bytes(
+        r["size_bytes"] for r in removed if not r.get("kept_on_disk")
+    )
+    held, held_unknown = known_bytes(r["size_bytes"] for r in skipped)
     return {
         "dry_run": dry_run,
         "repo": repo,
@@ -840,8 +873,12 @@ def prune(repo: str | None = None, *, dry_run: bool = False) -> dict:
         "skipped": skipped,
         "compose": stacks,
         # Only what actually left the disk. A dry run reports what would.
-        "reclaimed_bytes": sum(r["size_bytes"] for r in removed if not r.get("kept_on_disk")),
-        "held_bytes": sum(r["size_bytes"] for r in skipped),
+        # Known sizes only; the ``*_unknown`` counts say how many slots ``du`` could
+        # not size in time.
+        "reclaimed_bytes": reclaimed,
+        "reclaimed_unknown": reclaimed_unknown,
+        "held_bytes": held,
+        "held_unknown": held_unknown,
     }
 
 
@@ -878,7 +915,9 @@ def _sweep_returned_slot(entry: WorktreeEntry, conn: sqlite3.Connection) -> str 
     return None
 
 
-def human_bytes(n: int) -> str:
+def human_bytes(n: int | None) -> str:
+    if n is None:
+        return "unknown"
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if abs(n) < 1024 or unit == "TB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"

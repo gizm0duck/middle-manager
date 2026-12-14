@@ -713,10 +713,21 @@ def _describe_depth(depth: int) -> str:
     )
 
 
-def is_shallow(path: str) -> bool:
-    """Whether ``path`` is a shallow clone, or a worktree of one (they share its shallow file)."""
+def is_shallow(path: str) -> bool | None:
+    """Whether ``path`` is a shallow clone, or a worktree of one (they share its shallow file).
+
+    None when git could not say (it failed, or was cut at its limit): unknown, never
+    "a full clone". Each caller does what is safe for either kind.
+    """
     proc = git_door.run(["rev-parse", "--is-shallow-repository"], cwd=str(path))
-    return proc.returncode == 0 and proc.stdout.strip() == "true"
+    answer = proc.stdout.strip()
+    if proc.returncode != 0 or answer not in ("true", "false"):
+        return None
+    return answer == "true"
+
+
+def _shallow_unknown(path: str) -> str:
+    return f"whether {path} is a shallow clone could not be read (git failed or did not answer)"
 
 
 def shallow_fetch_args(path: str) -> list[str]:
@@ -728,9 +739,12 @@ def shallow_fetch_args(path: str) -> list[str]:
     seconds. Only the default branch is fetched this way. Any other branch goes
     through :func:`fetch_branch`, because a depth on a branch whose history is
     already here cuts that history off. Always follow the fetch with
-    :func:`reconnect_shallow`. ``[]`` for a full clone.
+    :func:`reconnect_shallow`. ``[]`` for a full clone, and when whether the clone is
+    shallow is unknown: a plain fetch is right for either kind (in a shallow clone it
+    may bring more history, inside the door's limit), and a depth would make a full
+    clone shallow.
     """
-    return ["--depth", "1"] if is_shallow(path) else []
+    return ["--depth", "1"] if is_shallow(path) is True else []
 
 
 def _shallow_file(path: str) -> Path | None:
@@ -854,7 +868,12 @@ def read_forge_branch(path: str, remote: str, branch: str) -> ForgeBranch:
     """
     if not Path(path).is_dir():
         return ForgeBranch(None, f"{path} is not a directory")
-    if not is_shallow(path):
+    shallow = is_shallow(path)
+    if shallow is None:
+        # Each kind reads the branch its own way, and the wrong one either pulls in a
+        # whole history or makes a full clone shallow: unread, never guessed.
+        return ForgeBranch(None, _shallow_unknown(path))
+    if not shallow:
         rc, _out, err = _git_ok(
             ["fetch", "--quiet", remote, branch], cwd=path, env={**os.environ, "LC_ALL": "C"}
         )
@@ -895,9 +914,10 @@ def shallow_roots(path: str) -> set[str]:
     partial clone with no file contents, asking for that patch fetches every blob
     in the repository: on 2026-11-20 ``mm deliver`` stalled for minutes on a large
     monorepo's base commit for exactly that reason. Empty for a
-    full clone.
+    full clone. When whether the clone is shallow is unknown, the shallow file is
+    read all the same: it is there only in a shallow clone.
     """
-    if not is_shallow(path):
+    if is_shallow(path) is False:
         return set()
     shallow_file = _shallow_file(path)
     if shallow_file is None:
@@ -941,9 +961,11 @@ def prepare_shallow_push(
     and the push goes ahead as it would have without the fetch. ``listed`` is the
     forge's tips of these branches read moments ago (``""`` for none), by the
     secret-file gate the push just passed: the first round takes them instead of
-    asking the forge again.
+    asking the forge again. No-op as well when whether the clone is shallow is
+    unknown: the push goes ahead as it would without the fetch, and a ``--depth``
+    fetch would make a full clone shallow.
     """
-    if not is_shallow(path):
+    if is_shallow(path) is not True:
         return []
     wanted = [b for b in dict.fromkeys(branches) if b]
     fetched: list[str] = []
@@ -995,9 +1017,14 @@ def align_shallow_remote(local_path: str, remote: str, branch: str) -> None:
     only by host alias) gets git's default ``refs/heads/*`` refspec and no
     partial-clone filter. One fetch from it then pulls a commit for every branch,
     with file contents: on 2026-11-18 that ran 25 minutes on
-    a large monorepo before it was stopped. No-op for a full clone.
+    a large monorepo before it was stopped. No-op for a full clone. When whether the
+    clone is shallow is unknown, nothing is changed and :class:`RepoError` says so:
+    the fetch that follows would be the one this exists to keep small.
     """
-    if not is_shallow(local_path):
+    shallow = is_shallow(local_path)
+    if shallow is None:
+        raise RepoError(f"{_shallow_unknown(local_path)}; nothing was fetched")
+    if not shallow:
         return
     _git(
         [
@@ -1492,7 +1519,13 @@ def _fast_forward(
     if before == target:
         return target, False
 
-    if is_shallow(local_path):
+    shallow = is_shallow(local_path)
+    if shallow is None:
+        raise RepoError(
+            f"the base clone's {branch!r} was not moved to {remote}/{branch}: "
+            f"{_shallow_unknown(local_path)}; nothing was moved, and `mm repo sync` tries again"
+        )
+    if shallow:
         return _move_shallow(local_path, branch, remote, target, before, recorded, current_branch)
 
     if current_rc == 0 and current_branch == branch:
