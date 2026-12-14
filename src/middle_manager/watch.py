@@ -26,7 +26,6 @@ every one of those ticks woke the manager to relay nothing.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -1867,10 +1866,10 @@ def acquire_owner_lock() -> int:
     """
     path = owner_lock_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    from middle_manager import daemon
+
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
+    if not daemon.take_owner_lock(fd):
         owner = None
         with contextlib.suppress(OSError, ValueError):
             owner = int(path.read_text(encoding="utf-8").strip() or 0) or None
@@ -1879,7 +1878,7 @@ def acquire_owner_lock() -> int:
             f"a watch already runs for {mm_home()}"
             + (f" (pid {owner})" if owner else "")
             + "; follow it with `mm watch --follow`, or stop it with `mm watch --stop`"
-        ) from exc
+        )
     os.ftruncate(fd, 0)
     os.write(fd, str(os.getpid()).encode())
     return fd
