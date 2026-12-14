@@ -343,7 +343,9 @@ def test_500_moved_refs_on_a_slow_forge_end_the_turn_inside_the_budget_and_the_n
     assert budget == 4 and took < 4 + 3, f"the turn's check took {took:.1f} s on a 4 s budget"
     line = _events(task_id, worker_push.REFS_UNEXAMINED)[-1]
     assert line["reasons"] == [worker_push.TIME_RAN_OUT]
-    assert 400 <= line["count"] <= 500 and len(line["refs"]) == 100, "a count and 100 names"
+    # Fewer than four batches of 100 fit in 4 s when each fetch takes 1 s (reading a
+    # batch takes a few git processes, not a few a ref, so more than one may).
+    assert 200 <= line["count"] <= 500 and len(line["refs"]) == 100, "a count and 100 names"
     assert "time ran out" in line["summary"] and "still owed" in line["summary"]
     conn = init_db()
     assert not worker_push.owed(conn, task_id), "the task's branch was judged first"
@@ -477,13 +479,13 @@ def test_other_refs_are_judged_default_branch_first_then_the_workers_reflog_then
     _git(source_repo, "add", "teammate.txt")
     _git(source_repo, *ME, "commit", "-q", "-m", "a teammate's merge to main")
     order: list[str] = []
-    real = worker_push._read_ref
+    real = worker_push._read_tips
 
-    def spy(worktree, tip, kind, ref, *rest):
-        order.append(ref)
-        return real(worktree, tip, kind, ref, *rest)
+    def spy(worktree, wanted, *rest):
+        order.extend(ref for _tip, _kind, ref in wanted)
+        return real(worktree, wanted, *rest)
 
-    monkeypatch.setattr(worker_push, "_read_ref", spy)
+    monkeypatch.setattr(worker_push, "_read_tips", spy)
 
     worker_push.check_all(conn, task_id, launch_refs=launch)
 

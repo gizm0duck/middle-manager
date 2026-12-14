@@ -116,8 +116,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import heapq
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1790,6 +1792,374 @@ def _read_ref(worktree: str, tip: str, kind: str | None, ref: str, held, tracked
     return _Read(kind, new, refused)
 
 
+# --------------------------------------------------------------------------- #
+# Many tips read at once: a fixed number of git processes per batch
+# --------------------------------------------------------------------------- #
+
+#: One ``cat-file --batch`` call of a batched read asks for at most this many bytes
+#: of contents (each one it reads is under :data:`file_gate.CONTENT_SCAN_BYTES`): a
+#: bound on what one answer holds in memory. The pipe needs none: every request is
+#: written through the door's ``input=``, which reads git's answer as it writes.
+_CONTENTS_PER_CALL = 32 * 1024 * 1024
+
+#: Why each tip of a batched read is left unread when git's answers did not match
+#: the requests by id and by count.
+_UNMATCHED = "git's answers to the batched read did not match what was asked, so none was read"
+
+#: Why a tip is left unread when the batched read was cut before git answered for it.
+_UNANSWERED = "the batched read was cut before git answered for it"
+
+_OID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+class _Unmatched(Exception):
+    """git's answer to a batched read is not one answer per request, under its id."""
+
+
+@dataclass
+class _Answer:
+    """What one batched read of the store gave back, and how it ended."""
+
+    out: bytes
+    #: ``done`` (git answered and exited 0), ``cut`` (stopped at its limit, or never
+    #: started: ``out`` is what it wrote before), or ``failed`` (git refused the read).
+    how: str
+
+
+def _store_batch(worktree: str, args: list[str], feed: str) -> _Answer:
+    """A read of the slot's object store (:data:`_STORE_ONLY`) fed ``feed``, through the door.
+
+    The door hands ``feed`` to ``communicate``, which reads git's answer while it
+    writes the requests: neither side waits on a full pipe, however long either is.
+    """
+    try:
+        proc = git_door.run(
+            args,
+            cwd=worktree,
+            input=feed.encode("utf-8", "surrogateescape"),
+            timeout=time_budget.limit(_GIT_SECONDS),
+            env={**git_door.without_git_env(os.environ), **_STORE_ONLY},
+            keep_git_env=True,
+            text=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return _Answer(exc.output or b"", "cut")
+    except OSError:
+        return _Answer(b"", "failed")
+    if proc.returncode == git_door.CUT_EXIT:
+        return _Answer(b"", "cut")  # stopped by the supervisor's stop: nothing kept
+    return _Answer(proc.stdout or b"", "done" if proc.returncode == 0 else "failed")
+
+
+def _oid(token: bytes) -> str:
+    if not _OID.fullmatch(token):
+        raise _Unmatched(token[:80])
+    return token.decode()
+
+
+def _graph(out: bytes) -> dict[str, tuple[int, list[str]]]:
+    """``{commit: (commit time, parents)}`` from a whole ``rev-list --timestamp --parents``."""
+    lines = out.split(b"\n")
+    if lines.pop() != b"":
+        raise _Unmatched("rev-list's last line is not whole")
+    graph: dict[str, tuple[int, list[str]]] = {}
+    for line in lines:
+        fields = line.split(b" ")
+        if len(fields) < 2 or not fields[0].isdigit():
+            raise _Unmatched(line[:80])
+        sha = _oid(fields[1])
+        if sha in graph:
+            raise _Unmatched(line[:80])
+        graph[sha] = (int(fields[0]), [_oid(p) for p in fields[2:]])
+    return graph
+
+
+def _range_in(tip: str, graph: dict[str, tuple[int, list[str]]]) -> list[str]:
+    """The commits ``tip`` has over the held tips, from ``graph``, in ``rev-list``'s order.
+
+    ``graph`` holds every commit any tip of the batch has that no held tip has, so
+    a commit is in ``tip``'s range exactly when it is reached from ``tip`` through
+    commits of ``graph``: an ancestor reached only through a held commit is held
+    too. Listed as git's own walk lists them: newest commit time first, a tie in
+    the order the walk met them, each parent met in its commit's order.
+    """
+    if tip not in graph:
+        return []  # a held tip has it: nothing new
+    seen, order, met = {tip}, [], 0
+    queue = [(-graph[tip][0], met, tip)]
+    while queue:
+        _when, _met, sha = heapq.heappop(queue)
+        order.append(sha)
+        for parent in graph[sha][1]:
+            if parent in graph and parent not in seen:
+                seen.add(parent)
+                met += 1
+                heapq.heappush(queue, (-graph[parent][0], met, parent))
+    return order
+
+
+def _added_per_commit(out: bytes, asked: list[str], *, cut: bool) -> dict[str, list]:
+    """``{commit: what it adds}`` from ``diff-tree --stdin --always -z``, by each commit's id.
+
+    Each answer is its commit's id, then its records: it must be the next commit
+    asked for. A whole read answers every commit asked, and nothing else; a cut one
+    keeps each answer the next one's id closes, so a half-written last answer is
+    not taken.
+    """
+    from middle_manager import file_gate
+
+    tokens = out.split(b"\0")
+    last = tokens.pop()  # after the last NUL: empty in a whole answer
+    if last and not cut:
+        raise _Unmatched("diff-tree's last record is not whole")
+    found: dict[str, list] = {}
+    at = 0
+    for want in asked:
+        if at >= len(tokens):
+            break
+        if tokens[at] != want.encode():
+            raise _Unmatched(tokens[at][:80])
+        start = at = at + 1
+        while at < len(tokens) and tokens[at].startswith(b":"):
+            at += 2
+        if at > len(tokens) or (cut and at == len(tokens)):
+            break  # a record without its path, or a last answer nothing closed
+        records = b"".join(token + b"\0" for token in tokens[start:at])
+        try:
+            found[want] = list(file_gate._raw_records(records))
+        except file_gate.GateError as exc:
+            raise _Unmatched(str(exc)) from exc
+    if not cut and (len(found) != len(asked) or at != len(tokens)):
+        raise _Unmatched(f"diff-tree answered {len(found)} of {len(asked)} commits")
+    return found
+
+
+def _sizes_by_id(out: bytes, asked: list[str], *, cut: bool) -> tuple[dict[str, int], set[str]]:
+    """``({blob: size} of those the store holds, the blobs answered)`` from ``--batch-check``.
+
+    One line per request, in order, each starting with the id asked for; a line
+    that gives no size says the store lacks it (as :func:`file_gate._batch` reads).
+    """
+    lines = out.split(b"\n")
+    tail = lines.pop()
+    if (tail and not cut) or len(lines) > len(asked) or (not cut and len(lines) != len(asked)):
+        raise _Unmatched(f"cat-file answered {len(lines)} of {len(asked)} blobs")
+    sizes: dict[str, int] = {}
+    for want, line in zip(asked, lines, strict=False):
+        fields = line.split(b" ")
+        if fields[0] != want.encode():
+            raise _Unmatched(line[:80])
+        if len(fields) == 3 and fields[2].isdigit():
+            sizes[want] = int(fields[2])
+    return sizes, set(asked[: len(lines)])
+
+
+def _contents_by_id(out: bytes, asked: list[str], *, cut: bool) -> tuple[dict[str, bytes], set]:
+    """``({blob: bytes} of those the store holds, the blobs answered)`` from ``--batch``.
+
+    Each answer is a header naming the id asked for, then its bytes and a newline;
+    in a cut read, one whose bytes did not all arrive is not answered.
+    """
+    data: dict[str, bytes] = {}
+    answered: set[str] = set()
+    at = 0
+    for want in asked:
+        end = out.find(b"\n", at)
+        if end < 0:
+            if cut:
+                break
+            raise _Unmatched(f"cat-file answered {len(answered)} of {len(asked)} blobs")
+        fields = out[at:end].split(b" ")
+        if fields[0] != want.encode():
+            raise _Unmatched(out[at:end][:80])
+        at = end + 1
+        if len(fields) == 3 and fields[2].isdigit():
+            stop = at + int(fields[2])
+            if len(out) < stop + 1:
+                if cut:
+                    break
+                raise _Unmatched(f"cat-file's answer for {want[:12]} is not whole")
+            if out[stop : stop + 1] != b"\n":
+                raise _Unmatched(f"cat-file's answer for {want[:12]} is not whole")
+            data[want] = out[at:stop]
+            at = stop + 1
+        answered.add(want)
+    if not cut and at != len(out):
+        raise _Unmatched("cat-file answered more than was asked")
+    return data, answered
+
+
+def _read_tips(worktree: str, wanted: list[tuple], held, tracked, rules, allowed) -> list:
+    """:func:`_read_ref` for each ``(tip, kind, ref)`` of ``wanted``: the same answer, in order.
+
+    One process per kind of read, for the whole batch, never one per tip: one
+    ``rev-list --timestamp --parents --stdin`` lists every commit the commit tips
+    have over ``held``, and each tip's range is walked from it in that graph; one
+    ``diff-tree --stdin --always`` says what each of those commits adds, under its
+    id; ``ls-tree`` finds the paths ``tracked`` already holds (500 a call, as
+    :func:`file_gate.added_by` asks); one ``cat-file --batch-check`` sizes every
+    content and ``cat-file --batch`` reads the small ones (up to
+    :data:`_CONTENTS_PER_CALL` bytes a call). Each is fed through the door's
+    ``input=``, with what is left of the check's budget.
+
+    Every answer is matched to its request by id, and counted: an answer that
+    names something not asked, in another order, or one too many or too few,
+    leaves every tip git was asked about unread (:data:`_UNMATCHED`), never clean.
+    A read cut at its limit keeps the answers it finished; a tip with a request it
+    did not finish is unread (:data:`_UNANSWERED`), and a cut ``rev-list`` finishes
+    no tip's range. A read git refuses (a range that reaches a missing commit or
+    the shallow boundary, a missing tree) is made again tip by tip with
+    :func:`_read_ref`, so what the store lacks means there exactly what it always
+    did: a tip absent, contents to fetch by id, a range to deepen. A content the
+    store lacks is :class:`file_gate.Unread` for the tip that adds it, as there. A
+    tree (a tag on one, rare) is read on its own.
+    """
+    from middle_manager import file_gate
+
+    out: list = [None] * len(wanted)
+    alone: set[int] = set()  # read tip by tip with _read_ref
+    unanswered: set[int] = set()
+    commits: dict[int, str] = {}
+    added: dict[int, list] = {}
+    for n, (tip, kind, ref) in enumerate(wanted):
+        if kind is None:
+            out[n] = _Lacking("its object is not in the slot's object store", tip_absent=True)
+        elif kind == "commit":
+            commits[n] = tip
+        elif kind == "blob":
+            added[n] = [file_gate.Added(path=ref, blob=tip)]
+        elif kind == "tree":
+            alone.add(n)
+        else:
+            out[n] = _Lacking(f"it points at a {kind}, which mm does not read")
+    ranges: dict[int, list[str]] = {}
+    try:
+        if commits:
+            feed = "".join(f"{tip}\n" for tip in dict.fromkeys(commits.values()))
+            feed += "".join(f"^{sha}\n" for sha in sorted(held))
+            listed = _store_batch(
+                worktree, ["rev-list", "--timestamp", "--parents", "--stdin"], feed
+            )
+            if listed.how == "done":
+                graph = _graph(listed.out)
+                ranges = {n: _range_in(tip, graph) for n, tip in commits.items()}
+            elif listed.how == "cut":
+                unanswered |= set(commits)
+            else:
+                alone |= set(commits)
+        asked = list(dict.fromkeys(sha for new in ranges.values() for sha in new))
+        if asked:
+            said = _store_batch(
+                worktree,
+                [
+                    "diff-tree",
+                    "--stdin",
+                    "--always",
+                    "--root",
+                    "-r",
+                    "--diff-merges=first-parent",
+                    "--no-renames",
+                    "--diff-filter=AMT",
+                    "--raw",
+                    "-z",
+                    "--no-abbrev",
+                ],
+                "".join(f"{sha}\n" for sha in asked),
+            )
+            if said.how == "failed":
+                alone |= {n for n, new in ranges.items() if new}
+            else:
+                per_commit = _added_per_commit(said.out, asked, cut=said.how == "cut")
+                for n, new in ranges.items():
+                    if not new:
+                        continue
+                    if not all(sha in per_commit for sha in new):
+                        unanswered.add(n)
+                        continue
+                    seen: set = set()
+                    added[n] = [
+                        item
+                        for sha in new
+                        for item in per_commit[sha]
+                        if not (item in seen or seen.add(item))
+                    ]
+        filtered = [n for n in ranges if added.get(n) and n not in alone | unanswered]
+        if tracked and filtered:
+            try:
+                known = file_gate._tree_blobs(
+                    worktree,
+                    tracked,
+                    [item.path for n in filtered for item in added[n]],
+                    env=_STORE_ONLY,
+                )
+            except file_gate.GateError as exc:
+                cut = isinstance(exc.__cause__, subprocess.TimeoutExpired)
+                (unanswered if cut else alone).update(filtered)
+            else:
+                for n in filtered:
+                    added[n] = [item for item in added[n] if item.path not in known]
+        reading = [n for n in added if n not in alone | unanswered]
+        blobs = sorted({item.blob for n in reading for item in added[n]})
+        sizes: dict[str, int] = {}
+        sized: set[str] = set()
+        data: dict[str, bytes] = {}
+        read: set[str] = set()
+        if blobs:
+            checked = _store_batch(
+                worktree, ["cat-file", "--batch-check"], "".join(f"{b}\n" for b in blobs)
+            )
+            if checked.how == "failed":
+                alone.update(reading)
+            else:
+                sizes, sized = _sizes_by_id(checked.out, blobs, cut=checked.how == "cut")
+            calls: list[list[str]] = []
+            room = 0
+            for blob in file_gate.to_read(sorted(sized), sizes):
+                if not calls or room + sizes[blob] > _CONTENTS_PER_CALL:
+                    calls.append([])
+                    room = 0
+                calls[-1].append(blob)
+                room += sizes[blob]
+            for call in calls:
+                got = _store_batch(
+                    worktree, ["cat-file", "--batch"], "".join(f"{b}\n" for b in call)
+                )
+                if got.how == "failed":
+                    alone.update(n for n in reading if {i.blob for i in added[n]} & set(call))
+                    continue
+                found, answered = _contents_by_id(got.out, call, cut=got.how == "cut")
+                data.update(found)
+                read |= answered
+        for n in reading:
+            if n in alone:
+                continue
+            mine = {item.blob for item in added[n]}
+            if not mine <= sized or not set(file_gate.to_read(mine, sizes)) <= read:
+                unanswered.add(n)
+                continue
+            tip, kind, _ref = wanted[n]
+            try:
+                caught = file_gate.judge_read(added[n], sizes, data, rules)
+            except file_gate.Unread as exc:
+                out[n] = _Lacking(str(exc), missing=list(exc.missing))
+                continue
+            refused = {item: why for item, why in caught.items() if item not in allowed}
+            out[n] = _Read(kind, ranges.get(n, []), refused)
+    except _Unmatched:
+        # Decided before git was asked (a tip the store lacks, an object mm does not
+        # read) stays; every other tip of the batch is unread.
+        return [result if isinstance(result, _Lacking) else _Lacking(_UNMATCHED) for result in out]
+    for n, new in ranges.items():
+        if not new and n not in alone and out[n] is None:
+            out[n] = _Read("commit", [], {})
+    for n in unanswered - alone:
+        out[n] = _Lacking(_UNANSWERED)
+    for n in sorted(alone):
+        tip, kind, ref = wanted[n]
+        out[n] = _read_ref(worktree, tip, kind, ref, held, tracked, rules, allowed)
+    return out
+
+
 def _fetch_for_gate(
     worktree: str,
     remote: str,
@@ -1950,6 +2320,9 @@ def _judge_refs(
     there: the batch it cut and those it never started; refs of a batch that
     finished stay judged. Nothing is fetched one object at a time: the reads never
     fetch, and what they lack is fetched in one request (:func:`_fetch_for_gate`).
+    Nor is anything read one tip at a time: each round reads the batch's tips
+    together (:func:`_read_tips`), a few git processes a batch, and a read the
+    budget cuts keeps the tips git answered in full.
 
     ``outside`` names the refs on the forge that a ``--forge-refs own`` repository
     leaves out of ``refs``: one still unread, pending or unexamined is settled as no
@@ -2072,22 +2445,34 @@ def _judge_refs(
             # is exempt.
             tracked = base_default if base_default in held else None
             state, changed = (tracked, frozenset(held)), False
-            by_tip: dict[str, _Read | _Lacking] = {}
-            for ref in batch:
-                if ref in unfetched:
-                    continue
-                if isinstance(results.get(ref), _Read) and read_in.get(ref) == state:
-                    continue  # read in full, from what the store still holds
-                if budget.out():
-                    break
-                tip = _peeled(refs, ref)
-                if tip not in by_tip or types.get(tip) == "blob":
-                    # A blob is gated under the ref's name; anything else once per tip.
-                    by_tip[tip] = _read_ref(
-                        worktree, tip, types.get(tip), ref, held, tracked, rules, allowed
-                    )
-                results[ref] = by_tip[tip]
-                read_in[ref] = state
+            to_read = [
+                ref
+                for ref in batch
+                if ref not in unfetched
+                # Not read again when read in full from what the store still holds.
+                and not (isinstance(results.get(ref), _Read) and read_in.get(ref) == state)
+            ]
+            if to_read and not budget.out():
+                # A blob is gated under the ref's name; anything else once per tip.
+                key = {
+                    ref: (tip, ref if types.get(tip) == "blob" else None)
+                    for ref in to_read
+                    for tip in (_peeled(refs, ref),)
+                }
+                asked: dict[tuple, tuple] = {}
+                for ref, k in key.items():
+                    asked.setdefault(k, (k[0], types.get(k[0]), ref))  # its first ref
+                keys = list(asked)
+                read = _read_tips(worktree, [asked[k] for k in keys], held, tracked, rules, allowed)
+                by_tip = dict(zip(keys, read, strict=True))
+                for ref in to_read:
+                    result = by_tip[key[ref]]
+                    if budget.out() and result == _Lacking(_UNANSWERED):
+                        # Cut as the budget ran out: not read, like a ref it never reached.
+                        results.pop(ref, None)
+                        continue
+                    results[ref] = result
+                    read_in[ref] = state
             lacking = [
                 ref
                 for ref in batch

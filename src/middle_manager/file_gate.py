@@ -504,8 +504,27 @@ def check_added(
     """
     blobs = sorted({a.blob for a in added})
     sizes = _batch(worktree, blobs, contents=False, env=env)
-    small = [b for b in blobs if 0 < sizes.get(b, 0) < CONTENT_SCAN_BYTES]
-    data = _batch(worktree, small, contents=True, env=env)
+    data = _batch(worktree, to_read(blobs, sizes), contents=True, env=env)
+    return judge_read(added, sizes, data, rules)
+
+
+def to_read(blobs: Iterable[str], sizes: dict[str, int]) -> list[str]:
+    """Those of ``blobs`` whose bytes the rules read: not empty, under the scan limit."""
+    return [b for b in blobs if 0 < sizes.get(b, 0) < CONTENT_SCAN_BYTES]
+
+
+def judge_read(
+    added: list[Added], sizes: dict[str, int], data: dict[str, bytes], rules: FileRules
+) -> dict[Added, str]:
+    """:func:`check_added`'s verdict on contents already read: ``sizes`` and ``data`` by blob.
+
+    A blob absent from ``sizes`` (or, read for its bytes, from ``data``) is one the
+    object store does not hold: :class:`Unread` names it. A caller that read many
+    refs' blobs at once judges each ref's own ``added`` here, so both paths say the
+    same thing about the same content.
+    """
+    blobs = sorted({a.blob for a in added})
+    small = to_read(blobs, sizes)
     missing = [b for b in blobs if b not in sizes] + [b for b in small if b not in data]
     if missing:
         raise Unread(

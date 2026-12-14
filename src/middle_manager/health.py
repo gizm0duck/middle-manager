@@ -616,7 +616,11 @@ def unusable_slots(conn: sqlite3.Connection | None = None) -> list[dict[str, Any
     empty for a slot a lease holds (``held_by`` names the task): what is left in
     that folder may be the task's only copy of its work.
 
-    One ``git rev-parse`` per slot, and each path resolved once per call.
+    A slot the disk proves is its own repository (:func:`git_door.own_repository_on_disk`)
+    starts no git; any other gets one ``git rev-parse``, whose words name what is
+    wrong as before. Each path is resolved once per call. This is a display only:
+    a lease and a write still prove the slot with git (:func:`git_door.slot_problem`,
+    :func:`git_door.prove`).
     """
     from middle_manager.paths import worktree_pools_dir
     from middle_manager.worktree import reclaim
@@ -646,6 +650,8 @@ def unusable_slots(conn: sqlite3.Connection | None = None) -> list[dict[str, Any
                     continue
                 inner = [c for c in children if (c / ".git").exists()]
                 folder = inner[0] if inner else (children[0] if len(children) == 1 else slot)
+            if git_door.own_repository_on_disk(folder):
+                continue  # the disk proves it is its own repository: no git to start
             top, _why = git_door.toplevel(folder)
             if top is not None and git_door.same_folder(top, folder):
                 continue
