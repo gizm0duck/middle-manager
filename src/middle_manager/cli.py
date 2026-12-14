@@ -2144,6 +2144,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
 
     slept = awake.recent_sleep_line(_init_db())
     unrecorded = watch.standing_unchecked_merges(_init_db())
+    unsettled = watch.unsettled_branches(_init_db())
     if args.json:
         print(
             json.dumps(
@@ -2170,6 +2171,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "heartbeat_unproven": unproven_beat,
                     "last_sleep": slept,
                     "merges_not_recorded": unrecorded,
+                    "branches_waiting_on_a_person": unsettled,
                     "repos_without_forge": forgeless,
                     "usage_advisories": advisories,
                 },
@@ -2196,6 +2198,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
     print(heartbeat)
     if slept:
         print(f"sleep: {slept}")
+    waiting_line = health.describe_unsettled(unsettled)
+    if waiting_line:
+        print(f"branches: {waiting_line}")
     for entry in stopped_work:
         print(health.describe_stopped_work(entry))
     for entry in slots:
@@ -4362,7 +4367,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "for scripts: exit on the second idle tick instead of going quiet and "
             "waiting for the team to have news again, unless a worker is in flight or "
-            "a duty only a tick moves stands (a branch waiting to merge, say)"
+            "a duty only a tick moves stands (a merge to record, or a pull request "
+            "with its checks running, say)"
         ),
     )
     watch_cmd.add_argument(

@@ -760,7 +760,10 @@ def describe_forge_trouble(kind: str, label: str, *, wait: float | None) -> str:
     return f"the forge did not answer for {label}: {held}"
 
 
-def _recently_delivered(delivered_at: object, wall: datetime) -> bool:
+def _recently_delivered(
+    delivered_at: object, wall: datetime, within: float = FRESH_WINDOW_SECONDS
+) -> bool:
+    """Was this delivered less than ``within`` seconds before ``wall``? Unknown is not."""
     if not delivered_at:
         return False
     try:
@@ -769,7 +772,7 @@ def _recently_delivered(delivered_at: object, wall: datetime) -> bool:
         return False
     if then.tzinfo is None:
         then = then.replace(tzinfo=UTC)
-    return (wall - then).total_seconds() < FRESH_WINDOW_SECONDS
+    return (wall - then).total_seconds() < within
 
 
 def pr_states(
@@ -2257,11 +2260,13 @@ def ticks_owed(conn: sqlite3.Connection) -> Owed:
     """Is anything owed a tick right now? The one test the line and the heartbeat share.
 
     Owed is a worker in flight (only a tick records its finished turn or its death)
-    or a duty only a tick moves (:func:`duties`: a branch waiting to merge, a merge to
-    record, an approved plan with parts to start, a scheduled routine). A task that
-    waits on a person (``NEEDS_ME``) is owed nothing by itself: a tick cannot answer
-    it, and `mm status` lists it whether a heartbeat runs or not. When it has
-    something a tick moves, :func:`duties` names that.
+    or a duty only a tick moves (:func:`duties`: a merge to record, a pull request
+    with its checks running, a delivery not yet looked at, an approved plan with parts
+    to start, a scheduled routine). A task that waits on a person (``NEEDS_ME``) is
+    owed nothing by itself: a tick cannot answer it, and `mm status` lists it whether
+    a heartbeat runs or not. When it has something a tick moves, :func:`duties` names
+    that. Nor is a branch that waits on a person (:func:`unsettled_branches`): `mm
+    health` names those plainly.
 
     `mm status`, `mm health` and `mm doctor` call it to decide whether a missing
     heartbeat, or one nobody listens to, is said loudly; a heartbeat run with
@@ -2402,34 +2407,140 @@ def save_follow_offset(log: Path, offset: int) -> None:
         tmp.replace(path)
 
 
-def duties(conn: sqlite3.Connection) -> list[str]:
+#: How long a delivered branch no look has seen yet is owed its first look: a day, as
+#: a task that needs the user is named for a day (:data:`NEEDS_ME_NAMED_SECONDS`). A
+#: delivery older than that which no look ever saw waits on a person, not a tick.
+FIRST_LOOK_OWED_SECONDS = 86400.0
+
+#: What a tick can still do for a tracked branch (:func:`branch_motions`).
+MOTION_MERGED = "merged"  # seen merged on the forge, not on the record: a tick records it
+MOTION_CHECKS = "checks"  # seen open with its checks still running
+MOTION_FIRST_LOOK = "first look"  # delivered in the last day, not yet looked at once
+
+
+def branch_motions(
+    conn: sqlite3.Connection, *, now: datetime | None = None
+) -> dict[int, str | None]:
+    """Every branch the heartbeat tracks (:data:`TRACKED_SQL`), by task, with what a
+    tick can still do for it, or None when nothing a tick does moves it.
+
+    Read from the last look (``merge_card.observed``: state, ci, checked_at) and the
+    delivery event, never from the forge. A branch is in motion when:
+
+    - it was delivered within :data:`FIRST_LOOK_OWED_SECONDS` and no look has been
+      taken since that delivery (none at all, or only one older than it: a follow-up
+      delivered to an open pull request starts a new run the old look never saw).
+      This is asked before the old look's state is read;
+    - it was seen merged and the merge is not on the record, unless a tick has
+      already said it cannot record it (a ``merged_unchecked_head`` event: the head
+      that merged was never reviewed, so a person records it);
+    - it was last seen open with its checks still running: ``ci`` is ``pending``, or
+      it is ``none`` or ``unknown`` while the delivery is within
+      :data:`FRESH_WINDOW_SECONDS` (checks a forge has not registered yet). Past that
+      window, a pull request with no checks waits on a person.
+
+    All three hold only on a forge a tick can read: a repository whose remotes
+    are all on this machine (``repos.has_no_forge``) is never asked. Everything else
+    waits on a person: a pull request seen open with its checks finished, green or
+    red, waits on its merge; one seen closed, on a close; an undelivered finished
+    branch, on a delivery; an old delivery no look ever saw, on whoever knows what
+    became of it. A running heartbeat still asks the forge about all of them.
+    """
+    from middle_manager import merge_card, repos, stack_merge
+
+    wall = now or datetime.now(UTC)
+    rows = conn.execute(
+        "SELECT t.id, t.repo_id, r.local_path, r.forge_url, "
+        "(SELECT MAX(e.created_at) FROM events e "
+        "WHERE e.task_id = t.id AND e.kind = 'delivered') AS delivered_at, "
+        "EXISTS (SELECT 1 FROM events e WHERE e.task_id = t.id AND e.kind = ?) AS refused "
+        f"FROM tasks t LEFT JOIN repos r ON r.id = t.repo_id WHERE {TRACKED_SQL} ORDER BY t.id",
+        (stack_merge.UNCHECKED_MERGE_EVENT, *PR_TRACKED, *PR_ABANDONED),
+    ).fetchall()
+    forge_less: dict[int, bool] = {}
+
+    def readable(row: sqlite3.Row) -> bool:
+        if row["repo_id"] is None:
+            return True  # asked from its own folder; when in doubt, the forge is asked
+        repo_id = int(row["repo_id"])
+        if repo_id not in forge_less:
+            forge_less[repo_id] = repos.has_no_forge(row["local_path"], row["forge_url"])
+        return not forge_less[repo_id]
+
+    motions: dict[int, str | None] = {}
+    for row in rows:
+        task_id = int(row["id"])
+        seen = merge_card.observed(conn, task_id)
+        state = str(seen.get("state") or "").upper()
+        ci = str(seen.get("ci") or "")
+        motion: str | None = None
+        if not _looked_since(seen.get("checked_at"), row["delivered_at"]) and (
+            _recently_delivered(row["delivered_at"], wall, FIRST_LOOK_OWED_SECONDS)
+        ):
+            motion = MOTION_FIRST_LOOK
+        elif state == "MERGED":
+            motion = None if row["refused"] else MOTION_MERGED
+        elif state == "OPEN" and (
+            ci == "pending"
+            or (ci in ("none", "unknown") and _recently_delivered(row["delivered_at"], wall))
+        ):
+            motion = MOTION_CHECKS
+        motions[task_id] = motion if motion is not None and readable(row) else None
+    return motions
+
+
+def _looked_since(checked_at: object, delivered_at: object) -> bool:
+    """Was a look taken at or after the delivery? No look is not; no delivery is any look."""
+    if not checked_at:
+        return False
+    if not delivered_at:
+        return True
+    try:
+        looked = datetime.fromisoformat(str(checked_at))
+        delivered = datetime.fromisoformat(str(delivered_at))
+    except ValueError:
+        return True  # unreadable: the look stands, as before a follow-up was known
+    if looked.tzinfo is None:
+        looked = looked.replace(tzinfo=UTC)
+    if delivered.tzinfo is None:
+        delivered = delivered.replace(tzinfo=UTC)
+    # A look is kept to the second (``record_observation``): one in the delivery's own
+    # second is after it.
+    return looked >= delivered.replace(microsecond=0)
+
+
+def unsettled_branches(conn: sqlite3.Connection, *, now: datetime | None = None) -> list[int]:
+    """Tracked branches no tick moves (:func:`branch_motions`), oldest task first.
+
+    Not settled either: no merge is on their record and their task is not over. Each
+    waits on a person, who records its merge (``mm deliver <id> --merged <sha>``) or
+    closes the task; `mm health` names them in one plain line.
+    """
+    return sorted(t for t, motion in branch_motions(conn, now=now).items() if motion is None)
+
+
+def duties(conn: sqlite3.Connection, *, now: datetime | None = None) -> list[str]:
     """Work that only moves when the heartbeat ticks, even with no worker in flight.
 
-    A pull request waits for the tick that records its merge, an approved plan for
-    the tick that starts its next part, and a scheduled routine for the tick that
-    says it is due. While any of these exist, a heartbeat nobody listens to is a
-    stall, just as it is with a worker in flight.
+    A branch in motion (:func:`branch_motions`) waits for the tick that records its
+    merge, reads its checks or takes its first look; an approved plan for the tick
+    that starts its next part; and a scheduled routine for the tick that says it is
+    due. While any of these exist, a heartbeat nobody listens to is a stall, just as
+    it is with a worker in flight. A branch that waits on a person is not a duty:
+    counted here, it kept the line loud forever over deliveries months old.
     """
     found: list[str] = []
-    from middle_manager import merge_card
-
-    rows = conn.execute(
-        f"SELECT t.id FROM tasks t WHERE {TRACKED_SQL}", (*PR_TRACKED, *PR_ABANDONED)
-    ).fetchall()
-    seen = {
-        int(row["id"]): str(merge_card.observed(conn, int(row["id"])).get("state") or "").upper()
-        for row in rows
-    }
-    # A pull request last seen closed has nothing left for a tick to record. One seen
-    # merged but not on the record is the most important thing waiting: a tick
-    # records it (after comparing it with the reviewed head), or a person does.
-    waiting_merge = sum(1 for state in seen.values() if state not in ("MERGED", "CLOSED"))
-    unrecorded = sorted(task_id for task_id, state in seen.items() if state == "MERGED")
+    motions = branch_motions(conn, now=now)
+    unrecorded = sorted(t for t, motion in motions.items() if motion == MOTION_MERGED)
     if unrecorded:
         named = ", ".join(f"task {task_id}" for task_id in unrecorded)
         found.append(f"merged on the forge, not recorded in mm: {named}")
-    if waiting_merge:
-        found.append(f"{waiting_merge} branch(es) waiting to merge")
+    checks = sum(1 for motion in motions.values() if motion == MOTION_CHECKS)
+    if checks:
+        found.append(f"{checks} pull request(s) with checks running")
+    first = sum(1 for motion in motions.values() if motion == MOTION_FIRST_LOOK)
+    if first:
+        found.append(f"{first} branch(es) delivered in the last day, not yet looked at")
     with contextlib.suppress(sqlite3.Error):
         # Plans never leave `approved`: count one only while a part is still to finish.
         plans = conn.execute(

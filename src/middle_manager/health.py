@@ -343,6 +343,32 @@ def describe_repo_without_forge(
     return line
 
 
+#: The most task numbers the line about branches waiting on a person names.
+UNSETTLED_TASKS_NAMED = 10
+
+
+def describe_unsettled(task_ids: list[int]) -> str | None:
+    """One plain line for tracked branches no tick moves (``watch.unsettled_branches``).
+
+    Never loud: each waits on a person, not on the heartbeat. It says how many, names
+    the oldest, and how each is settled. No command lists them, so the ids are named.
+    """
+    if not task_ids:
+        return None
+    named = ", ".join(f"t{t}" for t in task_ids[:UNSETTLED_TASKS_NAMED])
+    if len(task_ids) > UNSETTLED_TASKS_NAMED:
+        named += f" and {len(task_ids) - UNSETTLED_TASKS_NAMED} more"
+    count = (
+        "1 tracked branch waits" if len(task_ids) == 1 else f"{len(task_ids)} tracked branches wait"
+    )
+    return (
+        f"{count} on a person, not on a tick ({named}): settle each with "
+        "`mm deliver <id> --merged <sha>` once it has merged, or "
+        '`mm task close <id> --reason "..."`; '
+        "a running heartbeat still asks the forge about each"
+    )
+
+
 def _pid_alive(pid: int | None) -> bool:
     if not pid:
         return False
