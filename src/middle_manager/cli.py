@@ -638,6 +638,10 @@ def _cmd_supervisor(args: argparse.Namespace) -> int:
         if note:
             print(note, file=sys.stderr)
         return 1
+    except TimeoutError as exc:
+        # It runs and holds its socket but did not answer: busy or hung, not gone.
+        print(f"supervisor: did not answer ({exc or 'timed out'})", file=sys.stderr)
+        return 1
     return 2
 
 
@@ -2100,6 +2104,9 @@ def _cmd_health(args: argparse.Namespace) -> int:
         ping, down, outdated = None, None, None
     if (down or outdated) and not args.json:
         print(down or outdated)
+    long_pass = health.long_maintenance_pass(ping)
+    if long_pass and not args.json:
+        print(long_pass)
     entries = health.check(quiet_after=quiet_after)
     tools = health.claude_tool_profile()
     stacks = compose.prunable_stacks()
@@ -2153,6 +2160,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "forge_checks_owed": forge_owed,
                     "supervisor_outdated": outdated,
                     "supervisor_not_running": down,
+                    "supervisor_long_pass": long_pass,
                     "heartbeat_unproven": heartbeat,
                     "merges_not_recorded": unrecorded,
                     "repos_without_forge": forgeless,

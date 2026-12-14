@@ -668,7 +668,6 @@ def _errors(conn, task_id: int) -> list[dict]:
 
 
 def _tick(server: SupervisorServer) -> None:
-    server._last_health_tick = 0.0
     server._tick_health()
 
 

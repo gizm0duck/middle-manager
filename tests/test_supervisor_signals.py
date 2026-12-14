@@ -397,14 +397,16 @@ def test_a_serve_loop_that_crashes_drains_its_workers_before_it_goes(
     added = repos.add_repo(source_repo)
     server = SupervisorServer(socket_path=f"/tmp/mm-crash-{os.getpid()}.sock")
     crash = {"now": False}
-    real_tick = server._tick_assessments
+    # The maintenance runs on a thread of its own; the step the loop itself takes
+    # is starting it, so that is where the loop is made to break.
+    real_tick = server._tick_maintenance
 
     def tick() -> None:
         if crash["now"]:
             raise RuntimeError("the serve loop broke")
         real_tick()
 
-    server._tick_assessments = tick
+    server._tick_maintenance = tick
     server.start_background()
     try:
         task_id = server.supervisor.dispatch_task(
@@ -432,18 +434,19 @@ def test_a_serve_loop_that_crashes_drains_its_workers_before_it_goes(
 # A detached process that fails after it reported ready (verdict 28, M1)
 # --------------------------------------------------------------------------- #
 
-#: The real CLI's `main`, with the serve loop's health tick made to raise once a
-#: flag file exists: a serve loop that fails long after `ready("ok")`.
+#: The real CLI's `main`, with the serve loop's own step (starting the maintenance
+#: pass, which runs on a thread of its own) made to raise once a flag file exists:
+#: a serve loop that fails long after `ready("ok")`.
 _CRASHING_SUPERVISOR = (
     "import os, sys\n"
     "from middle_manager.supervisor.server import SupervisorServer\n"
     "flag = os.environ['MM_TEST_CRASH_FLAG']\n"
-    "real = SupervisorServer._tick_health\n"
+    "real = SupervisorServer._tick_maintenance\n"
     "def tick(self):\n"
     "    if os.path.exists(flag):\n"
     "        raise RuntimeError('the serve loop broke')\n"
     "    return real(self)\n"
-    "SupervisorServer._tick_health = tick\n"
+    "SupervisorServer._tick_maintenance = tick\n"
     "from middle_manager.cli import main\n"
     "sys.exit(main(sys.argv[1:]))\n"
 )

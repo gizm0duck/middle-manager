@@ -46,7 +46,7 @@ NO_AUTOMATIC_LAUNCH = ("needs_recovery",)
 
 #: Refusal codes that write no deferral: retrying them every minute could never
 #: succeed by itself (the task waits on a person), or would start what must not start.
-NOT_RETRIED = ("needs_recovery", "worktree")
+NOT_RETRIED = ("needs_recovery", "marked_for_recovery", "worktree")
 
 #: The supervisor's stop ended commands it had started that were still running.
 COMMANDS_STOPPED_EVENT = "supervisor_stopped_commands"
@@ -55,9 +55,10 @@ COMMANDS_STOPPED_EVENT = "supervisor_stopped_commands"
 class LaunchRefused(SupervisorError):
     """A launch refused before anything changed; ``code`` says which check.
 
-    ``tools``, ``disk``, ``pool``, ``capacity`` or ``duplicate``. A deferred
-    continuation is said once per code rather than once per message text, since
-    the disk refusal carries live figures that drift on every retry.
+    ``tools``, ``disk``, ``pool``, ``capacity``, ``duplicate`` or
+    ``marked_for_recovery`` (the task was marked while the launch was checked).
+    A deferred continuation is said once per code rather than once per message
+    text, since the disk refusal carries live figures that drift on every retry.
     """
 
     def __init__(self, message: str, *, code: str) -> None:
@@ -414,6 +415,17 @@ class Supervisor:
         # supervisor runs commands again (the tests run several in one process).
         process_group.reopen()
         self._lock = threading.Lock()
+        #: The tasks whose launch is still being prepared, as the ping reports them:
+        #: a copy republished under ``_lock`` each time an execution changes, read
+        #: under ``_launching_lock`` alone. ``_lock`` is held across database writes
+        #: that can sit in SQLite's busy wait (a turn's ending, admission's ``then``,
+        #: an orphan's mark), so the ping never takes it; ``_launching_lock`` is held
+        #: for one assignment or one read, never across anything else.
+        self._launching_lock = threading.Lock()
+        self._launching: tuple[int, ...] = ()
+        #: The server's maintenance pass, when one runs (set by the server, read by
+        #: `shutdown`, never under a lock): the drain waits for it like a side thread.
+        self.maintenance_thread: threading.Thread | None = None
         self._threads: dict[int, threading.Thread] = {}
         self._runners: dict[int, RunnerGuardian] = {}
         self._leases: dict[int, object] = {}
@@ -668,6 +680,7 @@ class Supervisor:
             store.set_task_env(conn, task_id, TURN_LIMIT_KEY, time_limit, source="dispatch")
         with self._lock:
             execution.task_id = task_id  # so a stop can name a launch still in flight
+            self._publish_launching_locked()
         # Everything durable about the task is settled before the lease, which on a
         # large sparse repository can outlast the caller's socket timeout. On
         # 2026-12-02 a dispatch timed out while leasing and the supervisor never
@@ -688,6 +701,7 @@ class Supervisor:
         # being cut is refused at admission instead of starting a second worker.
         with self._lock:
             execution.task_id = task_id
+            self._publish_launching_locked()
 
         # The task row exists first because the lease's branch name carries the
         # task id. If no worktree can be leased, the row must not linger as a
@@ -1072,6 +1086,7 @@ class Supervisor:
         task_id: int | None,
         ignore_runner_ids: frozenset = frozenset(),
         then=None,
+        seen_status: str | None = None,
     ) -> _Execution:
         """Atomically admit one execution, or refuse with nothing changed.
 
@@ -1084,6 +1099,11 @@ class Supervisor:
         task — pending or live — is refused here, before any side effect.
         ``ignore_runner_ids`` are rows ``then`` closes once every check has passed
         (a pid a person said is not the worker), still under the lock.
+
+        ``seen_status`` is the task's status as the caller read it before its
+        checks. A task that has become `needs_recovery` since was just marked for
+        recovery (`mark_orphans` decides and writes under this same lock), and the
+        launch is refused rather than started over that mark.
         """
         with self._lock:
             if self._stopping.is_set():
@@ -1099,6 +1119,10 @@ class Supervisor:
                     "resume rebuilds the worktree",
                     code="releasing",
                 )
+            if task_id is not None and seen_status not in (None, *NO_AUTOMATIC_LAUNCH):
+                marked = _just_marked_for_recovery(conn, task_id)
+                if marked is not None:
+                    raise LaunchRefused(marked, code="marked_for_recovery")
             live = [r for r in store.live_runners(conn) if r["id"] not in ignore_runner_ids]
             if task_id is not None:
                 refused = self._duplicate_refusal(task_id, live)
@@ -1124,6 +1148,7 @@ class Supervisor:
                 then()
             execution = _Execution(token=uuid.uuid4().hex[:12], task_id=task_id)
             self._executions[execution.token] = execution
+            self._publish_launching_locked()
             return execution
 
     def _bind(self, execution: _Execution, task_id: int) -> None:
@@ -1133,6 +1158,7 @@ class Supervisor:
                 raise SupervisorError("execution slot was released before worker launch")
             execution.task_id = task_id
             execution.bound = True
+            self._publish_launching_locked()
 
     def _release(self, execution: _Execution | None) -> None:
         """Give this execution's slot back. Idempotent; never touches another execution."""
@@ -1145,6 +1171,31 @@ class Supervisor:
         """`_release`, for a caller that already holds ``self._lock``."""
         if execution is not None and self._executions.get(execution.token) is execution:
             del self._executions[execution.token]
+            self._publish_launching_locked()
+
+    def _publish_launching_locked(self) -> None:
+        """Republish the launching tasks for the ping; the caller holds ``_lock``.
+
+        Lock order: ``_lock``, then ``_launching_lock``, never the reverse.
+        """
+        launching = tuple(
+            sorted(
+                e.task_id
+                for e in self._executions.values()
+                if e.task_id is not None and not e.bound
+            )
+        )
+        with self._launching_lock:
+            self._launching = launching
+
+    def launching(self) -> list[int]:
+        """The tasks whose launch is still being prepared (leasing, syncing), for the ping.
+
+        Read without ``_lock``: the ping answers while a turn's ending, an
+        admission or an orphan's mark holds that lock across a database write.
+        """
+        with self._launching_lock:
+            return list(self._launching)
 
     @contextlib.contextmanager
     def _turn_ending(self, execution: _Execution | None):
@@ -1344,6 +1395,7 @@ class Supervisor:
             task_id=task_id,
             ignore_runner_ids=ignore,
             then=then,
+            seen_status=task["status"],
         )
         try:
             launched = self._launch_resumed(
@@ -3067,6 +3119,19 @@ class Supervisor:
         supervisor marks nothing (its drain records every turn it interrupts), and
         two marks at once write one status and one event: the status is the same
         compare-and-set a turn's end uses.
+
+        Deciding and writing are one step under ``_lock``, the lock admission takes,
+        so a mark and a launch of the same task happen in one order. An admitted
+        launch lives in ``_executions`` (and then ``_threads``) before it has a
+        runner row of its own, so ``held`` is computed again under the lock, with the
+        row's own status, just before the write: a launch admitted first means
+        nothing is marked and nothing written. A mark written first is seen by
+        admission, which reads the task's status under the same lock and refuses a
+        launch whose task became `needs_recovery` since it was read
+        (``_just_marked_for_recovery``). The slow parts stay outside the lock: the
+        ``ps`` reads that prove a worker gone run before it is taken, and the forge
+        check after it is let go. Nothing under it waits on a tool or the forge;
+        only the database write, as a turn's ending does (``_turn_ending``).
         """
         if self._stopping.is_set():
             return []
@@ -3075,82 +3140,103 @@ class Supervisor:
         for row in store.live_runners(conn):
             task_id = int(row["task_id"])
             with self._lock:
-                thread = self._threads.get(task_id)
-                held = (
-                    self._finishing_for_locked(row) is not None
-                    or (thread is not None and thread.is_alive())
-                    or any(e.task_id == task_id for e in self._executions.values())
-                )
+                held = self._held_locked(row)
             if held or self._stopping.is_set():
                 continue
+            # Outside the lock: each proof reads `ps`.
             if not _provably_gone(row):
                 continue
             finishing = row["phase"] == store.FINISHING
-            if any(
+            # Another row of the task names a process that is not proven gone: the
+            # task is not without a worker. Only this row is closed, and nothing said.
+            accompanied = any(
                 other["id"] != row["id"] and not _provably_gone(other)
                 for other in store.live_runners_for_task(conn, task_id)
-            ):
-                # Another row of the task names a process that is not proven gone: the
-                # task is not without a worker. Close this row only; say nothing.
-                conn.execute(
-                    "UPDATE runners SET status = 'orphaned' WHERE id = ? "
-                    "AND status IN ('starting', 'running')",
-                    (row["id"],),
-                )
-                conn.commit()
-                continue
+            )
             task = store.get_task(conn, task_id)
-            what = (
-                "its turn was being recorded by a supervisor that is gone"
-                if finishing
-                else "its worker process is gone and no supervisor recorded its turn"
-            )
-            # The status and the `error` that says it are one transaction, so no
-            # reader sees `needs_recovery` without its reason: a `mm wait` between
-            # the two used to answer "nothing new, all finished".
-            recovered = store.end_turn(
-                conn,
-                task_id=task_id,
-                runner_id=row["id"],
-                status="needs_recovery",
-                exit_code=-1,
-                over=store.RUNNING_STATUSES,
-                row_status="orphaned",
-                events=[
-                    store.NewEvent(
-                        "error",
-                        {
-                            "task_id": task_id,
-                            "runner": row["id"],
-                            "reason_code": "orphan_gone",
-                            "summary": (
-                                f"task {task_id}: {what}; marked needs_recovery. Nothing "
-                                f"restarts it by itself: `mm resume {task_id}` carries on "
-                                f"(with any steer queued for it), or `mm task close "
-                                f"{task_id}` lets it go"
-                            ),
-                        },
-                        run_id=task["run_id"] if task else None,
-                        task_id=task_id,
-                    )
-                ],
-            )
-            if not recovered:
-                # The task moved on (closed, delivered, resumed) or another mark won:
-                # close the row, write nothing. The turn's pushes happened either way,
-                # so the forge is compared whatever the task's status is now.
-                closed = conn.execute(
-                    "UPDATE runners SET status = 'orphaned' WHERE id = ? "
-                    "AND status IN ('starting', 'running')",
-                    (row["id"],),
-                ).rowcount
-                conn.commit()
-                if closed:
-                    _forge_after_orphan(conn, task_id)
+            recovered = closed = False
+            with self._lock:
+                # The same question again, now that nothing can be admitted: a
+                # launch admitted since the read above, or a row closed by a resume
+                # or a close, means this mark is no longer true. Nothing is written.
+                if self._stopping.is_set() or self._held_locked(row):
+                    continue
+                if not _row_still_live(conn, row["id"]):
+                    continue
+                if accompanied:
+                    closed = _close_orphaned_row(conn, row["id"])
+                else:
+                    recovered = self._write_orphan_mark(conn, row, task, finishing=finishing)
+                    if not recovered:
+                        # The task moved on (closed, delivered, resumed) or another
+                        # mark won: close the row, write nothing. The turn's pushes
+                        # happened either way, so the forge is compared whatever the
+                        # task's status is now.
+                        closed = _close_orphaned_row(conn, row["id"])
+            # The forge check reads the forge: after the lock is let go.
+            if accompanied:
                 continue
-            _forge_after_orphan(conn, task_id)
-            marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
+            if recovered or closed:
+                _forge_after_orphan(conn, task_id)
+            if recovered:
+                marked.append({"runner": row["id"], "task_id": task_id, "finishing": finishing})
         return marked
+
+    def _held_locked(self, row) -> bool:
+        """Does this supervisor hold ``row``'s task? A thread, a launch, or a recording.
+
+        For a caller that holds ``_lock``: a runner thread alive for the task, an
+        admitted execution naming it (a launch still leasing or syncing, before any
+        runner row of its own exists), or this supervisor's thread recording the
+        row's finished turn.
+        """
+        task_id = int(row["task_id"])
+        thread = self._threads.get(task_id)
+        return (
+            self._finishing_for_locked(row) is not None
+            or (thread is not None and thread.is_alive())
+            or any(e.task_id == task_id for e in self._executions.values())
+        )
+
+    @staticmethod
+    def _write_orphan_mark(conn, row, task, *, finishing: bool) -> bool:
+        """Mark the task `needs_recovery` and close ``row`` as orphaned, in one transaction."""
+        task_id = int(row["task_id"])
+        what = (
+            "its turn was being recorded by a supervisor that is gone"
+            if finishing
+            else "its worker process is gone and no supervisor recorded its turn"
+        )
+        # The status and the `error` that says it are one transaction, so no
+        # reader sees `needs_recovery` without its reason: a `mm wait` between
+        # the two used to answer "nothing new, all finished".
+        return store.end_turn(
+            conn,
+            task_id=task_id,
+            runner_id=row["id"],
+            status="needs_recovery",
+            exit_code=-1,
+            over=store.RUNNING_STATUSES,
+            row_status="orphaned",
+            events=[
+                store.NewEvent(
+                    "error",
+                    {
+                        "task_id": task_id,
+                        "runner": row["id"],
+                        "reason_code": "orphan_gone",
+                        "summary": (
+                            f"task {task_id}: {what}; marked needs_recovery. Nothing "
+                            f"restarts it by itself: `mm resume {task_id}` carries on "
+                            f"(with any steer queued for it), or `mm task close "
+                            f"{task_id}` lets it go"
+                        ),
+                    },
+                    run_id=task["run_id"] if task else None,
+                    task_id=task_id,
+                )
+            ],
+        )
 
     def guard_stamps(self) -> dict[str, dict]:
         """What each runner's launch wrote to its worker's git configuration, by task.
@@ -3591,6 +3677,12 @@ class Supervisor:
         with self._lock:
             threads = dict(self._threads)
             side = list(self._side_threads)
+        # The server's maintenance pass is waited for like a side thread: a launch it
+        # prepares (a pending continuation's resume) ends as any launch does at a
+        # stop, and its git, gh and treehouse are stopped below with the rest.
+        maintenance = self.maintenance_thread
+        if maintenance is not None:
+            side.append(maintenance)
         waiting = [*threads.values(), *side]
         for thread in waiting:
             if thread.is_alive():
@@ -3772,6 +3864,39 @@ def _is_over(conn, task_id: int) -> bool:
     """True when the task was ended by the manager: closed, cancelled or delivered."""
     task = store.get_task(conn, task_id)
     return task is None or task["status"] in lifecycle.TERMINAL_STATUSES
+
+
+def _just_marked_for_recovery(conn, task_id: int) -> str | None:
+    """The refusal for a launch whose task was marked for recovery since it was read.
+
+    Read under the supervisor's lock, the one `mark_orphans` writes its mark under,
+    so the mark and this launch happen in one order: a launch admitted first is
+    seen by the mark, and a mark written first is seen here.
+    """
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None or row["status"] not in NO_AUTOMATIC_LAUNCH:
+        return None
+    return (
+        f"task {task_id} was just marked for recovery: its worker's process is gone and no "
+        "supervisor recorded its turn, so nothing was started. Run `mm reconcile`, then "
+        f"`mm resume {task_id}`"
+    )
+
+
+def _row_still_live(conn, runner_id: str) -> bool:
+    """Is the runner row still `starting` or `running`, as live rows are read?"""
+    row = conn.execute("SELECT status FROM runners WHERE id = ?", (runner_id,)).fetchone()
+    return row is not None and row["status"] in ("starting", "running")
+
+
+def _close_orphaned_row(conn, runner_id: str) -> bool:
+    """Close a gone worker's row as orphaned, only while it is still open; say if it was."""
+    closed = conn.execute(
+        "UPDATE runners SET status = 'orphaned' WHERE id = ? AND status IN ('starting', 'running')",
+        (runner_id,),
+    ).rowcount
+    conn.commit()
+    return bool(closed)
 
 
 def _forge_after_orphan(conn, task_id: int) -> None:

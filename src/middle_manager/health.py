@@ -438,6 +438,33 @@ def check(
     return out
 
 
+#: A supervisor maintenance pass running longer than this is named by `mm health`.
+LONG_MAINTENANCE_PASS_SECONDS = 300
+
+
+def long_maintenance_pass(ping: dict[str, Any] | None) -> str | None:
+    """The line naming the supervisor's maintenance pass once it has run past five minutes.
+
+    From the ping's ``maintenance`` (how long the present pass has run and its
+    step). None when no pass runs, one is younger than that, or the supervisor did
+    not say (it did not answer, or it is too old to report one).
+    """
+    current = (ping or {}).get("maintenance")
+    if not isinstance(current, dict):
+        return None
+    try:
+        seconds = float(current.get("seconds") or 0)
+    except (TypeError, ValueError):
+        return None
+    if seconds <= LONG_MAINTENANCE_PASS_SECONDS:
+        return None
+    return (
+        f"supervisor: its maintenance pass has run {humanize(int(seconds))}, still "
+        f"{current.get('step') or 'in an unnamed step'}; commands are answered meanwhile, "
+        "but orphans, pending continuations and due reviews wait for the next pass"
+    )
+
+
 def supervisor_thread_deaths(
     conn: sqlite3.Connection | None = None, *, within: timedelta = timedelta(days=1)
 ) -> list[dict[str, Any]]:

@@ -2,7 +2,15 @@
 
 A thin request/response server around :class:`Supervisor`. Each connection is
 handled in its own thread so a blocking ``wait_actionable`` never stalls other
-control requests. Startable in a background thread (tests) or blocking (CLI).
+control requests, and gets :attr:`SupervisorServer.READ_LIMIT_SECONDS` to send
+its request. Startable in a background thread (tests) or blocking (CLI).
+
+The thread that accepts connections does nothing that can wait. The once-a-minute
+maintenance (due reviews, worker health, orphans, pending continuations, retiring
+notes) runs on a thread of its own, one pass at a time, and the ping says how long
+the present pass has run and in which step. A pass waits on the forge, a lease or
+``treehouse`` at times; while it does, every command is still answered, and the
+drain waits for it as for any thread that may start a worker.
 
 One supervisor per ``MM_HOME`` is enforced with an exclusive OS lock, not with
 a probe. The probe — connect to the socket, refuse if something answers — was
@@ -72,11 +80,14 @@ class SupervisorServer:
         self._stop = threading.Event()
         #: The open owner lock; held from a successful :meth:`_bind` to cleanup.
         self._lock_fd: int | None = None
-        self._last_assessment_tick = 0.0
-        self._last_health_tick = 0.0
+        self._last_maintenance_tick = 0.0
         self._last_plan_tick = 0.0
-        self._last_memory_tick = 0.0
         self._plan_thread: threading.Thread | None = None
+        self._maintenance_thread: threading.Thread | None = None
+        #: The maintenance pass running now, as (when it began, the step it is in);
+        #: None between passes. Replaced whole, never changed in place, so the ping
+        #: reads it with no lock.
+        self._pass: tuple[float, str] | None = None
         self._quiet_flagged: set[int] = set()
         self._plan_flagged: set[int] = set()
         self._run_app = app
@@ -274,13 +285,26 @@ class SupervisorServer:
                 self._cleanup()
             raise
 
+    #: How often a maintenance pass starts, at most.
+    MAINTENANCE_EVERY_SECONDS = 60.0
+    #: How long an accepted connection has to send its request before it is dropped.
+    READ_LIMIT_SECONDS = 30.0
+    #: How long `stop` (not the drain) waits for a maintenance pass to end.
+    MAINTENANCE_JOIN_SECONDS = 10.0
+
     def _serve(self) -> None:
+        """Accept connections; nothing on this thread waits on a tool, a lease or a lock.
+
+        The maintenance (due reviews, worker health, orphans, pending continuations,
+        retiring notes) and the plan tick each run on a thread of their own; this
+        loop only reads the clock, starts them, and accepts. So a pass that waits
+        on the forge, a lease or `treehouse` never keeps a command from being
+        answered, and a stop signal is acted on within one accept timeout.
+        """
         assert self._sock is not None
         while not self._stop.is_set():
-            self._tick_assessments()
-            self._tick_health()
+            self._tick_maintenance()
             self._tick_plans()
-            self._tick_memory()
             try:
                 conn, _ = self._sock.accept()
             except TimeoutError:
@@ -294,12 +318,64 @@ class SupervisorServer:
             self.drain()
         self._cleanup()
 
-    def _tick_assessments(self) -> None:
-        """Prepare due reviews while the supervisor is alive, without a model call."""
+    def _tick_maintenance(self) -> None:
+        """Start a maintenance pass once a minute, on its own thread, one at a time.
+
+        Called on the accept thread, so it only reads the clock and the thread: a
+        pass still running is never joined or waited for, and none starts once the
+        supervisor is stopping (its drain waits for the one that runs).
+        """
         now = time.monotonic()
-        if now - self._last_assessment_tick < 60:
+        if now - self._last_maintenance_tick < self.MAINTENANCE_EVERY_SECONDS:
             return
-        self._last_assessment_tick = now
+        running = self._maintenance_thread
+        if running is not None and running.is_alive():
+            return
+        if self.supervisor._stopping.is_set():
+            return
+        self._last_maintenance_tick = now
+        thread = guarded_thread("maintenance", self._maintenance_pass)
+        self._maintenance_thread = thread
+        # The drain waits for it, inside its own limits (Supervisor.shutdown).
+        self.supervisor.maintenance_thread = thread
+        thread.start()
+
+    def _maintenance_pass(self) -> None:
+        """One maintenance pass, in the order the ticks always ran, off the accept thread.
+
+        Each step is said in the ping while it runs (`_step`). A stop between steps
+        ends the pass there: what is left runs on the next supervisor's first pass.
+        """
+        self._pass = (time.monotonic(), "starting")
+        try:
+            for tick in (self._tick_assessments, self._tick_health, self._tick_memory):
+                if self._stop.is_set() or self.supervisor._stopping.is_set():
+                    return
+                tick()
+        finally:
+            self._pass = None
+
+    def _step(self, step: str) -> None:
+        """Say which step the running pass is in (a call outside a pass says nothing)."""
+        current = self._pass
+        if current is not None:
+            self._pass = (current[0], step)
+
+    def maintenance(self) -> dict | None:
+        """The pass running now: how long it has run and its step; None between passes."""
+        current = self._pass
+        if current is None:
+            return None
+        began, step = current
+        return {"step": step, "seconds": round(time.monotonic() - began, 1)}
+
+    def _tick_assessments(self) -> None:
+        """Prepare due reviews while the supervisor is alive, without a model call.
+
+        A step of the maintenance pass. A due review's memory sweep reads git, one
+        `git cat-file` per note path and rule file.
+        """
+        self._step("preparing due reviews (memory sweep: git reads)")
         try:
             from middle_manager.assessments import ensure_due
 
@@ -308,30 +384,34 @@ class SupervisorServer:
             return
 
     def _tick_health(self) -> None:
-        """Poll in-flight workers; flag the ones we haven't heard from in a while."""
-        now = time.monotonic()
-        if now - self._last_health_tick < 60:
-            return
-        self._last_health_tick = now
+        """Poll in-flight workers; flag the ones we haven't heard from in a while.
+
+        A step of the maintenance pass. Marking an orphan reads `ps` and compares
+        the forge; a pending continuation's resume can lease a worktree and fetch.
+        """
         try:
             from middle_manager import health
             from middle_manager.state import init_db
 
             conn = init_db()
+            self._step("flagging quiet workers")
             health.flag_quiet_workers(
                 conn,
                 quiet_after=health.quiet_threshold(),
                 already_flagged=self._quiet_flagged,
             )
+            self._step("flagging missing plans")
             health.flag_missing_plans(
                 conn, grace=health.plan_grace(), already_flagged=self._plan_flagged
             )
             # A worker no thread here watches (an earlier supervisor started it, or a
             # `finishing` row's recorder is gone) is noticed when it dies: its task is
             # marked needs_recovery and said, never relaunched (Supervisor.mark_orphans).
+            self._step("marking orphaned workers (ps, forge check)")
             self.supervisor.mark_orphans()
             # A continuation a refusal left pending has no other trigger after a
             # restart than this tick; between restarts it is a cheap retry.
+            self._step("retrying pending continuations (lease, worktree sync)")
             self.supervisor.retry_deferred_continuations()
         except Exception:  # noqa: BLE001 - maintenance must never take down dispatch
             return
@@ -339,14 +419,12 @@ class SupervisorServer:
     def _tick_memory(self) -> None:
         """Retire notes whose work has ended, and close to-dos tied to it (issue #153).
 
-        The heartbeat does the same, but it is not always running; the supervisor is
-        whenever workers are. Saying it stays the heartbeat's job: ``retire_due``
-        leaves an event naming what closed, and the watch prints it once.
+        A step of the maintenance pass. The heartbeat does the same, but it is not
+        always running; the supervisor is whenever workers are. Saying it stays the
+        heartbeat's job: ``retire_due`` leaves an event naming what closed, and the
+        watch prints it once.
         """
-        now = time.monotonic()
-        if now - self._last_memory_tick < 60:
-            return
-        self._last_memory_tick = now
+        self._step("retiring notes whose work ended")
         try:
             from middle_manager import memory_items
             from middle_manager.state import init_db
@@ -383,11 +461,17 @@ class SupervisorServer:
         self._plan_thread.start()
 
     def _handle(self, conn: socket.socket) -> None:
+        # A client that connects and sends nothing holds this thread only until the
+        # read limit; then the connection is dropped.
+        conn.settimeout(self.READ_LIMIT_SECONDS)
         with conn, conn.makefile("r") as rf:
             try:
                 request = read_request(rf)
+            except TimeoutError:
+                return
             except (ValueError, OSError):
-                conn.sendall(encode({"ok": False, "error": "bad request"}))
+                with contextlib.suppress(OSError):
+                    conn.sendall(encode({"ok": False, "error": "bad request"}))
                 return
             if not request:
                 return
@@ -413,11 +497,12 @@ class SupervisorServer:
                     "app_error": self.app_error,
                     # The tasks whose launch is still being prepared (leasing,
                     # syncing): `mm health` names no slot of theirs for a return.
-                    "launching": sorted(
-                        e["task_id"]
-                        for e in sup._active_executions()
-                        if e["task_id"] is not None and not e["bound"]
-                    ),
+                    # A copy read without the supervisor's lock, which a turn's
+                    # ending holds across a database write.
+                    "launching": sup.launching(),
+                    # The maintenance pass running now and its step, or None:
+                    # `mm health` names one that has run past five minutes.
+                    "maintenance": self.maintenance(),
                 }
             if cmd == "dispatch_task":
                 return {
@@ -525,6 +610,11 @@ class SupervisorServer:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3)
+        # A pass ends at its next step once the stop is set; one inside a slow step
+        # is waited for a while, so it does not run on after its supervisor.
+        maintenance = self._maintenance_thread
+        if maintenance is not None and maintenance.is_alive():
+            maintenance.join(timeout=self.MAINTENANCE_JOIN_SECONDS)
         self._cleanup()
 
     def _cleanup(self) -> None:
