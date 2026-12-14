@@ -53,6 +53,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -834,6 +835,96 @@ def dirs_on_disk(folder: str | os.PathLike) -> list[str]:
     if common:
         found.append(os.path.normpath(os.path.join(git_dir, common)))
     return found
+
+
+#: A ``HEAD`` git takes as one (``validate_headref``): a symbolic ref under
+#: ``refs/``, or a full object id.
+_HEAD = re.compile(r"ref:\s*refs/\S*|[0-9a-f]{40}|[0-9a-f]{64}")
+
+#: A line of a repository's config that may move its top level away from the
+#: folder or make it bare: a ``worktree`` key, a ``bare`` key not set to false, an
+#: include. Matched as text, so a match only ever sends the folder to git.
+_MOVES_TOP = re.compile(
+    r"^\s*(?:worktree\b|bare\b(?!\s*=\s*false\s*(?:[#;].*)?$)|\[\s*include)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def own_repository_on_disk(folder: str | os.PathLike) -> bool:
+    """Whether the disk alone proves git's top level for ``folder`` is ``folder``.
+
+    For a display that would otherwise start one ``git rev-parse`` per folder
+    (``mm health``'s look at the worktree pools): True only for what git's own test
+    of a git directory (``is_git_directory``) accepts at ``folder/.git``, read from
+    :func:`dirs_on_disk`. Either ``.git`` is a directory with a valid ``HEAD``,
+    ``objects/`` and ``refs/``, or it is a file ``gitdir: X`` (that one line) whose
+    ``X`` has a valid ``HEAD`` and whose common dir (``X``'s ``commondir``, or ``X``)
+    has ``objects/`` and ``refs/``. Anything else is False: no ``.git``, a ``.git``
+    naming a folder that is gone (a pruned worktree), an empty one, no ``HEAD``; a
+    config that may move the top level (a ``worktree`` or ``bare`` key, an include,
+    a ``config.worktree`` file); a folder or git directory another user owns (git's
+    ``safe.directory`` check).
+
+    False never means "not a repository": the caller asks git (:func:`toplevel`),
+    so what this cannot prove is answered, in git's words, as before. Never used to
+    prove a write or a lease (:func:`prove`, :func:`slot_problem` run git).
+    """
+    path = os.fspath(folder)
+    dirs = dirs_on_disk(path)
+    if not dirs:
+        return False
+    git_dir, common = dirs[0], dirs[-1]
+    dot_git = os.path.join(path, ".git")
+    if os.path.isdir(dot_git):
+        if os.path.lexists(os.path.join(dot_git, "commondir")):
+            return False  # git would take its common dir from there
+    else:
+        # A gitfile as git reads it: "gitdir: <path>", that one line, the path as is.
+        try:
+            with open(dot_git, encoding="utf-8") as handle:
+                text = handle.read(4097)
+        except (OSError, UnicodeDecodeError):
+            return False
+        target = text[len("gitdir: ") :].rstrip("\r\n")
+        if (
+            len(text) > 4096
+            or not text.startswith("gitdir: ")
+            or not target
+            or target != target.strip()
+            or "\n" in target
+            or "\r" in target
+        ):
+            return False
+    me = os.geteuid()
+    for owned in (path, dot_git, git_dir, common):
+        try:
+            if os.stat(owned).st_uid != me:
+                return False
+        except OSError:
+            return False
+    head = os.path.join(git_dir, "HEAD")
+    try:
+        if os.path.islink(head) or not os.path.isfile(head):
+            return False
+        with open(head, encoding="utf-8") as handle:
+            if not _HEAD.fullmatch(handle.read(200).strip()):
+                return False
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not all(os.path.isdir(os.path.join(common, name)) for name in ("objects", "refs")):
+        return False
+    for where in dict.fromkeys((git_dir, common)):
+        if os.path.lexists(os.path.join(where, "config.worktree")):
+            return False
+        try:
+            with open(os.path.join(where, "config"), encoding="utf-8", errors="replace") as handle:
+                if _MOVES_TOP.search(handle.read()):
+                    return False
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return True
 
 
 def lock_files(git_dir: str | os.PathLike) -> list[Path]:
