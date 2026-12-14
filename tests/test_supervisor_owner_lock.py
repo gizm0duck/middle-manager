@@ -7,18 +7,21 @@ socket and pid file. These tests run real separate processes.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 import middle_manager
+from middle_manager import daemon, watch
 from middle_manager.state import init_db, store
 from middle_manager.supervisor.client import SupervisorClient
 from middle_manager.supervisor.server import (
@@ -227,3 +230,116 @@ def test_the_lock_lives_under_the_canonical_home(home, monkeypatch) -> None:
     link.symlink_to(home)
     monkeypatch.setenv("MM_HOME", str(link))
     assert owner_lock_path() == str(home.resolve() / "run" / "supervisor.lock")
+
+
+# --------------------------------------------------------------------------- #
+# A start never refuses beside nobody: a reader holds the lock for an instant
+# --------------------------------------------------------------------------- #
+
+
+def _supervisor_start(short: Path):
+    server = SupervisorServer(socket_path=str(short / "s.sock"))
+    server.start_background()
+    return server.stop
+
+
+def _heartbeat_start(short: Path):
+    fd = watch.acquire_owner_lock()
+    return lambda: os.close(fd)
+
+
+_STARTS = {
+    "supervisor": (
+        _supervisor_start,
+        owner_lock_path,
+        SupervisorOwned,
+        "; one supervisor per MM_HOME is supported — stop that one first",
+    ),
+    "heartbeat": (
+        _heartbeat_start,
+        lambda: str(watch.owner_lock_path()),
+        watch.WatchOwned,
+        "; follow it with `mm watch --follow`, or stop it with `mm watch --stop`",
+    ),
+}
+
+
+def _hold(path: str, seconds: float, *, as_owner: bool) -> threading.Thread:
+    """Hold the lock from another thread: a reader's instant, or an owner's whole window.
+
+    A reader opens the file read-only and takes the lock without writing, as
+    ``daemon.lock_held`` does; an owner writes its pid inside, as a start does.
+    """
+    taken = threading.Event()
+
+    def run() -> None:
+        fd = os.open(path, os.O_RDWR if as_owner else os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if as_owner:
+                os.ftruncate(fd, 0)
+                os.write(fd, str(os.getpid()).encode())
+            taken.set()
+            time.sleep(seconds)
+        finally:
+            os.close(fd)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert taken.wait(5), "the holder never took the lock"
+    return thread
+
+
+def _short_dir() -> Path:
+    # AF_UNIX paths are short on macOS; pytest's tmp_path is not.
+    return Path(tempfile.mkdtemp(prefix="mm-", dir="/tmp" if os.path.isdir("/tmp") else None))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("which", sorted(_STARTS))
+def test_a_start_beside_a_reader_holding_the_lock_for_an_instant_succeeds(home, which) -> None:
+    start, lock_path, _owned, _said = _STARTS[which]
+    path = lock_path()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).touch()
+    short = _short_dir()
+    reader = _hold(path, 0.1, as_owner=False)
+    try:
+        # Asked once, as a start did, the lock is taken: that start refused beside nobody.
+        probe = os.open(path, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+        stop = start(short)
+    finally:
+        reader.join(5)
+    try:
+        assert daemon.lock_held(Path(path)), "the start owns the lock"
+    finally:
+        stop()
+        shutil.rmtree(short, ignore_errors=True)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("which", sorted(_STARTS))
+def test_a_start_beside_a_real_owner_still_refuses_with_todays_message(home, which) -> None:
+    start, lock_path, owned, said = _STARTS[which]
+    path = lock_path()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).touch()
+    short = _short_dir()
+    window = daemon.OWNER_LOCK_START_SECONDS
+    owner = _hold(path, window * 4, as_owner=True)
+    try:
+        began = time.monotonic()
+        with pytest.raises(owned) as refused:
+            start(short)
+        took = time.monotonic() - began
+    finally:
+        owner.join(10)
+        shutil.rmtree(short, ignore_errors=True)
+    assert str(refused.value).endswith(f" (pid {os.getpid()}){said}"), str(refused.value)
+    assert window <= took < window * 3, f"the start asked for {took:.3f}s"
+    assert not (short / "s.sock").exists()

@@ -29,7 +29,6 @@ also the only start allowed to remove them.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import os
 import signal
@@ -114,17 +113,17 @@ class SupervisorServer:
         """Become the one supervisor for this ``MM_HOME``, or refuse having touched nothing."""
         path = owner_lock_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        from middle_manager import daemon
+
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
+        if not daemon.take_owner_lock(fd):
             owner = self._recorded_owner_pid()
             os.close(fd)
             raise SupervisorOwned(
                 f"a supervisor already owns {mm_home()}"
                 + (f" (pid {owner})" if owner else "")
                 + "; one supervisor per MM_HOME is supported — stop that one first"
-            ) from exc
+            )
         # The lock is ours; the pid inside is advisory, for the loser's message.
         os.ftruncate(fd, 0)
         os.write(fd, str(os.getpid()).encode())

@@ -207,6 +207,26 @@ LOCKS = {"supervisor": "supervisor.lock", "watch": "watch.lock"}
 #: What each pid file's process is called in what mm prints.
 LABELS = {"supervisor": "supervisor", "watch": "watch", "watch-follow": "listener"}
 
+#: How long a start keeps asking for its owner lock before it refuses. A reader
+#: (:func:`lock_held`) takes the lock for an instant to ask whether anyone holds
+#: it; a start that asked once in that instant refused beside nobody.
+OWNER_LOCK_START_SECONDS = 0.5
+
+
+def take_owner_lock(fd: int) -> bool:
+    """Take the owner lock on ``fd`` for a start; False only when an owner keeps it.
+
+    Asked once, then again every ``time_budget.LOCK_POLL_SECONDS`` (50 ms) for
+    :data:`OWNER_LOCK_START_SECONDS`, so a reader's instant passes and a real owner,
+    which holds the lock for its whole life, is still refused.
+    """
+    from middle_manager import time_budget
+
+    try:
+        return time_budget.flock_within(fd, OWNER_LOCK_START_SECONDS)
+    except OSError:
+        return False
+
 
 def _read_record(name: str) -> tuple[int | None, str | None]:
     """The pid a pid file names, and the start time stored beside it (None if none was)."""
@@ -395,7 +415,7 @@ def lock_held(lock: Path) -> bool:
     """Does a live process hold ``lock``? Asked of the kernel, never of a pid file.
 
     The lock is taken only for the moment of the question and nothing is written
-    to it; a process starting in that moment refuses as it would beside an owner.
+    to it; a process starting in that moment asks again (:func:`take_owner_lock`).
     """
     return not _if_lock_free(lock, lambda: None)
 
