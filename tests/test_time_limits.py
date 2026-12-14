@@ -19,6 +19,12 @@ What the scan does not see, on purpose: a read from a socket (its limit is set o
 socket, ``settimeout``, not at the read, and the supervisor's own socket sets one) and
 ``os.waitpid`` (called with ``WNOHANG`` to reap, or on a process already signalled).
 Neither can be told apart from a bounded one by its call alone.
+
+A second scan keeps every limited tool in a process group of its own: a process
+started in ``src/`` anywhere but ``process_group.py`` fails it unless
+:data:`DIRECT_ALLOWED` says why. ``subprocess.run`` cut a tool by killing it alone,
+so what it had started (gh's helpers, docker's compose plugin, a hook's install)
+ran on with nobody enforcing its limit.
 """
 
 from __future__ import annotations
@@ -194,6 +200,182 @@ def test_the_scan_catches_each_kind_of_wait(tmp_path):
         (15, "f"),
         (17, "g"),
         (18, "g"),
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# The scan: every command with a limit runs in a process group of its own
+# --------------------------------------------------------------------------- #
+
+#: Sites that may start a process directly instead of through ``process_group``, as
+#: ``(file, function)``, and why. A command cut by ``subprocess.run`` loses only its
+#: direct child: what it started (gh's helpers, docker's compose plugin, a hook's
+#: install) runs on with nobody enforcing its limit. Nothing else may.
+DIRECT_ALLOWED = {
+    ("git_door.py", "run"): (
+        "the door's own `NO_LIMIT` path: a command with no limit stays in the caller's "
+        "process group, where a person can answer its prompt and press Ctrl-C"
+    ),
+    ("git_door.py", "popen"): (
+        "the door for a git its caller waits on itself (mm's push at a turn's end), "
+        "which starts it in a session of its own and counts it with process_group.tracked"
+    ),
+    ("receipt.py", "run"): (
+        "`mm receipt -- <command>` runs the caller's own command in the foreground, in "
+        "the caller's group, with no limit, where Ctrl-C ends it as a shell's would"
+    ),
+    ("supervisor/runner.py", "run"): (
+        "the worker launch: the runner owns the worker's session and its signals "
+        "(interrupt, kill, the proof a group is still the turn's) for the whole turn"
+    ),
+    ("command_center/routines.py", "_run_script"): (
+        "the routine step runner: it starts each step in a session of its own and "
+        "kills that whole group at the step's own limit"
+    ),
+    ("routine_templates/weekly-brief/scripts/render.py", "_mm"): (
+        "a routine's own script, run as a step: the step runner holds it and the mm it "
+        "starts in one group and stops that group at the step's limit"
+    ),
+    ("probes/process.py", "run_streaming"): (
+        "the provider probes' harness: it starts the provider in a session of its own "
+        "and escalates its own signals to that group (interrupt, grace, SIGKILL)"
+    ),
+    ("probes/process.py", "capture"): (
+        "the probes' short local read of a version or a status, run by a person "
+        "with `make probe`; nothing it runs starts a child"
+    ),
+    ("probes/scenarios.py", "_pgrep"): (
+        "a probe's `pgrep` of the processes running now: a short local read that starts no child"
+    ),
+    ("daemon.py", "command_of"): (
+        "`ps` for one pid's command line, to prove a recorded pid is still the "
+        "heartbeat: a short local read that starts no child"
+    ),
+    ("health.py", "git_folders_in_use"): (
+        "`ps` and `lsof` for the folders git runs in, read only when an old lock "
+        "exists: short local reads that start no child"
+    ),
+    ("supervisor/procs.py", "process_started"): (
+        "`ps` for one pid's start time, to prove a pid is still the worker it was: "
+        "a short local read that starts no child"
+    ),
+    ("supervisor/runner.py", "entries"): (
+        "`lsof` for who holds a worker's output open: a short local read that starts no child"
+    ),
+    ("supervisor/runner.py", "_leader_exited"): (
+        "`ps` for whether a worker's leader is a zombie, without reaping it: a short "
+        "local read that starts no child"
+    ),
+    ("providers/capability.py", "_read_installed_version"): (
+        "`claude --version` or `codex --version`: a short local read of the installed "
+        "version, which starts no child"
+    ),
+    ("setup/discovery.py", "_run"): (
+        "`--version` and the auth status of the provider CLIs at setup and doctor: "
+        "short local reads, each under its own limit"
+    ),
+}
+
+_STARTERS = {"run", "Popen", "call", "check_call", "check_output"}
+
+
+def _direct_starts(path: Path, rel: str) -> list[tuple[str, int, str, str]]:
+    """``(file, line, function, what)`` for each process started without process_group."""
+    tree = ast.parse(path.read_text(), filename=str(path))
+    modules = {"subprocess"}  # the names the subprocess module goes by in this file
+    starters: dict[str, str] = {}  # a starter imported by name, and what it is
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules |= {a.asname or a.name for a in node.names if a.name == "subprocess"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            starters |= {a.asname or a.name: a.name for a in node.names if a.name in _STARTERS}
+    found: list[tuple[str, int, str, str]] = []
+    stack: list[str] = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_FunctionDef(self, node):
+            stack.append(node.name)
+            self.generic_visit(node)
+            stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node):
+            func = node.func
+            what = None
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in _STARTERS
+                and isinstance(func.value, ast.Name)
+                and func.value.id in modules
+            ):
+                what = f"subprocess.{func.attr}"
+            elif isinstance(func, ast.Name) and func.id in starters:
+                what = f"subprocess.{starters[func.id]}"
+            if what:
+                found.append((rel, node.lineno, _function_at(stack), what))
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return found
+
+
+def _scan_direct() -> list[tuple[str, int, str, str]]:
+    found = []
+    for path in sorted(SRC.rglob("*.py")):
+        rel = str(path.relative_to(SRC))
+        if rel != "process_group.py":
+            found += _direct_starts(path, rel)
+    return found
+
+
+def test_every_process_src_starts_goes_through_process_group_unless_the_list_says_why():
+    unexplained = [site for site in _scan_direct() if (site[0], site[2]) not in DIRECT_ALLOWED]
+    assert unexplained == [], (
+        "a process started outside process_group (route it through process_group.run, "
+        "or add it to DIRECT_ALLOWED with the reason): "
+        + "; ".join(f"{f}:{line} {fn}: {what}" for f, line, fn, what in unexplained)
+    )
+
+
+def test_every_direct_start_entry_is_still_used_and_gives_a_reason():
+    used = {(site[0], site[2]) for site in _scan_direct()}
+    assert set(DIRECT_ALLOWED) <= used, f"stale entries: {set(DIRECT_ALLOWED) - used}"
+    assert all(len(reason) > 40 for reason in DIRECT_ALLOWED.values())
+
+
+def test_the_direct_start_scan_catches_each_way_of_starting_a_process(tmp_path):
+    site = tmp_path / "new_site.py"
+    site.write_text(
+        "import subprocess\n"
+        "import subprocess as sp\n"
+        "from subprocess import Popen, check_output as co\n"
+        "from middle_manager import process_group\n"
+        "def a(cmd):\n"
+        "    subprocess.run(cmd, timeout=5)\n"
+        "    subprocess.Popen(cmd)\n"
+        "def b(cmd):\n"
+        "    subprocess.call(cmd, timeout=5)\n"
+        "    subprocess.check_call(cmd, timeout=5)\n"
+        "    subprocess.check_output(cmd, timeout=5)\n"
+        "def c(cmd):\n"
+        "    sp.run(cmd, timeout=5)\n"
+        "    Popen(cmd)\n"
+        "    co(cmd, timeout=5)\n"
+        "def fine(cmd, routine, data):\n"
+        "    process_group.run(cmd, timeout=5)\n"
+        "    subprocess.CompletedProcess(cmd, 0)\n"
+        "    check_output(routine, data)\n"
+    )
+    assert [(line, fn) for _f, line, fn, _what in _direct_starts(site, "new_site.py")] == [
+        (6, "a"),
+        (7, "a"),
+        (9, "b"),
+        (10, "b"),
+        (11, "b"),
+        (13, "c"),
+        (14, "c"),
+        (15, "c"),
     ]
 
 
@@ -915,6 +1097,93 @@ def test_a_cut_treehouse_get_that_cannot_be_checked_returns_nothing_and_health_n
     # Handed back (by a person), it is no longer named.
     _treehouse_after_a_cut(monkeypatch, status=[])
     assert health.slots_maybe_held() == []
+
+
+def _a_cut_get_left_for(task_id: int, repo_path: str) -> str:
+    """Record what a cut ``treehouse get`` that could not be checked leaves: its holder."""
+    from middle_manager.worktree import lease as lease_mod
+
+    holder = f"mm-task-{task_id}"
+    store.append_event(
+        init_db(),
+        kind=lease_mod.SLOT_MAYBE_HELD_EVENT,
+        payload={"task_id": task_id, "holder": holder, "repo_path": repo_path},
+        task_id=task_id,
+    )
+    return holder
+
+
+def test_health_asks_treehouse_under_its_own_short_limit_and_says_when_it_could_not(
+    mm_home, source_repo, monkeypatch
+):
+    """A quick look: 10 s for each ``treehouse status``, not the 60 s a return gets."""
+    from middle_manager.worktree import lease as lease_mod
+
+    holder = _a_cut_get_left_for(_a_task(), source_repo)
+    limits: list[float] = []
+
+    def hung(argv, **kwargs):
+        limits.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(process_group, "run", hung)
+    monkeypatch.setattr(lease_mod, "companion_bin", lambda name: None)
+    [entry] = health.slots_maybe_held(launching=set())
+    assert limits == [health.MAYBE_HELD_ASK_SECONDS] == [10]
+    line = health.describe_slot_maybe_held(entry)
+    assert "mm could not ask treehouse within 10 s" in line
+    assert holder in line and "treehouse status" in line
+
+
+def test_health_names_no_slot_of_a_task_whose_launch_is_in_progress(
+    mm_home, source_repo, monkeypatch
+):
+    """Between ``treehouse get`` answering and its lease row, the slot is the launch's:
+    no return command for it. When the supervisor could not say, the line says to check."""
+    task_id = _a_task()
+    holder = _a_cut_get_left_for(task_id, source_repo)
+    _treehouse_after_a_cut(monkeypatch, status=[_slot("/pool/1/repo", "fresh", holder)])
+
+    assert health.slots_maybe_held(launching={task_id}) == []
+
+    [entry] = health.slots_maybe_held(launching=set())
+    line = health.describe_slot_maybe_held(entry)
+    assert "treehouse return /pool/1/repo --force --if-lease-id fresh" in line
+    assert "being launched" not in line
+
+    [entry] = health.slots_maybe_held(launching=None)
+    line = health.describe_slot_maybe_held(entry)
+    assert "treehouse return /pool/1/repo --force --if-lease-id fresh" in line
+    assert f"first check that task {task_id} is not being launched or resumed now" in line
+
+
+def test_mm_health_learns_the_launches_in_progress_from_the_supervisors_ping(
+    mm_home, monkeypatch, capsys
+):
+    from middle_manager.cli import main
+    from middle_manager.supervisor import core, version
+    from middle_manager.supervisor.server import SupervisorServer
+
+    srv = SupervisorServer(socket_path=str(mm_home / "unused.sock"))
+    srv.supervisor._executions["leasing"] = core._Execution(token="leasing", task_id=7)
+    srv.supervisor._executions["running"] = core._Execution(token="running", task_id=8, bound=True)
+    ping = srv._dispatch({"cmd": "ping"})
+    assert ping["launching"] == [7]
+
+    asked: list = []
+    monkeypatch.setattr(
+        health, "slots_maybe_held", lambda **kw: asked.append(kw["launching"]) or []
+    )
+    for probed in (
+        (ping, None),
+        (None, version.NOT_RUNNING),
+        (None, "supervisor: did not answer within 2s"),
+        ({k: v for k, v in ping.items() if k != "launching"}, None),  # an older supervisor
+    ):
+        monkeypatch.setattr(version, "probe", lambda probed=probed: probed)
+        main(["health"])
+    capsys.readouterr()
+    assert asked == [{7}, set(), None, None]
 
 
 def test_deliverys_push_takes_the_push_rule_and_a_cut_push_says_so(source_repo, monkeypatch):

@@ -53,7 +53,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from middle_manager import git_door
+from middle_manager import git_door, process_group
 from middle_manager.paths import repos_dir, treehouse_home, worktree_pools_dir
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import autocommit
@@ -146,9 +146,7 @@ def directory_size(path: str) -> int | None:
     and have no limit at all, so the size is unknown instead.
     """
     try:
-        proc = subprocess.run(
-            ["du", "-sk", path], capture_output=True, text=True, check=False, timeout=DU_SECONDS
-        )
+        proc = process_group.run(["du", "-sk", path], timeout=DU_SECONDS)
     except subprocess.TimeoutExpired:
         return None
     if proc.returncode == 0 and proc.stdout.strip():

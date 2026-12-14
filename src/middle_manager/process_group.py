@@ -24,7 +24,12 @@ does not come here.
 In a session of its own, a command no longer ends with the process that started it:
 a supervisor that stopped left its git running with nobody enforcing the limit. So
 each command here is :func:`tracked` while it runs, and :func:`stop_running` (the
-supervisor's drain) stops the groups still running, the same way a cut does.
+supervisor's drain) stops the groups still running, the same way a cut does. A
+command it stopped comes back from :func:`run` as a :class:`StoppedProcess`, so the
+caller can say the supervisor stopped it. The drain's last sweep also closes the
+door (``stop_running(last=True)``): a thread still alive after it starts nothing
+here, and its command answers as a cut (:class:`NotStarted`), so none can outlive
+the supervisor. A supervisor that starts opens it again (:func:`reopen`).
 """
 
 from __future__ import annotations
@@ -123,6 +128,46 @@ def stop(proc: subprocess.Popen) -> tuple[str | bytes | None, str | bytes | None
 _RUNNING: dict[int, tuple[subprocess.Popen, str, str | None]] = {}
 _RUNNING_LOCK = threading.Lock()
 
+#: Of :data:`_RUNNING`, the commands :func:`stop_running` signalled.
+_STOPPED: set[int] = set()
+
+#: Set by the drain's last sweep (``stop_running(last=True)``): nothing starts here
+#: any more. Read and written under :data:`_RUNNING_LOCK`.
+_CLOSED = False
+
+
+class NotStarted(subprocess.TimeoutExpired):
+    """The supervisor's stop has swept, so the command was not run: a cut, read as one.
+
+    A :class:`subprocess.TimeoutExpired`, so every caller that already takes a cut
+    as "unknown" takes this the same way. A command started in the same instant as
+    the sweep is stopped at once (SIGTERM, the grace, SIGKILL) and answers the same.
+    """
+
+    def __init__(self, cmd: object) -> None:
+        super().__init__(cmd, 0)
+
+    def __str__(self) -> str:
+        return "not started: the supervisor has stopped"
+
+
+class StoppedProcess(subprocess.CompletedProcess):
+    """A command :func:`stop_running` ended before it finished: the supervisor stopped it."""
+
+
+def closed() -> bool:
+    """Whether the drain's last sweep has run, so nothing starts here any more."""
+    with _RUNNING_LOCK:
+        return _CLOSED
+
+
+def reopen() -> None:
+    """Let commands start again: a supervisor is starting (tests run several in one process)."""
+    global _CLOSED
+    with _RUNNING_LOCK:
+        _CLOSED = False
+
+
 #: How much of a command :func:`stop_running` names.
 _NAMED_CHARS = 160
 
@@ -131,32 +176,59 @@ _NAMED_CHARS = 160
 def tracked(
     proc: subprocess.Popen, argv: Sequence[str], cwd: str | os.PathLike | None
 ) -> Iterator[None]:
-    """Count ``proc`` (started in a session of its own) as running until the block ends."""
+    """Count ``proc`` (started in a session of its own) as running until the block ends.
+
+    Once the drain's last sweep has run (:func:`closed`), ``proc`` started too late
+    for it: it is stopped here and :class:`NotStarted` is raised, so it cannot
+    outlive the supervisor.
+    """
     named = " ".join(str(a) for a in argv)
     if len(named) > _NAMED_CHARS:
         named = named[: _NAMED_CHARS - 3] + "..."
     with _RUNNING_LOCK:
-        _RUNNING[id(proc)] = (proc, named, None if cwd is None else os.fspath(cwd))
+        late = _CLOSED
+        if not late:
+            _RUNNING[id(proc)] = (proc, named, None if cwd is None else os.fspath(cwd))
+    if late:
+        stop(proc)
+        raise NotStarted(list(argv))
     try:
         yield
     finally:
         with _RUNNING_LOCK:
             _RUNNING.pop(id(proc), None)
+            _STOPPED.discard(id(proc))
 
 
-def stop_running() -> list[dict[str, object]]:
+def stopped_here(proc: subprocess.Popen) -> bool:
+    """Whether :func:`stop_running` signalled ``proc`` (inside its :func:`tracked` block)."""
+    with _RUNNING_LOCK:
+        return id(proc) in _STOPPED
+
+
+def stop_running(*, last: bool = False) -> list[dict[str, object]]:
     """Stop every group started here that is still running: SIGTERM, the grace, SIGKILL.
 
     For a process that is about to exit (the supervisor's drain): a command in a
     session of its own would outlive it, running on with nobody enforcing its limit.
     Each group gets SIGTERM, all of them :data:`TERM_GRACE_SECONDS` together to end,
     then SIGKILL for whatever is left. The waiting caller sees its command end as
-    any command ended by a signal does (a negative exit code) and goes on. Returns
-    what was stopped: the command, its folder, its pid and whether it needed SIGKILL.
+    any command ended by a signal does, and :func:`run` returns it as a
+    :class:`StoppedProcess`. Returns what was stopped: the command, its folder, its
+    pid and whether it needed SIGKILL.
+
+    ``last`` (the drain's final sweep) also closes the door, in the same step as it
+    looks: a command started after it is never run (:class:`NotStarted`).
     """
+    global _CLOSED
     with _RUNNING_LOCK:
+        if last:
+            _CLOSED = True
         running = list(_RUNNING.values())
     alive = [entry for entry in running if group_alive(entry[0].pid)]
+    with _RUNNING_LOCK:
+        # Only those still counted: one whose block has ended is no longer waited on.
+        _STOPPED.update(id(proc) for proc, _named, _cwd in alive if id(proc) in _RUNNING)
     for proc, _named, _cwd in alive:
         _signal_group(proc, signal.SIGTERM)
     deadline = time.monotonic() + TERM_GRACE_SECONDS
@@ -194,8 +266,13 @@ def run(
 
     Cut at ``timeout``, it raises ``TimeoutExpired`` as ``subprocess.run`` does, once
     the group has ended. Any other exception during the wait (``KeyboardInterrupt``
-    included) stops the group the same way and is re-raised.
+    included) stops the group the same way and is re-raised. A command the
+    supervisor's stop ended comes back as a :class:`StoppedProcess` (``check``
+    raises for it as for any failure); one asked for after the stop's last sweep is
+    not run, and raises :class:`NotStarted`, a cut.
     """
+    if closed():
+        raise NotStarted(list(argv))
     pipe = subprocess.PIPE if capture_output else None
     proc = subprocess.Popen(
         list(argv),
@@ -211,6 +288,9 @@ def run(
     try:
         with tracked(proc, argv, cwd):
             out, err = proc.communicate(input, timeout=timeout)
+            stopped = proc.returncode != 0 and stopped_here(proc)
+    except NotStarted:
+        raise  # started as the last sweep ran: already stopped by tracked()
     except subprocess.TimeoutExpired:
         out, err, _held = stop(proc)
         raise subprocess.TimeoutExpired(proc.args, timeout, output=out, stderr=err) from None
@@ -219,4 +299,5 @@ def run(
         raise
     if check and proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, proc.args, out, err)
-    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+    done = StoppedProcess if stopped else subprocess.CompletedProcess
+    return done(proc.args, proc.returncode, out, err)

@@ -410,6 +410,9 @@ def _repo_name(conn, task) -> str | None:
 
 class Supervisor:
     def __init__(self) -> None:
+        # A stop's last sweep closed process_group's door in this process; a new
+        # supervisor runs commands again (the tests run several in one process).
+        process_group.reopen()
         self._lock = threading.Lock()
         self._threads: dict[int, threading.Thread] = {}
         self._runners: dict[int, RunnerGuardian] = {}
@@ -3568,9 +3571,10 @@ class Supervisor:
         running when the drain's time is up is stopped like a cut (SIGTERM, the
         grace, SIGKILL; :func:`process_group.stop_running`) before the threads get
         their last wait, so a stopped push is recorded as not pushed, and once more
-        after it. Those are returned as ``stopped_commands`` and recorded in one
-        event. Stopping them loses no work: what a stopped commit or push would have
-        sent is still in the worktree, for ``mm resume``.
+        after it; from that last sweep on, nothing starts there (a command a thread
+        still asks for answers as a cut). Those are returned as ``stopped_commands``
+        and recorded in one event. Stopping them loses no work: what a stopped
+        commit or push would have sent is still in the worktree, for ``mm resume``.
         """
         self._stopping.set()
         drain_deadline = time.monotonic() + self.STOP_DRAIN_SECONDS
@@ -3628,8 +3632,10 @@ class Supervisor:
         }
         if held_open:
             drained["held_open"] = held_open
-        # Anything a thread started in its last wait is stopped too: none outlives us.
-        stopped += process_group.stop_running()
+        # Anything a thread started in its last wait is stopped too, and from here a
+        # thread still alive starts nothing (its command answers as a cut): none
+        # outlives us.
+        stopped += process_group.stop_running(last=True)
         if stopped:
             drained["stopped_commands"] = stopped
             with contextlib.suppress(Exception):

@@ -34,6 +34,7 @@ import shutil
 import sqlite3
 import subprocess
 
+from middle_manager import process_group
 from middle_manager.state import init_db, store
 
 #: The task-scoped key holding the compose project name.
@@ -64,10 +65,14 @@ def docker_bin() -> str | None:
 
 
 def _run(argv: list[str]) -> subprocess.CompletedProcess:
-    """Every docker call goes through here, so tests can stand in for the daemon."""
-    return subprocess.run(
-        argv, capture_output=True, text=True, check=False, timeout=COMPOSE_TIMEOUT
-    )
+    """Every docker call goes through here, so tests can stand in for the daemon.
+
+    In a process group of its own: docker runs compose as a plugin, its child, so
+    at the limit both are stopped (process_group), never docker alone with compose
+    still bringing a stack up or down. A cut raises ``TimeoutExpired``, which
+    :func:`down` reports as not torn down.
+    """
+    return process_group.run(argv, timeout=COMPOSE_TIMEOUT)
 
 
 # --------------------------------------------------------------------------- #

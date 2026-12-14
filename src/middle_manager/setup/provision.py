@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import middle_manager
+from middle_manager import process_group
 from middle_manager.paths import tools_bin_dir, tools_dir
 
 
@@ -128,7 +129,10 @@ NPM_INSTALL_SECONDS = 900
 def _npm_install(name: str, version: str, prefix: Path) -> None:
     prefix.mkdir(parents=True, exist_ok=True)
     try:
-        proc = subprocess.run(
+        # In a process group of its own, so npm's scripts stop with it at the limit.
+        # A person running `mm setup` still stops it with Ctrl-C: the interrupted
+        # wait stops the whole group before it re-raises (process_group.run).
+        proc = process_group.run(
             [
                 "npm",
                 "install",
@@ -138,9 +142,6 @@ def _npm_install(name: str, version: str, prefix: Path) -> None:
                 "--no-fund",
                 f"{name}@{version}",
             ],
-            capture_output=True,
-            text=True,
-            check=False,
             timeout=NPM_INSTALL_SECONDS,
         )
     except subprocess.TimeoutExpired:

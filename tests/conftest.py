@@ -505,7 +505,12 @@ def _no_supervisor_outlives_its_test(monkeypatch):
     "task 1 already has a live execution" there (to-do 915). Each supervisor is
     shut down with no drain while this test's ``MM_HOME`` is still set; the
     stopping flag keeps the end of any turn from starting another worker.
+
+    A shutdown's last sweep closes ``process_group`` for the rest of its process,
+    which in production then exits. The next test runs in this one, so it is
+    opened again, as a supervisor that starts opens it.
     """
+    from middle_manager import process_group
     from middle_manager.supervisor.core import Supervisor
 
     made: list[Supervisor] = []
@@ -520,6 +525,7 @@ def _no_supervisor_outlives_its_test(monkeypatch):
     for supervisor in made:
         supervisor.STOP_DRAIN_SECONDS = 0.0
         supervisor.shutdown()
+    process_group.reopen()
 
 
 @pytest.fixture(autouse=True)

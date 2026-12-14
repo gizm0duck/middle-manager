@@ -33,7 +33,7 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 
-from middle_manager import git_door
+from middle_manager import git_door, process_group
 from middle_manager.repos import ForgeBranch, fetch_branch, read_forge_branch
 from middle_manager.state import init_db, store
 
@@ -494,15 +494,9 @@ FORGE_TIMEOUT_CODE = 124
 
 
 def _run_forge(argv: list[str], *, cwd: str | None = None) -> subprocess.CompletedProcess:
+    """One forge CLI call, in a process group of its own; exit 124 when it was cut."""
     try:
-        return subprocess.run(
-            argv,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=FORGE_TIMEOUT_SECONDS,
-        )
+        return process_group.run(argv, cwd=cwd, timeout=FORGE_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             argv,

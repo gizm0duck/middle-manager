@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from conftest import make_git_repo
-from middle_manager import preflight, repos
+from middle_manager import preflight, process_group, repos
 from middle_manager.cli import main
 from middle_manager.paths import worktree_pools_dir
 from middle_manager.state import init_db, store
@@ -709,7 +709,7 @@ def test_a_du_cut_at_its_limit_is_an_unknown_size_and_walks_nothing(repo, monkey
     from middle_manager.worktree import reclaim
 
     _lease_a_task(repo, status="delivered")
-    real_run = subprocess.run
+    real_run = process_group.run
     walked: list[str] = []
 
     def du_cut(argv, **kwargs):
@@ -717,7 +717,7 @@ def test_a_du_cut_at_its_limit_is_an_unknown_size_and_walks_nothing(repo, monkey
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
         return real_run(argv, **kwargs)
 
-    monkeypatch.setattr(reclaim.subprocess, "run", du_cut)
+    monkeypatch.setattr(process_group, "run", du_cut)
     monkeypatch.setattr(reclaim.os, "walk", lambda path, **kw: walked.append(path) or iter(()))
 
     [entry] = list_worktrees()

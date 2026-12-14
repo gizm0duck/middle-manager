@@ -47,7 +47,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from middle_manager import git_door
+from middle_manager import git_door, process_group
 
 GITHUB = "github"
 BITBUCKET = "bitbucket"
@@ -199,15 +199,8 @@ def run_twg(
         return _failure(args, f"`twg` is not installed; {INSTALL_HINT}")
     argv = twg_argv(tool, args, slug=slug)
     try:
-        return subprocess.run(
-            argv,
-            cwd=cwd,
-            env=_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=TWG_TIMEOUT_SECONDS,
-        )
+        # In a process group of its own, stopped whole at the limit (process_group).
+        return process_group.run(argv, cwd=cwd, env=_env(), timeout=TWG_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError) as exc:
         return _failure(argv, f"`twg` could not run ({type(exc).__name__})")
 
@@ -665,12 +658,9 @@ def doctor_status() -> dict:
     if tool is None:
         return {"available": False, "path": None, "bitbucket_ok": False, "hint": INSTALL_HINT}
     try:
-        proc = subprocess.run(
+        proc = process_group.run(
             [tool, "--output", "json", "--output-summary", "none", "doctor"],
             env=_env(),
-            capture_output=True,
-            text=True,
-            check=False,
             timeout=TWG_TIMEOUT_SECONDS,
         )
         data = parse_envelope(proc.stdout)

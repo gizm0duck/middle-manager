@@ -1757,10 +1757,13 @@ base clone that has lost its `.git` is refused, never the repository above it. W
 get the Middle Manager checkout as a git ceiling too, so a worker's git never walks
 up into it.
 
-A git, gh or treehouse call with a time limit runs in a process group of its own,
-with no terminal to prompt on, and is stopped there at its limit: SIGTERM, which
-git cleans up after (its `index.lock`, `shallow.lock` and ref locks go), then
-SIGKILL 5 s later for whatever is left, ssh and other helpers included. A cut that
+Every tool mm runs with a time limit (git, gh, twg, treehouse, docker compose, a
+repository's provision hook, the `npm install` of `mm setup`, `du`) runs in a
+process group of its own, with no terminal to prompt on, and is stopped there at
+its limit: SIGTERM, which git cleans up after (its `index.lock`, `shallow.lock`
+and ref locks go), then SIGKILL 5 s later for whatever is left, ssh, compose and
+anything a hook started included, so nothing it started runs on after the cut. A
+cut compose teardown is recorded as not torn down, and the next prune tries again. A cut that
 still left a lock says so in its "did not answer" line, with the command that
 removes it. `mm health` names a lock file older than 10 minutes in a registered
 repository's base clone or a live worktree while no git runs in that repository,
@@ -1775,9 +1778,13 @@ What a cut leaves is said, never guessed. A `treehouse get` cut at its limit (or
 stopped by the supervisor's stop) may have leased a slot all the same: mm asks
 treehouse which slots its holder (`mm-task-<id>`) holds, and hands back each one
 no lease of its own records; when treehouse cannot say, nothing is handed back and
-`mm health` names the holder (for 7 days, asking treehouse again each time) with
-the `treehouse return` that frees the slot. A `du` cut while `mm worktree list` or
-`prune` sizes a slot leaves its size unknown ("unknown", and totals say "at least")
+`mm health` names the holder (for 7 days, asking treehouse again each time, for at
+most 10 s, and saying it could not ask past that) with the `treehouse return` that
+frees the slot. It names no slot of a task whose launch the supervisor is still
+preparing (that slot is the launch's until its lease is recorded); when the
+supervisor cannot say, the line says to check the task first. A `du` cut while
+`mm worktree list` or `prune` sizes a slot leaves its size unknown ("unknown", and
+totals say "at least", and `mm worktree list --json` gives `"size_bytes": null`)
 instead of walking the tree with no limit. Whether a clone is shallow, when git
 cannot say, is unknown: a fetch takes no depth, a push skips its pre-fetch, the
 forge's copy of a branch is unread, and sync, the alignment of a second remote and

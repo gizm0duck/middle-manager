@@ -356,7 +356,10 @@ again.
   drain's time is up is stopped as a cut is (SIGTERM, then SIGKILL after the
   grace), and once more after the threads' last wait. A stopped push is recorded
   as not pushed (`worker_stopped`, naming the signal); its commits stay in the
-  worktree for `mm resume`. The stop's summary and a `supervisor_stopped_commands`
+  worktree for `mm resume`. A git command the stop ended comes back as a cut
+  (exit 124, "stopped by the supervisor's stop"), so its caller records it as
+  unknown. From that last sweep on nothing starts: a thread still alive gets a
+  cut for any command it asks for, and its push is recorded as not started. The stop's summary and a `supervisor_stopped_commands`
   event name each command it stopped.
 - **The drain looks at each worker's whole process group**, not only its leader.
   A leader that exited while a child in its group still holds the output is
