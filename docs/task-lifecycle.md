@@ -349,6 +349,15 @@ again.
   the tasks interrupted, the ones killed, any whose output a process outside the
   worker's group still held (named, with its pid: the turn is recorded without
   it), and any turn still being recorded when the supervisor exited.
+- **No command the supervisor started outlives it.** Its git, gh and treehouse
+  commands run in process groups of their own, so they would run on after it
+  exited with nobody enforcing their limit. A turn's end (its auto-commit, forge
+  read and push) is waited for inside the drain; a command still running when the
+  drain's time is up is stopped as a cut is (SIGTERM, then SIGKILL after the
+  grace), and once more after the threads' last wait. A stopped push is recorded
+  as not pushed (`worker_stopped`, naming the signal); its commits stay in the
+  worktree for `mm resume`. The stop's summary and a `supervisor_stopped_commands`
+  event name each command it stopped.
 - **The drain looks at each worker's whole process group**, not only its leader.
   A leader that exited while a child in its group still holds the output is
   still running: the drain interrupts and kills that group, with the same proof
@@ -440,7 +449,10 @@ again.
   reads sooner, at 30 seconds. A read of the branch on the forge that failed or was cut is not
   "nothing unpushed": the turn tries mm's push all the same, and when that fails
   too it is `worker_stopped` with `unpushed_unknown` saying why it could not
-  tell. The turn's end reads the branch on the forge once: the push reuses that
+  tell. The exception is a worktree whose head is still the task's recorded base:
+  it has no commit of its own to put on the forge, so nothing is pushed (a push
+  would only make an empty branch there), a `push_skipped_no_commits` event says
+  so, and the turn is judged as one with nothing left to push. The turn's end reads the branch on the forge once: the push reuses that
   read, and after mm's own push the forge holds the commit it pushed. A `git
   status` that cannot list the new files commits nothing (the secret-file gate
   would have checked nothing) and stops the turn saying so. The check of the

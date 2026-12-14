@@ -220,3 +220,34 @@ def test_no_pr_asked_for_is_still_a_delivery(monkeypatch, approved_task) -> None
     result = deliver(approved_task, push=True, open_pr=False)
     assert result.pr_url is None
     assert _status(approved_task) == "delivered"
+
+
+GH_CUT = (delivery.git_door.CUT_EXIT, "", "gh did not answer within 300 seconds")
+
+
+@pytest.mark.integration
+def test_a_cut_create_whose_pull_request_opened_is_found_by_branch(monkeypatch, approved_task):
+    """Cut at its limit, the forge may have opened the pull request all the same."""
+    calls = _stub_tool(monkeypatch, "/usr/bin/gh", {"create": GH_CUT, "list": (0, PR + "\n", "")})
+    result = deliver(approved_task, push=True, open_pr=True)
+    assert result.pr_url == PR and result.pr_exists is True
+    assert [c[2] for c in calls] == ["create", "list"]
+    assert _delivered_events(approved_task) == 1
+
+
+@pytest.mark.integration
+def test_the_rerun_after_a_cut_create_finds_the_pull_request_and_opens_no_second(
+    monkeypatch, approved_task
+):
+    """The forge did not answer the lookup either: the rerun records the one that opened."""
+    _stub_tool(monkeypatch, "/usr/bin/gh", {"create": GH_CUT, "list": (0, "", "")})
+    with pytest.raises(PullRequestNotOpened, match="did not answer"):
+        deliver(approved_task, push=True, open_pr=True)
+    assert _status(approved_task) == "worker_done"
+
+    calls = _stub_tool(monkeypatch, "/usr/bin/gh", {"create": (1, "", GH_ALREADY_EXISTS)})
+    result = deliver(approved_task, push=True, open_pr=True)
+    assert result.pr_url == PR and result.pr_exists is True
+    assert "already open" in result.note
+    assert [c[2] for c in calls] == ["create"]
+    assert _delivered_events(approved_task) == 1

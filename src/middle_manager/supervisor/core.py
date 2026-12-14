@@ -16,7 +16,7 @@ import time
 import uuid
 from dataclasses import dataclass
 
-from middle_manager import decisions, git_door, lifecycle
+from middle_manager import decisions, git_door, lifecycle, process_group
 from middle_manager.config import ConfigError, load_config
 from middle_manager.providers.base import TaskSpec
 from middle_manager.providers.claude import ClaudeAdapter, effective_allowed_tools
@@ -47,6 +47,9 @@ NO_AUTOMATIC_LAUNCH = ("needs_recovery",)
 #: Refusal codes that write no deferral: retrying them every minute could never
 #: succeed by itself (the task waits on a person), or would start what must not start.
 NOT_RETRIED = ("needs_recovery", "worktree")
+
+#: The supervisor's stop ended commands it had started that were still running.
+COMMANDS_STOPPED_EVENT = "supervisor_stopped_commands"
 
 
 class LaunchRefused(SupervisorError):
@@ -3558,6 +3561,16 @@ class Supervisor:
         Returns the tasks interrupted, killed, whose output a process outside the
         group held (``held_open``, with the holders' pids), and still recording their
         turn when it gave up (``unfinished``).
+
+        The git, gh and treehouse commands the supervisor started run in process
+        groups of their own, so they would outlive it. A turn's end (its auto-commit,
+        its forge read, its push) is waited for inside the drain; whatever is still
+        running when the drain's time is up is stopped like a cut (SIGTERM, the
+        grace, SIGKILL; :func:`process_group.stop_running`) before the threads get
+        their last wait, so a stopped push is recorded as not pushed, and once more
+        after it. Those are returned as ``stopped_commands`` and recorded in one
+        event. Stopping them loses no work: what a stopped commit or push would have
+        sent is still in the worktree, for ``mm resume``.
         """
         self._stopping.set()
         drain_deadline = time.monotonic() + self.STOP_DRAIN_SECONDS
@@ -3585,6 +3598,10 @@ class Supervisor:
             if runner.is_running():  # every runner now, not only those first seen
                 runner.kill()
                 killed.append(task_id)
+        # A turn's end still in a git command (a slow push, say) when the drain's time
+        # is up: the command is stopped, and the thread gets the wait below to record
+        # the turn as not pushed.
+        stopped = process_group.stop_running()
         deadline = time.monotonic() + self.STOP_KILL_SECONDS
         for thread in waiting:
             if thread.is_alive():
@@ -3611,6 +3628,23 @@ class Supervisor:
         }
         if held_open:
             drained["held_open"] = held_open
+        # Anything a thread started in its last wait is stopped too: none outlives us.
+        stopped += process_group.stop_running()
+        if stopped:
+            drained["stopped_commands"] = stopped
+            with contextlib.suppress(Exception):
+                store.append_event(
+                    init_db(),
+                    kind=COMMANDS_STOPPED_EVENT,
+                    payload={
+                        "commands": stopped,
+                        "summary": (
+                            f"the supervisor stopped {len(stopped)} command(s) it had started "
+                            "that were still running: "
+                            + "; ".join(str(c["command"]) for c in stopped)
+                        ),
+                    },
+                )
         return drained
 
     def _interrupt_running(self, already: set[int]) -> set[int]:

@@ -634,6 +634,13 @@ def deliver(
                 if pr_url and "already exists" in (proc.stderr + proc.stdout):
                     pr_exists = True
                     note = "pushed; a PR for this branch was already open"
+                elif proc.returncode == git_door.CUT_EXIT and (
+                    found := _lookup_pr_url(tool, branch, forge_slug, worktree)
+                ):
+                    # Cut at its limit, the forge may have opened the pull request all
+                    # the same: asked by branch, it is recorded instead of a second one.
+                    pr_url, pr_exists = found, True
+                    note = "pushed; PR opened (found by branch after the tool was cut)"
                 else:
                     pr_url = None
                     note = f"pushed; PR creation failed: {proc.stderr.strip()[:200]}"

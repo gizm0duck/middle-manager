@@ -942,7 +942,13 @@ def run_dispatch(args: argparse.Namespace, *, out=None, err=None) -> tuple[int, 
 
 
 def _cmd_worktree(args: argparse.Namespace) -> int:
-    from middle_manager.worktree.reclaim import human_bytes, list_worktrees, prune
+    from middle_manager.worktree.reclaim import (
+        human_bytes,
+        human_known,
+        human_total,
+        list_worktrees,
+        prune,
+    )
 
     if args.worktree_cmd == "list":
         entries = list_worktrees(args.repo)
@@ -966,15 +972,15 @@ def _cmd_worktree(args: argparse.Namespace) -> int:
                 f"{e.slot:<14}{task:<7}{status:<14}{state:<10}"
                 f"{human_bytes(e.size_bytes):>10}  {e.branch}"
             )
-        total = sum(e.size_bytes for e in entries)
-        free = sum(e.size_bytes for e in entries if e.reclaimable)
+        total = human_total(e.size_bytes for e in entries)
+        free = human_total(e.size_bytes for e in entries if e.reclaimable)
         foreign = [e for e in entries if e.orphaned and not e.managed]
         orphans = [e for e in entries if e.orphaned and e.managed]
-        line = f"{len(entries)} slot(s), {human_bytes(total)} on disk, {human_bytes(free)} prunable"
+        line = f"{len(entries)} slot(s), {total} on disk, {free} prunable"
         if orphans:
             line += (
                 f" — {len(orphans)} of them orphaned "
-                f"({human_bytes(sum(e.size_bytes for e in orphans))}, no active lease owns them)"
+                f"({human_total(e.size_bytes for e in orphans)}, no active lease owns them)"
             )
         print(line)
         if foreign:
@@ -1001,8 +1007,8 @@ def _cmd_worktree(args: argparse.Namespace) -> int:
             print(f"  {line}")
     print(
         f"{verb} {len(res['removed'])} worktree(s), "
-        f"{human_bytes(res['reclaimed_bytes'])} reclaimed; "
-        f"{len(res['skipped'])} kept ({human_bytes(res['held_bytes'])})"
+        f"{human_known(res['reclaimed_bytes'], res.get('reclaimed_unknown'))} reclaimed; "
+        f"{len(res['skipped'])} kept ({human_known(res['held_bytes'], res.get('held_unknown'))})"
     )
     return 0
 
@@ -1418,6 +1424,16 @@ def _drained(resp: dict) -> str:
         line += (
             f"; still recording its turn when the supervisor exited: "
             f"{tasks(resp['unfinished'])} (run `mm reconcile` after the next start)"
+        )
+    stopped = resp.get("stopped_commands") or []
+    if stopped:
+        line += (
+            f"; stopped {len(stopped)} command(s) it had started that were still running "
+            "(a stopped push is recorded as not pushed, for `mm resume`): "
+            + "; ".join(
+                f"`{c.get('command')}`" + (f" in {c['cwd']}" if c.get("cwd") else "")
+                for c in stopped
+            )
         )
     return line
 
@@ -2095,6 +2111,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
     stopped_work = health.stopped_with_uncommitted_work()
     slots = health.unusable_slots()
     locks = health.stale_git_locks()
+    held_slots = health.slots_maybe_held()
     forgeless = health.repos_without_forge()
     advisories = health.usage_advisories(unfinished=True)
     from middle_manager import daemon, watch, worker_push
@@ -2124,6 +2141,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
                     "stopped_with_uncommitted_work": stopped_work,
                     "unusable_slots": slots,
                     "stale_git_locks": locks,
+                    "slots_maybe_held": held_slots,
                     "worker_push_guard": push_guard,
                     "worker_pushes_unseen": worker_pushes,
                     "forge_checks_owed": forge_owed,
@@ -2162,6 +2180,8 @@ def _cmd_health(args: argparse.Namespace) -> int:
         print(health.describe_unusable_slot(entry))
     for entry in locks:
         print(health.describe_stale_git_lock(entry))
+    for entry in held_slots:
+        print(health.describe_slot_maybe_held(entry))
     for repo in forgeless:
         said = health.describe_repo_without_forge(
             repo["name"], repo["waiting"], repo["registered_as"]

@@ -9,10 +9,16 @@ that failed was "no new files", so the secret-file gate checked nothing.
 
 The door now gives every call with no limit of its own a default, and the source
 scan below keeps the class closed: a plain subprocess call, a wait, a ``communicate``,
-a ``join`` or a ``flock`` with no limit fails it, and so does "no limit"
-(``git_door.NO_LIMIT``) anywhere its allowlist gives no reason. The module helpers
-that pass no limit (``repos._git``, ``preflight._git``, ...) are covered by the door's
-default, so their call sites need no annotation.
+a ``join``, a ``flock`` or a ``urllib.request.urlopen`` with no limit fails it, and so
+do "no limit" (``git_door.NO_LIMIT``) and a ``timeout=None`` written out, anywhere its
+allowlist gives no reason. The module helpers that pass no limit (``repos._git``,
+``preflight._git``, ...) are covered by the door's default, so their call sites need
+no annotation.
+
+What the scan does not see, on purpose: a read from a socket (its limit is set on the
+socket, ``settimeout``, not at the read, and the supervisor's own socket sets one) and
+``os.waitpid`` (called with ``WNOHANG`` to reap, or on a process already signalled).
+Neither can be told apart from a bounded one by its call alone.
 """
 
 from __future__ import annotations
@@ -27,7 +33,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from middle_manager import git_door, process_group, repos, stacks, time_budget, turn_end
+from middle_manager import (
+    git_door,
+    health,
+    process_group,
+    repos,
+    stacks,
+    time_budget,
+    turn_end,
+)
 from middle_manager.state import init_db, store
 
 SRC = Path(git_door.__file__).resolve().parent
@@ -45,6 +59,10 @@ ALLOWED = {
     ("receipt.py", "run"): (
         "`mm receipt -- <command>` runs the caller's own command (a test suite, say) in "
         "the foreground and ends when it ends, as the caller's shell would; Ctrl-C ends it"
+    ),
+    ("git_door.py", "run"): (
+        "the door's own branch for `git_door.NO_LIMIT`, which runs git with `timeout=None`: "
+        "the caller passed NO_LIMIT on purpose, and the scan names that caller instead"
     ),
 }
 
@@ -90,8 +108,16 @@ def _no_limit_sites(path: Path, rel: str) -> list[tuple[str, int, str, str]]:
             keywords = {k.arg for k in node.keywords}
             spread = None in keywords
             limited = "timeout" in keywords or spread
-            if base == "subprocess" and name in _RUNNERS and not limited:
+            unlimited = any(
+                k.arg == "timeout" and isinstance(k.value, ast.Constant) and k.value.value is None
+                for k in node.keywords
+            )
+            if unlimited:
+                self._say(node, f"{name}(timeout=None)")
+            elif base == "subprocess" and name in _RUNNERS and not limited:
                 self._say(node, f"subprocess.{name} with no timeout")
+            elif name == "urlopen" and len(node.args) < 3 and not limited:
+                self._say(node, "urlopen with no timeout")
             elif name in ("wait", "communicate") and not node.args and not limited:
                 self._say(node, f".{name}() with no timeout")
             elif name == "join" and not node.args and not limited:
@@ -130,7 +156,7 @@ def test_every_allowlist_entry_is_still_used_and_gives_a_reason():
 def test_the_scan_catches_each_kind_of_wait(tmp_path):
     site = tmp_path / "new_site.py"
     site.write_text(
-        "import fcntl, subprocess\n"
+        "import fcntl, subprocess, urllib.request\n"
         "from middle_manager import git_door\n"
         "def a(cmd):\n"
         "    subprocess.run(cmd)\n"
@@ -143,8 +169,15 @@ def test_the_scan_catches_each_kind_of_wait(tmp_path):
         "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
         "def e(path):\n"
         "    git_door.run(['fetch'], cwd=path, timeout=git_door.NO_LIMIT)\n"
-        "def fine(cmd, proc, thread, fd, path):\n"
+        "def f(url):\n"
+        "    urllib.request.urlopen(url)\n"
+        "def g(cmd, proc):\n"
+        "    subprocess.run(cmd, timeout=None)\n"
+        "    proc.wait(timeout=None)\n"
+        "def fine(cmd, proc, thread, fd, path, url):\n"
         "    subprocess.run(cmd, timeout=5)\n"
+        "    urllib.request.urlopen(url, timeout=30)\n"
+        "    urllib.request.urlopen(url, None, 30)\n"
         "    proc.wait(timeout=5)\n"
         "    thread.join(5)\n"
         "    ', '.join(cmd)\n"
@@ -158,6 +191,9 @@ def test_the_scan_catches_each_kind_of_wait(tmp_path):
         (9, "c"),
         (11, "d"),
         (13, "e"),
+        (15, "f"),
+        (17, "g"),
+        (18, "g"),
     ]
 
 
@@ -306,6 +342,65 @@ def test_a_branch_the_forge_does_not_have_is_absent_not_unread(tmp_path, source_
     assert got.absent and not got.unread
     state = stacks.branch_state(clone, "never-pushed", "origin")
     assert state.remote_sha is None and state.unread == ""
+
+
+def test_a_shallow_check_git_cannot_answer_is_unknown_never_a_full_clone(
+    tmp_path, source_repo, monkeypatch
+):
+    clone = str(tmp_path / "clone")
+    subprocess.run(["git", "clone", "-q", source_repo, clone], check=True)
+    assert repos.is_shallow(clone) is False
+    real = git_door.run
+
+    def cut(args, **kwargs):
+        if list(args) == ["rev-parse", "--is-shallow-repository"]:
+            return subprocess.CompletedProcess(args, git_door.CUT_EXIT, "", "did not answer")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(git_door, "run", cut)
+    assert repos.is_shallow(clone) is None
+
+
+def test_each_caller_of_an_unknown_shallow_check_does_the_safe_thing(
+    tmp_path, source_repo, monkeypatch
+):
+    from middle_manager import file_gate
+
+    clone = str(tmp_path / "clone")
+    subprocess.run(["git", "clone", "-q", source_repo, clone], check=True)
+    subprocess.run(
+        ["git", "-C", source_repo, "commit", "-q", "--allow-empty", "-m", "on the forge"],
+        check=True,
+    )
+    monkeypatch.setattr(repos, "is_shallow", lambda path: None)
+    # A plain fetch, right for either kind; a depth would make a full clone shallow.
+    assert repos.shallow_fetch_args(clone) == []
+    # Pushes as it would without the pre-fetch.
+    assert repos.prepare_shallow_push(clone, "origin", ["main"]) == []
+    # The shallow file is still read: there is none in a full clone.
+    assert repos.shallow_roots(clone) == set()
+    # The branch is unread, never read the wrong way.
+    got = repos.read_forge_branch(clone, "origin", "main")
+    assert got.unread and "shallow clone could not be read" in got.why
+    # Nothing is changed or moved, and it says why.
+    with pytest.raises(repos.RepoError, match="shallow clone could not be read"):
+        repos.align_shallow_remote(clone, "origin", "main")
+    subprocess.run(["git", "-C", clone, "fetch", "-q", "origin"], check=True)
+    before = subprocess.run(
+        ["git", "-C", clone, "rev-parse", "main"], capture_output=True, text=True, check=True
+    ).stdout
+    with pytest.raises(repos.RepoError, match="nothing was moved"):
+        repos._fast_forward(clone, "main", "origin")
+    after = subprocess.run(
+        ["git", "-C", clone, "rev-parse", "main"], capture_output=True, text=True, check=True
+    ).stdout
+    assert after == before
+    # The secret-file gate refuses rather than fetch the forge's tip the wrong way.
+    subprocess.run(
+        ["git", "-C", source_repo, "commit", "-q", "--allow-empty", "-m", "newer"], check=True
+    )
+    with pytest.raises(file_gate.GateError, match="shallow clone could not be read"):
+        file_gate.forge_tips(clone, "origin", ["main"])
 
 
 def test_an_unread_branch_never_reads_as_nothing_unpushed(worktree_on_a_hanging_forge, monkeypatch):
@@ -458,6 +553,94 @@ def test_a_turn_whose_branch_read_was_cut_records_it_as_unknown(server, source_r
     assert stopped["unpushed_unknown"] == cut
     assert any("is unknown" in reason and cut in reason for reason in stopped["reasons"])
     assert turn_end.latest_stop_verdict(init_db(), task_id).unread == cut
+
+
+def _done_turn_on_an_unread_forge(source_repo, monkeypatch):
+    """A leased task whose done turn's read of its forge branch was cut."""
+    from middle_manager.worktree.lease import LeaseManager
+
+    cut = "git fetch did not answer within 300 seconds"
+    monkeypatch.setattr(
+        stacks, "read_forge_branch", lambda path, remote, branch: repos.ForgeBranch(None, cut)
+    )
+    conn = init_db()
+    repo_row = store.get_repo(conn, repos.add_repo(source_repo).name)
+    task_id = store.add_task(
+        conn, run_id=store.create_run(conn, "t"), title="t", repo_id=repo_row["id"]
+    )
+    lease = LeaseManager("git").acquire(
+        repo_path=repo_row["local_path"], repo_id=repo_row["id"], task_id=task_id
+    )
+    store.update_task_fields(
+        conn,
+        task_id,
+        branch=lease.branch,
+        worktree_path=lease.worktree_path,
+        lease_id=lease.id,
+        base_sha=lease.base_sha,
+    )
+    verdict = turn_end.StopVerdict(
+        stopped=True,
+        reasons=[turn_end.unread_reason(cut)],
+        expected_phase="done",
+        phase="done",
+        unread=cut,
+    )
+    return conn, task_id, lease, verdict
+
+
+def _forge_has(source_repo, branch: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "-C", source_repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def test_a_turn_with_no_commits_pushes_no_empty_branch_when_the_forge_is_unread(
+    mm_home, source_repo, monkeypatch
+):
+    """HEAD is the recorded base: nothing of its own to put on the forge, so no push."""
+    conn, task_id, lease, verdict = _done_turn_on_an_unread_forge(source_repo, monkeypatch)
+    verdict, pushed = turn_end.rescue_unpushed(conn, task_id, verdict, gated=True)
+    assert pushed is None
+    assert not _forge_has(source_repo, lease.branch)
+    assert _events(task_id, turn_end.PUSHED_BY_MANAGER) == []
+    [skipped] = _events(task_id, turn_end.PUSH_SKIPPED_NO_COMMITS)
+    assert skipped["base_sha"] == lease.base_sha
+    # Nothing is left to push, so the turn stands on everything else.
+    assert verdict.stopped is False and verdict.reasons == [] and verdict.unread == ""
+
+
+def test_a_turn_with_one_commit_still_pushes_when_the_forge_is_unread(
+    mm_home, source_repo, monkeypatch
+):
+    conn, task_id, lease, verdict = _done_turn_on_an_unread_forge(source_repo, monkeypatch)
+    Path(lease.worktree_path, "work.txt").write_text("work\n")
+    subprocess.run(["git", "-C", lease.worktree_path, "add", "work.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            lease.worktree_path,
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "work",
+        ],
+        check=True,
+    )
+    _verdict, pushed = turn_end.rescue_unpushed(conn, task_id, verdict, gated=True)
+    assert pushed is not None and pushed.pushed, pushed and pushed.stderr
+    assert _forge_has(source_repo, lease.branch)
+    assert len(_events(task_id, turn_end.PUSHED_BY_MANAGER)) == 1
+    assert _events(task_id, turn_end.PUSH_SKIPPED_NO_COMMITS) == []
 
 
 def test_the_push_preparation_takes_the_gates_tips_instead_of_asking_again(
@@ -614,12 +797,124 @@ def test_a_treehouse_lease_that_does_not_answer_fails_saying_so(mm_home, source_
     from middle_manager.worktree import lease as lease_mod
 
     _times_out(monkeypatch, "treehouse")
+    task_id = _a_task()
     with pytest.raises(lease_mod.LeaseError, match="did not answer within 300 seconds") as cut:
-        LeaseManager("treehouse").acquire(repo_path=source_repo, task_id=7)
-    assert "may still be leased to mm-task-7" in str(cut.value)
+        LeaseManager("treehouse").acquire(repo_path=source_repo, task_id=task_id)
+    assert f"may still be leased to mm-task-{task_id}" in str(cut.value)
     monkeypatch.setattr(lease_mod, "TREEHOUSE_LEASE_SECONDS", 0)
     with pytest.raises(lease_mod.LeaseError, match="no usable worktree within 0 s"):
-        LeaseManager("treehouse").acquire(repo_path=source_repo, task_id=7)
+        LeaseManager("treehouse").acquire(repo_path=source_repo, task_id=task_id)
+
+
+def _treehouse_after_a_cut(monkeypatch, *, status):
+    """``treehouse get`` is cut; ``status`` answers ``status --json`` (an exception is
+    raised); every ``return`` is recorded and succeeds."""
+    from middle_manager.worktree import lease as lease_mod
+
+    returned: list[list[str]] = []
+    real = process_group.run
+
+    def fake(argv, **kwargs):
+        if Path(argv[0]).name != "treehouse":
+            return real(argv, **kwargs)
+        if argv[1] == "get":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if argv[1] == "status":
+            if isinstance(status, BaseException):
+                raise status
+            return subprocess.CompletedProcess(argv, 0, json.dumps(status), "")
+        returned.append(list(argv[1:]))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(process_group, "run", fake)
+    monkeypatch.setattr(lease_mod, "companion_bin", lambda name: None)
+    return returned
+
+
+def _a_task() -> int:
+    conn = init_db()
+    return store.add_task(conn, run_id=store.create_run(conn, "t"), title="t")
+
+
+def _slot(path, lease_id, holder):
+    return {"path": path, "status": "leased", "lease_id": lease_id, "lease_holder": holder}
+
+
+def test_a_cut_treehouse_get_hands_back_only_the_slot_it_left_unrecorded(
+    mm_home, source_repo, monkeypatch
+):
+    from middle_manager.worktree import LeaseManager
+    from middle_manager.worktree import lease as lease_mod
+
+    task_id = _a_task()
+    holder = f"mm-task-{task_id}"
+    conn = init_db()
+    store.add_lease(
+        conn,
+        lease_id="recorded",
+        repo_id=None,
+        task_id=None,
+        branch="mm/task-7-earlier",
+        worktree_path="/pool/2/repo",
+        base_sha=None,
+        backend="treehouse",
+    )
+    returned = _treehouse_after_a_cut(
+        monkeypatch,
+        status=[
+            _slot("/pool/1/repo", "left-by-the-cut", holder),
+            _slot("/pool/2/repo", "recorded", holder),
+            _slot("/pool/3/repo", "someone-elses", f"mm-task-{task_id + 1}"),
+            {"path": "/pool/4/repo", "status": "idle"},
+        ],
+    )
+    with pytest.raises(lease_mod.LeaseError, match="did not answer within 300 seconds") as cut:
+        LeaseManager("treehouse").acquire(repo_path=source_repo, task_id=task_id)
+    assert returned == [["return", "/pool/1/repo", "--force", "--if-lease-id", "left-by-the-cut"]]
+    assert f"/pool/1/repo to {holder}; handed back" in str(cut.value)
+    rows = init_db().execute(
+        "SELECT payload FROM events WHERE kind = ?", (lease_mod.SLOT_RETURNED_AFTER_CUT_EVENT,)
+    )
+    assert [json.loads(r["payload"])["path"] for r in rows] == ["/pool/1/repo"]
+    assert lease_mod.SLOT_MAYBE_HELD_EVENT not in {
+        r["kind"] for r in init_db().execute("SELECT kind FROM events")
+    }
+
+
+def test_a_cut_treehouse_get_that_cannot_be_checked_returns_nothing_and_health_names_it(
+    mm_home, source_repo, monkeypatch
+):
+    from middle_manager.worktree import LeaseManager
+    from middle_manager.worktree import lease as lease_mod
+
+    task_id = _a_task()
+    holder = f"mm-task-{task_id}"
+    returned = _treehouse_after_a_cut(
+        monkeypatch, status=subprocess.TimeoutExpired(["treehouse", "status"], 60)
+    )
+    with pytest.raises(lease_mod.LeaseError) as cut:
+        LeaseManager("treehouse").acquire(repo_path=source_repo, task_id=task_id)
+    assert f"may still be leased to {holder}" in str(cut.value)
+    assert "`mm health` names it" in str(cut.value)
+    assert returned == []
+
+    # Health asks again, and still cannot tell: it names the holder and how to look.
+    [entry] = health.slots_maybe_held()
+    line = health.describe_slot_maybe_held(entry)
+    assert holder in line and "treehouse status" in line and source_repo in line
+
+    # Treehouse answers now: health names the slot and the command, and returns nothing.
+    returned = _treehouse_after_a_cut(monkeypatch, status=[_slot("/pool/1/repo", "left", holder)])
+    [entry] = health.slots_maybe_held()
+    assert entry["path"] == "/pool/1/repo"
+    assert "treehouse return /pool/1/repo --force --if-lease-id left" in (
+        health.describe_slot_maybe_held(entry)
+    )
+    assert returned == []
+
+    # Handed back (by a person), it is no longer named.
+    _treehouse_after_a_cut(monkeypatch, status=[])
+    assert health.slots_maybe_held() == []
 
 
 def test_deliverys_push_takes_the_push_rule_and_a_cut_push_says_so(source_repo, monkeypatch):

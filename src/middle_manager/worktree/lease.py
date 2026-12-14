@@ -84,6 +84,10 @@ def _th_return_argv(path: str, lease_id: str) -> list[str]:
     return ["treehouse", "return", path, "--force", "--if-lease-id", lease_id]
 
 
+def _th_status_argv() -> list[str]:
+    return ["treehouse", "status", "--json"]
+
+
 def _parse_lease_json(text: str) -> dict:
     """Parse ``treehouse get --lease --json`` stdout into a lease dict."""
     try:
@@ -127,6 +131,10 @@ def _run_treehouse(argv: list[str], cwd: str, *, timeout: float = TREEHOUSE_RETU
         raise TreehouseCut(
             f"{' '.join(argv[:2])} did not answer within {timeout:g} seconds"
         ) from None
+    if proc.returncode < 0:
+        # Ended by a signal before it answered (the supervisor's stop ends the groups
+        # it started): as unfinished as a cut, and it may have leased a slot too.
+        raise TreehouseCut(f"{' '.join(argv[:2])} was stopped by signal {-proc.returncode}")
     if proc.returncode != 0:
         # Update banners go to stderr; only surface it on failure.
         raise LeaseError(f"{' '.join(argv)} failed: {proc.stderr.strip()}")
@@ -303,9 +311,11 @@ class LeaseManager:
                         timeout=min(TREEHOUSE_GET_SECONDS, left),
                     )
                 except TreehouseCut as exc:
+                    left = _after_a_cut_get(
+                        repo_path, holder, task_id, skip={held for _path, held in skipped}
+                    )
                     raise LeaseError(
-                        f"{exc}; it fetches origin first, so the forge may be slow. A slot "
-                        f"it was handing out may still be leased to {holder}"
+                        f"{exc}; it fetches origin first, so the forge may be slow. {left}"
                     ) from None
                 data = _parse_lease_json(answer)
                 problem = git_door.slot_problem(data["path"], repo_path)
@@ -378,6 +388,123 @@ class LeaseManager:
     def is_dirty(self, lease: Lease) -> bool:
         out = _git(["status", "--porcelain"], cwd=lease.worktree_path)
         return bool(out.strip())
+
+
+#: A ``treehouse get`` was cut and treehouse could not then say what its holder
+#: holds: a slot may still be leased to it. ``mm health`` names it.
+SLOT_MAYBE_HELD_EVENT = "lease_slot_maybe_held"
+
+#: A slot a cut ``treehouse get`` had leased to its holder, handed back to the pool.
+SLOT_RETURNED_AFTER_CUT_EVENT = "lease_slot_returned_after_cut"
+
+
+def held_unrecorded(repo_path: str, holders: set[str]) -> list[dict]:
+    """Slots treehouse says are leased to one of ``holders`` that no lease row records.
+
+    Asked of treehouse itself (``treehouse status --json`` in the base clone), each
+    slot with its ``path``, ``lease_id`` and ``lease_holder``. A slot of ours has
+    a lease row from the moment its lease is recorded (released ones keep theirs),
+    so one with none was handed out and never taken. Raises :class:`LeaseError`
+    when treehouse cannot answer, or answers in a shape it does not recognise.
+    """
+    if not os.path.isdir(repo_path):
+        raise LeaseError(f"the base clone {repo_path} is not there to ask from")
+    try:
+        answer = _run_treehouse(_th_status_argv(), cwd=repo_path)
+    except OSError as exc:
+        raise LeaseError(f"treehouse could not be run: {exc}") from None
+    try:
+        slots = json.loads(answer)
+    except ValueError:
+        raise LeaseError(f"treehouse status gave no JSON: {answer[:200]!r}") from None
+    if not isinstance(slots, list):
+        raise LeaseError(f"treehouse status gave {type(slots).__name__}, not a list of slots")
+    held = [
+        slot
+        for slot in slots
+        if isinstance(slot, dict)
+        and slot.get("status") == "leased"
+        and slot.get("lease_holder") in holders
+        and isinstance(slot.get("path"), str)
+        and isinstance(slot.get("lease_id"), str)
+        and slot["path"]
+        and slot["lease_id"]
+    ]
+    if not held:
+        return []
+    conn = init_db()
+    return [
+        slot
+        for slot in held
+        if conn.execute("SELECT 1 FROM leases WHERE id = ?", (slot["lease_id"],)).fetchone() is None
+    ]
+
+
+def _after_a_cut_get(repo_path: str, holder: str, task_id: int | None, *, skip: set[str]) -> str:
+    """Hand back what a cut ``treehouse get`` left leased to ``holder``; what happened.
+
+    Only a slot treehouse itself says ``holder`` holds, and that no lease row of
+    ours records, goes back. When treehouse cannot be asked, nothing is returned:
+    an event records the holder, and ``mm health`` names it with the commands that
+    find and free it. ``skip`` is the slots this lease already holds to hand back.
+    """
+
+    def maybe_held(found: str) -> None:
+        store.append_event(
+            init_db(),
+            kind=SLOT_MAYBE_HELD_EVENT,
+            payload={
+                "task_id": task_id,
+                "holder": holder,
+                "repo_path": repo_path,
+                "found": found,
+                "summary": (
+                    f"a cut `treehouse get` may have left a slot leased to {holder}: {found}"
+                ),
+            },
+            task_id=task_id,
+        )
+
+    try:
+        held = [s for s in held_unrecorded(repo_path, {holder}) if s["lease_id"] not in skip]
+    except LeaseError as exc:
+        maybe_held(f"treehouse could not be asked which ({exc})")
+        return (
+            f"A slot it was handing out may still be leased to {holder}, and treehouse "
+            f"could not be asked which ({exc}); `mm health` names it"
+        )
+    returned, kept = [], []
+    for slot in held:
+        try:
+            _run_treehouse(_th_return_argv(slot["path"], slot["lease_id"]), cwd=repo_path)
+        except LeaseError as exc:
+            kept.append(f"{slot['path']} ({exc})")
+            continue
+        returned.append(slot["path"])
+        store.append_event(
+            init_db(),
+            kind=SLOT_RETURNED_AFTER_CUT_EVENT,
+            payload={
+                "task_id": task_id,
+                "holder": holder,
+                "path": slot["path"],
+                "lease_id": slot["lease_id"],
+                "summary": (
+                    f"a cut `treehouse get` had leased {slot['path']} to {holder}; no lease "
+                    "recorded it, so it was handed back to the pool"
+                ),
+            },
+            task_id=task_id,
+        )
+    said = []
+    if returned:
+        said.append(f"treehouse had leased {', '.join(returned)} to {holder}; handed back")
+    if kept:
+        maybe_held(f"it could not be handed back: {'; '.join(kept)}")
+        said.append(
+            f"could not hand back {'; '.join(kept)}, still leased to {holder}; `mm health` names it"
+        )
+    return "; ".join(said) if said else f"treehouse holds no slot for {holder}"
 
 
 #: How many pooled slots one lease asks for before it gives up on finding a usable one.

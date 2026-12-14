@@ -20,6 +20,11 @@ stopped on a prompt: :func:`run` gives it no terminal on stdin and
 ``GIT_TERMINAL_PROMPT=0`` unless the caller set it. A command a person runs in the
 foreground and may answer (the first clone ``mm repo add`` makes, ``mm receipt``)
 does not come here.
+
+In a session of its own, a command no longer ends with the process that started it:
+a supervisor that stopped left its git running with nobody enforcing the limit. So
+each command here is :func:`tracked` while it runs, and :func:`stop_running` (the
+supervisor's drain) stops the groups still running, the same way a cut does.
 """
 
 from __future__ import annotations
@@ -28,8 +33,9 @@ import contextlib
 import os
 import signal
 import subprocess
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 #: How long a cut group has, after SIGTERM, before SIGKILL. git's own cleanup on
 #: SIGTERM (removing its lock and temp files) takes milliseconds, and ssh and
@@ -112,6 +118,59 @@ def stop(proc: subprocess.Popen) -> tuple[str | bytes | None, str | bytes | None
     return out, err, False
 
 
+#: The commands started here, in groups of their own, whose callers still wait on them,
+#: by the identity of their ``Popen``.
+_RUNNING: dict[int, tuple[subprocess.Popen, str, str | None]] = {}
+_RUNNING_LOCK = threading.Lock()
+
+#: How much of a command :func:`stop_running` names.
+_NAMED_CHARS = 160
+
+
+@contextlib.contextmanager
+def tracked(
+    proc: subprocess.Popen, argv: Sequence[str], cwd: str | os.PathLike | None
+) -> Iterator[None]:
+    """Count ``proc`` (started in a session of its own) as running until the block ends."""
+    named = " ".join(str(a) for a in argv)
+    if len(named) > _NAMED_CHARS:
+        named = named[: _NAMED_CHARS - 3] + "..."
+    with _RUNNING_LOCK:
+        _RUNNING[id(proc)] = (proc, named, None if cwd is None else os.fspath(cwd))
+    try:
+        yield
+    finally:
+        with _RUNNING_LOCK:
+            _RUNNING.pop(id(proc), None)
+
+
+def stop_running() -> list[dict[str, object]]:
+    """Stop every group started here that is still running: SIGTERM, the grace, SIGKILL.
+
+    For a process that is about to exit (the supervisor's drain): a command in a
+    session of its own would outlive it, running on with nobody enforcing its limit.
+    Each group gets SIGTERM, all of them :data:`TERM_GRACE_SECONDS` together to end,
+    then SIGKILL for whatever is left. The waiting caller sees its command end as
+    any command ended by a signal does (a negative exit code) and goes on. Returns
+    what was stopped: the command, its folder, its pid and whether it needed SIGKILL.
+    """
+    with _RUNNING_LOCK:
+        running = list(_RUNNING.values())
+    alive = [entry for entry in running if group_alive(entry[0].pid)]
+    for proc, _named, _cwd in alive:
+        _signal_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + TERM_GRACE_SECONDS
+    while time.monotonic() < deadline and any(group_alive(p.pid) for p, _n, _c in alive):
+        time.sleep(_POLL_SECONDS)
+    stopped: list[dict[str, object]] = []
+    for proc, named, cwd in alive:
+        killed = group_alive(proc.pid)
+        if killed:
+            _signal_group(proc, signal.SIGKILL)
+        stopped.append({"command": named, "cwd": cwd, "pid": proc.pid, "killed": killed})
+    return stopped
+
+
 def no_prompt_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """``env`` (or this process's) with ``GIT_TERMINAL_PROMPT=0`` unless it sets it."""
     out = dict(os.environ if env is None else env)
@@ -150,7 +209,8 @@ def run(
         start_new_session=True,
     )
     try:
-        out, err = proc.communicate(input, timeout=timeout)
+        with tracked(proc, argv, cwd):
+            out, err = proc.communicate(input, timeout=timeout)
     except subprocess.TimeoutExpired:
         out, err, _held = stop(proc)
         raise subprocess.TimeoutExpired(proc.args, timeout, output=out, stderr=err) from None

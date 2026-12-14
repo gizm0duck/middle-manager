@@ -174,6 +174,10 @@ conjure these:
 - **macOS or Linux.** (Windows is out of scope for v1. Take it up with HR.)
 - **Python 3.12+**, **Git**, and **[uv](https://docs.astral.sh/uv/)**.
 - **Node 22+** and the official **`gh` CLI** — for companions and PR delivery.
+- **Git that never asks for a password.** My git never prompts for a password or
+  passphrase, so `mm repo sync` and `mm deliver` fail at once against a forge that
+  would ask. Use a credential helper or an ssh agent. Only the first clone
+  (`mm repo add`) can prompt.
 - **A signed-in Claude Code and/or Codex CLI.** I never log you in — sign into your
   harness first (`claude`, or `codex`). One is enough; two lets you use one as the
   manager and cap workers at the other. If something's missing, that's the one

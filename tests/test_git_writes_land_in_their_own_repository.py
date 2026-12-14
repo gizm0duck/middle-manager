@@ -605,7 +605,7 @@ def _raises(kind, call) -> bool:
             __import__("middle_manager.stack_merge").stack_merge._worktree_head(gone) is None
         ),
         lambda gone: __import__("middle_manager.forge").forge.slug_from_checkout(gone) is None,
-        lambda gone: repos.is_shallow(gone) is False,
+        lambda gone: repos.is_shallow(gone) is None,
         lambda gone: _raises(repos.RepoError, lambda: repos.dirty_paths(gone)),
         lambda gone: health._treehouse_max_trees(gone) is None,
         lambda gone: (

@@ -59,6 +59,7 @@ READS = {
     "worker_push.unexamined_refs": worker_push.unexamined_refs,
     "watch.standing_unchecked_merges": watch.standing_unchecked_merges,
     "worker_push._behind_said": lambda conn: worker_push._behind_said(conn, REPO_ID),
+    "health.slots_maybe_held": health.slots_maybe_held,
 }
 
 

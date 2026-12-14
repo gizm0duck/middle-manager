@@ -110,6 +110,23 @@ def test_provision_treehouse_rejects_bad_checksum(mm_home, monkeypatch) -> None:
     assert not (tools_bin_dir() / "treehouse").exists()
 
 
+def test_a_download_that_stalls_fails_at_its_limit(mm_home, monkeypatch) -> None:
+    """The download waits at most its limit on any one read; a stall is an ordinary failure."""
+    limits: list[float | None] = []
+
+    def stalled(url, *args, timeout=None, **kwargs):
+        limits.append(timeout)
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(provision.urllib.request, "urlopen", stalled)
+    monkeypatch.setattr(provision, "platform_slug", lambda: "darwin-arm64")
+
+    result = provision.provision_treehouse(_fake_lock(), force=False)
+    assert limits == [provision.DOWNLOAD_STALL_SECONDS]
+    assert result.status == "failed"
+    assert "timed out" in result.detail
+
+
 # --------------------------------------------------------------------------- #
 # npm provisioning
 # --------------------------------------------------------------------------- #

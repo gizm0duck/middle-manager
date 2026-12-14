@@ -92,9 +92,18 @@ def platform_slug() -> str:
 # --------------------------------------------------------------------------- #
 
 
+#: How long a companion download may wait on its connection or on one read before it
+#: fails. A limit per wait, not on the whole download, so a slow but moving download
+#: of a large release still finishes; one that stalls fails as an ordinary error.
+DOWNLOAD_STALL_SECONDS = 60
+
+
 def _download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url) as resp, open(dest, "wb") as out:
+    with (
+        urllib.request.urlopen(url, timeout=DOWNLOAD_STALL_SECONDS) as resp,
+        open(dest, "wb") as out,
+    ):
         shutil.copyfileobj(resp, out)
 
 

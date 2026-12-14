@@ -182,17 +182,17 @@ def reclaim_hint() -> str:
     20 GB of delivered tasks on 2026-09-02 — so a refusal that only says "free
     space" sends the manager hunting when one command would do it.
     """
-    from middle_manager.worktree.reclaim import human_bytes, reclaimable_bytes
+    from middle_manager.worktree.reclaim import human_known, reclaimable_space
 
-    freeable = reclaimable_bytes()
-    if freeable <= 0:
+    freeable, unknown = reclaimable_space()
+    if freeable <= 0 and not unknown:
         return (
             "`mm worktree prune` has nothing to reclaim right now; "
             "`mm worktree list` shows what each slot is holding."
         )
     return (
-        f"`mm worktree prune` would reclaim {human_bytes(freeable)} from the worktrees of "
-        "finished tasks (`mm worktree list` shows what each slot is holding)."
+        f"`mm worktree prune` would reclaim {human_known(freeable, unknown)} from the "
+        "worktrees of finished tasks (`mm worktree list` shows what each slot is holding)."
     )
 
 
