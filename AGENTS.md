@@ -117,14 +117,19 @@ run are `mm progress`, `mm reflect` and `mm report`, for their own task.
   A failed or cut read is "unknown", never "nothing there": a caller whose empty
   answer would let a gate check nothing refuses instead.
 - **A cut ends a process group, gently first.** A call with a limit (the door's,
-  gh's, treehouse's, mm's push) runs through `middle_manager.process_group`: in
+  gh's, twg's, treehouse's, docker's, a provision hook's, npm's, `du`'s, mm's
+  push) runs through `middle_manager.process_group`: in
   a session of its own with no terminal to prompt on (`GIT_TERMINAL_PROMPT=0`,
   stdin not a terminal), and at its limit, or when its wait is interrupted, the
   group gets SIGTERM, `TERM_GRACE_SECONDS` (5 s), then SIGKILL, so git removes
   its lock files and its helpers end with it. A `NO_LIMIT` call stays in the
   caller's group, where a person can answer its prompt and press Ctrl-C. A
   group still running when the supervisor's drain is out of time is stopped the
-  same way (`process_group.stop_running`), so none outlives the supervisor.
+  same way (`process_group.stop_running`), so none outlives the supervisor; a git
+  it stopped comes back from the door as exit 124 saying so, and after the
+  drain's last sweep nothing starts there (a call answers as a cut).
+  `tests/test_time_limits.py` fails on a process started in `src/` anywhere but
+  `process_group.py`, outside its own allowlist, each entry with its reason.
 - **The suite never writes to the checkout it runs in.** `tests/conftest.py` sets
   `GIT_CEILING_DIRECTORIES` to the session's basetemp, drops git's repository
   variables (`GIT_DIR`, `GIT_INDEX_FILE`, ...) as it starts, and fails the run if the

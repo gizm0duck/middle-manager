@@ -43,7 +43,9 @@ whatever is left, its helpers (ssh, ``git-remote-https``) included. It never
 waits on a terminal: its stdin is not one and ``GIT_TERMINAL_PROMPT=0``. A lock it
 still left behind is named in its cut line, with the command that removes it.
 A :data:`NO_LIMIT` command stays in the caller's group, where a person can answer
-its prompt and end it with Ctrl-C.
+its prompt and end it with Ctrl-C. A command the supervisor's stop ended, or one
+asked for after the stop's last sweep (which is not run), comes back the way a cut
+one does, exit :data:`CUT_EXIT`, with a line saying the supervisor stopped it.
 """
 
 from __future__ import annotations
@@ -268,6 +270,15 @@ def did_not_answer(args: Sequence[str], seconds: float) -> str:
     """The line a command cut at ``seconds`` is reported with."""
     verb, _rest = command_of(args)
     return f"{'git ' + verb if verb else 'git'} did not answer within {seconds:g} seconds"
+
+
+def stopped_by_supervisor(args: Sequence[str], *, started: bool = True) -> str:
+    """The line a command the supervisor's stop ended (or never started) is reported with."""
+    verb, _rest = command_of(args)
+    name = "git " + verb if verb else "git"
+    if started:
+        return f"{name} was stopped by the supervisor's stop before it finished"
+    return f"{name} was not started: the supervisor has stopped"
 
 
 def _cut(args: Sequence[str], why: str, *, text: bool, check: bool) -> subprocess.CompletedProcess:
@@ -606,9 +617,11 @@ def _locate(path: str, *, timeout: float | None = None) -> tuple[_Where | None, 
             env=ceiling_env(path),
             timeout=timeout or PROOF_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         if timeout:
             raise
+        if isinstance(exc, process_group.NotStarted):
+            return None, _Unanswered(stopped_by_supervisor(["rev-parse"], started=False))
         return None, _Unanswered(
             f"git rev-parse did not answer within {PROOF_TIMEOUT_SECONDS:g} seconds"
         )
@@ -962,12 +975,12 @@ def run(
     try:
         if timeout is None:
             limit = default_timeout(args)
-        return process_group.run(
+        done = process_group.run(
             ["git", *args],
             cwd=folder,
             capture_output=capture_output,
             text=text,
-            check=check,
+            check=False,
             timeout=limit,
             input=input,
             errors=errors,
@@ -978,10 +991,19 @@ def run(
             raise
         if isinstance(exc, time_budget.OutOfTime):  # never started
             return _cut(args, str(exc), text=text, check=check)
+        if isinstance(exc, process_group.NotStarted):
+            return _cut(args, stopped_by_supervisor(args, started=False), text=text, check=check)
         why = did_not_answer(args, limit)
         if folder is not None:
             why += left_locks_line(locks_left_since(folder, started))
         return _cut(args, why, text=text, check=check)
+    if isinstance(done, process_group.StoppedProcess):
+        # Ended by the supervisor's stop: as unfinished as a cut, so each caller's
+        # "unknown" path takes it, with one line saying who stopped it.
+        return _cut(args, stopped_by_supervisor(args), text=text, check=check)
+    if check and done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, done.args, done.stdout, done.stderr)
+    return done
 
 
 def popen(args: Sequence[str], *, cwd: str | os.PathLike, **kwargs) -> subprocess.Popen:

@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 import pytest
 
 from conftest import approve_pinned, graphql_prs, pr_query_branches
-from middle_manager import merge_card, watch
+from middle_manager import merge_card, process_group, watch
 from middle_manager.config import MMConfig, save_config
 from middle_manager.paths import db_path
 from middle_manager.state import init_db, store
@@ -680,7 +680,8 @@ def test_a_forge_call_that_times_out_is_unreachable_not_missing(monkeypatch) -> 
         raise subprocess.TimeoutExpired(cmd="gh", timeout=watch.GH_TIMEOUT_SECONDS)
 
     monkeypatch.setattr(watch, "_run_gh", REAL_RUN_GH)
-    monkeypatch.setattr(subprocess, "run", slow)
+    # gh runs in a process group of its own, stopped whole at the limit.
+    monkeypatch.setattr(process_group, "run", slow)
     assert watch._run_gh(["api", "graphql"]) == (watch.TIMED_OUT, "")
 
 

@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from middle_manager import git_door
+from middle_manager import git_door, process_group
 from middle_manager.state import init_db, store
 
 #: How long a provision hook may run. A real dependency install is minutes, not
@@ -71,16 +71,14 @@ def timeout_seconds() -> int:
 
 
 def _run(command: str, cwd: str, env: dict[str, str] | None) -> subprocess.CompletedProcess:
-    """Run a configured hook. Its own shell, because it is a shell command."""
-    return subprocess.run(
-        command,
-        shell=True,
-        cwd=cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=timeout_seconds(),
+    """Run a configured hook. Its own shell, because it is a shell command.
+
+    ``/bin/sh -c``, as ``shell=True`` runs it, in a process group of its own: at
+    the limit the shell and what it started (an install, a build) are stopped
+    together, so nothing goes on writing in a worktree whose hook was cut.
+    """
+    return process_group.run(
+        ["/bin/sh", "-c", command], cwd=cwd, env=env, timeout=timeout_seconds()
     )
 
 

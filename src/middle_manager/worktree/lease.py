@@ -311,11 +311,11 @@ class LeaseManager:
                         timeout=min(TREEHOUSE_GET_SECONDS, left),
                     )
                 except TreehouseCut as exc:
-                    left = _after_a_cut_get(
+                    settled = _after_a_cut_get(
                         repo_path, holder, task_id, skip={held for _path, held in skipped}
                     )
                     raise LeaseError(
-                        f"{exc}; it fetches origin first, so the forge may be slow. {left}"
+                        f"{exc}; it fetches origin first, so the forge may be slow. {settled}"
                     ) from None
                 data = _parse_lease_json(answer)
                 problem = git_door.slot_problem(data["path"], repo_path)
@@ -398,19 +398,22 @@ SLOT_MAYBE_HELD_EVENT = "lease_slot_maybe_held"
 SLOT_RETURNED_AFTER_CUT_EVENT = "lease_slot_returned_after_cut"
 
 
-def held_unrecorded(repo_path: str, holders: set[str]) -> list[dict]:
+def held_unrecorded(
+    repo_path: str, holders: set[str], *, timeout: float = TREEHOUSE_RETURN_SECONDS
+) -> list[dict]:
     """Slots treehouse says are leased to one of ``holders`` that no lease row records.
 
-    Asked of treehouse itself (``treehouse status --json`` in the base clone), each
-    slot with its ``path``, ``lease_id`` and ``lease_holder``. A slot of ours has
-    a lease row from the moment its lease is recorded (released ones keep theirs),
-    so one with none was handed out and never taken. Raises :class:`LeaseError`
-    when treehouse cannot answer, or answers in a shape it does not recognise.
+    Asked of treehouse itself (``treehouse status --json`` in the base clone, within
+    ``timeout``), each slot with its ``path``, ``lease_id`` and ``lease_holder``. A
+    slot of ours has a lease row from the moment its lease is recorded (released ones
+    keep theirs), so one with none was handed out and never taken. Raises
+    :class:`LeaseError` when treehouse cannot answer (:class:`TreehouseCut` past
+    ``timeout``), or answers in a shape it does not recognise.
     """
     if not os.path.isdir(repo_path):
         raise LeaseError(f"the base clone {repo_path} is not there to ask from")
     try:
-        answer = _run_treehouse(_th_status_argv(), cwd=repo_path)
+        answer = _run_treehouse(_th_status_argv(), cwd=repo_path, timeout=timeout)
     except OSError as exc:
         raise LeaseError(f"treehouse could not be run: {exc}") from None
     try:

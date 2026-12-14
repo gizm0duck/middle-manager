@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 
 from conftest import kill_if_still
-from middle_manager import cli, repos, turn_end
+from middle_manager import cli, process_group, repos, turn_end
 from middle_manager.providers import fake as fake_provider
 from middle_manager.state import init_db, store
 from middle_manager.supervisor import runner
@@ -299,6 +299,9 @@ def test_a_stop_records_the_head_the_unpushed_commits_and_the_uncommitted_files(
         what="the worker to have made its work",
     )
     supervisor.shutdown()
+    # The stop's last sweep closes process_group for the rest of the supervisor's
+    # process, which then exits; this test goes on to read git as `mm` does.
+    process_group.reopen()
     wt = store.get_task(init_db(), task_id)["worktree_path"]
     (stopped,) = _events(task_id, turn_end.WORKER_STOPPED)
     assert stopped["head_sha"] == _git(wt, "rev-parse", "HEAD")

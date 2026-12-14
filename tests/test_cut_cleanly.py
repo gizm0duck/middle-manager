@@ -14,6 +14,7 @@ real git against stand-ins that hang, with limits of a second or two.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import signal
 import subprocess
@@ -645,6 +646,367 @@ def test_a_cut_push_gets_sigterm_before_sigkill(tmp_path, cleanup_pids):
     assert isinstance(cut, turn_end.PushCut) and not cut.held_output
     assert marker.read_text().strip() == "term"
     assert _locks(clone / ".git") == []
+    _gone(_recorded(record))
+
+
+# --------------------------------------------------------------------------- #
+# Every tool mm cuts at a limit leaves nothing it started running
+# --------------------------------------------------------------------------- #
+
+#: What each stand-in runs: a child that keeps the tool's output open and sleeps,
+#: recorded with its group, then a wait for it. ``subprocess.run`` cut such a tool by
+#: killing the tool alone, and returned at the limit with the child still running.
+_LEAVES_A_CHILD = "sleep 30 &\necho \"$! $(ps -o pgid= -p $! | tr -d ' ')\" >> {record}\nwait"
+
+
+def _tool_that_leaves_a_child(path: Path) -> Path:
+    """A stand-in tool at ``path`` whose child outlives it unless its group is stopped."""
+    return _stand_in(path, _LEAVES_A_CHILD.format(record=path.with_suffix(".pid")))
+
+
+def _gh(tmp_path, monkeypatch):
+    from middle_manager import companions, watch
+
+    tool = tmp_path / "gh"
+    record = _tool_that_leaves_a_child(tool)
+    monkeypatch.setattr(companions, "companion_bin", lambda _name: str(tool))
+    monkeypatch.setattr(watch, "GH_TIMEOUT_SECONDS", 1)
+    return record, lambda: watch._run_gh(["api", "graphql"]), (watch.TIMED_OUT, "")
+
+
+def _twg(tmp_path, monkeypatch, *, doctor: bool):
+    from middle_manager import forge
+
+    tool = tmp_path / "twg"
+    record = _tool_that_leaves_a_child(tool)
+    monkeypatch.setattr(forge, "twg_bin", lambda: str(tool))
+    monkeypatch.setattr(forge, "TWG_TIMEOUT_SECONDS", 1)
+    if doctor:
+        return record, lambda: forge.doctor_status()["bitbucket_status"], "unknown"
+
+    def call():
+        proc = forge.run_twg(["repo", "get"], slug="acmecorp/widgets")
+        return proc.returncode, forge.error_detail(proc)
+
+    return record, call, (127, "`twg` could not run (TimeoutExpired)")
+
+
+def _forge_cli(tmp_path, monkeypatch):
+    from middle_manager import stacks
+
+    tool = tmp_path / "gh"
+    record = _tool_that_leaves_a_child(tool)
+    monkeypatch.setattr(stacks, "FORGE_TIMEOUT_SECONDS", 1)
+
+    def call():
+        proc = stacks._run_forge([str(tool), "pr", "view"])
+        return proc.returncode, proc.stderr
+
+    return record, call, (124, f"{tool} did not answer within 1s")
+
+
+def _compose(tmp_path, monkeypatch):
+    from middle_manager import compose
+
+    tool = tmp_path / "docker"
+    record = _tool_that_leaves_a_child(tool)
+    monkeypatch.setattr(compose, "docker_bin", lambda: str(tool))
+    monkeypatch.setattr(compose, "COMPOSE_TIMEOUT", 1)
+
+    def call():
+        result = compose.down("task_7")
+        return result["ran"], result["ok"], "timed out after 1 seconds" in result["detail"]
+
+    # Not torn down: the caller records it so, and the next prune tries again.
+    return record, call, (False, False, True)
+
+
+def _hook(tmp_path, monkeypatch):
+    from middle_manager.worktree import provision
+
+    record = tmp_path / "hook.pid"
+    hook = f"echo \"$$ $(ps -o pgid= -p $$ | tr -d ' ')\" >> {record}\n"
+    hook += _LEAVES_A_CHILD.format(record=record)
+    monkeypatch.setenv(provision.TIMEOUT_ENV, "1")
+
+    def call():
+        result = provision.run_hook(hook, str(tmp_path))
+        return result["ran"], result["detail"]
+
+    return record, call, (False, "provision hook timed out after 1s")
+
+
+def _treehouse_status(tmp_path, monkeypatch):
+    from middle_manager import health
+
+    tool = tmp_path / "treehouse"
+    record = _tool_that_leaves_a_child(tool)
+    monkeypatch.setattr(health, "companion_bin", lambda _name: str(tool))
+    monkeypatch.setattr(health, "TREEHOUSE_STATUS_SECONDS", 1)
+    return record, lambda: health._run_treehouse_status(str(tmp_path)), (127, "")
+
+
+def _npm(tmp_path, monkeypatch):
+    from middle_manager.setup import provision
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    record = _tool_that_leaves_a_child(bin_dir / "npm")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(provision, "NPM_INSTALL_SECONDS", 1)
+
+    def call():
+        with pytest.raises(provision.ProvisionError) as cut:
+            provision._npm_install("acme-tool", "1.0.0", tmp_path / "prefix")
+        return str(cut.value)
+
+    package, version = "acme-tool", "1.0.0"
+    said = f"npm install {package}@{version} did not finish within 1 seconds"
+    return record, call, said
+
+
+def _du(tmp_path, monkeypatch):
+    from middle_manager.worktree import reclaim
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    record = _tool_that_leaves_a_child(bin_dir / "du")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(reclaim, "DU_SECONDS", 1)
+    return record, lambda: reclaim.directory_size(str(tmp_path)), None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        _gh,
+        functools.partial(_twg, doctor=False),
+        functools.partial(_twg, doctor=True),
+        _forge_cli,
+        _compose,
+        _hook,
+        _treehouse_status,
+        _npm,
+        _du,
+    ],
+    ids=[
+        "watch._run_gh",
+        "forge.run_twg",
+        "forge.doctor_status",
+        "stacks._run_forge",
+        "compose._run",
+        "provision hook",
+        "health._run_treehouse_status",
+        "setup npm install",
+        "reclaim du",
+    ],
+)
+def test_a_tool_cut_at_its_limit_leaves_no_child_running(
+    wrapper, tmp_path, monkeypatch, cleanup_pids
+):
+    """At a 1 s limit each call returns within the limit and the grace, with the answer
+    it gave before for a cut, and the child its tool started is gone with it."""
+    record, call, cut_answer = wrapper(tmp_path, monkeypatch)
+    cleanup_pids.append(record)
+    start = time.monotonic()
+    answer = call()
+    took = time.monotonic() - start
+    assert answer == cut_answer
+    assert took < 1 + process_group.TERM_GRACE_SECONDS, f"held the caller {took:.1f} s"
+    recorded = _recorded(record)
+    assert len(recorded) == 2, "the tool and its child"
+    _gone(recorded)
+
+
+@pytest.mark.integration
+def test_ctrl_c_during_mm_setups_npm_install_stops_npm_and_its_child(
+    tmp_path, monkeypatch, cleanup_pids
+):
+    """In a session of its own npm no longer gets the terminal's Ctrl-C; the interrupted
+    wait stops its whole group, then the interrupt goes on to the person."""
+    import threading
+
+    from middle_manager.setup import provision
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    record = _tool_that_leaves_a_child(bin_dir / "npm")
+    cleanup_pids.append(record)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    def press_ctrl_c():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and (
+            not record.exists() or len(record.read_text().split()) < 4
+        ):
+            time.sleep(0.05)
+        # What the terminal's Ctrl-C does to mm: a signal whose handler raises
+        # KeyboardInterrupt in the waiting thread (SIGUSR1 here, so no other handler
+        # of the test process's SIGINT is in the way).
+        os.kill(os.getpid(), signal.SIGUSR1)
+
+    def ctrl_c(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGUSR1, ctrl_c)
+    try:
+        threading.Thread(target=press_ctrl_c, daemon=True).start()
+        start = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            provision._npm_install("acme-tool", "1.0.0", tmp_path / "prefix")
+        assert time.monotonic() - start < 10 + process_group.TERM_GRACE_SECONDS
+    finally:
+        signal.signal(signal.SIGUSR1, previous)
+    _gone(_recorded(record))
+
+
+# --------------------------------------------------------------------------- #
+# The supervisor's stop: a command it ended, and one asked for after it
+# --------------------------------------------------------------------------- #
+
+
+def _hanging_fetch(tmp_path, monkeypatch) -> Path:
+    """A ``git`` first on PATH whose fetch records its pid and hangs; the rest is real git."""
+    real = subprocess.run(["which", "git"], capture_output=True, text=True).stdout.strip()
+    bin_dir = tmp_path / "gitbin"
+    bin_dir.mkdir()
+    record = tmp_path / "fetch.pid"
+    script = bin_dir / "git"
+    script.write_text(
+        f'#!/bin/sh\n[ "$1" = "fetch" ] || exec "{real}" "$@"\n'
+        f"echo \"$$ $(ps -o pgid= -p $$ | tr -d ' ')\" >> {record}\nexec sleep 30\n"
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return record
+
+
+def _stopped_while_running(record: Path, calls: dict) -> dict:
+    """Run each of ``calls`` (name -> callable) in a thread until its fetch hangs, then
+    stop every group as the supervisor's drain does; what each returned or raised."""
+    import threading
+
+    results: dict = {}
+
+    def run(name, call):
+        try:
+            results[name] = call()
+        except BaseException as exc:  # noqa: BLE001 - handed to the test
+            results[name] = exc
+
+    threads = [threading.Thread(target=run, args=item) for item in calls.items()]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (
+        not record.exists() or len(record.read_text().split()) < 2 * len(calls)
+    ):
+        time.sleep(0.05)
+    stopped = process_group.stop_running()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert len(stopped) == len(calls)
+    return results
+
+
+@pytest.mark.integration
+def test_a_git_command_the_stop_ended_comes_back_from_the_door_as_a_cut(
+    tmp_path, monkeypatch, cleanup_pids
+):
+    """Exit 124 and one line saying the supervisor stopped it, never a bare negative exit,
+    whatever limit its caller gave; with ``check=True``, what a failed command raises."""
+    record = _hanging_fetch(tmp_path, monkeypatch)
+    cleanup_pids.append(record)
+    repo = _repo(tmp_path / "repo")
+    said = "git fetch was stopped by the supervisor's stop before it finished"
+    results = _stopped_while_running(
+        record,
+        {
+            "default": lambda: git_door.run(["fetch", "origin"], cwd=repo),
+            "named": lambda: git_door.run(["fetch", "origin"], cwd=repo, timeout=120),
+            "checked": lambda: git_door.run(["fetch", "origin"], cwd=repo, check=True),
+        },
+    )
+    for name in ("default", "named"):
+        assert results[name].returncode == git_door.CUT_EXIT, name
+        assert results[name].stderr.strip() == said
+    raised = results["checked"]
+    assert isinstance(raised, subprocess.CalledProcessError)
+    assert raised.returncode == git_door.CUT_EXIT and raised.stderr.strip() == said
+    _gone(_recorded(record))
+
+
+def test_after_the_last_sweep_nothing_starts_and_each_call_answers_as_a_cut(
+    mm_home, tmp_path, monkeypatch
+):
+    from middle_manager import turn_end
+    from middle_manager.supervisor.core import Supervisor
+
+    repo = _repo(tmp_path / "repo")
+    started: list[object] = []
+    real = subprocess.Popen.__init__
+
+    def counted(self, args, *a, **kw):
+        started.append(args)
+        real(self, args, *a, **kw)
+
+    # The supervisor's stop ends with the last sweep, which closes the door.
+    stopping = Supervisor()
+    stopping.STOP_DRAIN_SECONDS = 0.0
+    stopping.shutdown()
+    assert process_group.closed()
+    monkeypatch.setattr(subprocess.Popen, "__init__", counted)
+    try:
+        with pytest.raises(process_group.NotStarted) as cut:
+            process_group.run(["true"], timeout=5)
+        assert isinstance(cut.value, subprocess.TimeoutExpired)
+        # The door's own limit: a cut, exit 124, saying why.
+        proc = git_door.run(["status"], cwd=repo)
+        assert proc.returncode == git_door.CUT_EXIT
+        assert proc.stderr.strip() == "git status was not started: the supervisor has stopped"
+        # A write, whose proof cannot run either: a cut, saying why, never a refusal.
+        proc = git_door.run(["commit", "--allow-empty", "-qm", "x"], cwd=repo)
+        assert proc.returncode == git_door.CUT_EXIT
+        assert "git rev-parse was not started: the supervisor has stopped" in proc.stderr
+        # A named limit raises as a cut does.
+        with pytest.raises(subprocess.TimeoutExpired):
+            git_door.run(["status"], cwd=repo, timeout=30)
+        # The turn's-end push answers as a cut push, not run.
+        pushed = turn_end._run_push(str(repo), ["push", "origin", "HEAD:refs/heads/x"], 30)
+        assert pushed == turn_end.PushCut(not_started=True)
+        assert started == []
+    finally:
+        process_group.reopen()
+    # A supervisor that starts opens it again.
+    process_group.stop_running(last=True)
+    Supervisor()
+    assert not process_group.closed()
+    assert process_group.run(["true"], timeout=5).returncode == 0
+
+
+@pytest.mark.integration
+def test_a_command_started_as_the_last_sweep_runs_is_stopped_at_once(tmp_path, cleanup_pids):
+    """Started before the door closed and counted after it: never left running."""
+    record = _stand_in(tmp_path / "late", "exec sleep 30")
+    cleanup_pids.append(record)
+    proc = subprocess.Popen(
+        [str(tmp_path / "late")],
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _recorded(record)
+    process_group.stop_running(last=True)
+    try:
+        with (
+            pytest.raises(process_group.NotStarted),
+            process_group.tracked(proc, proc.args, tmp_path),
+        ):
+            raise AssertionError("never reached: the command started too late")
+    finally:
+        process_group.reopen()
     _gone(_recorded(record))
 
 

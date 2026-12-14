@@ -38,7 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from middle_manager import board, companions, git_door, health
+from middle_manager import board, companions, git_door, health, process_group
 from middle_manager.paths import mm_home, run_dir
 from middle_manager.state import init_db
 
@@ -123,14 +123,9 @@ def _run_gh(args: list[str], cwd: str | None = None) -> tuple[int, str]:
     if tool is None:
         return (127, "")
     try:
-        proc = subprocess.run(
-            [tool, *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=GH_TIMEOUT_SECONDS,
-        )
+        # In a process group of its own: at the limit gh and the helpers it started
+        # are stopped together, not gh alone.
+        proc = process_group.run([tool, *args], cwd=cwd, timeout=GH_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         # A forge that did not answer in time is unreachable, not absent: the
         # heartbeat says so once and backs off (see ForgeLooks).

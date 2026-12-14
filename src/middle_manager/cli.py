@@ -2097,7 +2097,7 @@ def _cmd_health(args: argparse.Namespace) -> int:
         ping, down = version.probe()
         outdated = version.mismatch(ping) if ping is not None else None
     except Exception:  # noqa: BLE001 - health must report even when the check fails
-        down, outdated = None, None
+        ping, down, outdated = None, None, None
     if (down or outdated) and not args.json:
         print(down or outdated)
     entries = health.check(quiet_after=quiet_after)
@@ -2111,7 +2111,13 @@ def _cmd_health(args: argparse.Namespace) -> int:
     stopped_work = health.stopped_with_uncommitted_work()
     slots = health.unusable_slots()
     locks = health.stale_git_locks()
-    held_slots = health.slots_maybe_held()
+    # A launch the supervisor is preparing holds its new slot with no lease yet; with
+    # no supervisor running there is none, and one that did not say is unknown.
+    if ping is not None and isinstance(ping.get("launching"), list):
+        launching: set[int] | None = set(ping["launching"])
+    else:
+        launching = set() if down == version.NOT_RUNNING else None
+    held_slots = health.slots_maybe_held(launching=launching)
     forgeless = health.repos_without_forge()
     advisories = health.usage_advisories(unfinished=True)
     from middle_manager import daemon, watch, worker_push

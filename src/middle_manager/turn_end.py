@@ -510,6 +510,8 @@ class PushCut:
     #: Something outside the group still held the push's output after
     #: :data:`PUSH_OUTPUT_SECONDS`, so the pipes were closed without it.
     held_output: bool = False
+    #: Not run at all: the supervisor's stop had made its last sweep.
+    not_started: bool = False
 
 
 def _run_push(
@@ -522,8 +524,11 @@ def _run_push(
     then SIGKILL for whatever is left. Its output is then waited for at most
     :data:`PUSH_OUTPUT_SECONDS`: what still holds it is outside the group, and the
     pipes are closed so the turn goes on. A wait interrupted any other way stops the
-    group the same way before it re-raises. It never waits on a terminal.
+    group the same way before it re-raises. It never waits on a terminal. Once the
+    supervisor's stop has made its last sweep, no push starts: it answers as a cut.
     """
+    if process_group.closed():
+        return PushCut(not_started=True)
     try:
         git_door.prove(worktree, args)
     except git_door.GitWriteRefused as exc:
@@ -542,6 +547,8 @@ def _run_push(
     try:
         with process_group.tracked(proc, proc.args, worktree):
             out, err = proc.communicate(timeout=limit)
+    except process_group.NotStarted:
+        return PushCut(not_started=True)  # started as the last sweep ran: stopped at once
     except subprocess.TimeoutExpired:
         _out, _err, held = process_group.stop(proc)
         return PushCut(held_output=held)
@@ -748,15 +755,17 @@ def push_lease_branch(conn, task_id: int, *, turn_over=None, budget=None) -> Pus
     proc = _run_push(worktree, ["push", remote, f"{sha}:refs/heads/{branch}"], limit)
     if proc is None or isinstance(proc, PushCut):
         held = isinstance(proc, PushCut) and proc.held_output
-        cut = (
-            f"mm's push of {(sha or '')[:8]} to {remote}/{branch} was cut at its {limit} s limit"
-            + (
-                "; something outside its process group (a hook's child in a session of its "
-                f"own) still held its output, and mm stopped waiting for it after "
-                f"{PUSH_OUTPUT_SECONDS:g} s"
-                if held
-                else ""
-            )
+        how = (
+            "was not started: the supervisor has stopped"
+            if isinstance(proc, PushCut) and proc.not_started
+            else f"was cut at its {limit} s limit"
+        )
+        cut = f"mm's push of {(sha or '')[:8]} to {remote}/{branch} {how}" + (
+            "; something outside its process group (a hook's child in a session of its "
+            f"own) still held its output, and mm stopped waiting for it after "
+            f"{PUSH_OUTPUT_SECONDS:g} s"
+            if held
+            else ""
         )
         store.append_event(
             conn,

@@ -411,6 +411,13 @@ class SupervisorServer:
                     # prints a URL only when something listens there.
                     "app_url": self.app_url,
                     "app_error": self.app_error,
+                    # The tasks whose launch is still being prepared (leasing,
+                    # syncing): `mm health` names no slot of theirs for a return.
+                    "launching": sorted(
+                        e["task_id"]
+                        for e in sup._active_executions()
+                        if e["task_id"] is not None and not e["bound"]
+                    ),
                 }
             if cmd == "dispatch_task":
                 return {

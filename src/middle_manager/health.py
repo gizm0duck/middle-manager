@@ -24,12 +24,12 @@ import shlex
 import sqlite3
 import subprocess
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from middle_manager import compose, git_door
+from middle_manager import compose, git_door, process_group
 from middle_manager.companions import companion_bin
 from middle_manager.state import init_db, store
 
@@ -61,18 +61,18 @@ def _usage_policy():
         return UsagePolicy()
 
 
+#: How long ``treehouse status`` may take when a dispatch or ``mm health`` reads the pool.
+TREEHOUSE_STATUS_SECONDS = 30
+
+
 def _run_treehouse_status(cwd: str | None) -> tuple[int, str]:
     tool = companion_bin("treehouse")
     if tool is None:
         return 127, ""
     try:
-        proc = subprocess.run(
-            [tool, "status", "--json"],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
+        # treehouse runs git: in a group of its own, stopped whole at the limit.
+        proc = process_group.run(
+            [tool, "status", "--json"], cwd=cwd, timeout=TREEHOUSE_STATUS_SECONDS
         )
     except (OSError, subprocess.SubprocessError):
         return 127, ""
@@ -839,18 +839,32 @@ def stale_git_locks(
 #: left leased. A slot still held after that is an orphan ``mm worktree list`` shows.
 MAYBE_HELD_DAYS = 7
 
+#: How long ``mm health`` waits for each ``treehouse status`` it asks about such a
+#: slot. Health is a quick look; past this it says it could not ask.
+MAYBE_HELD_ASK_SECONDS = 10
+
 
 def slots_maybe_held(
-    conn: sqlite3.Connection | None = None, *, now: datetime | None = None
+    conn: sqlite3.Connection | None = None,
+    *,
+    now: datetime | None = None,
+    launching: Collection[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Slots a cut ``treehouse get`` may have left leased, as treehouse sees them now.
 
     Each holder the lease could not settle after its cut (treehouse did not answer,
     or a slot would not go back) is asked about again here, one ``treehouse status``
-    per base clone, only while such a record is newer than :data:`MAYBE_HELD_DAYS`:
-    a slot still leased to that holder that no lease row records is named with the
-    command that hands it back, and a holder treehouse cannot be asked about is
-    named with how to look. Nothing is returned from here.
+    per base clone within :data:`MAYBE_HELD_ASK_SECONDS`, only while such a record is
+    newer than :data:`MAYBE_HELD_DAYS`: a slot still leased to that holder that no
+    lease row records is named with the command that hands it back, and a holder
+    treehouse cannot be asked about is named with how to look. Nothing is returned
+    from here.
+
+    ``launching`` is the tasks whose launch the supervisor is preparing now (its
+    ping says). Such a launch holds the slot treehouse just gave it, with no lease
+    row yet, so its holder is left out: a return command for that slot would take it
+    from the launch. ``None`` (the supervisor did not say) names each entry with a
+    task as ``launch_unknown``, and its line says to check first.
     """
     from middle_manager.worktree import lease
 
@@ -868,11 +882,21 @@ def slots_maybe_held(
             continue
         repo_path, holder = payload.get("repo_path"), payload.get("holder")
         if isinstance(repo_path, str) and isinstance(holder, str):
-            asked.setdefault(repo_path, {})[holder] = payload.get("task_id")
+            task_id = payload.get("task_id")
+            if launching is not None and task_id in launching:
+                continue  # its launch holds the slot now; asked again next time
+            asked.setdefault(repo_path, {})[holder] = task_id
     found: list[dict[str, Any]] = []
     for repo_path, holders in asked.items():
         try:
-            held = lease.held_unrecorded(repo_path, set(holders))
+            held = lease.held_unrecorded(repo_path, set(holders), timeout=MAYBE_HELD_ASK_SECONDS)
+        except lease.TreehouseCut:
+            why = f"mm could not ask treehouse within {MAYBE_HELD_ASK_SECONDS:g} s"
+            found.extend(
+                {"task_id": task, "holder": holder, "repo_path": repo_path, "why": why}
+                for holder, task in holders.items()
+            )
+            continue
         except lease.LeaseError as exc:
             found.extend(
                 {"task_id": task, "holder": holder, "repo_path": repo_path, "why": str(exc)}
@@ -899,23 +923,35 @@ def slots_maybe_held(
                     ),
                 }
             )
+    if launching is None:
+        for entry in found:
+            if isinstance(entry.get("task_id"), int):
+                entry["launch_unknown"] = True
     return found
 
 
 def describe_slot_maybe_held(entry: dict[str, Any]) -> str:
     """One line per slot a cut ``treehouse get`` left leased, or may have."""
+    task = entry.get("task_id")
+    first = (
+        f"; first check that task {task} is not being launched or resumed now "
+        f"(`mm task show {task}`): mm could not ask the supervisor, and a launch holds "
+        "its new slot with no lease until the lease is recorded"
+        if entry.get("launch_unknown")
+        else ""
+    )
     if entry.get("return"):
         return (
             f"worktree slot {entry['path']} is leased to {entry['holder']} by a `treehouse get` "
             "that was cut, and no lease records it; hand it back with "
-            f"`{entry['return']}` (run in {entry['repo_path']})"
+            f"`{entry['return']}` (run in {entry['repo_path']}){first}"
         )
     return (
         f"a `treehouse get` for {entry['holder']} was cut, and treehouse cannot say now "
         f"whether it left a slot leased ({entry['why']}); look with `treehouse status` in "
         f"{entry['repo_path']}, and hand back a slot leased to {entry['holder']} that "
         "`mm worktree list` does not show with `treehouse return <path> --force "
-        "--if-lease-id <lease id>`"
+        f"--if-lease-id <lease id>`{first}"
     )
 
 

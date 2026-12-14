@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from middle_manager import config, forge, gh_stack, repos, stack_merge, watch
+from middle_manager import config, forge, gh_stack, process_group, repos, stack_merge, watch
 from middle_manager.config import ConfigError, ForgePolicy, MMConfig, load_config, save_config
 from middle_manager.setup import discovery, wizard
 
@@ -247,7 +247,7 @@ def test_doctor_reads_only_twgs_bitbucket_flags(bitbucket, tmp_path, monkeypatch
         return subprocess.CompletedProcess(argv, 0, json.dumps(answer), "")
 
     monkeypatch.setenv("TWG_AGENT_DEFAULTS", "1")
-    monkeypatch.setattr(forge.subprocess, "run", run)
+    monkeypatch.setattr(process_group, "run", run)
     status = forge.doctor_status()
     assert status == {
         "available": True,
@@ -296,7 +296,7 @@ def test_run_twg_drops_agent_defaults(monkeypatch) -> None:
         seen["env"] = kwargs["env"]
         return subprocess.CompletedProcess(argv, 0, "{}", "")
 
-    monkeypatch.setattr(forge.subprocess, "run", run)
+    monkeypatch.setattr(process_group, "run", run)
     forge.run_twg(["repo", "get"], slug=SLUG)
     assert "TWG_AGENT_DEFAULTS" not in seen["env"]
 
