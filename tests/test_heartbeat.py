@@ -176,14 +176,16 @@ def _proven(*names: str):
 def test_status_says_when_nothing_is_listening_while_work_is_in_flight(conn, monkeypatch) -> None:
     """D1: the weak point of a detached heartbeat is a dead listener nobody notices."""
     monkeypatch.setattr(daemon, "recorded", _proven("watch"))
-    assert "nothing is listening to the heartbeat" in cli._heartbeat_line(busy=True)
-    assert "nothing is listening" not in cli._heartbeat_line(busy=False)
+    assert "nothing is listening to the heartbeat" in watch.heartbeat_line(
+        owed=watch.Owed(in_flight=True)
+    )
+    assert "nothing is listening" not in watch.heartbeat_line(owed=watch.Owed())
 
     monkeypatch.setattr(daemon, "recorded", _proven("watch", watch.FOLLOWER))
-    assert "listener armed" in cli._heartbeat_line(busy=True)
+    assert "listener armed" in watch.heartbeat_line(owed=watch.Owed(in_flight=True))
 
     monkeypatch.setattr(daemon, "recorded", _proven())
-    assert "mm watch --follow" in cli._heartbeat_line(busy=True)
+    assert "mm watch --follow" in watch.heartbeat_line(owed=watch.Owed(in_flight=True))
 
 
 def test_status_counts_work_only_a_tick_moves(conn, monkeypatch) -> None:
@@ -196,7 +198,7 @@ def test_status_counts_work_only_a_tick_moves(conn, monkeypatch) -> None:
     assert watch.duties(conn) == ["1 branch(es) waiting to merge"]
 
     monkeypatch.setattr(daemon, "recorded", _proven("watch"))
-    line = cli._heartbeat_line(busy=False, duties=watch.duties(conn))
+    line = watch.heartbeat_line(owed=watch.ticks_owed(conn))
     assert "nothing is listening to the heartbeat (1 branch(es) waiting to merge)" in line
     assert "mm watch --follow" in line
 

@@ -282,15 +282,15 @@ def _unusable_slots() -> list[dict]:
 def _heartbeat() -> str | None:
     """Is the heartbeat running and ticking (see ``watch.heartbeat_line``)? One line.
 
-    Not a failed check: the heartbeat pauses itself when nothing is in flight, so
-    its absence then is said plainly; with work waiting, the line says so loudly.
+    Not a failed check: with nothing owed a tick (``watch.ticks_owed``) its absence
+    is said plainly; with work waiting on its ticks, the line says so loudly.
     """
     try:
         from middle_manager import watch
         from middle_manager.state import init_db
 
         if not db_path().exists():  # no state yet, so no work waits: nothing is created
-            return watch.heartbeat_line(busy=False)
+            return watch.heartbeat_line(owed=watch.Owed())
         return watch.heartbeat_report(init_db())
     except Exception:  # noqa: BLE001 - doctor reports; it never fails on this check
         return None

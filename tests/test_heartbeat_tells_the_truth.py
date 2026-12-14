@@ -354,7 +354,7 @@ def test_a_slow_forge_inside_its_limits_is_never_stale_and_never_replaced(
             for _ in range(5):
                 clock["mono"] += 5.0
                 assert watch.staleness(os.getpid()) is None
-                lines.append(watch.heartbeat_line(busy=True))
+                lines.append(watch.heartbeat_line(owed=watch.Owed(in_flight=True)))
         asked.append(1)
         assert watch.staleness(os.getpid()) is None
         if len(asked) == 3:
@@ -587,7 +587,7 @@ def test_a_heartbeat_stuck_on_a_forge_that_never_answers_is_named_and_replaced(
     try:
         _until(lambda: pid_file.exists() and pid_file.read_text().strip(), "the forge call")
         gh = int(pid_file.read_text())
-        line = watch.heartbeat_line(busy=False)
+        line = watch.heartbeat_line(owed=watch.Owed())
         assert f"heartbeat: alive but no tick for 3 intervals (pid {proc.pid};" in line
         assert "it has not finished a tick" in line
         assert 'in step "asking the forge about pull requests" (gh api, limited to 30 s)' in line
@@ -612,7 +612,7 @@ def test_a_stopped_heartbeat_process_is_named_and_replaced(
             "the heartbeat to finish a tick",
         )
         os.kill(proc.pid, signal.SIGSTOP)
-        line = watch.heartbeat_line(busy=True)
+        line = watch.heartbeat_line(owed=watch.Owed(in_flight=True))
         assert f"heartbeat: alive but no tick for 3 intervals (pid {proc.pid};" in line
         out = _detach_replaces(proc, monkeypatch, capsys, grace=0.5)
         assert f"replaced the heartbeat: pid {proc.pid} was alive but no tick" in out

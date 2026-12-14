@@ -552,7 +552,7 @@ def test_with_a_listener_and_no_heartbeat_status_names_detach_and_stop_ends_it(
     try:
         time.sleep(0.1)
         daemon.write_pid_file(watch.FOLLOWER, listener.pid)
-        line = cli._heartbeat_line(busy=True)
+        line = watch.heartbeat_line(owed=watch.Owed(in_flight=True))
         assert "`mm watch --detach` starts it" in line, line
         assert "--follow" not in line
 
@@ -561,7 +561,7 @@ def test_with_a_listener_and_no_heartbeat_status_names_detach_and_stop_ends_it(
         assert f"listener stopped (pid {listener.pid})" in out
         listener.wait(timeout=10)
         assert daemon.running_pid(watch.FOLLOWER) is None
-        assert "arm `mm watch --follow`" in cli._heartbeat_line(busy=True)
+        assert "arm `mm watch --follow`" in watch.heartbeat_line(owed=watch.Owed(in_flight=True))
     finally:
         if listener.poll() is None:
             listener.kill()
@@ -1272,11 +1272,12 @@ def test_a_blocked_task_its_thread_is_about_to_answer_is_not_all_terminal(
         _settle(task_id)
 
 
-def test_the_quiet_and_exit_lines_name_a_merge_that_stands_not_recorded(
+def test_the_quiet_line_names_a_merge_that_stands_not_recorded_and_a_script_waits_on_it(
     home, tmp_path, monkeypatch
 ) -> None:
     """Verdict 31: the hourly pacing makes a tick with no reminder due idle, but the line
-    that says so, and the exit line, must not claim plain "idle" while one stands."""
+    that says so must not claim plain "idle" while one stands; and a merge to record is
+    owed a tick, so `--exit-when-idle` does not exit while it stands."""
     conn = home
     monkeypatch.setattr(watch, "supervisor_down", lambda: None)
     task_id = _task(conn, tmp_path, "harness/standing", "delivered")
@@ -1296,8 +1297,16 @@ def test_the_quiet_and_exit_lines_name_a_merge_that_stands_not_recorded(
     assert quiet, out.getvalue()
     assert "idle; 1 merge stands not recorded, see `mm status`" in quiet[0], quiet[0]
 
+    # A merge to record is a duty (watch.ticks_owed), so a script's heartbeat does not
+    # exit while it stands: it goes quiet, and its quiet line still names it.
+    assert watch.ticks_owed(conn).duties == (
+        f"merged on the forge, not recorded in mm: task {task_id}",
+    )
     out = io.StringIO()
-    assert watch.run(interval=300, out=out, sleep=lambda _s: None, exit_when_idle=True) == 0
-    exiting = out.getvalue().splitlines()[-1]
-    assert "watch exiting" in exiting
-    assert "idle; 1 merge stands not recorded, see `mm status`" in exiting, exiting
+    naps.clear()
+    with pytest.raises(KeyboardInterrupt):
+        watch.run(interval=300, out=out, sleep=sleep, exit_when_idle=True)
+    lines = out.getvalue().splitlines()
+    assert not any("watch exiting" in line for line in lines), lines
+    quiet = [line for line in lines if "watch quiet" in line]
+    assert quiet and "idle; 1 merge stands not recorded, see `mm status`" in quiet[0], lines
