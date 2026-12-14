@@ -434,10 +434,22 @@ def test_an_unread_ref_holds_no_delivery_stays_in_view_and_is_read_again(
     from middle_manager import file_gate
 
     real = file_gate.added_by
+    real_batch = worker_push._store_batch
+    # git refuses the batch's list of what the commits add, and the tip read on its
+    # own cannot list it either.
     monkeypatch.setattr(
         file_gate,
         "added_by",
         lambda *a, **k: (_ for _ in ()).throw(file_gate.GateError("cannot list")),
+    )
+    monkeypatch.setattr(
+        worker_push,
+        "_store_batch",
+        lambda worktree, args, feed: (
+            worker_push._Answer(b"", "failed")
+            if args[0] == "diff-tree"
+            else real_batch(worktree, args, feed)
+        ),
     )
     checked = worker_push.check_all(conn, task_id, launch_refs=launch)
     [unread] = checked.stopping()
@@ -450,6 +462,7 @@ def test_an_unread_ref_holds_no_delivery_stays_in_view_and_is_read_again(
     assert worker_push.before_push(conn, store.get_task(conn, task_id)) is None, "holds nothing"
 
     monkeypatch.setattr(file_gate, "added_by", real)
+    monkeypatch.setattr(worker_push, "_store_batch", real_batch)
     again = worker_push.check_all(conn, task_id)
     [moved] = _events(task_id, worker_push.REF_MOVED)
     assert moved["gate"] == "refused" and moved["tip"] == leaked
