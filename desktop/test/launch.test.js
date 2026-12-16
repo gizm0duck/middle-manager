@@ -109,6 +109,64 @@ test('the window stays on the Command Center and only web and mail links leave i
   assert.ok(!launch.isExternal('javascript:alert(1)'));
 });
 
+test('a middle-manager:// link opens the same path, query and hash on the Command Center', () => {
+  const origin = 'http://127.0.0.1:7731';
+  const at = (link) => launch.appLinkTarget(link, origin);
+  assert.equal(at('middle-manager://documents/brief'), `${origin}/documents/brief`);
+  assert.equal(at('middle-manager://maps/launch?x=1#node=api'), `${origin}/maps/launch?x=1#node=api`);
+  assert.equal(at('middle-manager://#card=ship-it'), `${origin}/#card=ship-it`);
+  assert.equal(at('middle-manager://'), `${origin}/`);
+  // The host is only the path's first segment, so the long form means the same.
+  assert.equal(at('middle-manager:///documents/brief'), `${origin}/documents/brief`);
+  // Nothing opens before the Command Center is reached, and only this scheme opens.
+  assert.equal(launch.appLinkTarget('middle-manager://documents/brief', null), null);
+  assert.equal(at('http://127.0.0.1:7731/documents/brief'), null);
+  assert.equal(at(null), null);
+  assert.equal(at('not a link'), null);
+});
+
+test('a middle-manager:// link can never point the window at another host', () => {
+  const origin = 'http://127.0.0.1:7731';
+  const refused = [
+    'middle-manager:////evil.example/x', // a path that starts with // is another host
+    'middle-manager://someone@evil.example/x',
+    'middle-manager://someone:secret@documents/x',
+    'middle-manager://evil.example:80/x',
+    'middle-manager://documents\\evil.example/x',
+    'middle-manager://documents/%5c%5cevil.example',
+    'middle-manager://a%2Fb/x',
+    'https://evil.example/documents/brief',
+    'javascript:alert(1)',
+  ];
+  for (const link of refused) assert.equal(launch.appLinkTarget(link, origin), null, link);
+  // Whatever else a link says, what opens is always on the Command Center.
+  for (const link of ['middle-manager://evil.example/x', 'middle-manager://http://evil.example/',
+    'middle-manager://documents/..%2F..//evil.example', 'middle-manager://documents/../../x']) {
+    const target = launch.appLinkTarget(link, origin);
+    assert.ok(target && launch.isLocal(target, origin), `${link} -> ${target}`);
+  }
+});
+
+test('a second launch hands its link over on its command line', () => {
+  const argv = ['/Applications/Middle Manager.app/Contents/MacOS/Middle Manager', '--flag',
+    'middle-manager://documents/brief'];
+  assert.equal(launch.appLinkIn(argv), 'middle-manager://documents/brief');
+  assert.equal(launch.appLinkIn(['electron', '.']), null);
+  assert.equal(launch.appLinkIn(undefined), null);
+});
+
+test('the app registers middle-manager:// from the checkout and declares it when packaged', () => {
+  const root = path.join(__dirname, '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.equal(launch.APP_SCHEME, 'middle-manager');
+  assert.match(pkg.scripts.package, / --protocol=middle-manager --protocol-name="Middle Manager" /);
+  const main = fs.readFileSync(path.join(root, 'src', 'main.js'), 'utf8');
+  assert.match(main, /setAsDefaultProtocolClient\(launch\.APP_SCHEME, process\.execPath, \[app\.getAppPath\(\)\]\)/);
+  // A link that launches the app on macOS comes before ready, so it is listened for first.
+  assert.ok(main.indexOf("app.on('open-url'") < main.indexOf('app.whenReady()'));
+  assert.match(main, /app\.on\('second-instance', \(event, argv\) => \{/);
+});
+
 test('only clean, local sections reach the Go menu, nine at most', () => {
   const raw = [
     { label: ' Your desk ', path: '/' },

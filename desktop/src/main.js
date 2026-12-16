@@ -3,7 +3,8 @@
 //
 // On launch it finds mm, uses the Command Center if it is up or starts `mm app serve`
 // as its own child (stopped again on quit), and shows the page. It never starts or stops the supervisor. When a step fails it
-// says, in a native dialog, what to run.
+// says, in a native dialog, what to run. It opens middle-manager:// links (the app links
+// `mm` prints beside the browser's), only ever onto the Command Center's own pages.
 
 const {
   BrowserWindow, Menu, app, dialog, ipcMain, nativeTheme, screen, session, shell,
@@ -27,6 +28,8 @@ let sections = [];
 let quitting = false;
 /** Settles once the window has first been shown. */
 let shown = null;
+/** A middle-manager:// link that arrived before the Command Center was reached. */
+let pendingLink = null;
 
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 const stateFile = () => path.join(app.getPath('userData'), 'window-state.json');
@@ -153,6 +156,33 @@ function showWindow() {
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
+}
+
+/**
+ * Open a middle-manager:// link: bring the window forward and show its page on the
+ * Command Center. Before the Command Center is reached the link waits for `start`;
+ * a link that is not one of the Command Center's own pages only brings the window up.
+ */
+function openAppLink(link) {
+  if (!link) return;
+  if (!origin || !win) {
+    pendingLink = link;
+    showWindow();
+    return;
+  }
+  showWindow();
+  const target = launch.appLinkTarget(link, origin);
+  if (target) win.webContents.loadURL(target);
+}
+
+/**
+ * Make this app the one that opens middle-manager:// links. A packaged app declares
+ * the scheme in its Info.plist (`npm run package`); run from the checkout
+ * (`npm start`), Electron is told to start this app's folder when a link is opened.
+ */
+function registerScheme() {
+  if (app.isPackaged) app.setAsDefaultProtocolClient(launch.APP_SCHEME);
+  else app.setAsDefaultProtocolClient(launch.APP_SCHEME, process.execPath, [app.getAppPath()]);
 }
 
 /**
@@ -285,7 +315,10 @@ async function start() {
         },
       });
       origin = reached.origin;
-      await win.webContents.loadURL(reached.url);
+      // A link that launched the app (or came while it started) opens its page instead.
+      const linked = launch.appLinkTarget(pendingLink, origin);
+      pendingLink = null;
+      await win.webContents.loadURL(linked || reached.url);
       return;
     } catch (err) {
       const known = err instanceof launch.LaunchError;
@@ -318,7 +351,19 @@ async function start() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', showWindow);
+  // A middle-manager:// link: on macOS it comes as open-url, to this app whether it is
+  // running or being launched by the link (so this is listened for before ready); on
+  // other platforms a second launch carries it on its command line.
+  app.on('open-url', (event, link) => {
+    event.preventDefault();
+    openAppLink(link);
+  });
+  app.on('second-instance', (event, argv) => {
+    showWindow();
+    openAppLink(launch.appLinkIn(argv));
+  });
+  pendingLink = launch.appLinkIn(process.argv);
+  registerScheme();
 
   app.whenReady().then(() => {
     nativeTheme.themeSource = 'system';
