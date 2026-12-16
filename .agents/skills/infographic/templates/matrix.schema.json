@@ -1,0 +1,197 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "matrix template data",
+  "description": "Entities scored on several metrics: a heat grid with a view switcher, a 0 to 1 blended score, a detail card, up to four linked panels and a table for each chart.",
+  "type": "object",
+  "required": ["meta", "labels", "metrics", "entities"],
+  "properties": {
+    "meta": {
+      "type": "object",
+      "description": "Page words and provenance.",
+      "required": ["title", "dek", "simulated"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "description": "Headline: one declarative clause (two at most) with a real number."},
+        "dek": {"type": "string", "minLength": 1, "description": "Two to four short sentences under the headline, at most one number each."},
+        "simulated": {"type": "boolean", "description": "True when any data is made up; shows the dummy-data note at the top and in the footer."},
+        "simulatedNote": {"type": "string", "description": "Replaces the default dummy-data note text."},
+        "kicker": {"type": "string", "description": "Small line above the headline, such as the scorecard name and year. Defaults to source and period."},
+        "source": {"type": "string", "description": "Where the numbers come from; shown in the footer."},
+        "period": {"type": "string", "description": "The time the numbers cover."},
+        "currency": {"type": "string", "description": "ISO currency code for money formats. Default USD."},
+        "locale": {"type": "string", "description": "Number and date locale. Default en-US."},
+        "tiles": {
+          "type": "array", "minItems": 3, "maxItems": 6,
+          "description": "Fact tiles under the dek. Each number must appear in a chart or table below.",
+          "items": {
+            "type": "object", "required": ["value", "label"],
+            "properties": {
+              "value": {"type": "string", "description": "The big number, formatted (\"35%\", \"$1.37\")."},
+              "label": {"type": "string", "description": "Short name of what the number is."},
+              "detail": {"type": "string", "description": "One line saying what it is compared against."}
+            }
+          }
+        },
+        "limits": {"type": "array", "items": {"type": "string"}, "description": "One plain sentence per limit, listed under Limits at the end."}
+      }
+    },
+    "noun": {"$ref": "#/definitions/noun", "description": "What one row is, singular and plural (\"store\", \"stores\"). Default item, items."},
+    "group_noun": {"$ref": "#/definitions/noun", "description": "What a group is (\"region\", \"regions\"). Default group, groups."},
+    "category_noun": {"$ref": "#/definitions/noun", "description": "What a category is (\"format\", \"formats\"). Default type, types."},
+    "labels": {
+      "type": "object",
+      "description": "Plain names for ids.",
+      "required": ["group"],
+      "properties": {
+        "group": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Group id to plain name. Key order is the fallback group order."},
+        "category": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Category id to plain name, for the grid's second label and the category-bars panel."}
+      }
+    },
+    "metrics": {
+      "type": "array", "minItems": 2, "maxItems": 10,
+      "description": "Grid columns. Measured metrics are drawn first, judged ones after them under their own bracket.",
+      "items": {
+        "type": "object",
+        "required": ["key", "label", "unit", "better", "kind", "in_blend"],
+        "properties": {
+          "key": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$", "description": "Key into entity.values."},
+          "label": {"type": "string", "minLength": 1, "description": "Short column header, about 8 characters at most."},
+          "name": {"type": "string", "description": "Longer name for legends, tooltips and tables (\"Sales a week\"). Defaults to label."},
+          "phrase": {"type": "string", "description": "Lowercase name used inside sentences. Defaults to name in lower case."},
+          "unit": {"type": "string", "description": "Unit line under the header (\"a week\", \"% of hours\", \"1 to 5\")."},
+          "better": {"enum": ["higher", "lower", "neither"], "description": "Which way is better. Lower flips the color scale so the deepest shade is still best. Neither shades it in a second hue, unranked and outside the blend."},
+          "kind": {"enum": ["measured", "judged"], "description": "Measured: counts, durations, money. Judged: ratings or grades from people or models."},
+          "judged_by": {"type": "string", "description": "Who judged it (\"rated by customers\"), for judged metrics."},
+          "in_blend": {"type": "boolean", "description": "Whether the blended score includes this metric. Ignored (false) when better is neither."},
+          "aggregate": {"enum": ["mean", "sum"], "description": "How group values are formed for chips, panels and the group table when groups[].values lacks this key. Default mean."},
+          "chip_suffix": {"type": "string", "description": "Words after the value in a group chip (\"a trip\"). Defaults to phrase."},
+          "format": {
+            "type": "object",
+            "description": "How values print.",
+            "properties": {
+              "style": {"enum": ["integer", "decimal", "percent", "share", "money", "compact"], "description": "percent: the value is already 0 to 100. share: the value is 0 to 1."},
+              "dp": {"type": "integer", "minimum": 0, "maximum": 4, "description": "Decimal places."},
+              "currency": {"type": "string", "description": "Overrides meta.currency for this metric."},
+              "prefix": {"type": "string", "description": "Text before the number."},
+              "suffix": {"type": "string", "description": "Text after the number."}
+            }
+          }
+        }
+      }
+    },
+    "views": {
+      "type": "array", "minItems": 1, "maxItems": 7,
+      "description": "Buttons in the switcher. Each sorts the grid and drives the rightmost bar column. Default: one per ranked metric plus Blended.",
+      "items": {
+        "type": "object", "required": ["id", "label"],
+        "properties": {
+          "id": {"type": "string", "description": "Used in the URL hash as view=<id>."},
+          "label": {"type": "string", "description": "Button text."},
+          "name": {"type": "string", "description": "Name in the legend."},
+          "head": {"type": "string", "description": "Header of the bar column."},
+          "metrics": {"type": "array", "items": {"type": "string"}, "description": "Metric keys. Omit or leave empty for the blended score."},
+          "combine": {"enum": ["blend", "sum"], "description": "For two or more metrics: blend averages their 0 to 1 scores, sum adds the raw values (same units only). Default blend."}
+        }
+      }
+    },
+    "default_view": {"type": "string", "description": "View id shown first. Default the blended view."},
+    "selected": {"type": "string", "description": "Entity id open in the detail card at load."},
+    "groups": {
+      "type": "array",
+      "description": "Optional group order and group-level values that are not the mean of their entities, such as a ratio of totals.",
+      "items": {
+        "type": "object", "required": ["id"],
+        "properties": {
+          "id": {"type": "string", "description": "Group id."},
+          "values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "Metric key to the group's value."}
+        }
+      }
+    },
+    "entities": {
+      "type": "array", "minItems": 2,
+      "description": "Grid rows.",
+      "items": {
+        "type": "object", "required": ["id", "name", "group", "values"],
+        "properties": {
+          "id": {"type": "string", "description": "Used in the URL hash as sel=<id>."},
+          "name": {"type": "string", "minLength": 1, "description": "Plain row name."},
+          "group": {"type": "string", "description": "Group id; rows are grouped and filtered by it."},
+          "category": {"type": "string", "description": "Category id, shown muted after the name."},
+          "note": {"type": "string", "description": "Extra facts for the detail card's meta line."},
+          "values": {"type": "object", "additionalProperties": {"type": ["number", "null"]}, "description": "Metric key to value; null for missing."},
+          "series": {"type": "array", "items": {"type": ["number", "null"]}, "description": "Values over time for the detail card's line, all the same length."}
+        }
+      }
+    },
+    "chips": {
+      "type": "object", "description": "Focus chips, one per group.",
+      "properties": {"metrics": {"type": "array", "maxItems": 2, "items": {"type": "string"}, "description": "Up to two metric keys summarized on each chip."}}
+    },
+    "status_total": {
+      "type": "object", "required": ["metric"], "description": "An additive metric summed in the Showing line.",
+      "properties": {"metric": {"type": "string", "description": "Metric key."}, "label": {"type": "string", "description": "Words after the sum (\"sales\")."}}
+    },
+    "grid": {
+      "type": "object", "description": "Words for the heat grid.",
+      "properties": {
+        "title": {"type": "string", "description": "Section heading, as a takeaway."},
+        "caption": {"type": "string", "description": "First sentence of the how-to-read caption; the template adds the flips, the blend list and the measured and judged split."}
+      }
+    },
+    "annotations": {
+      "type": "array", "maxItems": 3,
+      "description": "Notes on single grid cells, drawn under the cell's group with a leader line. One or two is right.",
+      "items": {
+        "type": "object", "required": ["entity", "metric", "text"],
+        "properties": {
+          "entity": {"type": "string", "description": "Entity id."},
+          "metric": {"type": "string", "description": "Metric key."},
+          "text": {"type": "string", "description": "Bold first line."},
+          "detail": {"type": "string", "description": "Muted second line."}
+        }
+      }
+    },
+    "panels": {
+      "type": "array", "maxItems": 4,
+      "description": "Small linked charts under the grid.",
+      "items": {
+        "type": "object", "required": ["type", "title"],
+        "properties": {
+          "type": {"enum": ["group-dots", "group-bars", "category-bars", "scatter"], "description": "group-dots: every entity as a dot per group with the group value as a tick. group-bars: group value as a bar from zero with the entity range. category-bars: mean per category, follows the focus. scatter: x against y."},
+          "metric": {"type": "string", "description": "Metric key, for every type but scatter."},
+          "x": {"type": "string", "description": "Scatter: metric key on the x axis."},
+          "y": {"type": "string", "description": "Scatter: metric key on the y axis."},
+          "x_title": {"type": "string", "description": "Scatter: x axis title."},
+          "y_title": {"type": "string", "description": "Scatter: y axis title."},
+          "range": {"type": "boolean", "description": "group-bars: draw the entity range line. Default true."},
+          "title": {"type": "string", "description": "Panel heading."},
+          "caption": {"type": "string", "description": "The finding, in one or two sentences."},
+          "note": {"type": "string", "description": "How to read the marks, under the chart."},
+          "annotate": {
+            "type": "object", "required": ["entity"], "description": "Scatter: one labeled point.",
+            "properties": {"entity": {"type": "string"}, "text": {"type": "string"}, "detail": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "series": {
+      "type": "object", "required": ["title", "labels"],
+      "description": "Line in the detail card from entity.series, against the middle half of all entities.",
+      "properties": {
+        "title": {"type": "string", "description": "Heading; {value} is replaced with the entity's value of series.metric."},
+        "metric": {"type": "string", "description": "Metric key for {value}."},
+        "caption": {"type": "string", "description": "How to read the line, band, events and spans."},
+        "unit": {"type": "string", "description": "Word after values in the tooltip."},
+        "labels": {"type": "array", "items": {"type": "string"}, "description": "One label per point, for the tooltip."},
+        "ticks": {"type": "array", "items": {"type": "object", "required": ["index", "label"], "properties": {"index": {"type": "integer", "minimum": 0}, "label": {"type": "string"}}}, "description": "Axis labels at chosen points."},
+        "events": {"type": "array", "items": {"type": "object", "required": ["index", "label"], "properties": {"index": {"type": "integer", "minimum": 0}, "label": {"type": "string"}}}, "description": "Numbered event lines, listed under the chart."},
+        "spans": {"type": "array", "items": {"type": "object", "required": ["start", "end"], "properties": {"start": {"type": "integer", "minimum": 0}, "end": {"type": "integer", "minimum": 0}, "label": {"type": "string"}}}, "description": "Shaded ranges of points."}
+      }
+    }
+  },
+  "definitions": {
+    "noun": {
+      "type": "object", "required": ["one", "many"],
+      "properties": {"one": {"type": "string", "description": "Singular, lowercase."}, "many": {"type": "string", "description": "Plural, lowercase."}}
+    }
+  }
+}

@@ -84,6 +84,15 @@ follow it** instead of improvising from memory. Available skills:
   evidence, the decision, a staffing table, and a collapsed "Not verified, and
   sources". Every HTML write-up follows its "How it looks" rules. The `status-update` skill still owns the research and
   the fact-checking.
+- **`infographic`**: when the user wants data they can explore rather than read
+  (an interactive data page, a drill-down report, a data story, a visual results
+  page), build one self-contained HTML file from the skill's templates: record
+  explorer, multi-section argument, metric matrix, comparison, scroll-driven story
+  or time series, with linked filters, drill-downs, fact tiles, table views and
+  light and dark modes. A prep script computes every number into one JSON file,
+  `scripts/build.py` renders it, and `scripts/check.py` (and `scripts/shoot.py`
+  screenshots, where Chrome runs) verify it before it is shown. For one chart, not
+  a page, it isn't the right tool.
 - **`chat-research`**: the retrieval playbook for any research in the team's
   conversations and connected sources: load what is already known and keep a
   cursor per item (`mm watermark`), pick the lookup for the job (distinctive

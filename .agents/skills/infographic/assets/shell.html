@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infographic</title>
+<!--
+  Page skeleton that templates start from. build.py fills the house, charts, data, extra-css and
+  extra-js placeholders below (see the header of scripts/build.py).
+
+  Data shape read by this skeleton (extend it per template; the build checks it against <name>.schema.json):
+  {
+    "meta": {
+      "title": "Declarative headline with a number",
+      "dek": "Two to four short sentences.",
+      "simulated": true,
+      "source": "Where the numbers come from", "period": "What time they cover",
+      "tiles": [{"label": "What it is", "value": "41%", "note": "What it is compared against"}],
+      "limits": ["One plain sentence per limit."]
+    },
+    "chart": {"title": "Section heading as a takeaway", "caption": "How to read the chart",
+              "measure": "Axis title with its unit", "noun": "items"},
+    "labels": {"group": {"g1": "Plain group name"}, "item": {"i1": "Plain item name"}},
+    "items": [{"id": "i1", "group": "g1", "value": 12.5}]
+  }
+-->
+<style data-ig="lib">/*@house*/</style>
+<style>/*@extra-css*/</style>
+<script data-ig="lib">/*@charts*/</script>
+</head>
+<body class="ig-page">
+
+<div class="ig-bar" role="region" aria-label="Chart controls">
+  <div class="ig-bar-in">
+    <label class="ig-ctl">Group <select class="ig-select" id="f-group"></select></label>
+    <span class="ig-bar-sp"></span>
+    <span class="ig-seg ig-theme" role="group" aria-label="Color theme"><button type="button" data-ig-theme="auto">Auto</button><button type="button" data-ig-theme="light">Light</button><button type="button" data-ig-theme="dark">Dark</button></span>
+  </div>
+  <div class="ig-bar-row2" id="showing" aria-live="polite"></div>
+</div>
+
+<main class="ig-sheet">
+  <header class="ig-header">
+    <h1 class="ig-headline" id="headline"></h1>
+    <p class="ig-dek" id="dek"></p>
+    <p><span class="ig-sim-note" data-ig="simulated-note"></span></p>
+    <p class="ig-byline" id="byline"></p>
+  </header>
+  <div class="ig-tiles" id="tiles"></div>
+
+  <section class="ig-section" id="sec-main">
+    <h2 id="main-title"></h2>
+    <p class="ig-caption" id="main-caption"></p>
+    <div class="ig-chart-host" data-ig="chart" id="main-chart"></div>
+    <details class="ig-table-view" data-ig="table-view" id="main-table"><summary>Show these numbers as a table</summary></details>
+  </section>
+
+  <section class="ig-section" id="sec-limits">
+    <h2>How this was made, and its limits</h2>
+    <ul class="ig-limits" id="limits"></ul>
+  </section>
+
+  <footer class="ig-footer">
+    <p><b data-ig="simulated-note"></b> <span id="footer-source"></span></p>
+  </footer>
+</main>
+
+<script id="ig-data" type="application/json">/*@data*/</script>
+<script>
+(function () {
+  'use strict';
+  const D = IG.data(), M = D.meta, C = D.chart || {};
+  const $ = (id) => document.getElementById(id);
+  const noun = C.noun || 'items';
+  const name = (d) => IG.label('item', d.id);
+  const fmtV = (v) => IG.fmt.num(v, Number.isInteger(v) ? 0 : 1);
+
+  /* Header, tiles, limits and footer, all from the data */
+  IG.simNote(M);
+  document.title = M.title;
+  $('headline').textContent = M.title;
+  $('dek').textContent = M.dek;
+  $('byline').textContent = [M.source, M.period].filter(Boolean).join(', ');
+  IG.tiles($('tiles'), M.tiles || []);
+  (M.limits || []).forEach((t) => $('limits').appendChild(IG.el('li', {}, t)));
+  $('footer-source').textContent = M.source ? 'Source: ' + M.source + '. Every number on this page is computed from the inlined data.' : '';
+  $('main-title').textContent = C.title || '';
+  $('main-caption').textContent = C.caption || '';
+
+  /* Filter control and linked state (mirrored to the URL hash, so a state can be linked) */
+  const groups = [...new Set(D.items.map((d) => d.group))];
+  const sel = $('f-group');
+  sel.appendChild(IG.el('option', { value: 'all' }, 'All groups'));
+  groups.forEach((g) => sel.appendChild(IG.el('option', { value: g }, IG.label('group', g))));
+  sel.addEventListener('change', () => IG.state.set('group', sel.value));
+  IG.state.init({ group: 'all', pick: '' });
+  const panel = IG.panel({ label: 'Item details', onClose: () => IG.state.set('pick', '') });
+  const inView = () => { const g = IG.state.get('group'); return D.items.filter((d) => g === 'all' || d.group === g); };
+
+  /* Main chart: sorted horizontal bars on a zero baseline */
+  function drawMain(rows) {
+    const host = $('main-chart');
+    const W = host.clientWidth || 900, narrow = W < 560;
+    const rowH = 26, top = 8, bottom = 44, labW = narrow ? 112 : 190, valW = 56;
+    const H = top + rows.length * rowH + bottom;
+    const svg = IG.frame(host, H, (C.measure || 'Value') + ' by item, sorted from highest');
+    const max = Math.max(1, ...rows.map((d) => d.value));
+    const x = IG.scale.linear([0, max], [labW, W - valW]).nice(narrow ? 3 : 5);
+    const y = IG.scale.band(rows.map((d) => d.id), [top, top + rows.length * rowH], { padding: 0.3 });
+    IG.axis.bottom(svg, x, { y: H - bottom + 6, y0: top, ticks: narrow ? 3 : 5, title: C.measure });
+    const avoid = [];
+    rows.forEach((d) => {
+      const y0 = y(d.id), bw = y.bandwidth, on = IG.state.get('pick') === d.id;
+      const t = IG.svg('text', { x: labW - 8, y: y0 + bw / 2 + 4, 'text-anchor': 'end', class: 'ig-label', 'font-weight': on ? 650 : null, text: name(d) }, svg);
+      const bar = IG.svg('rect', { x: x(0), y: y0, width: Math.max(1, x(d.value) - x(0)), height: bw, fill: IG.color.cat(0), rx: 1.5 }, svg);
+      const v = IG.svg('text', { x: x(d.value) + 6, y: y0 + bw / 2 + 4, class: 'ig-label-2', text: fmtV(d.value) }, svg);
+      [t, bar, v].forEach((n) => avoid.push(IG.boxOf(n)));
+      IG.hit(svg, { x: 0, y: y0 - (rowH - bw) / 2, width: W, height: rowH }, {
+        label: `${name(d)}: ${fmtV(d.value)}`,
+        tip: () => ({ title: name(d), rows: [[C.measure || 'Value', fmtV(d.value)]], foot: IG.label('group', d.group) + '. Click for the full record.' }),
+        onClick: () => IG.state.set('pick', d.id),
+      });
+    });
+    if (rows.length > 1) {
+      const a = rows[0], b = rows[rows.length - 1];
+      IG.annotate(svg, { x: x(a.value), y: y(a.id) + y.bandwidth / 2, dx: 40, dy: 34, avoid,
+        text: `${name(a)} is ${(a.value / Math.max(b.value, 1e-9)).toFixed(1)} times ${name(b)}` });
+    }
+  }
+
+  function drawTable(rows) {
+    IG.tableView($('main-table'), [
+      { key: 'name', label: 'Item', value: name },
+      { key: 'group', label: 'Group', value: (d) => IG.label('group', d.group) },
+      { key: 'value', label: C.measure || 'Value', num: true, bar: true, format: fmtV },
+    ], rows, { sort: { key: 'value', dir: -1 } });
+  }
+
+  function drawPanel() {
+    const d = D.items.find((r) => r.id === IG.state.get('pick'));
+    if (!d) { panel.close(); return; }
+    const all = D.items.map((r) => r.value).sort((p, q) => q - p);
+    const rank = all.indexOf(d.value) + 1;
+    panel.open(IG.el('table', { class: 'ig-kv' }, [
+      ['Group', IG.label('group', d.group)],
+      [C.measure || 'Value', fmtV(d.value)],
+      ['Rank', `${IG.fmt.ord(rank)} of ${all.length}`],
+      ['Against the median', IG.fmt.delta(d.value - IG.stats.median(all), { dp: 1 })],
+    ].map((r) => IG.el('tr', {}, [IG.el('th', {}, r[0]), IG.el('td', {}, r[1])]))), { kicker: IG.label('group', d.group), title: name(d) });
+  }
+
+  function render() {
+    const st = IG.state.get(), rows = inView().slice().sort((p, q) => q.value - p.value);
+    sel.value = st.group;
+    IG.showing($('showing'), st.group === 'all' ? [] : [{ label: 'Group', value: IG.label('group', st.group) }], null,
+      { count: `${IG.fmt.num(rows.length)} of ${IG.fmt.num(D.items.length)} ${noun} in view`, empty: 'all groups' });
+    drawMain(rows);
+    drawTable(rows);
+    drawPanel();
+  }
+  IG.state.subscribe(render);
+  IG.redraw(() => drawMain(inView().slice().sort((p, q) => q.value - p.value)));
+  render();
+})();
+</script>
+<script>/*@extra-js*/</script>
+</body>
+</html>

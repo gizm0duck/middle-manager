@@ -1,0 +1,833 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infographic</title>
+<!--
+  Narrative template: one argument in ordered sections. Each section has a takeaway heading, short text and one or
+  two interactive charts. It reads top to bottom but is not scroll-driven. Two page-wide filters (a colored group and
+  a plain category) narrow every chart, and any item opens its record in a side panel.
+
+  Data shape (full documentation in narrative.schema.json and references/template-narrative.md):
+  {
+    "meta": {"title", "dek", "simulated", "source", "period", "tiles": [{"value", "label", "detail"}], "limits": [], "method": []},
+    "names": {"item", "items", "group", "groups", "category", "categories", "measure"},
+    "labels": {"group": {"id": "Plain name"}, "category": {"id": "Plain name"}},
+    "groupInfo": {"id": {"detail", "tag"}},
+    "measure": {"label", "format"},
+    "series": {"label", "step", "dates": [], "events": [{"index", "short", "label"}], "windows": [{"from", "to", "label"}]},
+    "items": [{"id", "name", "group", "category", "value", "series": [], "flags": {}, "metrics": {}, "compare": {}, "detail"}],
+    "record": {"fields": [{"key", "label", "format", "judged"}], "compare": {"title", "before", "after", "fields": []}},
+    "sections": [{"kicker", "heading", "text": [], "kind", "chart": {}, "second": {"text": [], "kind", "chart": {}}}]
+  }
+  Section kinds: share, waffle, line, change, multiples, ranked.
+  State (IG.state, mirrored to the hash): group, cat, mode, sort, dir, all, pick.
+-->
+<style data-ig="lib">/*@house*/</style>
+<style>
+.nv-sheet { max-width: 1200px; padding: 0 54px 40px; }
+.nv-col { max-width: 660px; margin-left: auto; margin-right: auto; }
+.nv-mid { max-width: 900px; margin-left: auto; margin-right: auto; }
+.nv-hero { padding: 46px 0 4px; }
+.nv-hero .ig-headline { font-size: 42px; margin: 0 0 16px; }
+.nv-hero .ig-dek { font-size: 20px; margin: 0 0 18px; }
+.nv-byline { font-size: 13px; color: var(--ig-muted); border-top: 1px solid var(--ig-rule); padding-top: 11px; margin: 0; }
+.nv-byline b { color: var(--ig-ink); font-weight: 650; }
+.nv-hero .ig-tiles { margin: 28px auto 6px; }
+.nv-prose { font: 18px/1.62 var(--ig-serif); color: var(--ig-ink-2); }
+.nv-prose p { margin: 0 0 1em; }
+.nv-kick { font: 600 14px/1.4 var(--ig-sans); color: var(--ig-muted); margin: 64px auto 0; }
+.nv-sec h2 { font: 700 29px/1.2 var(--ig-serif); color: var(--ig-ink); letter-spacing: -0.005em; margin: 6px auto 14px; }
+.nv-sec > .nv-col:first-child > h2:first-child { margin-top: 64px; }
+.nv-fig { margin: 30px 0 44px; }
+.nv-fighead { font: 700 16.5px/1.3 var(--ig-sans); color: var(--ig-ink); margin: 0 0 3px; }
+.nv-figsub { font: 14px/1.45 var(--ig-sans); color: var(--ig-muted); margin: 0 0 14px; max-width: 760px; }
+.nv-note { font-size: 12.5px; color: var(--ig-muted); margin: 10px 0 0; }
+
+/* share bar */
+.nv-pbar { display: flex; gap: 2px; height: 28px; }
+.nv-pbar .nv-s { border-radius: 4px; cursor: pointer; min-width: 2px; transition: opacity .15s; }
+.nv-pbar .nv-s.nv-dim { opacity: .3; }
+.nv-pbar .nv-s:hover { filter: brightness(1.08); }
+.nv-plab { position: relative; font: 13px/1.3 var(--ig-sans); }
+.nv-plab .nv-ld { position: absolute; top: 0; width: 1px; background: var(--ig-rule-2); }
+.nv-plab .nv-lt { position: absolute; cursor: pointer; overflow: hidden; }
+.nv-plab .nv-lt b { display: block; font: 700 22px/1.15 var(--ig-serif); color: var(--ig-ink); }
+.nv-plab .nv-lt .nv-nm { color: var(--ig-ink); white-space: nowrap; }
+.nv-plab .nv-lt .nv-sh { color: var(--ig-muted); }
+.nv-plab .nv-lt.nv-dim { opacity: .4; }
+.nv-pmob { display: none; }
+.nv-prow { display: grid; grid-template-columns: 16px 1fr auto auto; gap: 8px; align-items: center; padding: 6px 0;
+  border-bottom: 1px solid var(--ig-rule); font-size: 13.5px; cursor: pointer; }
+.nv-prow .nv-c { text-align: right; font-variant-numeric: tabular-nums; color: var(--ig-ink); font-weight: 650; }
+.nv-prow .nv-p { text-align: right; font-variant-numeric: tabular-nums; color: var(--ig-muted); width: 48px; }
+.nv-prow.nv-dim { opacity: .4; }
+.nv-slist { margin-top: 22px; font-size: 13.5px; }
+.nv-slist .nv-hint { color: var(--ig-muted); border-top: 1px solid var(--ig-rule); padding-top: 10px; margin: 0; }
+.nv-slist h3 { font: 700 15px var(--ig-sans); color: var(--ig-ink); margin: 0 0 6px; padding-top: 10px; border-top: 2px solid var(--ig-ink); }
+.nv-slist .nv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 36px; }
+.nv-srow { display: grid; grid-template-columns: minmax(120px, 1.3fr) minmax(90px, 1fr) 1.4fr 64px; gap: 10px; align-items: center;
+  padding: 5px 0; border-bottom: 1px solid var(--ig-rule); cursor: pointer; }
+.nv-srow:hover { background: var(--ig-link-soft); }
+.nv-srow.nv-dim { opacity: .4; }
+.nv-srow .nv-t { color: var(--ig-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nv-srow .nv-nm { color: var(--ig-ink); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nv-srow .nv-n { text-align: right; font-variant-numeric: tabular-nums; color: var(--ig-ink); }
+.nv-ibar { height: 10px; border-radius: 0 3px 3px 0; }
+
+/* waffle */
+.nv-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+.nv-wgroups { display: flex; flex-wrap: wrap; gap: 26px 34px; }
+.nv-wg h4 { margin: 0 0 2px; font: 700 14px var(--ig-sans); color: var(--ig-ink); }
+.nv-wg h4 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer;
+  text-decoration: underline; text-decoration-color: var(--ig-rule-2); text-underline-offset: 3px; }
+.nv-wg .nv-gs { font-size: 12.5px; color: var(--ig-muted); margin: 0 0 8px; }
+.nv-sqs { display: grid; grid-template-columns: repeat(6, 30px); gap: 3px; }
+.nv-sq { width: 30px; height: 30px; border-radius: 3px; border: 0; padding: 0; cursor: pointer; position: relative; transition: opacity .15s; }
+.nv-sq.nv-yes::after { content: ""; position: absolute; left: 12px; top: 12px; width: 6px; height: 6px; border-radius: 50%; background: var(--ig-sheet); }
+.nv-sq.nv-dim { opacity: .16; }
+.nv-sq:hover, .nv-sq.nv-sel { outline: 2px solid var(--ig-ink); outline-offset: 1px; }
+.nv-wg.nv-off h4, .nv-wg.nv-off .nv-gs { opacity: .45; }
+.nv-sw-big { width: 14px; height: 14px; }
+
+/* line */
+.nv-lsel { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+.nv-lsel .ig-chip[aria-pressed="true"] .ig-sw { outline: 1px solid var(--ig-sheet); }
+.nv-an { font: 650 12px var(--ig-sans); fill: var(--ig-ink); }
+.nv-an2 { font: 11.5px var(--ig-sans); fill: var(--ig-muted); }
+.nv-win { font: 11px var(--ig-sans); fill: var(--ig-muted); }
+.nv-evlist { list-style: none; padding: 0; margin: 12px 0 0; font: 12.5px/1.5 var(--ig-sans); color: var(--ig-muted); columns: 2; column-gap: 32px; }
+.nv-evlist b { color: var(--ig-ink); font-weight: 650; }
+
+/* change bars */
+.nv-chg { font-size: 13.5px; max-width: 780px; }
+.nv-chg .nv-r { display: grid; grid-template-columns: 220px 1fr 64px; gap: 10px; align-items: center; padding: 5px 0; border-bottom: 1px solid var(--ig-rule); }
+.nv-chg .nv-r.nv-sum { font-weight: 700; color: var(--ig-ink); }
+.nv-chg .nv-r.nv-h { cursor: pointer; }
+.nv-chg .nv-r.nv-h:hover { background: var(--ig-link-soft); }
+.nv-chg .nv-r.nv-dim { opacity: .4; }
+.nv-chg .nv-nm { display: flex; align-items: center; gap: 7px; color: var(--ig-ink); min-width: 0; }
+.nv-chg .nv-track { position: relative; height: 14px; }
+.nv-chg .nv-track .nv-z { position: absolute; top: -5px; bottom: -5px; width: 1px; background: var(--ig-ink); }
+.nv-chg .nv-track .nv-b { position: absolute; top: 0; height: 14px; }
+.nv-chg .nv-v { text-align: right; font-variant-numeric: tabular-nums; color: var(--ig-ink); font-weight: 650; }
+.nv-chg .nv-hd { font-size: 12px; color: var(--ig-muted); }
+
+/* small multiples */
+.nv-mult { display: grid; grid-template-columns: repeat(var(--nv-cols, 5), minmax(0, 1fr)); gap: 22px; }
+.nv-mp { cursor: pointer; min-width: 0; }
+.nv-mp h4 { margin: 0; font: 700 14px var(--ig-sans); color: var(--ig-ink); }
+.nv-mp .nv-gs { font-size: 12.5px; color: var(--ig-muted); margin: 0 0 4px; }
+.nv-mp.nv-dim { opacity: .35; }
+.nv-mp.nv-on h4 { text-decoration: underline; text-underline-offset: 3px; }
+
+/* ranked table */
+.nv-tctl { font-size: 13px; color: var(--ig-muted); margin: 0 0 8px; }
+.nv-twrap { overflow-x: auto; border-top: 2px solid var(--ig-ink); }
+.nv-rank td.nv-r { color: var(--ig-muted); width: 28px; }
+.nv-rank td.nv-nmc { color: var(--ig-ink); font-weight: 600; }
+.nv-rank td.nv-hd { color: var(--ig-muted); }
+.nv-rank td.nv-hd .ig-sw { margin-right: 6px; }
+.nv-rank th button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+.nv-rank th.nv-on button { text-decoration: underline; text-underline-offset: 3px; }
+.nv-rank th .nv-j { display: block; font-weight: 400; font-size: 11.5px; color: var(--ig-muted); }
+.nv-more { display: block; margin: 12px auto 0; }
+.nv-more[hidden] { display: none; }
+.nv-rank .ig-inline-bar { width: auto; }
+.nv-rank .ig-inline-bar > span:nth-child(2) { min-width: 54px; text-align: right; }
+.nv-rank .ig-delta { display: inline-block; min-width: 44px; text-align: right; }
+
+/* record panel */
+.nv-rec-meta { color: var(--ig-muted); margin: 0 0 14px; }
+.nv-kv thead th { color: var(--ig-ink); font-weight: 650; text-align: right; }
+.nv-kv thead th:first-child { text-align: left; }
+.nv-kv td.nv-m { color: var(--ig-muted); }
+
+/* method and footer */
+.nv-method { font-size: 15px; line-height: 1.6; }
+.nv-method h2 { font: 700 24px/1.2 var(--ig-serif); color: var(--ig-ink); margin: 60px 0 10px; }
+.nv-method ul { margin: 0; padding-left: 20px; }
+.nv-method li { margin: 4px 0; }
+
+@media (max-width: 900px) {
+  .nv-mult { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .nv-sheet { padding: 0 16px 30px; }
+  .nv-hero .ig-headline { font-size: 30px; }
+  .nv-hero .ig-dek { font-size: 17.5px; }
+  .nv-prose { font-size: 17px; }
+  .nv-sec h2 { font-size: 24px; }
+  .nv-plab { display: none; }
+  .nv-pmob { display: block; margin-top: 10px; }
+  .nv-slist .nv-grid { grid-template-columns: minmax(0, 1fr); }
+  .nv-srow { grid-template-columns: minmax(110px, 1.3fr) 1fr 60px; }
+  .nv-srow .nv-t { display: none; }
+  .nv-mult { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .nv-chg .nv-r { grid-template-columns: 120px 1fr 52px; }
+  .nv-evlist { columns: 1; }
+  .nv-sqs { grid-template-columns: repeat(6, 26px); }
+  .nv-sq { width: 26px; height: 26px; }
+  .nv-sq.nv-yes::after { left: 10px; top: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .nv-pbar .nv-s, .nv-sq { transition: none; }
+}
+/*@extra-css*/
+</style>
+<script data-ig="lib">/*@charts*/</script>
+</head>
+<body class="ig-page">
+
+<div class="ig-bar" role="region" aria-label="Filters">
+  <div class="ig-bar-in">
+    <span class="ig-showing" id="showing" aria-live="polite"></span>
+    <span class="ig-bar-sp"></span>
+    <span class="ig-ctl">Theme</span>
+    <span class="ig-seg ig-theme" role="group" aria-label="Color theme"><button type="button" data-ig-theme="auto">Auto</button><button type="button" data-ig-theme="light">Light</button><button type="button" data-ig-theme="dark">Dark</button></span>
+  </div>
+</div>
+
+<main class="ig-sheet nv-sheet">
+  <header class="nv-hero">
+    <div class="nv-col">
+      <h1 class="ig-headline" id="headline"></h1>
+      <p class="ig-dek" id="dek"></p>
+      <p class="nv-byline"><span id="byline"></span> <b data-ig="simulated-note"></b></p>
+    </div>
+    <div class="nv-mid" id="tiles"></div>
+  </header>
+
+  <div id="sections"></div>
+
+  <div class="nv-col nv-method" id="method">
+    <h2 id="method-h" hidden>How this was made</h2>
+    <ul id="method-list"></ul>
+    <h2>Limits</h2>
+    <ul id="limits"></ul>
+  </div>
+
+  <footer class="ig-footer">
+    <p><span id="footer-source"></span> <b data-ig="simulated-note"></b></p>
+  </footer>
+</main>
+
+<script id="ig-data" type="application/json">/*@data*/</script>
+<script>
+(function () {
+  'use strict';
+  const D = IG.data(), M = D.meta || {};
+  const $ = (id) => document.getElementById(id);
+  const el = IG.el, sv = IG.svg;
+  const N = Object.assign({ item: 'item', items: 'items', group: 'group', groups: 'groups', category: 'category', categories: 'categories', measure: '' }, D.names || {});
+  const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+  const ITEMS = D.items || [];
+  const GROUPS = Object.keys((D.labels || {}).group || {}).filter((g) => ITEMS.some((s) => s.group === g));
+  ITEMS.forEach((s) => { if (GROUPS.indexOf(s.group) < 0) GROUPS.push(s.group); });
+  const CATS = Object.keys((D.labels || {}).category || {}).filter((c) => ITEMS.some((s) => s.category === c));
+  ITEMS.forEach((s) => { if (s.category !== undefined && CATS.indexOf(s.category) < 0) CATS.push(s.category); });
+  const GINFO = D.groupInfo || {};
+  const gName = (g) => IG.label('group', g);
+  const cName = (c) => IG.label('category', c);
+  const gColor = (g) => IG.color.cat(GROUPS.indexOf(g));
+  const SER = D.series || null;
+  const NS = SER ? SER.dates.length : 0;
+  const MEAS = Object.assign({ label: cap(N.measure) || 'Value', format: 'int' }, D.measure || {});
+  const sum = (a) => a.reduce((x, y) => x + (+y || 0), 0);
+  const TOTAL = sum(ITEMS.map((s) => s.value));
+  const byValue = ITEMS.slice().sort((a, b) => b.value - a.value);
+  const RANK = Object.fromEntries(byValue.map((s, i) => [s.id, i + 1]));
+  const ITEM = Object.fromEntries(ITEMS.map((s) => [s.id, s]));
+
+  /* formats: int, dec1, dec2, pct, pct1 (fractions), money, money2, compact */
+  function fmt(v, f) {
+    switch (f || 'int') {
+      case 'dec1': return IG.fmt.num(v, 1);
+      case 'dec2': return IG.fmt.num(v, 2);
+      case 'pct': return IG.fmt.pct(v, 0);
+      case 'pct1': return IG.fmt.pct(v, 1);
+      case 'money': return IG.fmt.money(v, { dp: 0, currency: M.currency });
+      case 'money2': return IG.fmt.money(v, { dp: 2, currency: M.currency });
+      case 'compact': return IG.fmt.compact(v);
+      default: return IG.fmt.num(v, 0);
+    }
+  }
+  function fmtDelta(v, f) {
+    if (f === 'pct' || f === 'pct1') return IG.fmt.delta(v * 100, { dp: f === 'pct1' ? 1 : 0, unit: ' pts' });
+    if (f === 'money2' || f === 'dec2') return IG.fmt.delta(v, { dp: 2 });
+    if (f === 'dec1') return IG.fmt.delta(v, { dp: 1 });
+    return IG.fmt.delta(v, { dp: 0 });
+  }
+  const mval = (s) => fmt(s.value, MEAS.format);
+  const spct = (x) => IG.fmt.delta(x, { pct: true });
+  const stepDate = (i, style) => (SER && SER.step === 'week' ? IG.fmt.week(SER.dates[i], style) : IG.fmt.date(SER.dates[i], style || 'long'));
+  const swatch = (g) => el('span', { class: 'ig-sw', style: { background: gColor(g) } });
+  /* paragraphs: plain text, with **bold** for the one phrase that carries the point */
+  function para(text) {
+    const p = el('p');
+    String(text).split(/\*\*/).forEach((part, i) => p.appendChild(i % 2 ? el('b', {}, part) : document.createTextNode(part)));
+    return p;
+  }
+  function press(node, fn) {
+    node.addEventListener('click', fn);
+    node.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(e); } });
+  }
+
+  /* ---------------------------------------------------------------- state and filters */
+
+  IG.state.init({ group: '', cat: '', mode: '', sort: 'value', dir: -1, all: false, pick: '' });
+  const S = () => IG.state.get();
+  const inView = (s, st) => { st = st || S(); return (!st.group || s.group === st.group) && (!st.cat || s.category === st.cat); };
+  const filtered = () => !!(S().group || S().cat);
+  const setGroup = (g) => IG.state.set('group', S().group === g ? '' : g);
+  const setCat = (c) => IG.state.set('cat', S().cat === c ? '' : c);
+  function selName() {
+    const st = S(), parts = [];
+    if (st.group) parts.push(gName(st.group));
+    if (st.cat) parts.push(cName(st.cat));
+    return parts.length ? parts.join(', ') : 'all ' + N.groups;
+  }
+  function renderShowing() {
+    const st = S(), v = ITEMS.filter((s) => inView(s, st)), t = sum(v.map((s) => s.value));
+    const parts = [];
+    if (st.group) parts.push({ label: cap(N.group), value: gName(st.group) });
+    if (st.cat) parts.push({ label: cap(N.category), value: cName(st.cat) });
+    IG.showing($('showing'), parts, () => IG.state.set({ group: '', cat: '' }), {
+      empty: 'all ' + N.groups + ' and ' + N.categories,
+      count: IG.fmt.num(v.length) + ' of ' + IG.fmt.num(ITEMS.length) + ' ' + N.items + ', ' + fmt(t, MEAS.format) + ' ' + N.measure + ' in view (' + IG.fmt.pct(TOTAL ? t / TOTAL : 0) + ')',
+    });
+  }
+
+  /* ---------------------------------------------------------------- header, method, footer */
+
+  IG.simNote(M);
+  document.title = M.title || document.title;
+  $('headline').textContent = M.title || '';
+  $('dek').textContent = M.dek || '';
+  $('byline').textContent = [M.source, M.period].filter(Boolean).join(', ') + (M.source || M.period ? '.' : '');
+  IG.tiles($('tiles'), (M.tiles || []).map((t) => ({ value: t.value, label: t.label, note: t.detail })));
+  if ((M.method || []).length) { $('method-h').hidden = false; M.method.forEach((t) => $('method-list').appendChild(el('li', {}, t))); }
+  (M.limits || []).forEach((t) => $('limits').appendChild(el('li', {}, t)));
+  $('footer-source').textContent = M.source ? 'Source: ' + M.source + (M.period ? ', ' + M.period : '') + '. Every number on this page is computed from the inlined data.' : '';
+
+  /* ---------------------------------------------------------------- tooltip helper */
+
+  const tip = (title, rows, foot) => ({ title, rows: rows || [], foot });
+  function bindTip(node, fn) { IG.tooltip.bind(node, fn); return node; }
+
+  /* ---------------------------------------------------------------- kind: share */
+
+  const groupTotal = (g) => sum(ITEMS.filter((s) => s.group === g).map((s) => s.value));
+  const groupCount = (g) => ITEMS.filter((s) => s.group === g).length;
+  function groupFoot(g) {
+    const i = GINFO[g] || {};
+    return [groupCount(g) + ' ' + N.items, i.detail, i.tag].filter(Boolean).join(' · ');
+  }
+  const share = {
+    build(fig) {
+      fig.host.append(this.bar = el('div', { class: 'nv-pbar', role: 'group', 'aria-label': MEAS.label + ' by ' + N.group }),
+        this.lab = el('div', { class: 'nv-plab' }), this.mob = el('div', { class: 'nv-pmob' }), this.list = el('div', { class: 'nv-slist' }));
+      IG.tableView(fig.table, [
+        { key: 'name', label: cap(N.group), value: (g) => gName(g) },
+        { key: 'n', label: cap(N.items), num: true, value: groupCount },
+        { key: 'v', label: MEAS.label, num: true, bar: true, value: groupTotal, format: (v) => fmt(v, MEAS.format) },
+        { key: 's', label: 'Share', num: true, value: (g) => groupTotal(g) / (TOTAL || 1), format: (v) => IG.fmt.pct(v, 1) },
+      ], GROUPS.slice(), { sort: { key: 'v', dir: -1 } });
+    },
+    render() {
+      const st = S(), bar = this.bar, lab = this.lab, mob = this.mob;
+      bar.textContent = ''; lab.textContent = ''; mob.textContent = '';
+      const W = bar.clientWidth || 900, gaps = 2 * (GROUPS.length - 1);
+      const order = GROUPS.slice().sort((a, b) => groupTotal(b) - groupTotal(a));
+      let x = 0;
+      const pos = [];
+      order.forEach((g) => {
+        const t = groupTotal(g), sh = TOTAL ? t / TOTAL : 0, dim = st.group && st.group !== g ? ' nv-dim' : '';
+        const seg = el('div', { class: 'nv-s' + dim, tabindex: 0, role: 'button', 'aria-pressed': String(st.group === g),
+          'aria-label': gName(g) + ': ' + fmt(t, MEAS.format) + ' ' + N.measure + ', ' + IG.fmt.pct(sh),
+          style: { flex: sh + ' 1 0', background: gColor(g) } });
+        press(seg, () => setGroup(g));
+        bindTip(seg, () => tip(gName(g), [[N.measure, fmt(t, MEAS.format)], ['of the total', IG.fmt.pct(sh)]], groupFoot(g)));
+        bar.append(seg);
+        const w = sh * (W - gaps);
+        pos.push({ g, x, w, t, sh });
+        x += w + 2;
+        const row = el('div', { class: 'nv-prow' + dim, tabindex: 0, role: 'button' }, [swatch(g), el('span', {}, gName(g)), el('span', { class: 'nv-c' }, fmt(t, MEAS.format)), el('span', { class: 'nv-p' }, IG.fmt.pct(sh))]);
+        press(row, () => setGroup(g));
+        mob.append(row);
+      });
+      /* direct labels under each segment: a label that would run off the right edge sits left of a leader at the
+         segment's right end, and labels that would collide step down a tier */
+      const LW = 132, LH = 64, tiers = [];
+      let maxTier = 0;
+      pos.forEach((p) => {
+        if (p.x + LW <= W) { p.mode = 'l'; p.lx = p.x + 1; p.span = [p.x, p.x + LW]; } else { p.mode = 'r'; p.lx = p.x + p.w - 1; p.span = [p.lx - LW, p.lx]; }
+        let tier = 0;
+        while ((tiers[tier] || []).some((sp) => sp[0] < p.span[1] + 6 && p.span[0] < sp[1] + 6)) tier++;
+        (tiers[tier] = tiers[tier] || []).push(p.span);
+        p.tier = tier; maxTier = Math.max(maxTier, tier);
+      });
+      pos.forEach((p) => {
+        const top = 6 + p.tier * LH, dim = st.group && st.group !== p.g ? ' nv-dim' : '';
+        lab.append(el('div', { class: 'nv-ld', style: { left: p.lx + 'px', height: (top + 52) + 'px' } }));
+        const t = el('div', { class: 'nv-lt' + dim, style: { left: (p.mode === 'l' ? p.lx + 6 : p.lx - LW) + 'px', top: top + 'px', width: (LW - 6) + 'px', textAlign: p.mode === 'l' ? 'left' : 'right' } },
+          [el('b', {}, fmt(p.t, MEAS.format)), el('span', { class: 'nv-nm' }, gName(p.g)), el('br'), el('span', { class: 'nv-sh' }, IG.fmt.pct(p.sh))]);
+        t.addEventListener('click', () => setGroup(p.g));
+        lab.append(t);
+      });
+      lab.style.height = (6 + (maxTier + 1) * LH + 4) + 'px';
+      this.renderList(st);
+    },
+    renderList(st) {
+      const box = this.list; box.textContent = '';
+      if (!st.group) { box.append(el('p', { class: 'nv-hint' }, 'Click a ' + N.group + ' in the bar to list its ' + N.items + ' here.')); return; }
+      const g = st.group, list = ITEMS.filter((s) => s.group === g).sort((a, b) => b.value - a.value);
+      if (!list.length) return;
+      const max = Math.max(1e-9, list[0].value);
+      box.append(el('h3', {}, gName(g) + ': ' + list.length + ' ' + N.items + ', ' + fmt(sum(list.map((s) => s.value)), MEAS.format) + ' ' + N.measure + ((GINFO[g] || {}).tag ? ' · ' + GINFO[g].tag : '')));
+      const grid = el('div', { class: 'nv-grid' });
+      list.forEach((s) => {
+        const row = el('div', { class: 'nv-srow' + (inView(s, st) ? '' : ' nv-dim'), tabindex: 0, role: 'button' }, [
+          el('span', { class: 'nv-nm' }, s.name), el('span', { class: 'nv-t' }, s.category !== undefined ? cName(s.category) : ''),
+          el('div', {}, el('div', { class: 'nv-ibar', style: { width: (s.value / max * 100) + '%', background: gColor(s.group) } })),
+          el('span', { class: 'nv-n' }, mval(s))]);
+        press(row, () => IG.state.set('pick', s.id));
+        grid.append(row);
+      });
+      box.append(grid);
+    },
+  };
+
+  /* ---------------------------------------------------------------- kind: waffle */
+
+  function waffle(cfg) {
+    const modes = cfg.modes || [];
+    const flag = (s, m) => !!(s.flags || {})[m.flag];
+    const cur = () => modes.find((m) => m.flag === S().mode) || modes[0];
+    return {
+      build(fig) {
+        fig.host.append(this.tabs = el('div', { class: 'nv-tabs', role: 'group', 'aria-label': 'What the fill shows' }),
+          this.leg = el('div', { class: 'ig-legend' }), this.box = el('div', { class: 'nv-wgroups' }));
+        const cols = [{ key: 'c', label: cap(N.category), value: (c) => cName(c) },
+          { key: 'n', label: cap(N.items), num: true, value: (c) => ITEMS.filter((s) => s.category === c).length },
+          { key: 'v', label: MEAS.label, num: true, bar: true, value: (c) => sum(ITEMS.filter((s) => s.category === c).map((s) => s.value)), format: (v) => fmt(v, MEAS.format) },
+          { key: 's', label: 'Share', num: true, value: (c) => sum(ITEMS.filter((s) => s.category === c).map((s) => s.value)) / (TOTAL || 1), format: (v) => IG.fmt.pct(v, 1) }]
+          .concat(modes.map((m, i) => ({ key: 'm' + i, label: m.label, num: true, value: (c) => ITEMS.filter((s) => s.category === c && flag(s, m)).length })));
+        IG.tableView(fig.table, cols, CATS.slice(), { sort: { key: 'v', dir: -1 } });
+      },
+      render() {
+        const st = S(), mode = cur();
+        this.tabs.textContent = '';
+        modes.forEach((m) => this.tabs.append(el('button', { type: 'button', class: 'ig-chip', 'aria-pressed': String(m === mode), onclick: () => IG.state.set('mode', m.flag) },
+          [m.label, el('span', { class: 'ig-count' }, String(ITEMS.filter((s) => flag(s, m)).length))])));
+        this.leg.textContent = '';
+        const yesN = mode ? ITEMS.filter((s) => flag(s, mode)).length : 0;
+        if (mode) this.leg.append(
+          el('span', { class: 'ig-key' }, [el('span', { class: 'ig-sw nv-sw-big', style: { background: 'var(--ig-seq-6)' } }), (mode.yes || mode.label) + ' (' + yesN + ', marked with a dot)']),
+          el('span', { class: 'ig-key' }, [el('span', { class: 'ig-sw nv-sw-big', style: { background: 'var(--ig-seq-1)' } }), (mode.no || 'The rest') + ' (' + (ITEMS.length - yesN) + ')']));
+        this.box.textContent = '';
+        CATS.forEach((c) => {
+          const list = ITEMS.filter((s) => s.category === c).sort((a, b) => b.value - a.value);
+          const tv = sum(list.map((s) => s.value)), inv = list.filter((s) => inView(s, st)).length;
+          const g = el('div', { class: 'nv-wg' + (st.cat && st.cat !== c ? ' nv-off' : '') });
+          g.append(el('h4', {}, el('button', { type: 'button', 'aria-pressed': String(st.cat === c), onclick: () => setCat(c) }, cName(c))));
+          g.append(el('div', { class: 'nv-gs' }, list.length + ' ' + N.items + ' · ' + IG.fmt.pct(TOTAL ? tv / TOTAL : 0) + ' of ' + N.measure + (filtered() ? ' · ' + inv + ' in view' : '')));
+          const sq = el('div', { class: 'nv-sqs' });
+          list.forEach((s) => {
+            const yes = mode && flag(s, mode);
+            const b = el('button', { type: 'button', class: 'nv-sq' + (yes ? ' nv-yes' : '') + (inView(s, st) ? '' : ' nv-dim') + (st.pick === s.id ? ' nv-sel' : ''),
+              style: { background: yes ? 'var(--ig-seq-6)' : 'var(--ig-seq-1)' },
+              'aria-label': s.name + ', ' + gName(s.group) + ', ' + mval(s) + ' ' + N.measure + (yes ? ', ' + mode.label : ''),
+              onclick: () => IG.state.set('pick', s.id) });
+            bindTip(b, () => itemTip(s));
+            sq.append(b);
+          });
+          g.append(sq);
+          this.box.append(g);
+        });
+      },
+    };
+  }
+  function itemTip(s) {
+    return tip(s.name, [[N.measure, mval(s)], ['rank', IG.fmt.ord(RANK[s.id]) + ' of ' + ITEMS.length]],
+      [gName(s.group), s.category !== undefined ? cName(s.category) : null, s.detail].filter(Boolean).join(' · '));
+  }
+
+  /* ---------------------------------------------------------------- kind: line */
+
+  function seriesFor(pred) {
+    const v = ITEMS.filter(pred), out = new Array(NS).fill(0);
+    v.forEach((s) => (s.series || []).forEach((x, i) => { out[i] += +x || 0; }));
+    return out;
+  }
+  const ALL = SER ? seriesFor(() => true) : [];
+  function line(cfg) {
+    return {
+      build(fig) {
+        this.fig = fig;
+        fig.host.append(this.sel = el('div', { class: 'nv-lsel', role: 'group', 'aria-label': cap(N.group) }), this.box = el('div'), this.ev = el('ul', { class: 'nv-evlist' }));
+        this.tv = IG.tableView(fig.table, [
+          { key: 'i', label: SER.step === 'week' ? 'Week of' : 'Date', value: (r) => r.i, format: (i) => IG.fmt.date(SER.dates[i], 'long') },
+          { key: 'v', label: 'In view', num: true, value: (r) => r.v, format: (v) => fmt(v, MEAS.format) },
+          { key: 'a', label: 'All', num: true, value: (r) => r.a, format: (v) => fmt(v, MEAS.format) },
+        ], [], { sort: { key: 'i', dir: 1 } });
+      },
+      render() {
+        const st = S();
+        this.sel.textContent = '';
+        this.sel.append(el('button', { type: 'button', class: 'ig-chip', 'aria-pressed': String(!st.group), onclick: () => IG.state.set('group', '') }, 'All ' + N.groups));
+        GROUPS.forEach((g) => this.sel.append(el('button', { type: 'button', class: 'ig-chip', 'aria-pressed': String(st.group === g), onclick: () => setGroup(g) }, [swatch(g), gName(g)])));
+        if (this.fig.titleSpan) this.fig.titleSpan.textContent = selName();
+        const ys = seriesFor((s) => inView(s, st));
+        this.draw(ys, st);
+        this.tv.update(ys.map((v, i) => ({ i, v, a: ALL[i] })));
+      },
+      draw(ys, st) {
+        const box = this.box; box.textContent = '';
+        const W = Math.max(280, box.clientWidth || 900), narrow = W < 640;
+        const max = Math.max(1, ...ys);
+        const yMax = IG.ticks(0, max, 4).slice(-1)[0];
+        const ml = narrow ? 40 : 52, mr = narrow ? 10 : 18, ph = narrow ? 220 : 280;
+        const wins = SER.windows || [];
+        const mb = wins.length ? 58 : 30;
+        const x = (i) => ml + (NS > 1 ? i / (NS - 1) : 0.5) * (W - ml - mr);
+        const evs = (SER.events || []).filter((e) => e.index >= 0 && e.index < NS);
+        const LH = narrow ? 24 : 34;
+        const lab = evs.map((e, k) => {
+          const text = narrow ? String(k + 1) : e.short, sub = narrow ? '' : IG.fmt.date(SER.dates[e.index]);
+          const w = narrow ? 18 : Math.max(text.length * 7, sub.length * 6.4) + 8, ex = x(e.index);
+          let left = narrow ? ex - 9 : ex + 5;
+          if (left + w > W - mr) left = W - mr - w;
+          return { e, k, text, sub, w, ex, left };
+        });
+        const clusters = [];
+        lab.forEach((l) => { const c = clusters[clusters.length - 1]; if (c && c.some((o) => o.left + o.w + 6 > l.left)) c.push(l); else clusters.push([l]); });
+        const maxK = Math.max(0, ...clusters.map((c) => c.length));
+        clusters.forEach((c) => c.forEach((l, m) => { l.tier = m + (maxK - c.length); }));
+        const mt = maxK * LH + 14, H = mt + ph + mb;
+        const y = IG.scale.linear([0, yMax], [mt + ph, mt]);
+        const svg = IG.frame(box, H, (SER.label || MEAS.label) + ', ' + selName() + ', peaking at ' + fmt(max, MEAS.format));
+        const compact = yMax >= 10000;
+        IG.axis.left(svg, y, { x0: ml, x1: W - mr, ticks: IG.ticks(0, yMax, 4), format: (v) => (compact ? IG.fmt.compact(v) : fmt(v, MEAS.format)) });
+        let lastM = -1, lastX = -99;
+        SER.dates.forEach((d, i) => {
+          const dt = IG.toDate(d), m = dt.getUTCMonth();
+          if (m !== lastM) {
+            lastM = m;
+            if (x(i) - lastX < (narrow ? 40 : 30)) return;
+            lastX = x(i);
+            sv('text', { class: 'ig-tick', x: x(i), y: mt + ph + 17, 'text-anchor': 'middle', text: IG.fmt.date(d, 'month') }, svg);
+          }
+        });
+        sv('line', { class: 'ig-axis-line', x1: ml, x2: W - mr, y1: mt + ph, y2: mt + ph }, svg);
+        wins.forEach((wn) => {
+          const yb = mt + ph + 30, x0 = x(wn.from) + 2, x1 = x(wn.to) - 2;
+          sv('path', { d: `M${x0},${yb - 4}V${yb}H${x1}V${yb - 4}`, fill: 'none', stroke: 'var(--ig-muted)', 'stroke-width': 1 }, svg);
+          sv('text', { class: 'nv-win', x: (x0 + x1) / 2, y: yb + 14, 'text-anchor': 'middle', text: narrow && wn.short ? wn.short : wn.label }, svg);
+        });
+        const col = st.group ? gColor(st.group) : 'var(--ig-ink)';
+        const pts = ys.map((v, i) => x(i).toFixed(1) + ',' + y(v).toFixed(1));
+        sv('path', { d: 'M' + x(0) + ',' + y(0) + 'L' + pts.join('L') + 'L' + x(NS - 1) + ',' + y(0) + 'Z', style: 'fill:' + col + ';fill-opacity:.08;stroke:none' }, svg);
+        sv('path', { d: 'M' + pts.join('L'), fill: 'none', style: 'stroke:' + col, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, svg);
+        lab.forEach((l) => {
+          const ty = 4 + l.tier * LH, py = y(ys[l.e.index]), textBottom = narrow ? ty + 18 : ty + 30;
+          sv('line', { class: 'ig-leader', x1: l.ex, x2: l.ex, y1: textBottom, y2: py - 6, opacity: 0.7 }, svg);
+          if (narrow) {
+            sv('circle', { cx: l.ex, cy: ty + 9, r: 9, fill: 'none', stroke: 'var(--ig-muted)' }, svg);
+            sv('text', { class: 'nv-an', x: l.ex, y: ty + 13, 'text-anchor': 'middle', text: l.text }, svg);
+          } else {
+            sv('text', { class: 'nv-an', x: l.left, y: ty + 12, text: l.text }, svg);
+            sv('text', { class: 'nv-an2', x: l.left, y: ty + 26, text: l.sub }, svg);
+          }
+          sv('circle', { cx: l.ex, cy: py, r: 4, style: 'fill:' + col + ';stroke:var(--ig-sheet);stroke-width:2' }, svg);
+        });
+        IG.crosshair(svg, {
+          x, y, range: [0, NS - 1], top: mt, bottom: mt + ph,
+          series: [{ name: selName(), color: col, values: ys }],
+          format: (v) => fmt(v, MEAS.format) + ' ' + N.measure,
+          title: (i) => stepDate(i, 'long'),
+          foot: (i) => {
+            const bits = [];
+            if (filtered()) bits.push(IG.fmt.pct(ALL[i] ? ys[i] / ALL[i] : 0) + ' of the ' + fmt(ALL[i], MEAS.format) + ' in all');
+            if (i > 0 && ys[i - 1]) bits.push(spct(ys[i] / ys[i - 1] - 1) + ' on the step before');
+            evs.filter((e) => e.index === i).forEach((e) => bits.push(e.short + ': ' + e.label));
+            return bits.join('. ');
+          },
+        });
+        this.ev.textContent = '';
+        evs.forEach((e, k) => this.ev.append(el('li', {}, [el('b', {}, (narrow ? (k + 1) + '. ' : '') + e.short + ', ' + IG.fmt.date(SER.dates[e.index]) + ': '), e.label])));
+      },
+    };
+  }
+
+  /* ---------------------------------------------------------------- kind: change */
+
+  function change(cfg) {
+    const w0 = cfg.before || (SER.windows || [])[0], w1 = cfg.after || (SER.windows || [])[1];
+    const win = (pred, w) => sum(ITEMS.filter(pred).map((s) => sum((s.series || []).slice(w.from, w.to + 1))));
+    const rows = (cfg.sets || []).map((st) => ({ name: st.name, sum: true, pred: (s) => st.groups.indexOf(s.group) >= 0 }))
+      .concat(GROUPS.map((g) => ({ name: gName(g) + ((GINFO[g] || {}).tag ? ' (' + GINFO[g].tag + ')' : ''), id: g, pred: (s) => s.group === g })));
+    rows.forEach((r) => { r.b = win(r.pred, w0); r.a = win(r.pred, w1); r.c = r.b ? r.a / r.b - 1 : 0; });
+    const bName = w0.label || 'Before', aName = w1.label || 'After';
+    return {
+      build(fig) {
+        fig.host.append(this.box = el('div', { class: 'nv-chg' }));
+        IG.tableView(fig.table, [
+          { key: 'name', label: 'Rows', value: (r) => r.name },
+          { key: 'b', label: bName, num: true, value: (r) => r.b, format: (v) => fmt(v, MEAS.format) },
+          { key: 'a', label: aName, num: true, value: (r) => r.a, format: (v) => fmt(v, MEAS.format) },
+          { key: 'c', label: 'Change', num: true, value: (r) => r.c, format: spct },
+        ], rows, { sortable: false });
+      },
+      render() {
+        const st = S(), box = this.box; box.textContent = '';
+        const lo = Math.min(0, ...rows.map((r) => r.c)), hi = Math.max(0, ...rows.map((r) => r.c)), span = (hi - lo) || 1;
+        box.append(el('div', { class: 'nv-r' }, [el('span', { class: 'nv-hd' }, ''), el('span', { class: 'nv-hd' }, 'Change, ' + aName.toLowerCase() + ' against ' + bName.toLowerCase()), el('span', { class: 'nv-hd', style: { textAlign: 'right' } }, 'Change')]));
+        rows.forEach((r) => {
+          const left = (Math.min(0, r.c) - lo) / span * 100, w = Math.abs(r.c) / span * 100, z = (0 - lo) / span * 100;
+          const row = el('div', { class: 'nv-r' + (r.sum ? ' nv-sum' : ' nv-h') + (r.id && st.group && st.group !== r.id ? ' nv-dim' : ''), tabindex: r.id ? 0 : null, role: r.id ? 'button' : null },
+            [el('span', { class: 'nv-nm' }, [r.id ? swatch(r.id) : null, r.name]),
+              el('div', { class: 'nv-track' }, [el('div', { class: 'nv-b', style: { left: left + '%', width: w + '%', background: r.id ? gColor(r.id) : 'var(--ig-neutral)', borderRadius: r.c < 0 ? '3px 0 0 3px' : '0 3px 3px 0' } }), el('div', { class: 'nv-z', style: { left: z + '%' } })]),
+              el('span', { class: 'nv-v' }, spct(r.c))]);
+          if (r.id) press(row, () => setGroup(r.id));
+          bindTip(row, () => tip(r.name, [[bName, fmt(r.b, MEAS.format)], [aName, fmt(r.a, MEAS.format)], ['change', spct(r.c)]]));
+          box.append(row);
+        });
+      },
+    };
+  }
+
+  /* ---------------------------------------------------------------- kind: multiples */
+
+  function multiples(cfg) {
+    const prof = cfg.profiles || {}, keys = CATS.filter((c) => prof[c]), xl = cfg.x || [], f = cfg.format || 'pct1';
+    const n = Math.max(1, ...keys.map((c) => prof[c].length));
+    const xName = (i) => (xl[i] !== undefined ? xl[i] : String(i));
+    let refs = [];
+    function hover(i) {
+      refs.forEach((r) => {
+        const vis = i < 0 ? 'hidden' : 'visible';
+        [r.xh, r.hd, r.ht].forEach((nd) => nd.setAttribute('visibility', vis));
+        if (i < 0) return;
+        r.xh.setAttribute('x1', r.x(i)); r.xh.setAttribute('x2', r.x(i));
+        r.hd.setAttribute('cx', r.x(i)); r.hd.setAttribute('cy', r.y(r.v[i]));
+        r.ht.textContent = xName(i) + ': ' + fmt(r.v[i], f);
+      });
+    }
+    return {
+      build(fig) {
+        fig.host.append(this.box = el('div', { class: 'nv-mult' }));
+        this.box.style.setProperty('--nv-cols', String(Math.max(2, Math.min(5, keys.length))));
+        IG.tableView(fig.table, [{ key: 'i', label: cfg.xTitle || 'Point', value: (i) => i, format: xName }]
+          .concat(keys.map((c) => ({ key: c, label: cName(c), num: true, value: (i) => prof[c][i], format: (v) => fmt(v, f) }))),
+          Array.from({ length: n }, (_, i) => i), { sort: { key: 'i', dir: 1 } });
+      },
+      render() {
+        const st = S(), box = this.box; box.textContent = ''; refs = [];
+        const mx = Math.max(1e-9, ...keys.map((c) => Math.max(...prof[c])));
+        const tk = IG.ticks(0, mx, 3), yMax = tk[tk.length - 1];
+        keys.forEach((c) => {
+          const v = prof[c], cnt = ITEMS.filter((s) => s.category === c).length, inv = ITEMS.filter((s) => s.category === c && inView(s, st)).length;
+          const p = el('div', { class: 'nv-mp' + (st.cat && st.cat !== c ? ' nv-dim' : '') + (st.cat === c ? ' nv-on' : ''), tabindex: 0, role: 'button', 'aria-pressed': String(st.cat === c) },
+            [el('h4', {}, cName(c)), el('div', { class: 'nv-gs' }, cnt + ' ' + N.items + (filtered() ? ' · ' + inv + ' in view' : ''))]);
+          press(p, () => setCat(c));
+          box.append(p);
+          const W = Math.max(140, p.clientWidth), H = 150, ml = 34, mr = 6, mt = 22, mb = 20, ph = H - mt - mb;
+          const x = (i) => ml + (n > 1 ? i / (n - 1) : 0.5) * (W - ml - mr);
+          const y = IG.scale.linear([0, yMax], [mt + ph, mt]);
+          const svg = sv('svg', { class: 'ig-chart', width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img' }, p);
+          const pk = v.indexOf(Math.max(...v));
+          svg.setAttribute('aria-label', cName(c) + ': peak at ' + xName(pk));
+          IG.axis.left(svg, y, { x0: ml, x1: W - mr, ticks: tk, format: (t) => fmt(t, f === 'pct1' ? 'pct' : f) });
+          (cfg.ticks || []).forEach((t) => sv('text', { class: 'ig-tick', x: x(t.index), y: H - 4, 'text-anchor': 'middle', text: t.label }, svg));
+          const pts = v.map((s, i) => x(i).toFixed(1) + ',' + y(s).toFixed(1));
+          sv('path', { d: 'M' + x(0) + ',' + y(0) + 'L' + pts.join('L') + 'L' + x(v.length - 1) + ',' + y(0) + 'Z', style: 'fill:var(--ig-cat-1);fill-opacity:.12;stroke:none' }, svg);
+          sv('path', { d: 'M' + pts.join('L'), fill: 'none', style: 'stroke:var(--ig-cat-1)', 'stroke-width': 2, 'stroke-linejoin': 'round' }, svg);
+          sv('circle', { cx: x(pk), cy: y(v[pk]), r: 4, style: 'fill:var(--ig-cat-1);stroke:var(--ig-sheet);stroke-width:2' }, svg);
+          const label = xName(pk) + ' · ' + fmt(v[pk], f === 'pct1' ? 'pct' : f), lw = label.length * 6.6;
+          let lx = x(pk) + 7, anchor = 'start';
+          if (lx + lw > W - mr) { lx = x(pk) - 7; anchor = 'end'; }
+          sv('text', { class: 'nv-an ig-halo', x: lx, y: Math.max(12, y(v[pk]) - 4), 'text-anchor': anchor, text: label }, svg);
+          const xh = sv('line', { class: 'ig-leader', y1: mt, y2: mt + ph, visibility: 'hidden' }, svg);
+          const hd = sv('circle', { r: 4, style: 'fill:var(--ig-ink);stroke:var(--ig-sheet);stroke-width:2', visibility: 'hidden' }, svg);
+          const ht = sv('text', { class: 'nv-an2', x: W - mr, y: 10, 'text-anchor': 'end', visibility: 'hidden' }, svg);
+          const ov = sv('rect', { x: ml, y: mt, width: W - ml - mr, height: ph, fill: 'transparent' }, svg);
+          ov.addEventListener('pointermove', (e) => {
+            const r = svg.getBoundingClientRect();
+            const i = Math.max(0, Math.min(v.length - 1, Math.round((e.clientX - r.left - ml) / (W - ml - mr) * (v.length - 1))));
+            hover(i);
+            IG.tooltip.show(e, tip(cName(c) + ', ' + xName(i), [['', fmt(v[i], f)], ['peak, ' + xName(pk), fmt(v[pk], f)]]));
+          });
+          ov.addEventListener('pointerleave', () => { hover(-1); IG.tooltip.hide(); });
+          refs.push({ v, x, y, xh, hd, ht });
+        });
+      },
+    };
+  }
+
+  /* ---------------------------------------------------------------- kind: ranked */
+
+  const metric = (s, k) => (k === 'value' ? s.value : (s.metrics || {})[k]);
+  function ranked(cfg) {
+    const top = cfg.top || 15;
+    const cols = [{ key: 'rank', label: '#', num: true, v: (s) => RANK[s.id] }, { key: 'name', label: cap(N.item), v: (s) => s.name },
+      { key: 'group', label: cap(N.group), v: (s) => gName(s.group) }]
+      .concat(CATS.length ? [{ key: 'cat', label: cap(N.category), v: (s) => cName(s.category) }] : [])
+      .concat((cfg.columns || [{ key: 'value', label: MEAS.label, format: MEAS.format, bar: true }]).map((c) => Object.assign({ num: true, v: (s) => metric(s, c.key), user: true }, c)));
+    return {
+      build(fig) {
+        fig.host.append(this.cnt = el('div', { class: 'nv-tctl' }), el('div', { class: 'nv-twrap' }, this.tbl = el('table', { class: 'ig-table nv-rank' })),
+          this.more = el('button', { type: 'button', class: 'ig-btn nv-more', onclick: () => IG.state.set('all', !S().all) }));
+      },
+      render() {
+        const st = S(), tbl = this.tbl; tbl.textContent = '';
+        const col = cols.find((c) => c.key === st.sort) || cols.find((c) => c.key === 'value') || cols[cols.length - 1];
+        const rows = ITEMS.filter((s) => inView(s, st)).sort((a, b) => {
+          const va = col.v(a), vb = col.v(b);
+          return (typeof va === 'string' ? String(va).localeCompare(vb) : (va - vb)) * st.dir;
+        });
+        const maxes = Object.fromEntries(cols.filter((c) => c.bar).map((c) => [c.key, Math.max(1e-9, ...ITEMS.map((s) => Math.abs(+c.v(s) || 0)))]));
+        const head = el('tr', {}, cols.map((c) => el('th', { class: (c.num ? 'ig-num' : '') + (c === col ? ' nv-on' : ''), 'aria-sort': c === col ? (st.dir < 0 ? 'descending' : 'ascending') : null },
+          [el('button', { type: 'button', onclick: () => {
+            if (c === col) IG.state.set('dir', -st.dir); else IG.state.set({ sort: c.key, dir: c.num && c.key !== 'rank' ? -1 : 1 });
+          } }, c.label + (c === col ? (st.dir < 0 ? ' ↓' : ' ↑') : '')), c.judged ? el('span', { class: 'nv-j' }, 'judged') : null])));
+        tbl.append(el('thead', {}, head));
+        const body = el('tbody');
+        (st.all ? rows : rows.slice(0, top)).forEach((s) => {
+          const tr = el('tr', { class: 'ig-clickable' + (st.pick === s.id ? ' ig-on' : ''), tabindex: 0 });
+          press(tr, () => IG.state.set('pick', s.id));
+          cols.forEach((c) => {
+            const v = c.v(s);
+            if (c.key === 'rank') tr.append(el('td', { class: 'ig-num nv-r' }, String(v)));
+            else if (c.key === 'name') tr.append(el('td', { class: 'nv-nmc' }, v));
+            else if (c.key === 'group') tr.append(el('td', { class: 'nv-hd' }, [swatch(s.group), v]));
+            else if (c.key === 'cat') tr.append(el('td', { class: 'nv-hd' }, v));
+            else {
+              const text = fmt(v, c.format), kids = [];
+              if (c.bar) kids.push(el('span', { class: 'ig-track' }, el('i', { style: { width: (Math.abs(+v || 0) / maxes[c.key] * 100) + '%' } })));
+              kids.push(el('span', {}, text));
+              if (c.delta) { const dv = metric(s, c.delta); if (dv !== undefined && dv !== null) kids.push(el('span', { class: 'ig-delta' }, fmtDelta(dv, c.format))); }
+              tr.append(el('td', { class: 'ig-num' }, c.bar ? el('span', { class: 'ig-inline-bar' }, kids) : kids));
+            }
+          });
+          body.append(tr);
+        });
+        tbl.append(body);
+        this.cnt.textContent = (st.all || rows.length <= top ? 'All ' + rows.length : 'Top ' + top + ' of ' + rows.length) + ' ' + N.items + ' in view' + (filtered() ? ' (' + selName() + ')' : '');
+        this.more.hidden = rows.length <= top;
+        this.more.textContent = st.all ? 'Show the top ' + top : 'Show all ' + rows.length + ' ' + N.items;
+      },
+    };
+  }
+
+  /* ---------------------------------------------------------------- sections */
+
+  const KINDS = { share: () => share, waffle, line, change, multiples, ranked };
+  const NEEDS_TABLE = { share: 1, waffle: 1, line: 1, change: 1, multiples: 1 };
+  const views = [];
+  function addFigure(parent, kind, chart) {
+    chart = chart || {};
+    if (!KINDS[kind]) { IG.errors.add('unknown section kind: ' + kind); return; }
+    if ((kind === 'line' || kind === 'change') && !SER) { IG.errors.add(kind + ' needs series data'); return; }
+    const fig = el('section', { class: 'nv-fig' + (kind === 'change' ? ' nv-mid' : '') });
+    const head = el('div', { class: 'nv-fighead' }, chart.title || '');
+    let titleSpan = null;
+    if (kind === 'line' && chart.titleShowsFilter !== false) { titleSpan = el('span'); head.append(', ', titleSpan); }
+    fig.append(head);
+    if (chart.caption) fig.append(el('div', { class: 'nv-figsub' }, chart.caption));
+    const host = el('div', { class: 'ig-chart-host' });
+    if (NEEDS_TABLE[kind]) host.dataset.ig = 'chart';
+    fig.append(host);
+    let table = null;
+    if (NEEDS_TABLE[kind]) fig.append(table = el('details', { class: 'ig-table-view', 'data-ig': 'table-view' }, el('summary', {}, 'Show these numbers as a table')));
+    if (chart.note) fig.append(el('p', { class: 'nv-note' }, chart.note));
+    parent.append(fig);
+    const v = kind === 'share' ? Object.create(share) : KINDS[kind](chart);
+    v.build({ host, table, titleSpan });
+    v.fig = Object.assign(v.fig || {}, { titleSpan });
+    views.push(v);
+  }
+  function addText(parent, kicker, heading, text) {
+    if (!kicker && !heading && !(text || []).length) return;
+    const col = el('div', { class: 'nv-col' });
+    if (kicker) col.append(el('p', { class: 'nv-kick' }, kicker));
+    if (heading) col.append(el('h2', {}, heading));
+    if ((text || []).length) col.append(el('div', { class: 'nv-prose' }, text.map(para)));
+    parent.append(col);
+  }
+  (D.sections || []).forEach((sec, i) => {
+    const s = el('section', { class: 'nv-sec', id: 'section-' + (i + 1), 'aria-label': sec.heading || '' });
+    $('sections').append(s);
+    addText(s, sec.kicker, sec.heading, sec.text);
+    addFigure(s, sec.kind, sec.chart);
+    if (sec.second) {
+      addText(s, null, null, sec.second.text);
+      addFigure(s, sec.second.kind, sec.second.chart);
+    }
+  });
+  /* every chart host needs a table view; report a miss where shoot.py will see it */
+  const nc = document.querySelectorAll('[data-ig="chart"]').length, nt = document.querySelectorAll('[data-ig="table-view"]').length;
+  if (nc > nt) IG.errors.add(nc + ' charts but ' + nt + ' table views');
+
+  /* ---------------------------------------------------------------- record panel */
+
+  const panel = IG.panel({ label: cap(N.item) + ' record', onClose: () => IG.state.set('pick', '') });
+  function kv(rows) { return el('table', { class: 'ig-kv' }, rows.map((r) => el('tr', {}, [el('th', {}, r[0]), el('td', {}, r[1])]))); }
+  function openRecord(s) {
+    const R = D.record || {}, fields = R.fields || [];
+    panel.open((b) => {
+      b.append(el('p', { class: 'nv-rec-meta' }, [swatch(s.group), ' ', [gName(s.group), s.category !== undefined ? cName(s.category) : null, s.detail].filter(Boolean).join(' · ')]));
+      if (SER && (s.series || []).length) {
+        b.append(el('h4', {}, SER.label || MEAS.label));
+        const W = 376, H = 96, ml = 4, mr = 4, mt = 8, mb = 18, v = s.series, mx = Math.max(1e-9, ...v);
+        const x = (i) => ml + i / Math.max(1, v.length - 1) * (W - ml - mr), y = (t) => mt + (H - mt - mb) - t / mx * (H - mt - mb);
+        const svg = sv('svg', { class: 'ig-chart', width: '100%', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': (SER.label || MEAS.label) + ' for ' + s.name }, b);
+        sv('line', { class: 'ig-axis-line', x1: ml, x2: W - mr, y1: y(0), y2: y(0) }, svg);
+        (SER.events || []).forEach((e) => sv('line', { class: 'ig-grid', x1: x(e.index), x2: x(e.index), y1: mt, y2: y(0) }, svg));
+        sv('path', { d: 'M' + v.map((t, i) => x(i).toFixed(1) + ',' + y(t).toFixed(1)).join('L'), fill: 'none', style: 'stroke:' + gColor(s.group), 'stroke-width': 2, 'stroke-linejoin': 'round' }, svg);
+        const pk = v.indexOf(Math.max(...v));
+        sv('circle', { cx: x(pk), cy: y(v[pk]), r: 4, style: 'fill:' + gColor(s.group) + ';stroke:var(--ig-sheet);stroke-width:2' }, svg);
+        sv('text', { class: 'ig-tick ig-halo', x: Math.min(W - 80, x(pk) + 6), y: y(v[pk]) + 4, text: 'peak ' + fmt(v[pk], MEAS.format) }, svg);
+        sv('text', { class: 'ig-tick', x: ml, y: H - 3, text: IG.fmt.date(SER.dates[0], 'month') }, svg);
+        sv('text', { class: 'ig-tick', x: W - mr, y: H - 3, 'text-anchor': 'end', text: IG.fmt.date(SER.dates[SER.dates.length - 1], 'month') }, svg);
+        if ((SER.events || []).length) b.append(el('p', { class: 'nv-note' }, 'Thin vertical lines mark the events: ' + SER.events.map((e) => e.short).join(', ') + '.'));
+      }
+      const meas = [[MEAS.label, mval(s)], ['Share of the total', IG.fmt.pct(TOTAL ? s.value / TOTAL : 0, 1)], ['Rank', IG.fmt.ord(RANK[s.id]) + ' of ' + ITEMS.length]]
+        .concat(fields.filter((f) => !f.judged && metric(s, f.key) !== undefined).map((f) => [f.label, fmt(metric(s, f.key), f.format)]));
+      b.append(el('h4', {}, 'Measured'), kv(meas));
+      const judged = fields.filter((f) => f.judged && metric(s, f.key) !== undefined);
+      if (judged.length) b.append(el('h4', {}, 'Judged'), kv(judged.map((f) => [f.label, fmt(metric(s, f.key), f.format)])));
+      const C = R.compare;
+      if (C && s.compare) {
+        b.append(el('h4', {}, C.title || 'Before and after'));
+        const t = el('table', { class: 'ig-kv nv-kv' }, el('thead', {}, el('tr', {}, [el('th', {}, ''), el('th', {}, C.before || 'Before'), el('th', {}, C.after || 'After'), el('th', {}, 'Change')])));
+        (C.fields || []).forEach((f) => {
+          const pair = s.compare[f.key];
+          if (!pair) return;
+          const [a, c] = pair;
+          const ch = f.change === 'pct' ? spct(a ? c / a - 1 : 0) : fmtDelta(c - a, f.format);
+          t.append(el('tr', {}, [el('th', {}, f.label), el('td', {}, fmt(a, f.format)), el('td', {}, fmt(c, f.format)), el('td', { class: 'nv-m' }, ch)]));
+        });
+        b.append(t);
+      }
+      b.append(el('div', { class: 'ig-acts' }, el('button', { type: 'button', class: 'ig-linkbtn', onclick: () => IG.state.set({ group: s.group, pick: '' }) }, 'Filter the page to ' + gName(s.group))));
+    }, { kicker: cap(N.item) + ' record, ' + IG.fmt.ord(RANK[s.id]) + ' of ' + ITEMS.length + ' by ' + (N.measure || MEAS.label.toLowerCase()), title: s.name });
+  }
+
+  /* ---------------------------------------------------------------- render */
+
+  function render() {
+    renderShowing();
+    views.forEach((v) => v.render());
+    const p = ITEM[S().pick];
+    if (p) openRecord(p); else panel.close();
+  }
+  IG.state.subscribe(render);
+  IG.redraw(() => views.forEach((v) => v.render()));
+  render();
+})();
+</script>
+<script>/*@extra-js*/</script>
+</body>
+</html>

@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "timeseries template data",
+  "description": "Data whose main axis is time: equally spaced periods (days, weeks or months), one or more measures, and groupings of series in a fixed color order. The page computes tiles, tables and the 'what changed' heading from these series; the build script supplies the headline, dek, section headings and chart notes.",
+  "type": "object",
+  "required": ["meta", "time", "measures", "groupings", "labels"],
+  "properties": {
+    "meta": {
+      "type": "object",
+      "description": "Page words. Tiles are not listed here: the page computes them live for the selected range (highest, lowest, total and change of the tile measure).",
+      "required": ["title", "dek", "simulated"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "description": "Headline: a declarative takeaway with a number, one clause, two at most."},
+        "dek": {"type": "string", "minLength": 1, "description": "Two to four short sentences under the headline."},
+        "simulated": {"type": "boolean", "description": "True when any of the data is made up; shows the dummy-data note at the top and in the footer."},
+        "simulatedNote": {"type": "string", "description": "Replaces the default dummy-data note text."},
+        "source": {"type": "string", "description": "Where the numbers come from. Shown in the byline and footer."},
+        "period": {"type": "string", "description": "What time the data covers, in words. Shown in the byline."},
+        "byline": {"type": "string", "description": "Replaces the byline built from source and period."},
+        "footer": {"type": "string", "description": "Extra footer sentence, such as what is made up."},
+        "locale": {"type": "string", "description": "BCP 47 locale for numbers and dates. Default en-US."},
+        "limits": {"type": "array", "items": {"type": "string"}, "description": "One plain sentence per limit. The first is shown first; the template's method notes follow it, then the rest."}
+      }
+    },
+    "time": {
+      "type": "object",
+      "description": "The time axis.",
+      "required": ["unit", "periods"],
+      "properties": {
+        "unit": {"enum": ["day", "week", "month"], "description": "Length of one period. Drives date labels, the words on the page (week of, a week, weeks), % change from the previous period, and default windows."},
+        "periods": {"type": "array", "minItems": 6, "items": {"type": "string", "pattern": "^\\d{4}-\\d{2}(-\\d{2})?$"}, "description": "ISO start date of each period, in order and evenly spaced. Every values array has one entry per period. Events, bands, notes and presets refer to these exact strings."},
+        "rolling": {"type": "integer", "minimum": 2, "maximum": 30, "description": "Rolling-average window in periods. Default 7 for days, 4 for weeks, 3 for months."},
+        "endWindow": {"type": "integer", "minimum": 1, "maximum": 30, "description": "How many periods at each end of the range are averaged for start and end values. Default as for rolling."}
+      }
+    },
+    "measures": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "description": "What the lines can show; the measure switcher lists them in this order and the first is the default. Names come from labels.measure.",
+      "items": {
+        "type": "object",
+        "required": ["id", "noun", "unit"],
+        "properties": {
+          "id": {"type": "string", "description": "Key into each series' values and into labels.measure."},
+          "noun": {"type": "string", "description": "Plural noun in lowercase, as in '9,205 trips'."},
+          "unit": {"type": "string", "description": "Value with its unit and period, as in 'trips a week'. Used for the y values, tables and the Showing line."},
+          "dp": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Decimal places. Default 0."},
+          "sum": {"type": "boolean", "description": "False for ratios and averages that cannot be added across series. The first measure that can be summed drives the tiles, the brush overview and the panel totals."},
+          "high": {"type": "string", "description": "Word for the highest period, such as 'Busiest'. Default 'Highest'."},
+          "low": {"type": "string", "description": "Word for the lowest period, such as 'Quietest'. Default 'Lowest'."},
+          "judged": {"type": "boolean", "description": "True when the values are ratings or judgments rather than measurements; notes then say Judged instead of Measured."},
+          "note": {"type": "string", "description": "One sentence on how the measure is computed, shown under the main chart when it is selected."}
+        }
+      }
+    },
+    "groupings": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 6,
+      "description": "Ways to split the whole into lines; the 'Lines by' selector lists them in order and the first is the default. Each grouping's series should together cover the whole once, because tiles sum the lines in view.",
+      "items": {
+        "type": "object",
+        "required": ["id", "singular", "plural", "series"],
+        "properties": {
+          "id": {"type": "string", "description": "Grouping id. labels.grouping[id] is its name and labels[id] maps its series ids to names."},
+          "singular": {"type": "string", "description": "Lowercase noun for one series, as in 'region'."},
+          "plural": {"type": "string", "description": "Lowercase plural, as in 'regions'."},
+          "series": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "description": "Lines in a fixed order. Color follows this order (slot 1, 2, ...), never rank, and stays with the series when others are hidden.",
+            "items": {
+              "type": "object",
+              "required": ["id", "values"],
+              "properties": {
+                "id": {"type": "string", "description": "Series id, unique within the grouping."},
+                "sub": {"type": "string", "description": "Short muted description under the name in the table and panel."},
+                "slot": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Color slot override, 1 to 8."},
+                "members": {"type": "array", "items": {"type": "string"}, "description": "Ids of members.items in this series, listed in the pinned panel."},
+                "values": {"type": "object", "description": "Measure id to an array of numbers or nulls, one per period."}
+              }
+            }
+          },
+          "notes": {
+            "type": "array",
+            "maxItems": 3,
+            "description": "One or two chart notes shown when this grouping is selected, each with a leader line to a point on a line.",
+            "items": {
+              "type": "object",
+              "required": ["series", "date", "text"],
+              "properties": {
+                "series": {"type": "string", "description": "Series id the note points at."},
+                "date": {"type": "string", "description": "Period the note points at; one of time.periods."},
+                "pos": {"enum": ["above", "below"], "description": "Preferred side. Default above."},
+                "text": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string"}, "description": "Short lines; the first is bold."}
+              }
+            }
+          }
+        }
+      }
+    },
+    "members": {
+      "type": "object",
+      "description": "Optional parts that make up the series (stores, teams, products). The pinned panel lists a series' members with their totals of the tile measure.",
+      "required": ["items"],
+      "properties": {
+        "singular": {"type": "string", "description": "Lowercase noun for one member. Default 'member'."},
+        "plural": {"type": "string", "description": "Lowercase plural. Default 'members'."},
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "values"],
+            "properties": {
+              "id": {"type": "string", "description": "Member id; labels.member[id] is its name."},
+              "attrs": {"type": "object", "description": "Grouping id to the member's plain category name in that grouping. The panel shows the ones that differ from the current grouping."},
+              "note": {"type": "string", "description": "Short muted note, such as 'opened 2026'."},
+              "values": {"type": "array", "description": "Tile-measure values, one per period, nulls allowed."}
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "description": "Dated events drawn as thin vertical lines with a short label; hover shows the full label.",
+      "items": {
+        "type": "object",
+        "required": ["date", "short", "label"],
+        "properties": {
+          "date": {"type": "string", "description": "One of time.periods."},
+          "short": {"type": "string", "description": "Two or three words drawn on the chart."},
+          "label": {"type": "string", "description": "Full sentence shown on hover."}
+        }
+      }
+    },
+    "bands": {
+      "type": "array",
+      "description": "Shaded periods such as a closure or a campaign, drawn on the chart, the brush and under the heat strip.",
+      "items": {
+        "type": "object",
+        "required": ["from", "to", "label"],
+        "properties": {
+          "from": {"type": "string", "description": "First period, one of time.periods."},
+          "to": {"type": "string", "description": "Last period, inclusive."},
+          "label": {"type": "string", "description": "Plain name, shown in the legend."}
+        }
+      }
+    },
+    "presets": {
+      "type": "array",
+      "maxItems": 8,
+      "description": "Range buttons above the chart. When missing, the page offers all periods and the last 30 days, 13 weeks or 12 months.",
+      "items": {
+        "type": "object",
+        "required": ["id", "label", "from", "to"],
+        "properties": {
+          "id": {"type": "string", "description": "Short id."},
+          "label": {"type": "string", "description": "Button text."},
+          "from": {"type": "string", "description": "First period, one of time.periods."},
+          "to": {"type": "string", "description": "Last period, inclusive."}
+        }
+      }
+    },
+    "sections": {
+      "type": "object",
+      "description": "Section headings, each a takeaway, and optional ledes. The 'what changed' heading is computed by the page.",
+      "properties": {
+        "main": {"type": "object", "properties": {"title": {"type": "string", "description": "Heading over the line chart."}, "lede": {"type": "string", "description": "How to read the chart. A generic lede is used when missing."}}},
+        "heat": {"type": "object", "properties": {"title": {"type": "string", "description": "Heading over the heat strip."}, "lede": {"type": "string", "description": "How to read the strip. A generic lede is used when missing."}}}
+      }
+    },
+    "labels": {
+      "type": "object",
+      "description": "Id to plain-name maps: 'grouping' (grouping names), 'measure' (measure names), 'member' (member names), and one map per grouping id (its series names).",
+      "required": ["grouping", "measure"],
+      "properties": {
+        "grouping": {"type": "object", "description": "Grouping id to name, as in 'Region'."},
+        "measure": {"type": "object", "description": "Measure id to name, as in 'Orders'."},
+        "member": {"type": "object", "description": "Member id to name."}
+      }
+    }
+  }
+}

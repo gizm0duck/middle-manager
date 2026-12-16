@@ -1,0 +1,251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Narrative template data",
+  "description": "One argument in ordered sections. Items (the things counted) belong to a colored group and a plain category; every section's chart is computed from the items in the browser.",
+  "type": "object",
+  "required": ["meta", "names", "labels", "items", "sections"],
+  "properties": {
+    "meta": {
+      "type": "object",
+      "description": "Page header and footer text.",
+      "required": ["title", "dek", "simulated", "tiles", "source", "period", "limits"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "description": "Headline: a declarative takeaway with a real number. One clause, two at most."},
+        "dek": {"type": "string", "minLength": 1, "description": "Two to four short sentences under the headline."},
+        "simulated": {"type": "boolean", "description": "True when the data is made up; shows the dummy-data note at the top and in the footer."},
+        "simulatedNote": {"type": "string", "description": "Optional replacement for the default dummy-data note."},
+        "source": {"type": "string", "description": "Where the numbers come from. Shown in the byline and footer."},
+        "period": {"type": "string", "description": "What time the numbers cover. Shown in the byline and footer."},
+        "currency": {"type": "string", "description": "ISO currency code for money formats. Defaults to USD."},
+        "locale": {"type": "string", "description": "Number and date locale. Defaults to en-US."},
+        "tiles": {
+          "type": "array", "minItems": 3, "maxItems": 6,
+          "description": "Fact tiles under the dek. Each number must also appear in a chart or table below.",
+          "items": {
+            "type": "object", "required": ["value", "label"],
+            "properties": {
+              "value": {"type": "string", "description": "The big number, already formatted."},
+              "label": {"type": "string", "description": "What the number is."},
+              "detail": {"type": "string", "description": "What it is compared against."}
+            }
+          }
+        },
+        "method": {"type": "array", "items": {"type": "string"}, "description": "Optional 'How this was made' bullets, one plain sentence or two each."},
+        "limits": {"type": "array", "items": {"type": "string"}, "description": "Limits bullets: exclusions, what is judged, what the comparison can't show."}
+      }
+    },
+    "names": {
+      "type": "object",
+      "description": "Plain nouns the template uses in counts, filters and buttons, all lower case.",
+      "required": ["item", "items", "group", "groups", "category", "categories", "measure"],
+      "properties": {
+        "item": {"type": "string", "description": "One item, such as 'store'."},
+        "items": {"type": "string", "description": "Plural, such as 'stores'."},
+        "group": {"type": "string", "description": "The colored dimension, such as 'region'."},
+        "groups": {"type": "string", "description": "Plural, such as 'regions'."},
+        "category": {"type": "string", "description": "The plain dimension, such as 'store format'."},
+        "categories": {"type": "string", "description": "Plural, such as 'store formats'."},
+        "measure": {"type": "string", "description": "What item.value counts, plural, such as 'orders'."}
+      }
+    },
+    "labels": {
+      "type": "object",
+      "description": "Id to plain-name maps. The order of labels.group sets each group's fixed color slot (at most 8 groups).",
+      "required": ["group"],
+      "properties": {
+        "group": {"type": "object", "description": "Group id to plain name, in color order.", "additionalProperties": {"type": "string"}},
+        "category": {"type": "object", "description": "Category id to plain name, in display order.", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "groupInfo": {
+      "type": "object",
+      "description": "Optional extras per group id.",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "detail": {"type": "string", "description": "Short description shown in tooltips."},
+          "tag": {"type": "string", "description": "Short tag shown after the name in the change chart and item lists, such as 'trial'."}
+        }
+      }
+    },
+    "measure": {
+      "type": "object",
+      "description": "How item.value is labeled and formatted.",
+      "properties": {
+        "label": {"type": "string", "description": "Column and axis label, such as 'Orders'."},
+        "format": {"$ref": "#/$defs/format"}
+      }
+    },
+    "series": {
+      "type": "object",
+      "description": "Time series shared by every item. Needed by the line and change kinds and the record sparkline.",
+      "required": ["dates"],
+      "properties": {
+        "label": {"type": "string", "description": "Chart and sparkline title, such as 'Orders each week'."},
+        "step": {"enum": ["day", "week", "month"], "description": "Spacing of the dates; 'week' makes tooltips read 'Week of ...'."},
+        "dates": {"type": "array", "minItems": 2, "items": {"type": "string", "pattern": "^\\d{4}-\\d{2}(-\\d{2})?$"}, "description": "ISO dates, one per point."},
+        "events": {
+          "type": "array", "description": "Dated notes drawn on the line chart with leader lines. Keep to four or fewer.",
+          "items": {
+            "type": "object", "required": ["index", "short", "label"],
+            "properties": {
+              "index": {"type": "integer", "minimum": 0, "description": "Index into dates."},
+              "short": {"type": "string", "description": "Two or three words drawn on the chart."},
+              "label": {"type": "string", "description": "Full sentence listed under the chart."}
+            }
+          }
+        },
+        "windows": {
+          "type": "array", "maxItems": 2, "description": "Bracketed spans under the line chart; the first two are the change kind's default before and after windows.",
+          "items": {"$ref": "#/$defs/window"}
+        }
+      }
+    },
+    "items": {
+      "type": "array", "minItems": 2,
+      "description": "The things counted. Every chart sums or lists these.",
+      "items": {
+        "type": "object", "required": ["id", "name", "group", "value"],
+        "properties": {
+          "id": {"type": "string", "description": "Stable id, never shown."},
+          "name": {"type": "string", "minLength": 1, "description": "Plain name shown everywhere."},
+          "group": {"type": "string", "description": "Key of labels.group."},
+          "category": {"type": "string", "description": "Key of labels.category."},
+          "value": {"type": "number", "description": "The headline measure for the period; the page ranks and sums by it."},
+          "detail": {"type": "string", "description": "Short extra facts for the tooltip and record, such as '23 docks, opened 2022'."},
+          "series": {"type": "array", "items": {"type": "number"}, "description": "One value per series.dates entry."},
+          "flags": {"type": "object", "additionalProperties": {"type": "boolean"}, "description": "Yes or no facts that the waffle kind can fill by."},
+          "metrics": {"type": "object", "additionalProperties": {"type": ["number", "null"]}, "description": "Extra numbers for the ranked table and the record."},
+          "compare": {"type": "object", "additionalProperties": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}, "description": "Before and after pairs for the record's comparison table, keyed like record.compare.fields."}
+        }
+      }
+    },
+    "record": {
+      "type": "object",
+      "description": "What the side panel shows when an item is clicked.",
+      "properties": {
+        "fields": {
+          "type": "array", "description": "Rows from item.metrics. Judged ones go in their own block.",
+          "items": {
+            "type": "object", "required": ["key", "label"],
+            "properties": {
+              "key": {"type": "string", "description": "Key in item.metrics."},
+              "label": {"type": "string", "description": "Plain row label with its unit."},
+              "format": {"$ref": "#/$defs/format"},
+              "judged": {"type": "boolean", "description": "True for ratings and grades."}
+            }
+          }
+        },
+        "compare": {
+          "type": "object", "description": "Optional before and after table.",
+          "properties": {
+            "title": {"type": "string", "description": "Block heading."},
+            "before": {"type": "string", "description": "Column heading for the first value."},
+            "after": {"type": "string", "description": "Column heading for the second value."},
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object", "required": ["key", "label"],
+                "properties": {
+                  "key": {"type": "string", "description": "Key in item.compare."},
+                  "label": {"type": "string", "description": "Row label."},
+                  "format": {"$ref": "#/$defs/format"},
+                  "change": {"enum": ["pct", "diff"], "description": "pct shows the relative change; diff the difference in the row's format."}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sections": {
+      "type": "array", "minItems": 1, "maxItems": 8,
+      "description": "The argument, in reading order.",
+      "items": {
+        "type": "object", "required": ["heading", "kind"],
+        "properties": {
+          "kicker": {"type": "string", "description": "Optional short line above the heading, such as 'Question 2: Which stores do the work?'. Sentence case."},
+          "heading": {"type": "string", "minLength": 1, "description": "The section's takeaway, in sentence case, with a number where possible."},
+          "text": {"type": "array", "items": {"type": "string"}, "description": "One to three short paragraphs. Wrap one phrase in **double asterisks** to bold it."},
+          "kind": {"$ref": "#/$defs/kind"},
+          "chart": {"$ref": "#/$defs/chart"},
+          "second": {
+            "type": "object", "required": ["kind"],
+            "description": "Optional second chart, with its own lead-in text.",
+            "properties": {
+              "text": {"type": "array", "items": {"type": "string"}, "description": "Paragraphs between the two charts."},
+              "kind": {"$ref": "#/$defs/kind"},
+              "chart": {"$ref": "#/$defs/chart"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "format": {"enum": ["int", "dec1", "dec2", "pct", "pct1", "money", "money2", "compact"], "description": "Number format. pct and pct1 take fractions (0.41 shows 41%)."},
+    "kind": {"enum": ["share", "waffle", "line", "change", "multiples", "ranked"], "description": "share: one bar split by group. waffle: one square per item, grouped by category, filled by a flag. line: series total for the items in view, with events. change: change between two windows, by group. multiples: one small profile per category. ranked: sortable table of items."},
+    "window": {
+      "type": "object", "required": ["from", "to", "label"],
+      "properties": {
+        "from": {"type": "integer", "minimum": 0, "description": "First index into series.dates, inclusive."},
+        "to": {"type": "integer", "minimum": 0, "description": "Last index, inclusive."},
+        "label": {"type": "string", "description": "Name of the window, such as 'Before the trial'."},
+        "short": {"type": "string", "description": "Shorter name for narrow screens."}
+      }
+    },
+    "chart": {
+      "type": "object",
+      "description": "Options for the section's chart. title and caption apply to every kind; the rest belong to one kind.",
+      "properties": {
+        "title": {"type": "string", "description": "Figure title in sans, saying what is drawn. The line kind appends the current filter."},
+        "caption": {"type": "string", "description": "One line on how to read it and what clicking does."},
+        "note": {"type": "string", "description": "Small note under the figure."},
+        "modes": {
+          "type": "array", "description": "waffle: fill switches, first is the default.",
+          "items": {
+            "type": "object", "required": ["flag", "label"],
+            "properties": {
+              "flag": {"type": "string", "description": "Key in item.flags."},
+              "label": {"type": "string", "description": "Button text."},
+              "yes": {"type": "string", "description": "Legend text for filled squares."},
+              "no": {"type": "string", "description": "Legend text for the rest."}
+            }
+          }
+        },
+        "before": {"$ref": "#/$defs/window"},
+        "after": {"$ref": "#/$defs/window"},
+        "sets": {
+          "type": "array", "description": "change: summary rows drawn first, each the sum of some groups.",
+          "items": {
+            "type": "object", "required": ["name", "groups"],
+            "properties": {
+              "name": {"type": "string", "description": "Row name, such as 'Trial regions'."},
+              "groups": {"type": "array", "items": {"type": "string"}, "description": "Group ids in the set."}
+            }
+          }
+        },
+        "profiles": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "number"}}, "description": "multiples: category id to its profile values, all on one shared scale."},
+        "x": {"type": "array", "items": {"type": "string"}, "description": "multiples: name of each profile point, for tooltips and the table."},
+        "xTitle": {"type": "string", "description": "multiples: table header for the points, such as 'Hour starting'."},
+        "ticks": {"type": "array", "items": {"type": "object", "required": ["index", "label"], "properties": {"index": {"type": "integer"}, "label": {"type": "string"}}}, "description": "multiples: x-axis tick labels."},
+        "format": {"$ref": "#/$defs/format"},
+        "columns": {
+          "type": "array", "description": "ranked: number columns after name, group and category. key 'value' is item.value.",
+          "items": {
+            "type": "object", "required": ["key", "label"],
+            "properties": {
+              "key": {"type": "string", "description": "'value' or a key in item.metrics."},
+              "label": {"type": "string", "description": "Short header."},
+              "format": {"$ref": "#/$defs/format"},
+              "bar": {"type": "boolean", "description": "Draw an inline bar."},
+              "judged": {"type": "boolean", "description": "Marks the header 'judged'."},
+              "delta": {"type": "string", "description": "Key in item.metrics with a change shown muted beside the value."}
+            }
+          }
+        },
+        "top": {"type": "integer", "minimum": 1, "description": "ranked: rows shown before 'Show all'. Default 15."}
+      }
+    }
+  }
+}

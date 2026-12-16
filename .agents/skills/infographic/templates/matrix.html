@@ -1,0 +1,881 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infographic</title>
+<!--
+  matrix: every entity scored on every metric. A heat grid (rows are entities grouped by a group, columns are
+  metrics, measured columns first and judged columns after them), a switcher that sorts and colors the grid by one
+  view, a 0 to 1 blended score that lists the metrics it includes, a detail card for the selected entity, up to four
+  small linked panels, and tables for every chart. Full field docs: matrix.schema.json beside this file.
+
+  {
+    "meta": {"title": "...", "dek": "...", "simulated": true, "source": "...", "period": "...", "kicker": "...",
+             "tiles": [{"value": "35%", "label": "...", "detail": "..."}], "limits": ["..."]},
+    "noun": {"one": "store", "many": "stores"}, "group_noun": {"one": "region", "many": "regions"},
+    "category_noun": {"one": "format", "many": "formats"},
+    "labels": {"group": {"north": "North"}, "category": {"mall": "Mall"}},
+    "metrics": [{"key": "sales", "label": "Sales", "name": "Sales a week", "unit": "a week", "better": "higher",
+                 "kind": "measured", "in_blend": true, "format": {"style": "integer"}}],
+    "views": [{"id": "sales", "label": "Volume", "metrics": ["sales"]}, {"id": "blend", "label": "Blended"}],
+    "groups": [{"id": "north", "values": {"sales": 1200}}],
+    "entities": [{"id": "e1", "name": "Elm Street", "group": "north", "category": "mall", "values": {"sales": 410}}],
+    "grid": {"title": "...", "caption": "..."},
+    "annotations": [{"entity": "e1", "metric": "sales", "text": "...", "detail": "..."}],
+    "panels": [{"type": "group-dots", "metric": "sales", "title": "...", "caption": "..."}],
+    "series": {"title": "...", "caption": "...", "unit": "...", "labels": ["..."], "ticks": [], "events": [], "spans": []}
+  }
+
+  URL hash state (IG.state): view=<view id>, focus=<group id>, sel=<entity id>.
+-->
+<style data-ig="lib">/*@house*/</style>
+<style>
+  .mx-topbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    font-size: 13px; color: var(--ig-muted); margin: 0 0 14px; }
+  .mx-header { max-width: 980px; }
+  .mx-keyrow { border-top: 1px solid var(--ig-ink); border-bottom: 1px solid var(--ig-rule); padding: 9px 0; margin: 18px 0 0; }
+  .mx-keyrow .ig-chips-lab { min-width: 0; margin-right: 4px; }
+  .mx-keyrow .ig-chip small { font-weight: 400; color: var(--ig-muted); margin-left: 4px; font-variant-numeric: tabular-nums; }
+  .mx-keyrow .ig-chip[aria-pressed="true"] small { color: var(--ig-sheet); opacity: 0.8; }
+  .mx-status { display: flex; justify-content: space-between; gap: 6px 14px; flex-wrap: wrap; font-size: 13px;
+    color: var(--ig-muted); padding: 7px 0 0; margin-bottom: 26px; }
+  .mx-ttl { font: 700 18px/1.3 var(--ig-sans); color: var(--ig-ink); margin: 0 0 4px; max-width: 70ch; }
+  .mx-hero { display: grid; grid-template-columns: minmax(0, 1fr) 284px; gap: 26px; align-items: start; }
+  .mx-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 6px 0 10px; font-size: 13px; color: var(--ig-muted); }
+  .mx-legends { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 0 0 8px; }
+  .mx-gridwrap { border-top: 1px solid var(--ig-rule); padding-top: 4px; }
+  .mx-grid { display: block; }
+  .mx-grid text, .mx-panel svg text, .mx-card svg text { font-family: var(--ig-sans); }
+  .mx-kind { font-size: 11px; font-weight: 700; fill: var(--ig-muted); }
+  .mx-kindl { stroke: var(--ig-rule-2); stroke-width: 1; }
+  .mx-colhd { font-size: 11px; font-weight: 650; fill: var(--ig-ink); }
+  .mx-colhd.mx-on { font-weight: 800; }
+  .mx-colu { font-size: 10px; fill: var(--ig-muted); }
+  .mx-grp { font-size: 12.5px; font-weight: 700; fill: var(--ig-ink); cursor: pointer; }
+  .mx-grpn { font-size: 10.5px; fill: var(--ig-muted); }
+  .mx-rnm { font-size: 11.5px; fill: var(--ig-ink); }
+  .mx-rty { font-size: 10px; fill: var(--ig-faint); }
+  .mx-mean { font-size: 11px; fill: var(--ig-muted); font-style: italic; }
+  .mx-av { font-size: 11px; font-weight: 700; fill: var(--ig-ink); font-variant-numeric: tabular-nums; }
+  .mx-row { cursor: pointer; }
+  .mx-row:hover .mx-rbg, .mx-row:focus .mx-rbg { fill: var(--ig-sunk); }
+  .mx-row:focus { outline: none; }
+  .mx-anno { font-size: 11.5px; font-weight: 700; fill: var(--ig-ink); }
+  .mx-anno2 { font-size: 11px; fill: var(--ig-muted); }
+  .mx-lead { stroke: var(--ig-ink); stroke-width: 1; fill: none; }
+  .mx-clickable { cursor: pointer; }
+  [data-group] { transition: opacity 0.15s; }
+
+  .mx-card { position: sticky; top: 14px; border-top: 3px solid var(--ig-ink); padding-top: 12px; font-size: 13px; }
+  .mx-card h3 { font: 700 21px/1.2 var(--ig-serif); color: var(--ig-ink); margin: 0 0 3px; }
+  .mx-card .mx-meta { font-size: 12px; color: var(--ig-muted); margin-bottom: 8px; }
+  .mx-say { font: 14.5px/1.5 var(--ig-serif); color: var(--ig-ink-2); margin: 6px 0 12px; }
+  .mx-bars { display: grid; grid-template-columns: 92px minmax(0, 1fr) 58px 36px; gap: 4px 8px; align-items: center; font-size: 12.5px; }
+  .mx-bars .mx-hd { font-size: 10.5px; line-height: 1.3; color: var(--ig-muted); }
+  .mx-bars .mx-hd.mx-r { text-align: right; }
+  .mx-bars .mx-kh { grid-column: 1 / -1; font-size: 11px; font-weight: 700; color: var(--ig-muted); border-bottom: 1px solid var(--ig-rule); margin-top: 6px; padding-bottom: 1px; }
+  .mx-bars .mx-nm { color: var(--ig-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mx-bars .mx-nm small { display: block; font-size: 10.5px; color: var(--ig-faint); line-height: 1.1; }
+  .mx-bars svg { width: 100%; height: 16px; display: block; overflow: visible; }
+  .mx-bars .mx-v { text-align: right; font-weight: 700; color: var(--ig-ink); font-variant-numeric: tabular-nums; }
+  .mx-bars .mx-rk { text-align: right; color: var(--ig-muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .mx-spark h4 { font-size: 13px; color: var(--ig-ink); margin: 16px 0 2px; }
+  .mx-spark .ig-caption { font-size: 12px; margin: 0 0 4px; }
+  .mx-spark svg { width: 100%; display: block; overflow: visible; }
+  .mx-evkey { list-style: none; padding: 0; margin: 4px 0 0; font-size: 11.5px; color: var(--ig-muted); }
+  .mx-evkey li { margin: 1px 0; }
+  .mx-evkey b { display: inline-block; width: 14px; }
+
+  .mx-panels-sec { margin-top: 44px; border-top: 1px solid var(--ig-ink); padding-top: 14px; }
+  .mx-panels { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 28px; }
+  .mx-panels.mx-n3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .mx-panels.mx-n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mx-panels.mx-n1 { grid-template-columns: minmax(0, 1fr); }
+  .mx-panel { min-width: 0; }
+  .mx-panel .mx-ttl { font-size: 15.5px; }
+  .mx-panel .ig-caption { min-height: 54px; }
+  .mx-panel .ig-caption.mx-note { min-height: 0; }
+  .mx-panel svg { width: 100%; max-width: 380px; display: block; overflow: visible; }
+  .mx-ax { font-size: 10.5px; fill: var(--ig-muted); font-variant-numeric: tabular-nums; }
+  .mx-axl { stroke: var(--ig-rule); stroke-width: 1; }
+  .mx-base { stroke: var(--ig-rule-2); stroke-width: 1; }
+  .mx-pl { font-size: 12px; fill: var(--ig-ink); }
+  .mx-pv { font-size: 11.5px; font-weight: 700; fill: var(--ig-ink); font-variant-numeric: tabular-nums; }
+  .mx-hit { fill: transparent; cursor: pointer; }
+  .mx-tv { margin: 14px 0 0; }
+
+  .mx-foot { margin-top: 44px; border-top: 1px solid var(--ig-rule-2); padding-top: 12px; display: grid;
+    grid-template-columns: 1fr 1fr; gap: 32px; font-size: 13.5px; color: var(--ig-muted); }
+  .mx-foot > div > b { display: block; margin-bottom: 4px; font-size: 14px; }
+  .mx-foot p { margin: 0 0 8px; max-width: 72ch; }
+  .mx-foot .ig-limits { font-size: 13.5px; }
+
+  @media (max-width: 1100px) {
+    .mx-hero { grid-template-columns: minmax(0, 1fr); }
+    .mx-card { position: static; }
+    .mx-panels, .mx-panels.mx-n3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    .mx-panels, .mx-panels.mx-n3, .mx-panels.mx-n2, .mx-foot { grid-template-columns: minmax(0, 1fr); }
+    .mx-panel .ig-caption { min-height: 0; }
+  }
+</style>
+<style>/*@extra-css*/</style>
+<style id="mx-focus-css"></style>
+<script data-ig="lib">/*@charts*/</script>
+</head>
+<body class="ig-page">
+<main class="ig-sheet">
+  <div class="mx-topbar">
+    <span id="kicker"></span>
+    <span class="ig-seg ig-theme" role="group" aria-label="Color theme"><button type="button" data-ig-theme="auto">Auto</button><button type="button" data-ig-theme="light">Light</button><button type="button" data-ig-theme="dark">Dark</button></span>
+  </div>
+  <header class="ig-header mx-header">
+    <h1 class="ig-headline" id="headline"></h1>
+    <p class="ig-dek" id="dek"></p>
+    <p><span class="ig-sim-note" data-ig="simulated-note"></span></p>
+  </header>
+  <div class="ig-tiles" id="tiles"></div>
+
+  <div class="ig-chips mx-keyrow" id="chips"></div>
+  <div class="mx-status"><span id="showing" aria-live="polite"></span><span id="hint"></span></div>
+
+  <div class="mx-hero">
+    <div>
+      <h2 class="mx-ttl" id="grid-title"></h2>
+      <p class="ig-caption" id="grid-caption"></p>
+      <div class="mx-switch"><span>Sort and color by</span><span class="ig-seg" id="views" role="group" aria-label="Sort and color by"></span></div>
+      <div class="mx-legends" id="legends"></div>
+      <div class="ig-heat-wrap mx-gridwrap" data-ig="chart" id="grid-host"></div>
+      <details class="mx-tv" data-ig="table-view" id="grid-table"><summary>Show these numbers as a table</summary></details>
+    </div>
+    <aside class="mx-card" id="card" aria-live="polite"></aside>
+  </div>
+
+  <section class="mx-panels-sec" id="panels-sec">
+    <div class="mx-panels" data-ig="chart" id="panels"></div>
+    <details class="mx-tv" data-ig="table-view" id="group-table"><summary>Show these numbers as a table</summary></details>
+    <details class="mx-tv" data-ig="table-view" id="cat-table" hidden><summary>Show these numbers as a table</summary></details>
+  </section>
+
+  <div class="mx-foot">
+    <div><b>How to read this</b><div id="howto"></div></div>
+    <div id="limits-box"><b>Limits</b><ul class="ig-limits" id="limits"></ul></div>
+  </div>
+  <footer class="ig-footer">
+    <p><b data-ig="simulated-note"></b> <span id="footer-source"></span></p>
+  </footer>
+</main>
+
+<script id="ig-data" type="application/json">/*@data*/</script>
+<script>
+(function () {
+  'use strict';
+  const D = IG.data(), M = D.meta || {};
+  const $ = (id) => document.getElementById(id);
+  const isNum = (v) => v !== null && v !== undefined && v !== '' && Number.isFinite(+v);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const cap = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
+  const list = (a) => (a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]);
+  const ord = IG.fmt.ord;
+  const noun = Object.assign({ one: 'item', many: 'items' }, D.noun || {});
+  const gnoun = Object.assign({ one: 'group', many: 'groups' }, D.group_noun || {});
+  const cnoun = Object.assign({ one: 'type', many: 'types' }, D.category_noun || {});
+  const nounN = (n) => IG.fmt.num(n) + ' ' + (n === 1 ? noun.one : noun.many);
+  const E = D.entities || [];
+  const N = E.length;
+  const byId = Object.fromEntries(E.map((e) => [e.id, e]));
+  const val = (e, k) => { const v = (e.values || {})[k]; return isNum(v) ? +v : null; };
+
+  /* ---------------------------------------------------------------- metrics: measured first, then judged */
+
+  function fmtWith(f, v) {
+    f = f || {};
+    if (!isNum(v)) return 'n/a';
+    const dp = f.dp !== undefined ? f.dp : f.style === 'integer' ? 0 : 1;
+    const pre = f.prefix || '', suf = f.suffix || '';
+    switch (f.style) {
+      case 'integer': return pre + IG.fmt.num(v, 0) + suf;
+      case 'percent': return pre + IG.fmt.num(v, dp) + '%' + suf;
+      case 'share': return pre + IG.fmt.pct(v, f.dp !== undefined ? f.dp : 0) + suf;
+      case 'money': return pre + IG.fmt.money(v, { dp: f.dp, currency: f.currency || M.currency }) + suf;
+      case 'compact': return pre + IG.fmt.compact(v, dp) + suf;
+      default: return pre + IG.fmt.num(v, dp) + suf;
+    }
+  }
+  const RAW = (D.metrics || []).map((m) => {
+    const o = Object.assign({ name: m.label, kind: 'measured', better: 'higher', unit: '' }, m);
+    o.phrase = m.phrase || o.name.charAt(0).toLowerCase() + o.name.slice(1);
+    o.in_blend = o.better === 'neither' ? false : m.in_blend !== false;
+    o.fmt = (v) => fmtWith(o.format, v);
+    return o;
+  });
+  const METRICS = RAW.filter((m) => m.kind !== 'judged').concat(RAW.filter((m) => m.kind === 'judged'));
+  const mBy = Object.fromEntries(METRICS.map((m) => [m.key, m]));
+  const RANKED = METRICS.filter((m) => m.better !== 'neither');
+  const BLEND = METRICS.filter((m) => m.in_blend);
+  const NEITHER = METRICS.filter((m) => m.better === 'neither');
+  const nMeas = METRICS.filter((m) => m.kind !== 'judged').length;
+  const split = nMeas > 0 && nMeas < METRICS.length;
+  const ext = {};
+  METRICS.forEach((m) => { ext[m.key] = IG.stats.extent(E.map((e) => val(e, m.key))); });
+  const normOf = (m, v) => IG.heat.t(v, ext[m.key][0], ext[m.key][1], m.better === 'lower' ? 'lower' : 'higher');
+  E.forEach((e) => { e._blend = BLEND.length ? IG.stats.mean(BLEND.map((m) => normOf(m, val(e, m.key)))) : null; });
+  const median = (k) => IG.stats.median(E.map((e) => (k === '_blend' ? e._blend : val(e, k))));
+
+  /* ---------------------------------------------------------------- views for the switcher */
+
+  const blendName = 'Blended score';
+  const VIEWS = ((D.views && D.views.length) ? D.views : RANKED.map((m) => ({ id: m.key, label: m.label, metrics: [m.key] })).concat([{ id: 'blend', label: 'Blended' }]))
+    .map((v) => {
+      const ms = (v.metrics || []).map((k) => mBy[k]).filter(Boolean);
+      const o = Object.assign({}, v, { ms });
+      if (!ms.length) {
+        Object.assign(o, { blend: true, name: v.name || blendName, head: v.head || v.label, better: 'higher', zeroOne: true,
+          fmt: (x) => IG.fmt.num(x, 2), value: (e) => e._blend, cols: [] });
+      } else if (ms.length > 1 && v.combine === 'sum') {
+        Object.assign(o, { name: v.name || list(ms.map((m) => m.name)), head: v.head || ms.map((m) => m.label).join(' + '), better: ms[0].better === 'lower' ? 'lower' : 'higher',
+          fmt: ms[0].fmt, value: (e) => IG.stats.sum(ms.map((m) => val(e, m.key))), cols: ms.map((m) => m.key) });
+      } else if (ms.length > 1) {
+        Object.assign(o, { name: v.name || v.label + ', blended', head: v.head || v.label, better: 'higher', zeroOne: true,
+          fmt: (x) => IG.fmt.num(x, 2), value: (e) => IG.stats.mean(ms.map((m) => normOf(m, val(e, m.key)))), cols: ms.map((m) => m.key) });
+      } else {
+        const m = ms[0];
+        Object.assign(o, { name: v.name || m.name, head: v.head || m.label, better: m.better === 'lower' ? 'lower' : 'higher', fmt: m.fmt, value: (e) => val(e, m.key), cols: [m.key] });
+      }
+      o.ext = IG.stats.extent(E.map(o.value));
+      o.norm = (x) => (o.zeroOne ? (isNum(x) ? clamp(x, 0, 1) : null) : IG.heat.t(x, o.ext[0], o.ext[1], o.better));
+      return o;
+    });
+  const viewBy = Object.fromEntries(VIEWS.map((v) => [v.id, v]));
+  const sortKey = (v, x) => (isNum(x) ? (v.better === 'lower' ? -x : +x) : -Infinity);
+
+  /* ---------------------------------------------------------------- groups and categories */
+
+  const labels = D.labels || {};
+  const gInfo = Object.fromEntries((D.groups || []).map((g) => [g.id, g]));
+  const gIds = [];
+  (D.groups || []).map((g) => g.id).concat(Object.keys(labels.group || {}), E.map((e) => e.group)).forEach((id) => {
+    if (id !== undefined && id !== null && gIds.indexOf(id) < 0 && E.some((e) => e.group === id)) gIds.push(id);
+  });
+  const gName = (id) => IG.label('group', id);
+  const members = (id) => E.filter((e) => e.group === id);
+  function gValue(id, m) {
+    const g = gInfo[id];
+    if (g && g.values && isNum(g.values[m.key])) return +g.values[m.key];
+    const vs = members(id).map((e) => val(e, m.key));
+    return m.aggregate === 'sum' ? IG.stats.sum(vs) : IG.stats.mean(vs);
+  }
+  const catIds = [];
+  Object.keys(labels.category || {}).concat(E.map((e) => e.category)).forEach((id) => {
+    if (id !== undefined && id !== null && id !== '' && catIds.indexOf(id) < 0 && E.some((e) => e.category === id)) catIds.push(id);
+  });
+  const catName = (id) => (id === undefined || id === null || id === '' ? '' : IG.label('category', id));
+
+  /* ---------------------------------------------------------------- state */
+
+  function orderGroups(view) {
+    const groups = gIds.map((id) => {
+      const ents = members(id).slice().sort((a, b) => sortKey(view, view.value(b)) - sortKey(view, view.value(a)));
+      return { id, ents, avg: IG.stats.mean(ents.map(view.value)) };
+    });
+    groups.sort((a, b) => sortKey(view, b.avg) - sortKey(view, a.avg));
+    return groups;
+  }
+  const defView = viewBy[D.default_view] ? D.default_view : (VIEWS.find((v) => v.blend) || VIEWS[0]).id;
+  const defSel = byId[D.selected] ? D.selected : (() => { const g = orderGroups(viewBy[defView])[0]; return g && g.ents[0] ? g.ents[0].id : ''; })();
+  IG.state.init({ view: defView, focus: '', sel: defSel });
+  function st() {
+    const s = IG.state.get();
+    if (!viewBy[s.view]) s.view = defView;
+    if (gIds.indexOf(s.focus) < 0) s.focus = '';
+    if (!byId[s.sel]) s.sel = defSel;
+    return s;
+  }
+  function setFocus(id) {
+    const s = st(), next = s.focus === id ? '' : id, patch = { focus: next };
+    if (next && byId[s.sel] && byId[s.sel].group !== next) {
+      const v = viewBy[s.view];
+      const best = members(next).slice().sort((a, b) => sortKey(v, v.value(b)) - sortKey(v, v.value(a)))[0];
+      if (best) patch.sel = best.id;
+    }
+    IG.state.set(patch);
+  }
+  function select(id, user) {
+    IG.state.set('sel', id);
+    if (user && window.innerWidth < 1100) $('card').scrollIntoView({ behavior: IG.reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+  }
+  function rankOf(e, k, better) {
+    const get = (o) => (k === '_blend' ? o._blend : val(o, k));
+    const v = get(e);
+    if (!isNum(v)) return null;
+    return 1 + E.filter((o) => { const w = get(o); return isNum(w) && (better === 'lower' ? w < v : w > v); }).length;
+  }
+
+  /* ---------------------------------------------------------------- color */
+
+  const rgbOf = (s) => (String(s).match(/[\d.]+/g) || [0, 0, 0]).slice(0, 3).map(Number);
+  function neitherFill(t) {
+    const a = rgbOf(IG.color.token('--ig-sheet')), b = rgbOf(IG.color.token('--ig-cat-1'));
+    const u = clamp(isNum(t) ? t : 0, 0, 1) * 0.92;
+    return 'rgb(' + a.map((x, i) => Math.round(x + (b[i] - x) * u)).join(', ') + ')';
+  }
+  function cellFill(m, v) {
+    if (!isNum(v)) return IG.color.token('--ig-sunk');
+    return m.better === 'neither' ? neitherFill(IG.heat.t(v, ext[m.key][0], ext[m.key][1], 'higher')) : IG.color.seq(normOf(m, v));
+  }
+
+  /* ---------------------------------------------------------------- header, tiles, notes */
+
+  IG.simNote(M);
+  document.title = M.title || document.title;
+  $('headline').textContent = M.title || '';
+  $('dek').textContent = M.dek || '';
+  $('kicker').textContent = M.kicker || [M.source, M.period].filter(Boolean).join(', ');
+  IG.tiles($('tiles'), (M.tiles || []).map((t) => ({ value: t.value, label: t.label, note: t.detail })));
+  (M.limits || []).forEach((t) => $('limits').appendChild(IG.el('li', {}, t)));
+  if (!(M.limits || []).length) $('limits-box').hidden = true;
+  $('footer-source').textContent = M.source ? 'Source: ' + M.source + (M.period ? ', ' + M.period : '') + '. Every number on this page is computed from the inlined data.' : 'Every number on this page is computed from the inlined data.';
+  const G0 = D.grid || {};
+  $('grid-title').textContent = G0.title || `Every ${noun.one} on every measure`;
+  $('hint').textContent = `Click a ${gnoun.one} to pick it out everywhere; click it again to clear`;
+
+  (function caption() {
+    const lower = RANKED.filter((m) => m.better === 'lower').map((m) => m.phrase);
+    const parts = [G0.caption || `Each tile is one ${noun.one}'s value, shaded within its column: the deepest shade is the best value on the grid and the lightest the worst.`];
+    if (lower.length) parts.push(`For ${list(lower)} lower is better, so ${lower.length > 1 ? 'those scales flip' : 'that scale flips'}.`);
+    if (NEITHER.length) parts.push(`${cap(list(NEITHER.map((m) => m.phrase)))} ${NEITHER.length > 1 ? 'are' : 'is'} shaded in a second hue because higher is neither better nor worse.`);
+    if (BLEND.length) parts.push(`Blended is the plain average of ${BLEND.length === 1 ? 'one measure' : 'the ' + BLEND.length + ' measures'} (${list(BLEND.map((m) => m.phrase))}), each rescaled so the worst ${noun.one} scores 0 and the best 1.`);
+    if (split) parts.push('Measured columns come first, judged columns after them.');
+    parts.push(`Hover a tile for its rank; click a row to open it.`);
+    $('grid-caption').textContent = parts.join(' ');
+  })();
+
+  (function howto() {
+    const box = $('howto');
+    const p = (t) => box.appendChild(IG.el('p', {}, t));
+    p(`Read across a row to see one ${noun.one} on every measure, and down a column to compare ${noun.many} on one measure. Tiles are shaded within their own column, so the deepest tile in any column is the best ${noun.one} on that measure.`);
+    p(`The switcher changes the order (${gnoun.many} by their average, then ${noun.many} within each) and the rightmost column, whose bar is longer for the better ${noun.one}. The ${gnoun.one} average row is the plain mean of its ${noun.many}.`);
+    if (BLEND.length) {
+      const out = METRICS.filter((m) => !m.in_blend).map((m) => m.phrase);
+      p(`The blended score weights ${BLEND.length === 1 ? 'its one measure' : 'its ' + BLEND.length + ' measures'} equally: ${list(BLEND.map((m) => m.phrase))}. Equal weights are a choice, not a measurement; another weighting would reorder the middle of the grid.` + (out.length ? ` Left out: ${list(out)}.` : ''));
+    }
+    const judged = METRICS.filter((m) => m.kind === 'judged');
+    if (judged.length) p(`${cap(list(judged.map((m) => m.phrase)))} ${judged.length > 1 ? 'are judgments' : 'is a judgment'}${judged[0].judged_by ? ' (' + judged.map((m) => m.judged_by).filter(Boolean).join('; ') + ')' : ''}, not ${judged.length > 1 ? 'measurements' : 'a measurement'}, and ${judged.length > 1 ? 'sit' : 'sits'} in the judged columns.`);
+    p(`Colors scale to the best and worst ${noun.one} on this grid, so the lightest tile means worst here, not bad in any absolute sense. Click a ${gnoun.one} to pick it out in every chart, or any row, tile or dot to open that ${noun.one}'s record beside the grid (below it on a phone).`);
+  })();
+
+  /* ---------------------------------------------------------------- chips, status, switcher */
+
+  const chipMetrics = ((D.chips && D.chips.metrics) || []).map((k) => mBy[k]).filter(Boolean);
+  function renderChips(s) {
+    const row = $('chips');
+    row.textContent = '';
+    row.appendChild(IG.el('span', { class: 'ig-chips-lab' }, 'Focus on'));
+    gIds.forEach((id) => {
+      const stats = chipMetrics.map((m) => m.fmt(gValue(id, m)) + (m.chip_suffix ? ' ' + m.chip_suffix : ' ' + m.phrase)).join(' · ');
+      row.appendChild(IG.el('button', { type: 'button', class: 'ig-chip', 'aria-pressed': String(s.focus === id), 'data-chip': id, onclick: () => setFocus(id) },
+        [gName(id), stats ? IG.el('small', {}, stats) : null]));
+    });
+  }
+  const totalM = D.status_total ? mBy[D.status_total.metric] : null;
+  function renderStatus(s) {
+    const pool = s.focus ? members(s.focus) : E;
+    let count = `${IG.fmt.num(pool.length)} of ${nounN(N)}`;
+    if (totalM) count += `, ${totalM.fmt(IG.stats.sum(pool.map((e) => val(e, totalM.key))))} ${D.status_total.label || totalM.phrase} in view`;
+    else count += ' in view';
+    IG.showing($('showing'), s.focus ? [{ label: cap(gnoun.one), value: gName(s.focus) }] : [], () => IG.state.set('focus', ''),
+      { count, empty: 'all ' + gnoun.many });
+    $('mx-focus-css').textContent = s.focus ? `[data-group]:not([data-group="${CSS.escape(s.focus)}"]) { opacity: .18; }` : '';
+  }
+  function renderViews(s) {
+    const box = $('views');
+    box.textContent = '';
+    VIEWS.forEach((v) => box.appendChild(IG.el('button', { type: 'button', 'data-view': v.id, 'aria-pressed': String(s.view === v.id), onclick: () => IG.state.set('view', v.id) }, v.label)));
+  }
+
+  /* ---------------------------------------------------------------- the grid */
+
+  let probe = null;
+  function textW(str, cls) {
+    if (!probe || !probe.isConnected) {
+      probe = IG.svg('svg', { width: 10, height: 10, style: 'position:absolute;left:-9999px;top:0', 'aria-hidden': 'true' }, document.body);
+    }
+    const t = IG.svg('text', { class: cls, text: str }, probe);
+    const w = t.getComputedTextLength() || str.length * 6.5;
+    t.remove();
+    return w;
+  }
+  const tx = (parent, x, y, str, cls, attrs) => IG.svg('text', Object.assign({ x, y, class: cls, text: str }, attrs || {}), parent);
+  function wrap2(str, max, cls) {
+    if (textW(str, cls) <= max) return [str];
+    const words = str.split(' ');
+    for (let i = words.length - 1; i > 0; i--) {
+      const a = words.slice(0, i).join(' '), b = words.slice(i).join(' ');
+      if (textW(a, cls) <= max) return [a, b];
+    }
+    return [str];
+  }
+
+  function renderGrid(s) {
+    const host = $('grid-host');
+    host.textContent = '';
+    const view = viewBy[s.view];
+    const groups = orderGroups(view);
+    const W0 = Math.max(300, host.clientWidth || 760), narrow = W0 < 600;
+    const svg = IG.svg('svg', { class: 'mx-grid', role: 'img', 'aria-label': `Heat grid of ${nounN(N)} by ${METRICS.length} measures, grouped by ${gnoun.one}, sorted by ${view.name}` }, host);
+    const hasCat = !narrow && E.some((e) => catName(e.category));
+    const gw = narrow ? 0 : 92;
+    const nameW = Math.min(170, Math.max(60, ...E.map((e) => textW(e.name, 'mx-rnm')))) + 10;
+    const catW = hasCat ? Math.min(100, Math.max(...E.map((e) => textW(catName(e.category), 'mx-rty')))) + 10 : 0;
+    const nx = gw, x0 = nx + nameW + catW, SG = split ? 12 : 0, cg = 4, n = METRICS.length;
+    const right = 112;
+    const cw = clamp(Math.floor((W0 - x0 - SG - right) / Math.max(1, n)), narrow ? 46 : 48, 66);
+    const colX = (i) => x0 + i * cw + (split && i >= nMeas ? SG : 0);
+    const colsEnd = colX(n - 1) + cw;
+    const ax = colsEnd + 10, aw = 52;
+    const W = Math.max(W0, ax + aw + 50);
+    const rh = 20, ch = 18, annoH = 34, gap = 14;
+    const hTop = split ? 16 : 0;
+    // header
+    if (split) {
+      [[0, nMeas - 1, 'Measured'], [nMeas, n - 1, 'Judged']].forEach(([a, b, lab]) => {
+        IG.svg('line', { x1: colX(a), x2: colX(b) + cw - cg, y1: 15, y2: 15, class: 'mx-kindl' }, svg);
+        tx(svg, colX(a), 11, lab, 'mx-kind');
+      });
+    }
+    METRICS.forEach((m, i) => {
+      const cx = colX(i) + (cw - cg) / 2, on = view.cols.indexOf(m.key) >= 0;
+      tx(svg, cx, hTop + 14, m.label + (m.better === 'lower' ? ' ↓' : ''), 'mx-colhd' + (on ? ' mx-on' : ''), { 'text-anchor': 'middle' });
+      tx(svg, cx, hTop + 27, m.unit || '', 'mx-colu', { 'text-anchor': 'middle' });
+      if (m.better === 'neither') tx(svg, cx, hTop + 39, 'not ranked', 'mx-colu', { 'text-anchor': 'middle' });
+    });
+    tx(svg, ax, hTop + 14, view.head, 'mx-colhd mx-on');
+    tx(svg, ax, hTop + 27, view.zeroOne ? '0 to 1' : 'sorted by', 'mx-colu');
+    tx(svg, ax, hTop + 39, 'longer: better', 'mx-colu');
+    if (RANKED.some((m) => m.better === 'lower')) tx(svg, nx, hTop + 39, '↓ lower is better', 'mx-colu');
+    let y = hTop + 50;
+    const colTop = y - 4;
+    const annos = D.annotations || [];
+    groups.forEach((g) => {
+      const gg = IG.svg('g', { 'data-group': g.id }, svg);
+      const gl = IG.svg('g', { class: 'mx-clickable', 'data-focus': g.id, role: 'button', tabindex: 0, 'aria-label': `Pick out ${gName(g.id)}` }, gg);
+      if (narrow) {
+        tx(gl, 0, y + 14, gName(g.id), 'mx-grp');
+        tx(gl, textW(gName(g.id), 'mx-grp') + 8, y + 14, nounN(g.ents.length), 'mx-grpn');
+        y += 22;
+      } else {
+        const lines = wrap2(gName(g.id), gw - 10, 'mx-grp');
+        lines.forEach((l, i) => tx(gl, 0, y + 13 + i * 15, l, 'mx-grp'));
+        tx(gl, 0, y + 13 + lines.length * 15, nounN(g.ents.length), 'mx-grpn');
+      }
+      const gAnn = [];
+      const yStart = y;
+      g.ents.forEach((e) => {
+        const r = IG.svg('g', { class: 'mx-row', 'data-sid': e.id, tabindex: 0, role: 'button', 'aria-label': `${e.name}, ${gName(e.group)}: open record` }, gg);
+        IG.svg('rect', { class: 'mx-rbg', x: nx - 4, y, width: W - nx + 4, height: rh, fill: 'transparent' }, r);
+        tx(r, nx, y + 14, e.name, 'mx-rnm');
+        if (hasCat) tx(r, x0 - 8, y + 14, catName(e.category), 'mx-rty', { 'text-anchor': 'end' });
+        METRICS.forEach((m, i) => {
+          const v = val(e, m.key), fill = cellFill(m, v);
+          const tg = IG.svg('g', { class: 'ig-cell', 'data-sid': e.id, 'data-m': m.key }, r);
+          IG.svg('rect', { x: colX(i), y: y + 1, width: cw - cg, height: ch, fill }, tg);
+          tx(tg, colX(i) + (cw - cg) / 2, y + 14, m.fmt(v), '', { 'text-anchor': 'middle', fill: isNum(v) ? IG.color.onFill(fill) : 'var(--ig-muted)' });
+        });
+        const v = view.value(e), w = Math.max(1, (view.norm(v) || 0) * aw);
+        IG.svg('rect', { x: ax, y: y + 5, width: aw, height: 10, fill: 'var(--ig-sunk)' }, r);
+        IG.svg('rect', { x: ax, y: y + 5, width: w, height: 10, fill: 'var(--ig-ink)' }, r);
+        tx(r, ax + aw + 5, y + 14, view.fmt(v), 'mx-av');
+        if (e.id === s.sel) IG.svg('rect', { x: nx - 4, y: y - 0.5, width: W - nx + 4, height: rh + 1, fill: 'none', stroke: 'var(--ig-ink)', 'stroke-width': 1.5, 'pointer-events': 'none' }, gg);
+        annos.filter((a) => a.entity === e.id && mBy[a.metric]).forEach((a) => gAnn.push(Object.assign({ y }, a)));
+        y += rh;
+      });
+      if (!narrow) y = Math.max(y, yStart + 48);
+      // group average row
+      IG.svg('line', { x1: nx, x2: W, y1: y + 1, y2: y + 1, class: 'mx-base' }, gg);
+      const mr = IG.svg('g', {}, gg);
+      const avgLab = cap(gnoun.one) + ' average';
+      tx(mr, nx, y + 15, textW(avgLab, 'mx-mean') > x0 - nx - 8 ? 'Average' : avgLab, 'mx-mean');
+      METRICS.forEach((m, i) => {
+        const v = IG.stats.mean(g.ents.map((e) => val(e, m.key))), fill = cellFill(m, v);
+        const tg = IG.svg('g', { class: 'ig-cell', 'data-gmean': g.id, 'data-m': m.key }, mr);
+        IG.svg('rect', { x: colX(i), y: y + 3, width: cw - cg, height: ch, fill, opacity: 0.92 }, tg);
+        tx(tg, colX(i) + (cw - cg) / 2, y + 16, m.fmt(v), '', { 'text-anchor': 'middle', fill: isNum(v) ? IG.color.onFill(fill) : 'var(--ig-muted)', 'font-style': 'italic' });
+      });
+      IG.svg('rect', { x: ax, y: y + 7, width: aw, height: 10, fill: 'var(--ig-sunk)' }, mr);
+      IG.svg('rect', { x: ax, y: y + 7, width: Math.max(1, (view.norm(g.avg) || 0) * aw), height: 10, fill: 'var(--ig-muted)' }, mr);
+      tx(mr, ax + aw + 5, y + 16, view.fmt(g.avg), 'mx-av');
+      y += rh + 4;
+      // annotations for this group sit in the gap below it
+      gAnn.forEach((a) => {
+        const i = METRICS.findIndex((m) => m.key === a.metric);
+        const x = colX(i), rightSide = colX(i) + cw / 2 > (x0 + colsEnd) / 2;
+        const lx = rightSide ? x + cw - cg + 2 : x - 2, ny = y + 10;
+        IG.svg('rect', { x: x - 0.5, y: a.y + 0.5, width: cw - cg + 1, height: ch + 1, fill: 'none', stroke: 'var(--ig-ink)', 'stroke-width': 2, 'pointer-events': 'none' }, gg);
+        IG.svg('path', { class: 'mx-lead', d: `M${lx},${a.y + rh / 2} V${ny + 2}` }, gg);
+        const anchor = rightSide ? 'end' : 'start', tx0 = rightSide ? lx - 4 : lx + 4;
+        const t1 = tx(gg, tx0, ny + 6, a.text, 'mx-anno ig-halo', { 'text-anchor': anchor });
+        const t2 = a.detail ? tx(gg, tx0, ny + 20, a.detail, 'mx-anno2 ig-halo', { 'text-anchor': anchor }) : null;
+        [t1, t2].filter(Boolean).forEach((t) => {
+          const len = t.getComputedTextLength();
+          if (!rightSide && tx0 + len > W - 4) t.setAttribute('x', Math.max(4, W - 4 - len));
+          if (rightSide && tx0 - len < 4) { t.setAttribute('text-anchor', 'start'); t.setAttribute('x', 4); }
+        });
+        y += annoH;
+      });
+      y += gap;
+    });
+    // outline the columns the active view sorts by
+    view.cols.forEach((k) => {
+      const i = METRICS.findIndex((m) => m.key === k);
+      const o = IG.svg('rect', { x: colX(i) - 2, y: colTop, width: cw - cg + 4, height: y - colTop - gap + 2, fill: 'none', stroke: 'var(--ig-ink)', 'stroke-width': 1, 'pointer-events': 'none' }, svg);
+      svg.insertBefore(o, svg.firstChild);
+    });
+    svg.setAttribute('width', W);
+    svg.setAttribute('height', y);
+    svg.setAttribute('viewBox', `0 0 ${W} ${y}`);
+    bindGrid(svg);
+    renderLegends(view);
+    renderGridTable(groups);
+  }
+
+  function bindGrid(svg) {
+    svg.addEventListener('pointermove', (ev) => {
+      const tile = ev.target.closest('.ig-cell');
+      if (!tile) { IG.tooltip.hide(); return; }
+      const m = mBy[tile.dataset.m];
+      if (tile.dataset.sid) {
+        const e = byId[tile.dataset.sid], v = val(e, m.key);
+        const rk = m.better === 'neither' ? `${ord(rankOf(e, m.key, 'higher') || N)} highest of ${N}` : isNum(v) ? `${ord(rankOf(e, m.key, m.better))} best of ${N}` : 'no value';
+        IG.tooltip.show(ev, { title: `${m.name} at ${e.name}`, rows: [[m.kind === 'judged' ? 'judged' : 'measured', m.fmt(v)]], foot: [gName(e.group), catName(e.category), rk].filter(Boolean).join('; ') });
+      } else {
+        const id = tile.dataset.gmean, ms = members(id);
+        IG.tooltip.show(ev, { title: `${m.name}, ${gName(id)} average`, rows: [['mean', m.fmt(IG.stats.mean(ms.map((e) => val(e, m.key))))]], foot: `Mean of its ${nounN(ms.length)}` });
+      }
+    });
+    svg.addEventListener('pointerleave', IG.tooltip.hide);
+    svg.addEventListener('click', (ev) => {
+      const f = ev.target.closest('[data-focus]');
+      if (f) { setFocus(f.dataset.focus); return; }
+      const r = ev.target.closest('[data-sid]');
+      if (r) select(r.dataset.sid, true);
+    });
+    svg.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      const t = ev.target;
+      if (t.dataset && t.dataset.focus) { ev.preventDefault(); setFocus(t.dataset.focus); }
+      else if (t.dataset && t.dataset.sid) { ev.preventDefault(); select(t.dataset.sid, true); }
+    });
+  }
+
+  function renderLegends(view) {
+    const box = $('legends');
+    box.textContent = '';
+    const best = view.better === 'lower' ? view.ext[0] : view.ext[1], worst = view.better === 'lower' ? view.ext[1] : view.ext[0];
+    box.appendChild(IG.el('span', { class: 'ig-ramp' }, [`${view.name}, best: `, IG.el('b', {}, view.fmt(best)),
+      IG.el('i', { style: { background: IG.color.gradient('270deg') }, 'aria-hidden': 'true' }), 'worst: ', IG.el('b', {}, view.fmt(worst))]));
+    NEITHER.forEach((m) => {
+      box.appendChild(IG.el('span', { class: 'ig-ramp' }, [`${m.name}, not ranked: ${m.fmt(ext[m.key][0])}`,
+        IG.el('i', { style: { background: `linear-gradient(90deg, ${neitherFill(0)}, ${neitherFill(0.5)}, ${neitherFill(1)})` }, 'aria-hidden': 'true' }), m.fmt(ext[m.key][1])]));
+    });
+  }
+
+  function renderGridTable(groups) {
+    const rows = [];
+    groups.forEach((g) => g.ents.forEach((e) => rows.push(e)));
+    const cols = [{ key: 'group', label: cap(gnoun.one), value: (e) => gName(e.group) }, { key: 'name', label: cap(noun.one), value: (e) => e.name }];
+    if (catIds.length) cols.push({ key: 'cat', label: cap(cnoun.one), value: (e) => catName(e.category) });
+    METRICS.forEach((m) => cols.push({ key: m.key, label: m.label, sub: m.kind === 'judged' ? 'judged' : m.unit, num: true, value: (e) => val(e, m.key), format: (v) => m.fmt(v) }));
+    if (BLEND.length) cols.push({ key: '_blend', label: 'Blended', sub: '0 to 1', num: true, value: (e) => e._blend, format: (v) => IG.fmt.num(v, 2) });
+    IG.tableView($('grid-table'), cols, rows, { summary: `Show these numbers as a table (all ${nounN(N)}, in grid order)`, onRow: (e) => select(e.id, true), isOn: (e) => e.id === st().sel });
+  }
+
+  /* ---------------------------------------------------------------- detail card */
+
+  function renderCard(s) {
+    const e = byId[s.sel], card = $('card');
+    card.textContent = '';
+    if (!e) return;
+    card.appendChild(IG.el('h3', {}, e.name));
+    card.appendChild(IG.el('div', { class: 'mx-meta' }, [gName(e.group), catName(e.category), e.note].filter(Boolean).join(' · ')));
+    const ranks = RANKED.map((m) => ({ m, r: rankOf(e, m.key, m.better) })).filter((x) => x.r);
+    const say = [];
+    if (BLEND.length && isNum(e._blend)) {
+      const hs = members(e.group), hr = 1 + hs.filter((o) => o._blend > e._blend).length;
+      say.push(`${e.name} ranks ${ord(rankOf(e, '_blend', 'higher'))} of ${N} on the blended score (${IG.fmt.num(e._blend, 2)}) and ${ord(hr)} of ${hs.length} in ${gName(e.group)}.`);
+    }
+    if (ranks.length > 1) {
+      const b = ranks.reduce((p, q) => (q.r < p.r ? q : p)), w = ranks.reduce((p, q) => (q.r > p.r ? q : p));
+      say.push(`Its strongest measure is ${b.m.phrase}, ${ord(b.r)} of ${N}; its weakest is ${w.m.phrase}, ${ord(w.r)}.`);
+    }
+    if (say.length) card.appendChild(IG.el('p', { class: 'mx-say' }, say.join(' ')));
+    const mb = IG.el('div', { class: 'mx-bars' });
+    card.appendChild(mb);
+    ['', `range across all ${noun.many}; tick: median`, 'value', 'rank']
+      .forEach((t, i) => mb.appendChild(IG.el('div', { class: 'mx-hd' + (i > 1 ? ' mx-r' : '') }, t)));
+    const row = (m) => {
+      const k = m.key, v = k === '_blend' ? e._blend : val(e, k);
+      const [lo, hi] = k === '_blend' ? IG.stats.extent(E.map((o) => o._blend)) : ext[k];
+      const nm = IG.el('div', { class: 'mx-nm', title: m.name }, [m.label + (m.better === 'lower' ? ' ↓' : ''), IG.el('small', {}, m.unit || '')]);
+      const holder = IG.el('div');
+      const sv = IG.svg('svg', { viewBox: '0 0 100 16', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, holder);
+      const f = isNum(v) ? (v - lo) / (hi - lo || 1) : 0, md = (median(k) - lo) / (hi - lo || 1);
+      IG.svg('rect', { x: 0, y: 4, width: 100, height: 8, fill: 'var(--ig-sunk)' }, sv);
+      const good = m.better === 'neither' ? null : k === '_blend' ? v : normOf(m, v);
+      if (isNum(v)) IG.svg('rect', { x: 0, y: 4, width: Math.max(0.8, f * 100), height: 8, fill: m.better === 'neither' ? neitherFill(0.85) : IG.color.seq(0.3 + 0.7 * (good || 0)) }, sv);
+      if (isNum(md)) IG.svg('line', { x1: md * 100, x2: md * 100, y1: 1, y2: 15, stroke: 'var(--ig-ink)', 'stroke-width': 1.5, 'vector-effect': 'non-scaling-stroke' }, sv);
+      const r = m.better === 'neither' ? null : rankOf(e, k, m.better);
+      [nm, holder, IG.el('div', { class: 'mx-v' }, k === '_blend' ? IG.fmt.num(v, 2) : m.fmt(v)), IG.el('div', { class: 'mx-rk' }, r ? ord(r) : '')].forEach((n) => mb.appendChild(n));
+    };
+    const meas = METRICS.filter((m) => m.kind !== 'judged'), jud = METRICS.filter((m) => m.kind === 'judged');
+    if (split) mb.appendChild(IG.el('div', { class: 'mx-kh' }, 'Measured'));
+    meas.forEach(row);
+    if (split) mb.appendChild(IG.el('div', { class: 'mx-kh' }, 'Judged'));
+    jud.forEach(row);
+    if (BLEND.length) {
+      mb.appendChild(IG.el('div', { class: 'mx-kh' }, `Blended, from ${BLEND.length === 1 ? 'one measure' : BLEND.length + ' measures'}`));
+      row({ key: '_blend', label: 'Blended', unit: '0 to 1', better: 'higher', name: blendName });
+    }
+    if (D.series && Array.isArray(e.series) && e.series.length > 1) renderSpark(card, e);
+  }
+
+  let BAND = null;
+  function renderSpark(card, e) {
+    const S = D.series, L = e.series.length;
+    if (!BAND) BAND = e.series.map((_, i) => { const v = E.map((o) => (o.series || [])[i]); return [IG.stats.quantile(v, 0.25), IG.stats.quantile(v, 0.5), IG.stats.quantile(v, 0.75)]; });
+    const wrap = IG.el('div', { class: 'mx-spark' });
+    card.appendChild(wrap);
+    const sm = mBy[S.metric];
+    wrap.appendChild(IG.el('h4', {}, String(S.title || '').replace('{value}', sm ? sm.fmt(val(e, sm.key)) : '')));
+    wrap.appendChild(IG.el('p', { class: 'ig-caption' }, S.caption || `Line: this ${noun.one}. Gray band: the middle half of all ${noun.many}.`));
+    const W = 300, H = 120, Lp = 32, R = 6, T = 16, B = 18;
+    const sv = IG.svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${S.title || 'Series'} for ${e.name}` }, wrap);
+    const vals = e.series.concat(BAND.map((b) => b[2])).filter(isNum);
+    const ticks = IG.ticks(0, Math.max(1, ...vals), 4), top = ticks[ticks.length - 1];
+    const x = (i) => Lp + (i / Math.max(1, L - 1)) * (W - Lp - R), y = (v) => T + (1 - v / top) * (H - T - B);
+    const short = (v) => (top >= 10000 ? IG.fmt.compact(v, 0) : IG.fmt.num(v));
+    ticks.forEach((v) => { IG.svg('line', { x1: Lp, x2: W - R, y1: y(v), y2: y(v), class: v ? 'mx-axl' : 'mx-base' }, sv); tx(sv, Lp - 4, y(v) + 3.5, short(v), 'mx-ax', { 'text-anchor': 'end' }); });
+    (S.spans || []).forEach((sp) => IG.svg('rect', { x: x(sp.start), y: T, width: Math.max(1, x(sp.end) - x(sp.start)), height: H - T - B, fill: 'var(--ig-band)' }, sv));
+    IG.svg('path', { d: 'M' + BAND.map((b, i) => `${x(i)},${y(b[2] || 0)}`).join('L') + 'L' + BAND.map((b, i) => `${x(i)},${y(b[0] || 0)}`).reverse().join('L') + 'Z', fill: 'var(--ig-band)', opacity: 0.9 }, sv);
+    (S.events || []).forEach((ev, i) => {
+      IG.svg('line', { x1: x(ev.index), x2: x(ev.index), y1: T - 2, y2: H - B, stroke: 'var(--ig-muted)', 'stroke-width': 1 }, sv);
+      tx(sv, x(ev.index), T - 5, String(i + 1), 'mx-ax', { 'text-anchor': 'middle', 'font-weight': 700 });
+    });
+    IG.svg('path', { d: 'M' + e.series.map((v, i) => `${x(i)},${y(isNum(v) ? v : 0)}`).join('L'), fill: 'none', stroke: 'var(--ig-cat-1)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, sv);
+    (S.ticks || []).forEach((t) => tx(sv, x(t.index), H - 4, t.label, 'mx-ax', { 'text-anchor': 'middle' }));
+    const cross = IG.svg('line', { y1: T, y2: H - B, stroke: 'var(--ig-ink)', 'stroke-width': 1, opacity: 0 }, sv);
+    const dot = IG.svg('circle', { r: 4, fill: 'var(--ig-cat-1)', stroke: 'var(--ig-sheet)', 'stroke-width': 2, opacity: 0 }, sv);
+    IG.svg('rect', { x: Lp, y: 0, width: W - Lp - R, height: H, fill: 'transparent' }, sv);
+    const unit = S.unit ? ' ' + S.unit : '';
+    sv.addEventListener('pointermove', (ev) => {
+      const p = sv.getBoundingClientRect(), px = (ev.clientX - p.left) * W / (p.width || 1);
+      const i = clamp(Math.round(((px - Lp) / (W - Lp - R)) * (L - 1)), 0, L - 1);
+      cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('opacity', 0.5);
+      dot.setAttribute('cx', x(i)); dot.setAttribute('cy', y(e.series[i] || 0)); dot.setAttribute('opacity', 1);
+      const evt = (S.events || []).find((q) => q.index === i);
+      IG.tooltip.show(ev, { title: (S.labels || [])[i] || String(i + 1), rows: [[e.name, IG.fmt.num(e.series[i]) + unit], ['median', IG.fmt.num(BAND[i][1]) + unit], ['middle half', `${IG.fmt.num(BAND[i][0])} to ${IG.fmt.num(BAND[i][2])}`]], foot: evt ? evt.label : null });
+    });
+    sv.addEventListener('pointerleave', () => { cross.setAttribute('opacity', 0); dot.setAttribute('opacity', 0); IG.tooltip.hide(); });
+    if ((S.events || []).length) {
+      const ul = IG.el('ul', { class: 'mx-evkey' });
+      S.events.forEach((ev, i) => ul.appendChild(IG.el('li', {}, [IG.el('b', {}, String(i + 1)), ev.label + ((S.labels || [])[ev.index] ? ` (${S.labels[ev.index]})` : '')])));
+      wrap.appendChild(ul);
+    }
+  }
+
+  /* ---------------------------------------------------------------- small panels */
+
+  const PANELS = (D.panels || []).filter((p) => p && mBy[p.metric || p.x] && (p.type !== 'scatter' || mBy[p.y])).slice(0, 4);
+  function dotFor(g, e, cx, cy, s) {
+    const on = e.id === s.sel;
+    return IG.svg('circle', { cx, cy, r: on ? 5 : 4, fill: 'var(--ig-cat-1)', 'fill-opacity': on ? 1 : 0.55, stroke: on ? 'var(--ig-ink)' : 'var(--ig-sheet)', 'stroke-width': on ? 2 : 1.5, 'data-sid': e.id, class: 'mx-clickable' }, g);
+  }
+  function bindPanel(sv, tipFn) {
+    sv.addEventListener('pointermove', (ev) => { const t = ev.target.closest('[data-sid],[data-tip]'); if (!t) { IG.tooltip.hide(); return; } IG.tooltip.show(ev, tipFn(t)); });
+    sv.addEventListener('pointerleave', IG.tooltip.hide);
+    sv.addEventListener('click', (ev) => {
+      const t = ev.target.closest('[data-sid]'); if (t) { select(t.dataset.sid, true); return; }
+      const f = ev.target.closest('[data-focus]'); if (f) setFocus(f.dataset.focus);
+    });
+  }
+  const entTip = (e, m) => ({ title: e.name, rows: [[m.name, m.fmt(val(e, m.key))]], foot: [gName(e.group), catName(e.category)].filter(Boolean).join(', ') });
+  const bestFirst = (m) => (a, b) => sortKey({ better: m.better === 'lower' ? 'lower' : 'higher' }, b.value) - sortKey({ better: m.better === 'lower' ? 'lower' : 'higher' }, a.value);
+  function head(box, p, fallback) {
+    box.appendChild(IG.el('h3', { class: 'mx-ttl' }, p.title || fallback));
+    if (p.caption) box.appendChild(IG.el('p', { class: 'ig-caption' }, p.caption));
+  }
+  function rowsChart(box, p, rows, o) {
+    const W = 300, Lw = o.labelW || 96, R = 46, T = 6, rh = 30, H = T + rows.length * rh + 22;
+    const sv = IG.svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': p.title || '' }, box);
+    const [d0, d1] = o.domain, x = (v) => Lw + ((v - d0) / (d1 - d0 || 1)) * (W - Lw - R);
+    o.ticks.forEach((t) => { IG.svg('line', { x1: x(t), x2: x(t), y1: T, y2: H - 20, class: t === 0 ? 'mx-base' : 'mx-axl' }, sv); tx(sv, x(t), H - 6, o.tick(t), 'mx-ax', { 'text-anchor': 'middle' }); });
+    rows.forEach((r, i) => {
+      const cy = T + i * rh + rh / 2;
+      const g = IG.svg('g', r.group ? { 'data-group': r.group } : {}, sv);
+      const lab = IG.svg('g', r.group ? { class: 'mx-clickable', 'data-focus': r.group } : {}, g);
+      IG.svg('rect', { x: 0, y: cy - rh / 2, width: Lw - 4, height: rh, fill: 'transparent' }, lab);
+      const lines = wrap2(r.label, Lw - 8, 'mx-pl');
+      lines.forEach((l, j) => tx(lab, 0, cy + 4 + (j - (lines.length - 1) / 2) * 12, l, 'mx-pl'));
+      o.draw(g, r, x, cy);
+      tx(g, W - R + 6, cy + 4, r.text, 'mx-pv');
+    });
+    return sv;
+  }
+  const roundBar = (g, x0, x1, cy, attrs) => {
+    const bw = Math.max(0, x1 - x0), r = Math.min(4, bw);
+    return IG.svg('path', Object.assign({ d: `M${x0},${cy - 7} h${bw - r} a${r},${r} 0 0 1 ${r},${r} v${14 - 2 * r} a${r},${r} 0 0 1 ${-r},${r} h${-(bw - r)} Z`, fill: 'var(--ig-cat-1)' }, attrs || {}), g);
+  };
+  function niceDomain(lo, hi, fromZero) {
+    const t = IG.ticks(fromZero ? Math.min(0, lo) : lo, hi, 4);
+    return { domain: [t[0], t[t.length - 1]], ticks: t };
+  }
+  const tickFmt = (m, step) => (v) => {
+    const f = Object.assign({}, m.format || {});
+    if ((f.style === 'integer' || f.style === 'compact') && Math.abs(v) >= 1000) return IG.fmt.compact(v, v % 1000 ? 1 : 0);
+    f.dp = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+    if (f.style === 'integer' || f.style === 'compact') f.dp = 0;
+    return fmtWith(f, v);
+  };
+
+  function renderPanels(s) {
+    const host = $('panels');
+    host.textContent = '';
+    host.className = 'mx-panels' + (PANELS.length < 4 ? ' mx-n' + PANELS.length : '');
+    if (!PANELS.length) { $('panels-sec').hidden = true; return; }
+    PANELS.forEach((p) => {
+      const box = IG.el('div', { class: 'mx-panel' });
+      host.appendChild(box);
+      const m = mBy[p.metric];
+      if (p.type === 'group-dots') {
+        head(box, p, `${m.name} by ${gnoun.one}`);
+        const rows = gIds.map((id) => ({ group: id, label: gName(id), value: gValue(id, m), ents: members(id) })).sort(bestFirst(m));
+        rows.forEach((r) => { r.text = m.fmt(r.value); });
+        const nd = niceDomain(ext[m.key][0], ext[m.key][1], false), step = nd.ticks[1] - nd.ticks[0];
+        const sv = rowsChart(box, p, rows, { domain: nd.domain, ticks: nd.ticks, tick: tickFmt(m, step), draw: (g, r, x, cy) => {
+          r.ents.forEach((e, j) => { const v = val(e, m.key); if (isNum(v)) dotFor(g, e, x(v), cy + ((j % 3) - 1) * 4, s); });
+          if (isNum(r.value)) IG.svg('line', { x1: x(r.value), x2: x(r.value), y1: cy - 10, y2: cy + 10, stroke: 'var(--ig-ink)', 'stroke-width': 2.5, 'data-tip': r.group }, g);
+        } });
+        bindPanel(sv, (t) => (t.dataset.sid ? entTip(byId[t.dataset.sid], m) : { title: `${gName(t.dataset.tip)}`, rows: [[m.name, m.fmt(gValue(t.dataset.tip, m))]], foot: `Across its ${nounN(members(t.dataset.tip).length)}` }));
+        box.appendChild(IG.el('p', { class: 'ig-caption mx-note' }, p.note || `Dots: each ${noun.one}. Tick: the ${gnoun.one} value.`));
+      } else if (p.type === 'group-bars') {
+        head(box, p, `${m.name} by ${gnoun.one}`);
+        const rows = gIds.map((id) => {
+          const vs = members(id).map((e) => val(e, m.key)).filter(isNum);
+          return { group: id, label: gName(id), value: gValue(id, m), lo: Math.min(...vs), hi: Math.max(...vs) };
+        }).sort(bestFirst(m));
+        rows.forEach((r) => { r.text = m.fmt(r.value); });
+        const nd = niceDomain(0, Math.max(...rows.map((r) => (p.range === false ? r.value : Math.max(r.value, r.hi)))), true), step = nd.ticks[1] - nd.ticks[0];
+        const sv = rowsChart(box, p, rows, { domain: nd.domain, ticks: nd.ticks, tick: tickFmt(m, step), draw: (g, r, x, cy) => {
+          if (isNum(r.value)) roundBar(g, x(0), x(r.value), cy, { 'data-tip': r.group, class: 'mx-clickable', 'fill-opacity': 0.9 });
+          if (p.range !== false && isNum(r.lo)) {
+            IG.svg('line', { x1: x(r.lo), x2: x(r.hi), y1: cy, y2: cy, stroke: 'var(--ig-ink)', 'stroke-opacity': 0.55, 'stroke-width': 1, 'pointer-events': 'none' }, g);
+            [r.lo, r.hi].forEach((v) => IG.svg('line', { x1: x(v), x2: x(v), y1: cy - 4, y2: cy + 4, stroke: 'var(--ig-ink)', 'stroke-opacity': 0.55, 'stroke-width': 1, 'pointer-events': 'none' }, g));
+          }
+        } });
+        bindPanel(sv, (t) => { const r = rows.find((q) => q.group === t.dataset.tip); return r ? { title: r.label, rows: [[m.name, m.fmt(r.value)]], foot: `${cap(noun.many)} range ${m.fmt(r.lo)} to ${m.fmt(r.hi)}` } : ''; });
+        box.appendChild(IG.el('p', { class: 'ig-caption mx-note' }, p.note || `Bar: the ${gnoun.one} value. Thin line: range across its ${noun.many}.`));
+      } else if (p.type === 'category-bars') {
+        head(box, p, `${m.name} by ${cnoun.one}`);
+        const pool = s.focus ? members(s.focus) : E;
+        const rows = catIds.map((c) => {
+          const all = E.filter((e) => e.category === c), sub = pool.filter((e) => e.category === c);
+          const v = IG.stats.mean(sub.map((e) => val(e, m.key)));
+          return { label: catName(c), cat: c, n: sub.length, value: sub.length ? v : null, net: IG.stats.mean(all.map((e) => val(e, m.key))) };
+        }).sort((a, b) => sortKey({ better: m.better === 'lower' ? 'lower' : 'higher' }, b.net) - sortKey({ better: m.better === 'lower' ? 'lower' : 'higher' }, a.net));
+        rows.forEach((r) => { r.text = isNum(r.value) ? m.fmt(r.value) : 'none'; });
+        const nd = niceDomain(0, Math.max(...rows.map((r) => Math.max(r.net || 0, r.value || 0))), true), step = nd.ticks[1] - nd.ticks[0];
+        const sv = rowsChart(box, p, rows, { labelW: 112, domain: nd.domain, ticks: nd.ticks, tick: tickFmt(m, step), draw: (g, r, x, cy) => {
+          if (isNum(r.value)) roundBar(g, x(0), x(r.value), cy, { 'data-tip': r.cat });
+          if (s.focus && isNum(r.net)) IG.svg('line', { x1: x(r.net), x2: x(r.net), y1: cy - 10, y2: cy + 10, stroke: 'var(--ig-ink)', 'stroke-width': 2, 'data-tip': r.cat }, g);
+        } });
+        bindPanel(sv, (t) => { const r = rows.find((q) => q.cat === t.dataset.tip); return r ? { title: r.label, rows: [[m.name, r.text], ['average, all', m.fmt(r.net)]], foot: `${nounN(r.n)}${s.focus ? ' in ' + gName(s.focus) : ''}` } : ''; });
+        box.appendChild(IG.el('p', { class: 'ig-caption mx-note' }, s.focus ? `Bars: ${gName(s.focus)} only. Tick: the average across all ${nounN(N)} in that ${cnoun.one}.` : (p.note || `Bars: the average per ${noun.one} in each ${cnoun.one}, all ${nounN(N)}.`)));
+      } else if (p.type === 'scatter') {
+        const mx = mBy[p.x], my = mBy[p.y];
+        head(box, p, `${mx.name} against ${my.name}`);
+        const W = 300, Lp = 34, R = 8, T = 22, B = 30, H = 250;
+        const sv = IG.svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': p.title || `${mx.name} against ${my.name}` }, box);
+        const zx = ext[mx.key][0] >= 0 && ext[mx.key][0] < ext[mx.key][1] / 2, zy = ext[my.key][0] >= 0 && ext[my.key][0] < ext[my.key][1] / 2;
+        const ndx = niceDomain(ext[mx.key][0], ext[mx.key][1], zx), ndy = niceDomain(ext[my.key][0], ext[my.key][1], zy);
+        const x = (v) => Lp + ((v - ndx.domain[0]) / (ndx.domain[1] - ndx.domain[0] || 1)) * (W - Lp - R);
+        const y = (v) => T + (1 - (v - ndy.domain[0]) / (ndy.domain[1] - ndy.domain[0] || 1)) * (H - T - B);
+        const fx = tickFmt(mx, ndx.ticks[1] - ndx.ticks[0]), fy = tickFmt(my, ndy.ticks[1] - ndy.ticks[0]);
+        ndx.ticks.forEach((v, i) => { IG.svg('line', { x1: x(v), x2: x(v), y1: T, y2: H - B, class: i ? 'mx-axl' : 'mx-base' }, sv); tx(sv, x(v), H - B + 13, fx(v), 'mx-ax', { 'text-anchor': 'middle' }); });
+        ndy.ticks.forEach((v, i) => { IG.svg('line', { x1: Lp, x2: W - R, y1: y(v), y2: y(v), class: i ? 'mx-axl' : 'mx-base' }, sv); tx(sv, Lp - 4, y(v) + 3.5, fy(v), 'mx-ax', { 'text-anchor': 'end' }); });
+        tx(sv, W - R, H - 3, p.x_title || mx.name.toLowerCase(), 'mx-ax', { 'text-anchor': 'end' });
+        tx(sv, Lp - 30, T - 10, p.y_title || my.name.toLowerCase(), 'mx-ax');
+        E.forEach((e) => {
+          const vx = val(e, mx.key), vy = val(e, my.key);
+          if (!isNum(vx) || !isNum(vy)) return;
+          const g = IG.svg('g', { 'data-group': e.group }, sv);
+          dotFor(g, e, x(vx), y(vy), s);
+          IG.svg('circle', { cx: x(vx), cy: y(vy), r: 9, class: 'mx-hit', 'data-sid': e.id }, g);
+        });
+        const a = p.annotate && byId[p.annotate.entity];
+        if (a && isNum(val(a, mx.key)) && isNum(val(a, my.key))) {
+          const ax = x(val(a, mx.key)), ay = y(val(a, my.key)), ag = IG.svg('g', { 'data-group': a.group, 'pointer-events': 'none' }, sv);
+          const above = ay > T + 60, ty = above ? T + 14 : Math.min(H - B - 22, ay + 34);
+          const endA = ax > W / 2, tx0 = endA ? Math.min(ax + 4, W - R) : Math.max(ax - 4, Lp + 2);
+          IG.svg('path', { class: 'mx-lead', d: above ? `M${ax},${ay - 7} V${ty + 18}` : `M${ax},${ay + 7} V${ty - 12}` }, ag);
+          tx(ag, tx0, ty, p.annotate.text || a.name, 'mx-anno ig-halo', { 'text-anchor': endA ? 'end' : 'start' });
+          if (p.annotate.detail) tx(ag, tx0, ty + 13, p.annotate.detail, 'mx-anno2 ig-halo', { 'text-anchor': endA ? 'end' : 'start' });
+        }
+        bindPanel(sv, (t) => { const e = byId[t.dataset.sid]; return e ? { title: e.name, rows: [[mx.name, mx.fmt(val(e, mx.key))], [my.name, my.fmt(val(e, my.key))]], foot: [gName(e.group), catName(e.category)].filter(Boolean).join(', ') } : ''; });
+        if (p.note) box.appendChild(IG.el('p', { class: 'ig-caption mx-note' }, p.note));
+      }
+    });
+    renderGroupTable();
+    renderCatTable(s);
+  }
+
+  function renderGroupTable() {
+    const cols = [{ key: 'measure', label: 'Measure' }].concat(gIds.map((id) => ({ key: id, label: gName(id), num: true })));
+    const line = (label, f) => Object.assign({ measure: label }, Object.fromEntries(gIds.map((id) => [id, f(id)])));
+    const rows = [line(cap(noun.many), (id) => IG.fmt.num(members(id).length))];
+    METRICS.forEach((m) => rows.push(line(m.name + (m.unit ? ', ' + m.unit : '') + (m.kind === 'judged' ? ' (judged)' : ''), (id) => m.fmt(gValue(id, m)))));
+    if (BLEND.length) rows.push(line('Blended, average', (id) => IG.fmt.num(IG.stats.mean(members(id).map((e) => e._blend)), 2)));
+    IG.tableView($('group-table'), cols, rows, { summary: `Show these numbers as a table (one column per ${gnoun.one})`, sortable: false });
+  }
+  function renderCatTable(s) {
+    const cp = PANELS.filter((p) => p.type === 'category-bars');
+    const box = $('cat-table');
+    if (!cp.length || !catIds.length) { box.hidden = true; return; }
+    box.hidden = false;
+    const pool = s.focus ? members(s.focus) : E;
+    const cols = [{ key: 'cat', label: cap(cnoun.one) }, { key: 'n', label: cap(noun.many), num: true }];
+    cp.forEach((p) => {
+      const m = mBy[p.metric];
+      cols.push({ key: 'all_' + m.key, label: m.label, sub: 'all', num: true, format: (v) => m.fmt(v) });
+      if (s.focus) cols.push({ key: 'f_' + m.key, label: m.label, sub: gName(s.focus), num: true, format: (v) => m.fmt(v) });
+    });
+    const rows = catIds.map((c) => {
+      const r = { cat: catName(c), n: pool.filter((e) => e.category === c).length };
+      cp.forEach((p) => {
+        r['all_' + p.metric] = IG.stats.mean(E.filter((e) => e.category === c).map((e) => val(e, p.metric)));
+        r['f_' + p.metric] = IG.stats.mean(pool.filter((e) => e.category === c).map((e) => val(e, p.metric)));
+      });
+      return r;
+    });
+    IG.tableView(box, cols, rows, { summary: `Show these numbers as a table (one row per ${cnoun.one})` });
+  }
+
+  /* ---------------------------------------------------------------- render */
+
+  function render() {
+    const s = st();
+    renderChips(s);
+    renderStatus(s);
+    renderViews(s);
+    renderGrid(s);
+    renderCard(s);
+    renderPanels(s);
+  }
+  IG.state.subscribe(render);
+  IG.redraw(render);
+  render();
+})();
+</script>
+<script>/*@extra-js*/</script>
+</body>
+</html>
