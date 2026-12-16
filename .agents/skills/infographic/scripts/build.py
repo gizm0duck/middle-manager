@@ -48,10 +48,33 @@ PLACEHOLDER = re.compile(r"/\*@(house|charts|data|extra-css|extra-js)\*/")
 LIB_START = "/*ig-lib:start*/"
 LIB_END = "/*ig-lib:end*/"
 
-SUPPORTED = {"type", "required", "properties", "items", "enum", "const", "minItems", "maxItems",
-             "minLength", "pattern", "minimum", "maximum", "additionalProperties", "anyOf",
-             "oneOf", "$ref", "definitions", "$defs", "$schema", "$id", "$comment", "title",
-             "description", "default", "examples"}
+SUPPORTED = {
+    "type",
+    "required",
+    "properties",
+    "items",
+    "enum",
+    "const",
+    "minItems",
+    "maxItems",
+    "minLength",
+    "pattern",
+    "minimum",
+    "maximum",
+    "additionalProperties",
+    "anyOf",
+    "oneOf",
+    "$ref",
+    "definitions",
+    "$defs",
+    "$schema",
+    "$id",
+    "$comment",
+    "title",
+    "description",
+    "default",
+    "examples",
+}
 
 
 class BuildError(Exception):
@@ -59,6 +82,7 @@ class BuildError(Exception):
 
 
 # ---------------------------------------------------------------- validation
+
 
 def type_name(v):
     if v is None:
@@ -100,7 +124,9 @@ class Validator:
 
     def resolve(self, ref):
         if not ref.startswith("#/"):
-            raise BuildError(f"schema $ref {ref!r} is not supported; only local refs like #/$defs/name")
+            raise BuildError(
+                f"schema $ref {ref!r} is not supported; only local refs like #/$defs/name"
+            )
         node = self.root
         for part in ref[2:].split("/"):
             part = part.replace("~1", "/").replace("~0", "~")
@@ -155,21 +181,27 @@ class Validator:
                 if k in props:
                     errors += self.validate(v, props[k], p)
                 elif extra is False:
-                    errors.append(f"{p}: unexpected property (allowed: {', '.join(sorted(props)) or 'none'})")
+                    errors.append(
+                        f"{p}: unexpected property (allowed: {', '.join(sorted(props)) or 'none'})"
+                    )
                 elif isinstance(extra, dict):
                     errors += self.validate(v, extra, p)
 
         if isinstance(value, list):
             if "minItems" in schema and len(value) < schema["minItems"]:
-                errors.append(f"{path}: expected at least {schema['minItems']} item(s), got {len(value)}")
+                errors.append(
+                    f"{path}: expected at least {schema['minItems']} item(s), got {len(value)}"
+                )
             if "maxItems" in schema and len(value) > schema["maxItems"]:
-                errors.append(f"{path}: expected at most {schema['maxItems']} item(s), got {len(value)}")
+                errors.append(
+                    f"{path}: expected at most {schema['maxItems']} item(s), got {len(value)}"
+                )
             items = schema.get("items")
             if isinstance(items, dict):
                 for i, v in enumerate(value):
                     errors += self.validate(v, items, f"{path}[{i}]")
             elif isinstance(items, list):
-                for i, (v, s) in enumerate(zip(value, items)):
+                for i, (v, s) in enumerate(zip(value, items, strict=False)):
                     errors += self.validate(v, s, f"{path}[{i}]")
 
         for key in ("anyOf", "oneOf"):
@@ -199,13 +231,16 @@ def meta_errors(data):
         elif not isinstance(meta[key], str) or not meta[key].strip():
             errors.append(f"data.meta.{key}: expected a non-empty string")
     if "simulated" not in meta:
-        errors.append("data.meta.simulated: required but missing (true for dummy data, false for real data)")
+        errors.append(
+            "data.meta.simulated: required but missing (true for dummy data, false for real data)"
+        )
     elif not isinstance(meta["simulated"], bool):
         errors.append(f"data.meta.simulated: expected boolean, got {type_name(meta['simulated'])}")
     return errors
 
 
 # ---------------------------------------------------------------- building
+
 
 def resolve_template(arg):
     if os.path.isfile(arg):
@@ -215,8 +250,11 @@ def resolve_template(arg):
         path = os.path.join(SKILL_DIR, "templates", name + ".html")
         if not os.path.isfile(path):
             tdir = os.path.join(SKILL_DIR, "templates")
-            names = sorted(f[:-5] for f in os.listdir(tdir) if f.endswith(".html")) \
-                if os.path.isdir(tdir) else []
+            names = (
+                sorted(f[:-5] for f in os.listdir(tdir) if f.endswith(".html"))
+                if os.path.isdir(tdir)
+                else []
+            )
             raise BuildError(f"template {arg!r} not found; available: {', '.join(names) or 'none'}")
     base = path[:-5] if path.endswith(".html") else path
     return path, base + ".schema.json"
@@ -227,13 +265,15 @@ def read(path, what):
         with open(path, encoding="utf-8") as fh:
             return fh.read()
     except OSError as e:
-        raise BuildError(f"cannot read {what} {path}: {e}")
+        raise BuildError(f"cannot read {what} {path}: {e}") from e
 
 
 def guard(text, closer, what):
     if re.search(re.escape(closer), text, re.I):
-        raise BuildError(f"{what} contains {closer!r}, which would end the tag early; "
-                         f"write it as {closer[0] + chr(92) + closer[1:]!r}")
+        raise BuildError(
+            f"{what} contains {closer!r}, which would end the tag early; "
+            f"write it as {closer[0] + chr(92) + closer[1:]!r}"
+        )
     return text
 
 
@@ -250,7 +290,7 @@ def build(template_arg, data_path, out_path, css_path=None, js_path=None):
     try:
         data = json.loads(raw)
     except ValueError as e:
-        raise BuildError(f"{data_path} is not valid JSON: {e}")
+        raise BuildError(f"{data_path} is not valid JSON: {e}") from e
 
     errors = []
     notes = []
@@ -258,7 +298,7 @@ def build(template_arg, data_path, out_path, css_path=None, js_path=None):
         try:
             schema = json.loads(read(schema_path, "schema"))
         except ValueError as e:
-            raise BuildError(f"{schema_path} is not valid JSON: {e}")
+            raise BuildError(f"{schema_path} is not valid JSON: {e}") from e
         v = Validator(schema)
         errors += v.validate(data, schema)
         if v.ignored:
@@ -271,19 +311,27 @@ def build(template_arg, data_path, out_path, css_path=None, js_path=None):
 
     found = set(PLACEHOLDER.findall(template))
     if "data" not in found:
-        raise BuildError('template has no /*@data*/ placeholder; expected '
-                         '<script id="ig-data" type="application/json">/*@data*/</script>')
+        raise BuildError(
+            "template has no /*@data*/ placeholder; expected "
+            '<script id="ig-data" type="application/json">/*@data*/</script>'
+        )
 
     def asset(name):
         return read(os.path.join(SKILL_DIR, "assets", name), "asset")
 
     values = {"data": data_json(data), "extra-css": "", "extra-js": ""}
     if "house" in found:
-        values["house"] = LIB_START + "\n" + guard(asset("house.css"), "</style", "house.css") + "\n" + LIB_END
+        values["house"] = (
+            LIB_START + "\n" + guard(asset("house.css"), "</style", "house.css") + "\n" + LIB_END
+        )
     if "charts" in found:
-        values["charts"] = LIB_START + "\n" + guard(asset("charts.js"), "</script", "charts.js") + "\n" + LIB_END
-    for key, path, closer, tag, flag in (("extra-css", css_path, "</style", "style", "--css"),
-                                         ("extra-js", js_path, "</script", "script", "--js")):
+        values["charts"] = (
+            LIB_START + "\n" + guard(asset("charts.js"), "</script", "charts.js") + "\n" + LIB_END
+        )
+    for key, path, closer, tag, flag in (
+        ("extra-css", css_path, "</style", "style", "--css"),
+        ("extra-js", js_path, "</script", "script", "--js"),
+    ):
         if not path:
             continue
         text = guard(read(path, f"{flag} file"), closer, path)
@@ -311,12 +359,16 @@ def build(template_arg, data_path, out_path, css_path=None, js_path=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Build a single-file infographic page.")
-    ap.add_argument("--template", required=True, help="template name (in templates/) or path to an .html file")
+    ap.add_argument(
+        "--template", required=True, help="template name (in templates/) or path to an .html file"
+    )
     ap.add_argument("--data", required=True, help="data JSON file")
     ap.add_argument("--out", required=True, help="output HTML file")
     ap.add_argument("--css", help="extra CSS file for /*@extra-css*/")
     ap.add_argument("--js", help="extra JS file for /*@extra-js*/")
-    ap.add_argument("--no-check", action="store_true", help="do not fail the build on check.py failures")
+    ap.add_argument(
+        "--no-check", action="store_true", help="do not fail the build on check.py failures"
+    )
     args = ap.parse_args(argv)
 
     try:

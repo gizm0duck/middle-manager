@@ -65,7 +65,9 @@ CSS_URL = re.compile(r"url\(\s*(['\"]?)([^)'\"]*)\1\s*\)", re.I)
 CSS_IMPORT = re.compile(r"@import\s+(?:url\(\s*)?['\"]?([^'\")\s;]+)", re.I)
 JS_FETCH = re.compile(r"\bfetch\s*\(\s*(['\"`])((?:https?:)?//[^'\"`]*)\1", re.I)
 JS_FETCH_ANY = re.compile(r"\bfetch\s*\(")
-JS_NETWORK = re.compile(r"\bnew\s+(XMLHttpRequest|WebSocket|EventSource)\b|\bnavigator\s*\.\s*sendBeacon\b")
+JS_NETWORK = re.compile(
+    r"\bnew\s+(XMLHttpRequest|WebSocket|EventSource)\b|\bnavigator\s*\.\s*sendBeacon\b"
+)
 JS_IMPORT = re.compile(r"\bimport\s*(?:\(\s*|[^'\"`;]*?from\s*)(['\"`])((?:https?:)?//[^'\"`]*)\1")
 
 # Code-like label text.
@@ -76,7 +78,16 @@ KEBAB_WHOLE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)+$")
 CAPS_OK = re.compile(r"^(?:Q[1-4]|H[12]|FY\d{2}(?:\d{2})?|CO2|MP3|MP4|PM2|PM10|P\d{2})$")
 
 # Resource attributes: any of these pointing at the network fails.
-RESOURCE_ATTRS = {"src", "srcset", "poster", "data", "action", "xlink:href", "background", "formaction"}
+RESOURCE_ATTRS = {
+    "src",
+    "srcset",
+    "poster",
+    "data",
+    "action",
+    "xlink:href",
+    "background",
+    "formaction",
+}
 VISIBLE_ATTRS = {"title", "alt", "aria-label", "placeholder", "aria-description"}
 SKIP_TEXT_TAGS = {"script", "style", "template", "noscript", "title"}
 
@@ -86,7 +97,7 @@ def line_of(text, index):
 
 
 def snippet(text, start, end, pad=30):
-    s = text[max(0, start - pad):min(len(text), end + pad)]
+    s = text[max(0, start - pad) : min(len(text), end + pad)]
     return " ".join(s.split())
 
 
@@ -103,7 +114,7 @@ def strip_lib_regions(text):
         if b < 0:
             b = len(text)
         out.append(text[pos:a])
-        out.append(re.sub(r"[^\n]", " ", text[a:b + len(LIB_END)]))
+        out.append(re.sub(r"[^\n]", " ", text[a : b + len(LIB_END)]))
         pos = b + len(LIB_END)
     return "".join(out)
 
@@ -112,14 +123,14 @@ class PageParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.stack = []
-        self.texts = []          # (line, text) visible text nodes
-        self.attr_texts = []     # (line, attr, text) visible attribute values
-        self.scripts = []        # dict(line, text, lib, attrs)
-        self.styles = []         # dict(line, text, lib)
-        self.style_attrs = []    # (line, css)
+        self.texts = []  # (line, text) visible text nodes
+        self.attr_texts = []  # (line, attr, text) visible attribute values
+        self.scripts = []  # dict(line, text, lib, attrs)
+        self.styles = []  # dict(line, text, lib)
+        self.style_attrs = []  # (line, css)
         self.handler_attrs = []  # (line, js) from on* attributes
-        self.resources = []      # (line, tag, attr, value)
-        self.links = []          # (line, href, target, rel)
+        self.resources = []  # (line, tag, attr, value)
+        self.links = []  # (line, href, target, rel)
         self.ig_counts = {}
         self.h1 = []
         self._raw = None
@@ -159,8 +170,12 @@ class PageParser(HTMLParser):
     def handle_endtag(self, tag):
         if self._raw is not None and tag == self._raw["tag"]:
             r = self._raw
-            entry = {"line": r["line"], "text": "".join(r["parts"]), "attrs": r["attrs"],
-                     "lib": "lib" in r["attrs"].get("data-ig", "").split()}
+            entry = {
+                "line": r["line"],
+                "text": "".join(r["parts"]),
+                "attrs": r["attrs"],
+                "lib": "lib" in r["attrs"].get("data-ig", "").split(),
+            }
             (self.scripts if tag == "script" else self.styles).append(entry)
             self._raw = None
         if tag in self.stack:
@@ -181,8 +196,22 @@ class PageParser(HTMLParser):
                 self.h1.append(data)
 
 
-VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr"}
+VOID = {
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+}
 
 
 def is_external(url):
@@ -278,16 +307,20 @@ def run_checks(html):
                 fail("data", f"ig-data is not valid JSON: {e}", s["line"])
             break
     if data is None and not any(f["check"] == "data" for f in failures):
-        info.append({"check": "data", "line": None,
-                     "message": 'no <script id="ig-data"> block found; data checks skipped'})
+        info.append(
+            {
+                "check": "data",
+                "line": None,
+                "message": 'no <script id="ig-data"> block found; data checks skipped',
+            }
+        )
     meta = data.get("meta") if isinstance(data, dict) else None
     meta = meta if isinstance(meta, dict) else {}
 
     # Text to scan for wording: visible text, visible attributes, page scripts and data strings.
     wording = [(ln, "text", t) for ln, t in parser.texts]
     wording += [(ln, f"{attr} attribute", t) for ln, attr, t in parser.attr_texts]
-    page_scripts = [s for s in parser.scripts
-                    if not s["lib"] and s["attrs"].get("id") != "ig-data"]
+    page_scripts = [s for s in parser.scripts if not s["lib"] and s["attrs"].get("id") != "ig-data"]
     for s in page_scripts:
         wording.append((s["line"], "script", strip_lib_regions(s["text"])))
     for s in parser.styles:
@@ -301,32 +334,52 @@ def run_checks(html):
         for name, rx in BANNED:
             for m in rx.finditer(text):
                 line = ln + text.count("\n", 0, m.start()) if ln else None
-                fail("banned-phrase", f'"{name}" in {where}: "{snippet(text, m.start(), m.end())}"', line)
+                fail(
+                    "banned-phrase",
+                    f'"{name}" in {where}: "{snippet(text, m.start(), m.end())}"',
+                    line,
+                )
 
     # External resources and storage: all scripts and styles, library included.
     for ln, tag, attr, val in parser.resources:
-        for part in (val.split(",") if attr == "srcset" else [val]):
+        for part in val.split(",") if attr == "srcset" else [val]:
             url = part.strip().split(" ")[0] if attr == "srcset" else part
             if is_external(url):
                 fail("external", f"<{tag} {attr}> loads {url.strip()}", ln)
-            elif attr in ("src", "srcset", "href", "data", "poster", "xlink:href") and is_local_file_ref(url):
-                fail("external", f"<{tag} {attr}> points at a separate file ({url.strip()}); inline it", ln)
+            elif attr in (
+                "src",
+                "srcset",
+                "href",
+                "data",
+                "poster",
+                "xlink:href",
+            ) and is_local_file_ref(url):
+                fail(
+                    "external",
+                    f"<{tag} {attr}> points at a separate file ({url.strip()}); inline it",
+                    ln,
+                )
 
     css_blocks = [(s["line"], s["text"]) for s in parser.styles] + parser.style_attrs
     for ln, css in css_blocks:
         for m in CSS_IMPORT.finditer(css):
             fail("external", f"@import {m.group(1)}", ln + css.count("\n", 0, m.start()))
         for m in CSS_URL.finditer(css):
-            if re.search(r"@import\s*$", css[max(0, m.start() - 12):m.start()], re.I):
+            if re.search(r"@import\s*$", css[max(0, m.start() - 12) : m.start()], re.I):
                 continue
             u = m.group(2).strip()
             if is_external(u):
                 fail("external", f"url({u})", ln + css.count("\n", 0, m.start()))
             elif is_local_file_ref(u):
-                fail("external", f"url({u}) points at a separate file; inline it as a data: URL",
-                     ln + css.count("\n", 0, m.start()))
+                fail(
+                    "external",
+                    f"url({u}) points at a separate file; inline it as a data: URL",
+                    ln + css.count("\n", 0, m.start()),
+                )
 
-    js_blocks = [(s["line"], s["text"]) for s in parser.scripts if s["attrs"].get("id") != "ig-data"]
+    js_blocks = [
+        (s["line"], s["text"]) for s in parser.scripts if s["attrs"].get("id") != "ig-data"
+    ]
     js_blocks += parser.handler_attrs
     for ln, js in js_blocks:
         for m in JS_FETCH.finditer(js):
@@ -337,11 +390,17 @@ def run_checks(html):
             fail("external", f"network call {m.group(0)}", ln + js.count("\n", 0, m.start()))
         for m in JS_FETCH_ANY.finditer(js):
             if not JS_FETCH.match(js, m.start()):
-                warn("external", f'fetch() call: "{snippet(js, m.start(), m.end())}"; pages must not load data',
-                     ln + js.count("\n", 0, m.start()))
+                warn(
+                    "external",
+                    f'fetch() call: "{snippet(js, m.start(), m.end())}"; pages must not load data',
+                    ln + js.count("\n", 0, m.start()),
+                )
         for m in STORAGE.finditer(js):
-            fail("storage", f"{m.group(0)} used; pages must not persist state",
-                 ln + js.count("\n", 0, m.start()))
+            fail(
+                "storage",
+                f"{m.group(0)} used; pages must not persist state",
+                ln + js.count("\n", 0, m.start()),
+            )
 
     for ln, href, target, rel in parser.links:
         if is_external(href):
@@ -351,16 +410,26 @@ def run_checks(html):
 
     # Dummy-data note.
     if meta.get("simulated") is True:
-        visible = " ".join(t for _, t in parser.texts) + " " + " ".join(t for _, _, t in parser.attr_texts)
+        visible = (
+            " ".join(t for _, t in parser.texts)
+            + " "
+            + " ".join(t for _, _, t in parser.attr_texts)
+        )
         if "dummy data" not in visible.lower() and not parser.ig_counts.get("simulated-note"):
-            fail("simulated-note",
-                 'meta.simulated is true but the page has no "Dummy data" note '
-                 'and no data-ig="simulated-note" element')
+            fail(
+                "simulated-note",
+                'meta.simulated is true but the page has no "Dummy data" note '
+                'and no data-ig="simulated-note" element',
+            )
 
     # Code-like labels.
     for ln, t in parser.texts:
         for code in code_like(t):
-            warn("code-label", f'text looks like a code: "{code}" in "{" ".join(t.split())[:80]}"', ln)
+            warn(
+                "code-label",
+                f'text looks like a code: "{code}" in "{" ".join(t.split())[:80]}"',
+                ln,
+            )
     if data is not None:
         for path, key, val in walk_labels(data):
             codes = code_like(val, whole_label=True)
@@ -376,7 +445,7 @@ def run_checks(html):
     if title:
         words = len(title.split())
         if words > 20:
-            warn("headline", f"headline has {words} words (aim for 20 or fewer): \"{title}\"")
+            warn("headline", f'headline has {words} words (aim for 20 or fewer): "{title}"')
         if ";" in title:
             warn("headline", f'headline contains a semicolon: "{title}"')
 
@@ -384,8 +453,11 @@ def run_checks(html):
     charts = parser.ig_counts.get("chart", 0)
     tables = parser.ig_counts.get("table-view", 0)
     if charts > tables:
-        warn("table-view", f'{charts} data-ig="chart" element(s) but only {tables} '
-                           f'data-ig="table-view" element(s); every chart needs a table view')
+        warn(
+            "table-view",
+            f'{charts} data-ig="chart" element(s) but only {tables} '
+            f'data-ig="table-view" element(s); every chart needs a table view',
+        )
 
     return failures, warnings, info
 
@@ -397,8 +469,10 @@ def format_report(failures, warnings, info, label=""):
             where = f"line {it['line']}: " if it.get("line") else ""
             lines.append(f"{kind} [{it['check']}] {where}{it['message']}")
     status = "failed" if failures else "passed"
-    lines.append(f"check {status}{' for ' + label if label else ''}: "
-                 f"{len(failures)} failure(s), {len(warnings)} warning(s)")
+    lines.append(
+        f"check {status}{' for ' + label if label else ''}: "
+        f"{len(failures)} failure(s), {len(warnings)} warning(s)"
+    )
     return "\n".join(lines)
 
 
@@ -415,8 +489,18 @@ def main(argv=None):
         return 2
     failures, warnings, info = run_checks(html)
     if args.json:
-        print(json.dumps({"page": args.page, "ok": not failures, "failures": failures,
-                          "warnings": warnings, "info": info}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "page": args.page,
+                    "ok": not failures,
+                    "failures": failures,
+                    "warnings": warnings,
+                    "info": info,
+                },
+                indent=2,
+            )
+        )
     else:
         print(format_report(failures, warnings, info, args.page))
     return 1 if failures else 0

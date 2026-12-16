@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501  (the long lines are in the embedded JavaScript harness)
 """Screenshot an infographic page in light, dark and narrow layouts with headless Chrome.
 
 Usage:
@@ -200,10 +201,10 @@ def find_chrome(explicit):
 def inject(page, harness):
     m = re.search(r"<head\b[^>]*>", page, re.I)
     if m:
-        return page[:m.end()] + "\n" + harness + page[m.end():]
+        return page[: m.end()] + "\n" + harness + page[m.end() :]
     m = re.search(r"<html\b[^>]*>", page, re.I)
     if m:
-        return page[:m.end()] + "\n<head>" + harness + "</head>" + page[m.end():]
+        return page[: m.end()] + "\n<head>" + harness + "</head>" + page[m.end() :]
     return harness + page
 
 
@@ -215,10 +216,17 @@ class Chrome:
 
     def run(self, url, width, height, dark, screenshot=None):
         args = [
-            self.binary, "--headless=new", "--disable-gpu", "--hide-scrollbars",
-            "--no-first-run", "--no-default-browser-check", "--disable-extensions",
-            "--disable-background-networking", "--run-all-compositor-stages-before-draw",
-            f"--user-data-dir={self.profile}", f"--virtual-time-budget={self.budget}",
+            self.binary,
+            "--headless=new",
+            "--disable-gpu",
+            "--hide-scrollbars",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-networking",
+            "--run-all-compositor-stages-before-draw",
+            f"--user-data-dir={self.profile}",
+            f"--virtual-time-budget={self.budget}",
             f"--window-size={width},{height}",
         ]
         if dark:
@@ -230,15 +238,19 @@ class Chrome:
         try:
             p = subprocess.run(args, capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
-            raise RuntimeError(f"Chrome timed out on {url}")
+            raise RuntimeError(f"Chrome timed out on {url}") from None
         except OSError as e:
-            raise RuntimeError(f"could not start Chrome ({self.binary}): {e}")
+            raise RuntimeError(f"could not start Chrome ({self.binary}): {e}") from e
         if screenshot:
             if not os.path.isfile(screenshot):
-                raise RuntimeError(f"Chrome wrote no screenshot (exit {p.returncode}): {p.stderr.strip()[-600:]}")
+                raise RuntimeError(
+                    f"Chrome wrote no screenshot (exit {p.returncode}): {p.stderr.strip()[-600:]}"
+                )
             return None
         if p.returncode != 0 and not p.stdout:
-            raise RuntimeError(f"Chrome --dump-dom failed (exit {p.returncode}): {p.stderr.strip()[-600:]}")
+            raise RuntimeError(
+                f"Chrome --dump-dom failed (exit {p.returncode}): {p.stderr.strip()[-600:]}"
+            )
         return p.stdout
 
 
@@ -272,11 +284,19 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Screenshot an infographic page with headless Chrome.")
     ap.add_argument("page", help="path to the built HTML page")
     ap.add_argument("--out", required=True, help="output directory")
-    ap.add_argument("--state", help='"#hash" or "?query=value" to force a state before the screenshot')
-    ap.add_argument("--click", action="append", default=[], help="CSS selector to click, repeatable, in order")
-    ap.add_argument("--wait", type=int, default=1000, help="ms to wait after the last click (default 1000)")
+    ap.add_argument(
+        "--state", help='"#hash" or "?query=value" to force a state before the screenshot'
+    )
+    ap.add_argument(
+        "--click", action="append", default=[], help="CSS selector to click, repeatable, in order"
+    )
+    ap.add_argument(
+        "--wait", type=int, default=1000, help="ms to wait after the last click (default 1000)"
+    )
     ap.add_argument("--chrome", help="path to Chrome or Chromium")
-    ap.add_argument("--width", type=int, default=1400, help="page width for light and dark (default 1400)")
+    ap.add_argument(
+        "--width", type=int, default=1400, help="page width for light and dark (default 1400)"
+    )
     args = ap.parse_args(argv)
 
     if args.state and args.state[0] not in "#?":
@@ -288,8 +308,10 @@ def main(argv=None):
         return 2
     chrome = find_chrome(args.chrome)
     if not chrome:
-        print("Chrome or Chromium not found. Install one, or pass --chrome <path> or set CHROME.",
-              file=sys.stderr)
+        print(
+            "Chrome or Chromium not found. Install one, or pass --chrome <path> or set CHROME.",
+            file=sys.stderr,
+        )
         return 2
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
@@ -306,8 +328,15 @@ def main(argv=None):
         suffix = args.state or ""
         fname = os.path.basename(page_path)
         for variant in ("light", "dark"):
-            cfg = {"state": args.state or "", "clicks": args.click, "wait": args.wait,
-                   "gap": CLICK_GAP_MS, "dark": variant == "dark", "file": fname, "offset": HARNESS.count("\n") + 1}
+            cfg = {
+                "state": args.state or "",
+                "clicks": args.click,
+                "wait": args.wait,
+                "gap": CLICK_GAP_MS,
+                "dark": variant == "dark",
+                "file": fname,
+                "offset": HARNESS.count("\n") + 1,
+            }
             os.makedirs(os.path.join(work, variant))
             copy = os.path.join(work, variant, fname)
             with open(copy, "w", encoding="utf-8") as fh:
@@ -318,7 +347,9 @@ def main(argv=None):
         os.makedirs(os.path.join(work, "narrow"))
         wrapper = os.path.join(work, "narrow", "narrow.html")
         with open(wrapper, "w", encoding="utf-8") as fh:
-            fh.write(WRAPPER.replace("__W__", str(NARROW)).replace("__SRC__", htmllib.escape(narrow_src)))
+            fh.write(
+                WRAPPER.replace("__W__", str(NARROW)).replace("__SRC__", htmllib.escape(narrow_src))
+            )
         results["narrow"] = (Path(wrapper).as_uri(), NARROW, False)
 
         summary = []
@@ -326,8 +357,10 @@ def main(argv=None):
             dom = chrome_runner.run(url, width, 900, dark)
             done, height, errors = read_dom(dom)
             if not done:
-                errors.append("harness did not finish within the time budget; the page may hang, "
-                              "or try a larger --wait")
+                errors.append(
+                    "harness did not finish within the time budget; the page may hang, "
+                    "or try a larger --wait"
+                )
             for e in errors:
                 all_errors.setdefault(e, []).append(name)
             h = min(max(height or 900, 200), MAX_HEIGHT)

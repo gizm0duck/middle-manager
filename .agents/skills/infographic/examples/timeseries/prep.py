@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# ruff: noqa: E501  (long lines here are page prose in strings; wrapping them hurts reading)
 """Prepare data.json for the timeseries template from the dummy example dataset.
 
 Usage: python3 -I prep.py
@@ -10,6 +11,7 @@ from the same series, so this script only checks that the default view agrees wi
 Build the page with:
     python3 ../../scripts/build.py --template timeseries --data data.json --out timeseries.html
 """
+
 import json
 from datetime import date
 from pathlib import Path
@@ -53,7 +55,7 @@ def day(i):
 
 
 def avg(v, a, b):
-    return sum(v[a:b + 1]) / (b - a + 1)
+    return sum(v[a : b + 1]) / (b - a + 1)
 
 
 # ---------- Members: one per station. A station opened this year is in service from its first week with trips. ----------
@@ -68,7 +70,7 @@ for s in S:
 def series_values(ids):
     trips = [sum(BYID[x]["weekly_trips"][i] for x in ids) for i in range(NW)]
     docks = [sum(BYID[x]["docks"] for x in ids if in_service[x][i]) for i in range(NW)]
-    per_dock = [round(t / k, 3) if k else None for t, k in zip(trips, docks)]
+    per_dock = [round(t / k, 3) if k else None for t, k in zip(trips, docks, strict=True)]
     return {"trips": trips, "dock": per_dock}
 
 
@@ -77,16 +79,48 @@ type_id = {t: "t" + str(i) for i, t in enumerate(d["station_types"])}
 pilot_names = ", ".join(HOODS[h]["name"] for h in HOODS if HOODS[h]["pilot"])
 control_names = ", ".join(HOODS[h]["name"] for h in HOODS if not HOODS[h]["pilot"])
 spec = [
-    ("hood", "Neighborhood", "neighborhood", "neighborhoods",
-     [(h["id"], h["name"], f"{h['kind']}, {'e-bike pilot' if h['pilot'] else 'control'}",
-       [s["id"] for s in S if s["hood"] == h["id"]]) for h in d["neighborhoods"]]),
-    ("type", "Station type", "station type", "station types",
-     [(type_id[t], t, "Station type", [s["id"] for s in S if s["type"] == t]) for t in d["station_types"]]),
-    ("pilot", "Pilot against control", "group", "groups",
-     [("pilot", "E-bike pilot", pilot_names, [s["id"] for s in S if s["pilot"]]),
-      ("control", "Control", control_names, [s["id"] for s in S if not s["pilot"]])]),
-    ("network", "Whole network", "series", "series",
-     [("all", "All stations", f"All {len(S)} stations", [s["id"] for s in S])]),
+    (
+        "hood",
+        "Neighborhood",
+        "neighborhood",
+        "neighborhoods",
+        [
+            (
+                h["id"],
+                h["name"],
+                f"{h['kind']}, {'e-bike pilot' if h['pilot'] else 'control'}",
+                [s["id"] for s in S if s["hood"] == h["id"]],
+            )
+            for h in d["neighborhoods"]
+        ],
+    ),
+    (
+        "type",
+        "Station type",
+        "station type",
+        "station types",
+        [
+            (type_id[t], t, "Station type", [s["id"] for s in S if s["type"] == t])
+            for t in d["station_types"]
+        ],
+    ),
+    (
+        "pilot",
+        "Pilot against control",
+        "group",
+        "groups",
+        [
+            ("pilot", "E-bike pilot", pilot_names, [s["id"] for s in S if s["pilot"]]),
+            ("control", "Control", control_names, [s["id"] for s in S if not s["pilot"]]),
+        ],
+    ),
+    (
+        "network",
+        "Whole network",
+        "series",
+        "series",
+        [("all", "All stations", f"All {len(S)} stations", [s["id"] for s in S])],
+    ),
 ]
 labels = {"grouping": {}, "measure": {"trips": "Trips", "dock": "Trips per dock"}, "member": {}}
 groupings = []
@@ -120,20 +154,25 @@ lo, hi = sorted((busiest, other))
 trough = min(range(lo, hi + 1), key=lambda i: net[i])
 assert net[trough] < 0.75 * min(net[busiest], net[other]), "two separate peaks"
 first_peak, second_peak = lo, hi
-assert mon(first_peak) == "June" and mon(second_peak) == "November", (day(first_peak), day(second_peak))
+assert mon(first_peak) == "June" and mon(second_peak) == "November", (
+    day(first_peak),
+    day(second_peak),
+)
 assert date.fromisoformat(WEEKS[quietest]) < date(YEAR, 3, 20), "the low is in winter"
 r1, r2 = net[first_peak] / net[quietest], net[second_peak] / net[quietest]
-assert 1.85 <= min(r1, r2) and max(r1, r2) < 2.0, "headline says almost double"
+assert min(r1, r2) >= 1.85 and max(r1, r2) < 2.0, "headline says almost double"
 headline = f"{d['city']}'s weekly bike trips peaked twice in {YEAR}, in {mon(first_peak)} and {mon(second_peak)}, at almost double the winter low"
 
 # ---------- Dek ----------
 dek_lull = net[trough] / net[first_peak] - 1
 winter = net[0:12]
 assert max(winter) / min(winter) < 1.1, "dek says trips held near one level through the winter"
-dek = (f"Trips held near {fmt(round(avg(net, 0, 11), -2))} a week through the winter and climbed to {fmt(net[first_peak])} "
-       f"in the week of {day(first_peak)}. They slid {pct(dek_lull)} into {mon(trough)}, then set the year's high of "
-       f"{fmt(net[second_peak])} in the week of {day(second_peak)}. Pick any stretch of weeks in the strip under the chart, "
-       f"and every line, tile and table on the page follows it.")
+dek = (
+    f"Trips held near {fmt(round(avg(net, 0, 11), -2))} a week through the winter and climbed to {fmt(net[first_peak])} "
+    f"in the week of {day(first_peak)}. They slid {pct(dek_lull)} into {mon(trough)}, then set the year's high of "
+    f"{fmt(net[second_peak])} in the week of {day(second_peak)}. Pick any stretch of weeks in the strip under the chart, "
+    f"and every line, tile and table on the page follows it."
+)
 
 # ---------- Heat strip heading: every row has the same two seasons ----------
 for gk in ("hood", "type", "pilot"):
@@ -141,7 +180,13 @@ for gk in ("hood", "type", "pilot"):
         p1 = max(range(0, 34), key=lambda i: v[i])
         p2 = max(range(34, NW), key=lambda i: v[i])
         t = min(range(p1, p2), key=lambda i: v[i])
-        assert mon(p1) in ("June", "July") and mon(p2) == "November" and mon(t) == "September", (gk, sid, p1, p2, t)
+        assert mon(p1) in ("June", "July") and mon(p2) == "November" and mon(t) == "September", (
+            gk,
+            sid,
+            p1,
+            p2,
+            t,
+        )
         assert v[t] < 0.65 * min(v[p1], v[p2]), (gk, sid)
 h_heat = "Every neighborhood and station type has the same two busy seasons, early summer and November, with a September lull between them"
 
@@ -174,19 +219,45 @@ rel = (1 + pil_chg) / (1 + ctl_chg) - 1
 assert pil_chg < 0 and ctl_chg < 0 and rel > 0.2, (pil_chg, ctl_chg, rel)
 
 G["network"]["notes"] = [
-    {"series": "all", "date": WEEKS[first_peak], "pos": "above", "text": [f"{mon(first_peak)} peak", f"{fmt(net[first_peak])} trips"]},
-    {"series": "all", "date": WEEKS[second_peak], "pos": "above", "text": ["Busiest week", f"{fmt(net[second_peak])} trips"]},
+    {
+        "series": "all",
+        "date": WEEKS[first_peak],
+        "pos": "above",
+        "text": [f"{mon(first_peak)} peak", f"{fmt(net[first_peak])} trips"],
+    },
+    {
+        "series": "all",
+        "date": WEEKS[second_peak],
+        "pos": "above",
+        "text": ["Busiest week", f"{fmt(net[second_peak])} trips"],
+    },
 ]
 G["hood"]["notes"] = [
-    {"series": "riverside", "date": WEEKS[bridge + 1], "pos": "below",
-     "text": [f"Riverside {spct(riv_chg)} while the", f"bridge was closed ({spct(rest_chg)} elsewhere)"]},
+    {
+        "series": "riverside",
+        "date": WEEKS[bridge + 1],
+        "pos": "below",
+        "text": [
+            f"Riverside {spct(riv_chg)} while the",
+            f"bridge was closed ({spct(rest_chg)} elsewhere)",
+        ],
+    },
 ]
 G["type"]["notes"] = [
-    {"series": camp_id, "date": WEEKS[21], "pos": "below", "text": [f"Campus {spct(camp_dip)} in", "two late-May weeks"]},
+    {
+        "series": camp_id,
+        "date": WEEKS[21],
+        "pos": "below",
+        "text": [f"Campus {spct(camp_dip)} in", "two late-May weeks"],
+    },
 ]
 G["pilot"]["notes"] = [
-    {"series": "pilot", "date": WEEKS[(b[0] + b[1]) // 2], "pos": "above",
-     "text": [f"Spring to summer: pilot {spct(pil_chg)},", f"control {spct(ctl_chg)}"]},
+    {
+        "series": "pilot",
+        "date": WEEKS[(b[0] + b[1]) // 2],
+        "pos": "above",
+        "text": [f"Spring to summer: pilot {spct(pil_chg)},", f"control {spct(ctl_chg)}"],
+    },
 ]
 
 presets = [
@@ -194,7 +265,12 @@ presets = [
     {"id": "spring", "label": "Spring, before the pilot", "from": WEEKS[a[0]], "to": WEEKS[a[1]]},
     {"id": "summer", "label": "Summer, with the pilot", "from": WEEKS[b[0]], "to": WEEKS[b[1]]},
     {"id": "pilot", "label": "Both pilot windows", "from": WEEKS[a[0]], "to": WEEKS[b[1]]},
-    {"id": "bridge", "label": "Bridge closure, 4 weeks each side", "from": WEEKS[bridge - 4], "to": WEEKS[bridge_end + 4]},
+    {
+        "id": "bridge",
+        "label": "Bridge closure, 4 weeks each side",
+        "from": WEEKS[bridge - 4],
+        "to": WEEKS[bridge_end + 4],
+    },
     {"id": "last13", "label": "Last 13 weeks", "from": WEEKS[NW - 13], "to": WEEKS[-1]},
 ]
 
@@ -202,12 +278,14 @@ presets = [
 members = []
 for s in S:
     labels["member"][s["id"]] = s["name"]
-    members.append({
-        "id": s["id"],
-        "attrs": {"hood": HOODS[s["hood"]]["name"], "type": s["type"]},
-        "note": f"opened {YEAR}" if s["opened"] == YEAR else None,
-        "values": s["weekly_trips"],
-    })
+    members.append(
+        {
+            "id": s["id"],
+            "attrs": {"hood": HOODS[s["hood"]]["name"], "type": s["type"]},
+            "note": f"opened {YEAR}" if s["opened"] == YEAR else None,
+            "values": s["weekly_trips"],
+        }
+    )
 for m in members:
     if m["note"] is None:
         del m["note"]
@@ -238,15 +316,32 @@ payload = {
     },
     "time": {"unit": "week", "periods": WEEKS, "rolling": 4},
     "measures": [
-        {"id": "trips", "noun": "trips", "unit": "trips a week", "dp": 0, "sum": True, "high": "Busiest", "low": "Quietest"},
-        {"id": "dock", "noun": "trips per dock", "unit": "trips per dock a week", "dp": 1, "sum": False,
-         "high": "Busiest", "low": "Quietest",
-         "note": "Trips per dock divides trips by the docks at stations in service that week, so new stations count "
-                 "only from their first week."},
+        {
+            "id": "trips",
+            "noun": "trips",
+            "unit": "trips a week",
+            "dp": 0,
+            "sum": True,
+            "high": "Busiest",
+            "low": "Quietest",
+        },
+        {
+            "id": "dock",
+            "noun": "trips per dock",
+            "unit": "trips per dock a week",
+            "dp": 1,
+            "sum": False,
+            "high": "Busiest",
+            "low": "Quietest",
+            "note": "Trips per dock divides trips by the docks at stations in service that week, so new stations count "
+            "only from their first week.",
+        },
     ],
     "groupings": groupings,
     "members": {"singular": "station", "plural": "stations", "items": members},
-    "events": [{"date": WEEKS[e["week"]], "short": e["short"], "label": e["label"]} for e in d["events"]],
+    "events": [
+        {"date": WEEKS[e["week"]], "short": e["short"], "label": e["label"]} for e in d["events"]
+    ],
     "bands": [{"from": WEEKS[bridge], "to": WEEKS[bridge_end], "label": "Bridge closed"}],
     "presets": presets,
     "sections": {"main": {"title": h_main}, "heat": {"title": h_heat}},
@@ -259,9 +354,15 @@ OUT.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 print(f"wrote {OUT} ({OUT.stat().st_size:,} bytes)")
 print("headline:", headline)
 print("dek:", dek)
-print(f"  first peak {day(first_peak)} {fmt(net[first_peak])}, second peak {day(second_peak)} {fmt(net[second_peak])}, "
-      f"low {day(quietest)} {fmt(net[quietest])}, ratios {r1:.3f} {r2:.3f}, trough {day(trough)} {fmt(net[trough])}")
-print(f"  default tiles: busiest {fmt(net[busiest])}, quietest {fmt(net[quietest])}, total {fmt(sum(net))}, "
-      f"change {spct(end / start - 1)} ({fmt(start)} to {fmt(end)} a week)")
-print(f"  notes: riverside {spct(riv_chg)} rest {spct(rest_chg)}; campus {spct(camp_dip)}; "
-      f"pilot {spct(pil_chg)} control {spct(ctl_chg)} relative {spct(rel)}")
+print(
+    f"  first peak {day(first_peak)} {fmt(net[first_peak])}, second peak {day(second_peak)} {fmt(net[second_peak])}, "
+    f"low {day(quietest)} {fmt(net[quietest])}, ratios {r1:.3f} {r2:.3f}, trough {day(trough)} {fmt(net[trough])}"
+)
+print(
+    f"  default tiles: busiest {fmt(net[busiest])}, quietest {fmt(net[quietest])}, total {fmt(sum(net))}, "
+    f"change {spct(end / start - 1)} ({fmt(start)} to {fmt(end)} a week)"
+)
+print(
+    f"  notes: riverside {spct(riv_chg)} rest {spct(rest_chg)}; campus {spct(camp_dip)}; "
+    f"pilot {spct(pil_chg)} control {spct(ctl_chg)} relative {spct(rel)}"
+)
