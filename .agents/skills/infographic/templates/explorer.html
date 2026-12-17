@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infographic</title>
+<!--
+  Explorer template: many records, several categorical attributes (facets), one outcome with a few ordered levels
+  and one numeric measure. Answers "who or what drives this outcome?" with linked facet chips, outcome tiles, a
+  segmented outcome bar, one ranked small-multiple panel per facet, a dot plot of the measure by two facets, a
+  sortable record list and a record reader. Full field list: templates/explorer.schema.json and
+  references/template-explorer.md.
+
+  {
+    "meta": {"title": "...", "dek": "...", "simulated": true, "source": "...", "period": "...", "limits": ["..."]},
+    "noun": {"one": "store", "many": "stores"},
+    "outcome": {"name": "Outcome", "levels": [{"id": "grew", "name": "Grew", "desc": "Rule for this level", "short": "Grew", "slot": 1}],
+                "summary": {"high": {"levels": ["grew"], "phrase": "grew"}, "low": {"levels": ["shrank"], "phrase": "shrank"}}},
+    "facets": [{"id": "region", "name": "Region", "title": "By region", "values": ["north", "south"],
+                "column": "Region", "shortValues": {"north": "N"}, "notes": {"north": "opened in 2025"}}],
+    "measure": {"key": "sales", "name": "Sales", "axis": "Sales per store in 2026", "unit": "sales", "dp": 0},
+    "fields": [{"key": "opened", "name": "Opened", "kind": "category", "values": ["2024", "2025"], "list": true}],
+    "sections": {"panels": {"title": "...", "caption": "..."},
+                 "dots": {"title": "...", "group": "region", "split": "format", "note": "{group}: median {a} against {b}"},
+                 "list": {"title": "...", "caption": "..."}},
+    "reader": {"peers": ["region", "format"]},
+    "labels": {"region": {"north": "North"}},
+    "records": [{"id": "s1", "name": "Store 1", "outcome": "grew", "region": "north", "sales": 120}]
+  }
+
+  State (IG.state, mirrored to the hash): sel = selected outcome level id, open = open record id, sort and dir for
+  the list, and f-<facet id> = comma-separated selected values for each facet, e.g. #f-region=north&sel=grew.
+-->
+<style data-ig="lib">/*@house*/</style>
+<style>
+/* Explorer-specific layout. Colors come from house tokens only. */
+.x-top { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin:0 0 14px; }
+.x-sheet { padding-top:30px; }
+.x-sheet .ig-header { margin-bottom:6px; }
+.x-sheet .ig-headline { max-width:1020px; }
+.x-sheet .ig-section { margin-top:34px; padding-top:20px; }
+
+/* Outcome tiles and the segmented bar */
+#tiles { margin-bottom:0; }
+#tiles .ig-tile { display:flex; flex-direction:column; justify-content:flex-start; }
+#tiles .ig-tile-v { margin-top:0; }
+#tiles .ig-tile-k { display:flex; align-items:center; margin:3px 0 2px; }
+#tiles .ig-tile-l b { color:var(--ig-ink); font-weight:400; font-variant-numeric:tabular-nums; }
+#tiles[data-sel] .ig-tile[aria-pressed="false"] { opacity:.55; }
+.x-sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; vertical-align:-1px; flex:none; }
+.x-rbar { display:flex; gap:2px; height:18px; margin:4px 0 6px; }
+.x-rbar div { height:18px; cursor:pointer; min-width:2px; }
+.x-rbar div:first-child { border-radius:3px 0 0 3px; } .x-rbar div:last-child { border-radius:0 3px 3px 0; }
+.x-rbar div:hover { filter:brightness(1.1); }
+.x-rbar-cap { font-size:12.5px; color:var(--ig-muted); margin:0 0 16px; }
+
+/* Filters and the sticky status line */
+.x-filters { border-top:1px solid var(--ig-rule-2); border-bottom:1px solid var(--ig-rule); padding:10px 0 8px; }
+.x-filters .ig-chips-lab { width:176px; flex:none; }
+.x-status { position:sticky; top:0; z-index:12; background:var(--ig-sheet); padding:8px 0; border-bottom:1px solid var(--ig-rule); }
+.x-status .ig-tag { margin-right:4px; }
+#sec-panels { border-top:0; padding-top:0; }
+.ig-legend .x-sw { margin-right:0; }
+
+/* Small-multiple panels: one ranked outcome bar per facet value */
+.x-panel .x-sub { font-size:12.5px; color:var(--ig-muted); margin:0 0 10px; min-height:34px; }
+.x-sub .x-lead { color:var(--ig-ink); font-weight:700; }
+.x-prow { display:grid; grid-template-columns:112px 40px minmax(40px,1fr) 64px; gap:8px; align-items:center; padding:3px 0; }
+.x-prow.x-dim { opacity:.35; }
+.x-plab { text-align:left; background:none; border:0; padding:0; font:13px var(--ig-sans); color:var(--ig-ink); cursor:pointer;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.x-plab:hover { text-decoration:underline; }
+.x-plab[aria-pressed="true"] { font-weight:700; }
+.x-pn { font-size:12px; color:var(--ig-muted); text-align:right; font-variant-numeric:tabular-nums; }
+.x-pbar { display:flex; gap:2px; height:14px; }
+.x-pbar i { display:block; height:14px; cursor:pointer; }
+.x-pbar i:first-child { border-radius:2px 0 0 2px; } .x-pbar i:last-child { border-radius:0 2px 2px 0; }
+.x-pbar i.x-fade { opacity:.22; }
+.x-pbar i:hover { outline:1.5px solid var(--ig-ink); }
+.x-pbar.x-empty { background:var(--ig-sunk); }
+.x-pshare { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; font-size:13px; color:var(--ig-ink); }
+.x-pshare .x-moe { color:var(--ig-muted); font-size:11.5px; margin-left:3px; }
+.x-panel details.ig-table-view { font-size:12.5px; }
+
+/* Dot plot */
+svg .x-gl { font-size:13px; font-weight:700; fill:var(--ig-ink); }
+svg .x-wh { stroke:var(--ig-muted); stroke-width:2; stroke-linecap:round; }
+svg .x-dot { fill:var(--ig-ink); stroke:var(--ig-sheet); stroke-width:2; }
+svg .x-dot.x-small { fill:var(--ig-sheet); stroke:var(--ig-ink); stroke-width:1.5; }
+svg .x-pc { font-size:12px; font-weight:700; fill:var(--ig-ink); font-variant-numeric:tabular-nums; }
+svg .x-ann { font:italic 12.5px var(--ig-serif); fill:var(--ig-ink); }
+svg g.x-dimg { opacity:.3; }
+
+/* Record list */
+.x-list .ig-table-wrap { border-top:1px solid var(--ig-ink); margin-top:0; }
+.x-list .ig-table { font-size:12.5px; }
+.x-list .ig-table td { padding:5px 8px; }
+.x-list .ig-table th { padding:7px 8px; }
+.x-list .ig-inline-bar .ig-track { width:60px; }
+.x-more { display:block; margin:12px auto 0; font:600 12.5px var(--ig-sans); color:var(--ig-ink); background:transparent;
+  border:1px solid var(--ig-rule-2); border-radius:14px; padding:5px 14px; cursor:pointer; }
+.x-more:hover { background:var(--ig-sunk); }
+
+/* Record reader (side panel) */
+.ig-panel .x-pbar { margin:0 0 8px; }
+.ig-panel .x-pbar i { cursor:default; }
+.ig-panel .x-desc { color:var(--ig-muted); margin:0 0 10px; }
+
+@media (max-width:980px) {
+  .x-sheet .ig-grid-3 { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width:760px) {
+  .x-sheet .ig-grid-3 { grid-template-columns:minmax(0, 1fr); }
+  .x-filters .ig-chips-lab { width:100%; }
+  .x-panel .x-sub { min-height:0; }
+  .x-prow { grid-template-columns:104px 36px minmax(40px,1fr) 60px; }
+}
+/*@extra-css*/
+</style>
+<script data-ig="lib">/*@charts*/</script>
+</head>
+<body class="ig-page">
+<main class="ig-sheet x-sheet">
+  <div class="x-top">
+    <span class="ig-sim-note" data-ig="simulated-note"></span>
+    <span class="ig-seg ig-theme" role="group" aria-label="Color theme"><button type="button" data-ig-theme="auto">Auto</button><button type="button" data-ig-theme="light">Light</button><button type="button" data-ig-theme="dark">Dark</button></span>
+  </div>
+
+  <header class="ig-header">
+    <h1 class="ig-headline" id="headline"></h1>
+    <p class="ig-dek" id="dek"></p>
+    <p class="ig-byline" id="byline"></p>
+  </header>
+
+  <div id="tiles" role="group"></div>
+  <div class="x-rbar" id="rbar" role="group"></div>
+  <p class="x-rbar-cap" id="rbarcap"></p>
+
+  <div class="x-filters" id="filters"></div>
+  <div class="x-status" id="status" aria-live="polite"></div>
+
+  <section class="ig-section" id="sec-panels">
+    <h2 id="panels-title"></h2>
+    <p class="ig-caption" id="panels-caption"></p>
+    <div class="ig-legend" id="legend"></div>
+    <div class="ig-grid-3" id="panels"></div>
+  </section>
+
+  <section class="ig-section" id="sec-dots">
+    <h2 id="dots-title"></h2>
+    <p class="ig-caption" id="dots-caption"></p>
+    <div class="ig-chart-host" data-ig="chart" id="dots"></div>
+    <p class="ig-note" id="dots-note"></p>
+    <details class="ig-table-view" data-ig="table-view" id="dots-table"><summary>Show these numbers as a table</summary></details>
+  </section>
+
+  <section class="ig-section" id="sec-list">
+    <h2 id="list-title"></h2>
+    <p class="ig-caption" id="list-caption"></p>
+    <div class="x-list" id="list"></div>
+  </section>
+
+  <section class="ig-section" id="sec-limits">
+    <h2>What this view can and cannot tell you</h2>
+    <ul class="ig-limits" id="limits"></ul>
+  </section>
+
+  <footer class="ig-footer">
+    <p><b data-ig="simulated-note"></b> <span id="footer-source"></span></p>
+  </footer>
+</main>
+
+<script id="ig-data" type="application/json">/*@data*/</script>
+<script>
+(function () {
+  'use strict';
+  const D = IG.data(), M = D.meta, S = D.sections || {};
+  const $ = (id) => document.getElementById(id);
+  const esc = IG.esc;
+  const fmt = (v, dp = 0) => IG.fmt.num(v, dp);
+  const pct = (a, b) => (b ? IG.fmt.pct(a / b) : IG.fmt.pct(0));
+  const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+  const low = (s) => (/^[A-Z][a-z]/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : String(s));
+  const WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
+  const word = (n) => WORDS[n] || String(n);
+  const NOUN = D.noun || { one: 'record', many: 'records' };
+  const many = NOUN.many, one = NOUN.one;
+  const R = D.records;
+  const ME = D.measure;
+  const mfmt = (v) => fmt(v, ME.dp || 0);
+  const MIN_GROUP = (S.dots && S.dots.minGroup) || 30;
+
+  /* Outcome levels, in order. Each gets a fixed identity color slot. */
+  const OUT = D.outcome.levels.map((o, i) => ({ ...o, short: o.short || o.name, color: IG.color.cat((o.slot || i + 1) - 1) }));
+  const OMAP = Object.fromEntries(OUT.map((o) => [o.id, o]));
+  const ORANK = Object.fromEntries(OUT.map((o, i) => [o.id, i]));
+  const ONAME = D.outcome.name || 'Outcome';
+
+  const FACETS = D.facets.map((f) => ({
+    ...f, key: 'f-' + f.id, column: f.column || f.name, title: f.title || f.name,
+    label: (v) => IG.label(f.id, v),
+    shortLabel: (v) => (f.shortValues && f.shortValues[v]) || IG.label(f.id, v),
+    note: (v) => (f.notes && f.notes[v]) || '',
+    idx: Object.fromEntries(f.values.map((v, i) => [v, i])),
+  }));
+  const FMAP = Object.fromEntries(FACETS.map((f) => [f.id, f]));
+  const FIELDS = (D.fields || []).map((f) => ({ ...f, column: f.column || f.name,
+    idx: f.values ? Object.fromEntries(f.values.map((v, i) => [v, i])) : null }));
+  const rname = (r) => r.name || r.id;
+
+  /* Header, byline, limits and footer, all from the data */
+  IG.simNote(M);
+  document.title = M.title;
+  $('headline').textContent = M.title;
+  $('dek').textContent = M.dek;
+  $('byline').textContent = [M.source, M.period].filter(Boolean).join('. ');
+  $('footer-source').textContent = (M.source ? 'Source: ' + M.source + '. ' : '') + 'Every number on this page is computed from the inlined data.';
+  $('panels-title').textContent = (S.panels && S.panels.title) || '';
+  $('panels-caption').textContent = (S.panels && S.panels.caption) ||
+    `Each bar splits one group of ${many} by ${low(ONAME)}. Bold: the share in the selected ${low(ONAME)}, with the 95% margin of error for a group that size. ` +
+    'Each panel ignores its own filter row so you can compare the groups; rows you filtered out are faded. Click a group name to filter by it, or a bar segment to select that ' + low(ONAME) + '.';
+  $('list-title').textContent = (S.list && S.list.title) || `Every ${one} in view, one row each`;
+
+  const limits = [];
+  if (M.simulated) limits.push(IG.el('li', {}, [IG.el('b', {}, 'This is dummy data'), ', generated for layout review. None of it describes real ' + many + '.']));
+  (M.limits || []).forEach((t) => limits.push(IG.el('li', {}, t)));
+  limits.push(IG.el('li', {}, `The association score in each panel (Cramér's V) measures how strongly a facet sorts ${many} into the ${word(OUT.length)} ${low(ONAME)} groups, ` +
+    'from 0 (not at all) to 1 (perfectly). It is computed live from what is in view, so it moves with your filters. It describes association, not cause.'));
+  limits.push(IG.el('li', {}, `Margins of error treat each group as a simple random sample. Groups under about ${MIN_GROUP} ${many} swing a lot; read them as hints.`));
+  limits.forEach((li) => $('limits').appendChild(li));
+
+  /* State: chip filters (any value within a row, every row must match) and one selected outcome */
+  const defaults = { sel: '', open: '', sort: ME.key, dir: -1 };
+  FACETS.forEach((f) => { defaults[f.key] = []; });
+  IG.state.init(defaults);
+  const sel = () => IG.state.get('sel') || '';
+  const on = (f) => IG.state.get(f.key) || [];
+  const match = (r, except) => FACETS.every((f) => { if (f.id === except) return true; const a = on(f); return !a.length || a.includes(r[f.id]); });
+  const base = () => R.filter((r) => match(r));
+  const focal = () => (OMAP[sel()] ? sel() : OUT[0].id);
+  const countOut = (xs) => { const c = Object.fromEntries(OUT.map((o) => [o.id, 0])); xs.forEach((r) => { if (r.outcome in c) c[r.outcome]++; }); return c; };
+  const median = (xs) => IG.stats.median(xs) || 0;
+  const quantile = (xs, q) => IG.stats.quantile(xs, q) || 0;
+  function setOutcome(id) { IG.state.set('sel', sel() === id ? '' : id); }
+  function toggleFilter(fid, v) { IG.state.toggle(FMAP[fid].key, v); }
+  function clearAll() { const p = { sel: '' }; FACETS.forEach((f) => { p[f.key] = []; }); IG.state.set(p); }
+  const sw = (color, size) => `<span class="x-sw" style="background:${color}${size ? `;width:${size}px;height:${size}px` : ''}"></span>`;
+  function splitTip(title, xs) {
+    const c = countOut(xs);
+    return { title: `${title}: ${fmt(xs.length)} ${many}`, rows: OUT.map((o) => [o.name, pct(c[o.id], xs.length), o.color, fmt(c[o.id])]) };
+  }
+
+  /* 1. Outcome tiles and the segmented bar */
+  function renderTiles(xs) {
+    const c = countOut(xs), n = xs.length, s = sel();
+    IG.tiles($('tiles'), OUT.map((o) => ({ id: o.id, label: o.name, value: pct(c[o.id], n), note: '' })), { onClick: (t) => setOutcome(t.id), selected: s });
+    const tiles = $('tiles');
+    if (s) tiles.dataset.sel = s; else delete tiles.dataset.sel;
+    tiles.setAttribute('aria-label', `${many} by ${low(ONAME)}`);
+    tiles.querySelectorAll('.ig-tile').forEach((b, i) => {
+      const o = OUT[i], k = b.querySelector('.ig-tile-k'), v = b.querySelector('.ig-tile-v');
+      b.insertBefore(v, k);
+      k.insertAdjacentHTML('afterbegin', sw(o.color));
+      const l = IG.el('span', { class: 'ig-tile-l' });
+      l.innerHTML = `<b>${fmt(c[o.id])} ${esc(many)}.</b> ${esc(o.desc || '')}`;
+      b.appendChild(l);
+    });
+    const rb = $('rbar');
+    rb.setAttribute('aria-label', `${many} by ${low(ONAME)}`);
+    rb.innerHTML = OUT.filter((o) => c[o.id]).map((o) => `<div data-o="${esc(o.id)}" style="flex:${c[o.id]} 1 0;background:${o.color};opacity:${!s || s === o.id ? 1 : 0.25}"
+      tabindex="0" role="button" aria-label="${esc(o.name)}: ${pct(c[o.id], n)}"></div>`).join('');
+    rb.querySelectorAll('div').forEach((d) => {
+      const o = OMAP[d.dataset.o];
+      d.addEventListener('click', () => setOutcome(o.id));
+      d.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOutcome(o.id); } });
+      IG.tooltip.bind(d, () => ({ title: o.name, rows: [[`of ${fmt(n)} ${many} in view`, pct(c[o.id], n), o.color, fmt(c[o.id])]], foot: 'Click to select.' }));
+    });
+    const sm = D.outcome.summary;
+    let capText = '';
+    if (!n) capText = `No ${many} match these filters.`;
+    else if (sm && sm.high && sm.low) {
+      const sum = (ids) => ids.reduce((a, id) => a + (c[id] || 0), 0);
+      capText = `${pct(sum(sm.high.levels), n)} of the ${fmt(n)} ${many} in view ${sm.high.phrase}; ${pct(sum(sm.low.levels), n)} ${sm.low.phrase}.`;
+    } else capText = `${fmt(n)} ${many} in view. Click a tile or a segment to select that ${low(ONAME)}.`;
+    $('rbarcap').textContent = capText;
+  }
+
+  /* 2. Filter chips */
+  const fbox = $('filters');
+  fbox.innerHTML = FACETS.map((f) => `<div class="ig-chips" role="group" aria-label="${esc(f.name)}"><span class="ig-chips-lab">${esc(f.name)}</span>${f.values.map((v) =>
+    `<button type="button" class="ig-chip" data-f="${esc(f.id)}" data-v="${esc(v)}" aria-pressed="false">${esc(f.label(v))}<span class="ig-count"></span></button>`).join('')}</div>`).join('');
+  fbox.addEventListener('click', (e) => { const b = e.target.closest('.ig-chip[data-f]'); if (b) toggleFilter(b.dataset.f, b.dataset.v); });
+
+  /* 3. Status line: filter state and live count */
+  function renderStatus(xs) {
+    const s = sel(), v = s ? xs.filter((r) => r.outcome === s) : xs;
+    const parts = [];
+    if (OMAP[s]) parts.push({ label: ONAME, value: OMAP[s].name });
+    FACETS.forEach((f) => { const a = on(f); if (a.length) parts.push({ label: f.name, value: a.slice().sort((p, q) => (f.idx[p] ?? 1e9) - (f.idx[q] ?? 1e9)).map(f.label).join(' or ') }); });
+    IG.showing($('status'), parts, clearAll, {
+      count: `${fmt(v.length)} ${many} in view` + (s ? ` of ${fmt(xs.length)} that match the filters` : ''),
+      empty: `all ${many}, no ${low(ONAME)} selected`,
+    });
+    fbox.querySelectorAll('.ig-chip[data-f]').forEach((b) => {
+      const f = FMAP[b.dataset.f], pressed = on(f).includes(b.dataset.v);
+      b.setAttribute('aria-pressed', String(pressed));
+      const n = R.filter((r) => r[f.id] === b.dataset.v && match(r, f.id) && (!s || r.outcome === s)).length;
+      b.querySelector('.ig-count').textContent = fmt(n);
+    });
+  }
+
+  /* 4. Small multiples: one panel per facet, ranked by association with the outcome */
+  function cramersV(xs, f) {
+    const n = xs.length; if (!n) return 0;
+    const rows = {}, cols = {}, joint = {};
+    xs.forEach((r) => { const v = r[f.id], k = v + '|' + r.outcome; rows[v] = (rows[v] || 0) + 1; cols[r.outcome] = (cols[r.outcome] || 0) + 1; joint[k] = (joint[k] || 0) + 1; });
+    let chi = 0;
+    for (const v in rows) for (const o in cols) { const e = rows[v] * cols[o] / n; chi += ((joint[v + '|' + o] || 0) - e) ** 2 / e; }
+    const k = Math.min(Object.keys(rows).length, Object.keys(cols).length) - 1;
+    return k > 0 ? Math.sqrt(chi / (n * k)) : 0;
+  }
+  function renderPanels() {
+    const fo = OMAP[focal()], s = sel();
+    $('legend').innerHTML = OUT.map((o) => `<span class="ig-key">${sw(o.color)}${esc(o.name)}</span>`).join('') +
+      `<span class="ig-key"><b>Bold:</b> share in ${esc(fo.name)}${s ? '' : ` (no ${esc(low(ONAME))} selected)`}</span>`;
+    const sets = FACETS.map((f) => R.filter((r) => match(r, f.id)));
+    const vs = FACETS.map((f, i) => cramersV(sets[i], f));
+    const order = vs.map((v, i) => i).sort((a, b) => vs[b] - vs[a]);
+    const all = word(FACETS.length);
+    const host = $('panels');
+    host.textContent = '';
+    FACETS.forEach((f, i) => {
+      const xs = sets[i], rank = order.indexOf(i) + 1, active = on(f);
+      const sub = rank === 1
+        ? `<span class="x-lead">The strongest predictor of the ${all}</span>: association with ${esc(low(ONAME))} ${vs[i].toFixed(2)} on a 0 to 1 scale.`
+        : `Association with ${esc(low(ONAME))} ${vs[i].toFixed(2)} on a 0 to 1 scale, ${IG.fmt.ord(rank)} of ${all}.`;
+      const groups = f.values.map((v) => { const g = xs.filter((x) => x[f.id] === v); return { v, g, c: countOut(g), n: g.length }; });
+      const rows = groups.map(({ v, c, n }) => {
+        const pressed = active.includes(v), dim = active.length && !pressed;
+        const p = n ? c[fo.id] / n : 0, moe = n ? Math.round(196 * Math.sqrt(p * (1 - p) / n)) : 0;
+        const segs = n ? OUT.filter((o) => c[o.id]).map((o) => `<i data-o="${esc(o.id)}" style="flex:${c[o.id]} 1 0;background:${o.color}" class="${s && s !== o.id ? 'x-fade' : ''}"></i>`).join('') : '';
+        return `<div class="x-prow${dim ? ' x-dim' : ''}" data-v="${esc(v)}">
+          <button type="button" class="x-plab" aria-pressed="${pressed}" title="Filter to ${esc(f.label(v))}">${esc(f.label(v))}</button>
+          <span class="x-pn">${fmt(n)}</span><div class="x-pbar${n ? '' : ' x-empty'}">${segs}</div>
+          <span class="x-pshare">${n ? `<b>${pct(c[fo.id], n)}</b><span class="x-moe">±${moe}</span>` : '<span class="ig-muted">none</span>'}</span></div>`;
+      }).join('');
+      const panel = IG.el('div', { class: 'ig-cell-panel x-panel', dataset: { f: f.id } });
+      panel.innerHTML = `<div class="ig-ttl">${esc(f.title)}</div><div class="x-sub">${sub}</div><div data-ig="chart" role="group" aria-label="${esc(f.title)}">${rows}</div>`;
+      const det = IG.el('details', {}, IG.el('summary', {}, 'Show these numbers as a table'));
+      panel.appendChild(det);
+      host.appendChild(panel);
+      IG.tableView(det, [
+        { key: 'name', label: f.column, value: (d) => f.label(d.v) },
+        { key: 'n', label: cap(many), num: true, value: (d) => d.n },
+        ...OUT.map((o) => ({ key: o.id, label: o.short, num: true, value: (d) => (d.n ? d.c[o.id] / d.n : null), format: (x) => (x === null ? '' : IG.fmt.pct(x)) })),
+      ], groups, { sortable: false });
+      panel.querySelectorAll('.x-plab').forEach((b) => b.addEventListener('click', () => toggleFilter(f.id, b.closest('.x-prow').dataset.v)));
+      panel.querySelectorAll('.x-prow').forEach((row) => {
+        const gr = groups.find((g) => g.v === row.dataset.v);
+        row.querySelectorAll('.x-pbar i').forEach((seg) => {
+          const o = OMAP[seg.dataset.o], c = gr.c[o.id];
+          IG.tooltip.bind(seg, () => ({ title: f.label(gr.v), rows: [[o.name, pct(c, gr.n), o.color, `${fmt(c)} of ${fmt(gr.n)}`]], foot: `Click to select this ${low(ONAME)}.` }));
+          seg.addEventListener('click', () => setOutcome(o.id));
+        });
+      });
+    });
+  }
+
+  /* 5. Dot plot: the measure by one facet (groups) and another (rows within a group) */
+  const DOTS = S.dots && FMAP[S.dots.group] && FMAP[S.dots.split] ? S.dots : null;
+  if (!DOTS) $('sec-dots').hidden = true;
+  else $('dots-title').textContent = DOTS.title || '';
+  function renderDots() {
+    if (!DOTS) return;
+    const host = $('dots'), GF = FMAP[DOTS.group], SF = FMAP[DOTS.split];
+    const fo = OMAP[focal()];
+    const xs = R.filter((r) => FACETS.every((f) => f === GF || f === SF || !on(f).length || on(f).includes(r[f.id])));
+    const W = Math.max(300, host.clientWidth || 900), narrow = W < 640;
+    const labW = narrow ? 104 : 170, nW = narrow ? 34 : 56, shW = narrow ? 70 : 150, gap = narrow ? 8 : 18;
+    const x0 = labW, x1 = W - nW - shW - gap * 2;
+    const rowH = 19, headH = 24, top = 34;
+    const groups = GF.values.map((gv) => ({
+      gv, rows: SF.values.map((sv) => {
+        const g = xs.filter((r) => r[GF.id] === gv && r[SF.id] === sv), t = g.map((r) => r[ME.key]);
+        return { sv, g, n: g.length, med: median(t), q1: quantile(t, 0.25), q3: quantile(t, 0.75), share: g.length ? g.filter((r) => r.outcome === fo.id).length / g.length : 0 };
+      }),
+    }));
+    const all = groups.flatMap((g) => g.rows).filter((r) => r.n);
+    const lo = Math.min(0, ...all.map((r) => r.q1)), hi = Math.max(1, ...all.map((r) => r.q3));
+    const X = IG.scale.linear([lo, hi], [x0, x1]).nice(narrow ? 3 : 5);
+    const ticks = X.ticks(narrow ? 3 : 5);
+    const H = top + groups.length * (headH + SF.values.length * rowH) + 34;
+    const svg = IG.frame(host, H, `Median ${low(ME.name)} by ${low(GF.name)} and ${low(SF.name)}`);
+    IG.svg('text', { x: x0, y: 14, class: 'ig-axis-title', text: narrow ? ME.axis : ME.axis + ': dot is the median, line the middle half' }, svg);
+    IG.svg('text', { x: x1 + gap + nW, y: 14, class: 'ig-axis-title', 'text-anchor': 'end', text: cap(many) }, svg);
+    IG.svg('text', { x: W, y: 14, class: 'ig-axis-title', 'text-anchor': 'end', text: narrow ? fo.short : fo.name }, svg);
+    ticks.forEach((v) => {
+      IG.svg('line', { x1: X(v), x2: X(v), y1: top - 6, y2: H - 30, class: 'ig-grid' }, svg);
+      IG.svg('text', { x: X(v), y: H - 14, class: 'ig-tick', 'text-anchor': 'middle', text: Number.isInteger(v) ? fmt(v) : mfmt(v) }, svg);
+    });
+    IG.svg('line', { x1: X(Math.max(lo, 0)), x2: X(Math.max(lo, 0)), y1: top - 6, y2: H - 30, class: 'ig-axis-line' }, svg);
+    const maxShare = Math.max(0.05, ...all.map((r) => r.share));
+    const gOn = on(GF), sOn = on(SF);
+    let y = top, ann = null;
+    groups.forEach((gr) => {
+      const g = IG.svg('g', {}, svg);
+      const gDim = gOn.length && !gOn.includes(gr.gv);
+      if (gDim) g.setAttribute('class', 'x-dimg');
+      const nameT = IG.svg('text', { x: 0, y: y + 16, class: 'x-gl', text: GF.label(gr.gv) }, g);
+      gr.headEnd = nameT.getComputedTextLength();
+      const note = GF.note(gr.gv);
+      if (note && !narrow) { const pt = IG.svg('text', { x: gr.headEnd + 10, y: y + 16, class: 'ig-label-2', text: note }, g); gr.headEnd += 10 + pt.getComputedTextLength(); }
+      gr.headY = y;
+      y += headH;
+      gr.rows.forEach((row) => {
+        const cy = y + rowH / 2;
+        const rg = IG.svg('g', {}, g);
+        if (sOn.length && !sOn.includes(row.sv) && !gDim) rg.setAttribute('class', 'x-dimg');
+        IG.svg('text', { x: narrow ? 0 : 12, y: cy + 4, class: 'ig-label-2', text: narrow ? SF.shortLabel(row.sv) : SF.label(row.sv) }, rg);
+        if (row.n) {
+          IG.svg('line', { x1: X(row.q1), x2: X(row.q3), y1: cy, y2: cy, class: 'x-wh' }, rg);
+          IG.svg('circle', { cx: X(row.med), cy, r: 5, class: 'x-dot' + (row.n < MIN_GROUP ? ' x-small' : '') }, rg);
+          IG.svg('text', { x: x1 + gap + nW, y: cy + 4, class: 'ig-label-2', 'text-anchor': 'end', text: fmt(row.n) }, rg);
+          const sx = x1 + gap * 2 + nW, bw = (shW - 40) * row.share / maxShare;
+          IG.svg('rect', { x: sx, y: cy - 5, width: Math.max(bw, 1), height: 10, rx: 1.5, fill: fo.color }, rg);
+          IG.svg('text', { x: W, y: cy + 4, class: 'x-pc', 'text-anchor': 'end', text: IG.fmt.pct(row.share) }, rg);
+        } else {
+          IG.svg('text', { x: x0 + 6, y: cy + 4, class: 'ig-label-2', text: `no ${many} in view` }, rg);
+        }
+        const where = `${GF.label(gr.gv)}, ${SF.label(row.sv)}`;
+        IG.hit(rg, { x: 0, y, width: W, height: rowH }, {
+          label: row.n ? `${where}: median ${mfmt(row.med)}` : `${where}: none in view`,
+          tip: () => {
+            if (!row.n) return { title: where, foot: `No ${many} in view.` };
+            const t = splitTip(where, row.g);
+            t.rows.unshift([`median ${low(ME.name)}`, mfmt(row.med), null, `middle half ${mfmt(row.q1)} to ${mfmt(row.q3)}`]);
+            t.foot = `Click to filter to this ${low(GF.name)} and ${low(SF.name)}.`;
+            return t;
+          },
+          onClick: () => { const p = {}; p[GF.key] = [gr.gv]; p[SF.key] = [row.sv]; IG.state.set(p); },
+        });
+        row.cy = cy;
+        y += rowH;
+      });
+      // Annotation candidate: the biggest gap between the first and last row within a group
+      const a = gr.rows[0], b = gr.rows[gr.rows.length - 1];
+      if (a.n >= MIN_GROUP && b.n >= MIN_GROUP && (!ann || Math.abs(a.med - b.med) > Math.abs(ann.gap))) ann = { gap: a.med - b.med, gr, a, b };
+    });
+    $('dots-note').textContent = '';
+    if (ann && Math.abs(ann.gap) >= 0.05 * (X.domain()[1] - X.domain()[0])) {
+      const tpl = DOTS.note || '{group}: median {a} for {first}, {b} for {last}';
+      const note = tpl.replace(/\{(\w+)\}/g, (m, k) => ({ group: GF.label(ann.gr.gv), a: mfmt(ann.a.med), b: mfmt(ann.b.med), first: SF.label(ann.a.sv), last: SF.label(ann.b.sv) }[k] ?? m));
+      const dx = X(ann.a.med), ty = ann.gr.headY + 16;
+      const t = IG.svg('text', { x: dx, y: ty, class: 'x-ann ig-halo', text: note }, svg);
+      const tw = t.getComputedTextLength();
+      if (dx + tw <= x1 && dx > ann.gr.headEnd + 12) { /* left-aligned at the dot */ }
+      else if (dx - tw >= ann.gr.headEnd + 12) t.setAttribute('text-anchor', 'end');
+      else { t.remove(); $('dots-note').textContent = note + '.'; }
+      if (t.isConnected) IG.svg('path', { d: `M${dx},${ty + 4} L${dx},${ann.a.cy - 7}`, class: 'ig-leader' }, svg);
+    }
+    $('dots-caption').textContent = (DOTS.caption ? DOTS.caption + ' ' : '') +
+      `${fmt(xs.length)} ${many}, every ${low(ONAME)}. The chart follows every filter row except ${low(GF.name)} and ${low(SF.name)}, which it fades instead so you can compare. ` +
+      `Hollow dots: fewer than ${MIN_GROUP} ${many}, so read them as hints. Right column: share in ${fo.name}. Hover a row for the full split; click it to filter to that ${low(GF.name)} and ${low(SF.name)}.`;
+    const flat = groups.flatMap((gr) => gr.rows.map((row) => ({ gv: gr.gv, ...row })));
+    IG.tableView($('dots-table'), [
+      { key: 'g', label: GF.column, value: (d) => GF.label(d.gv) },
+      { key: 's', label: SF.column, value: (d) => SF.label(d.sv) },
+      { key: 'n', label: cap(many), num: true },
+      { key: 'med', label: 'Median', num: true, value: (d) => (d.n ? d.med : null), format: (v) => (v === null ? '' : mfmt(v)) },
+      { key: 'mid', label: 'Middle half', nosort: true, value: (d) => (d.n ? `${mfmt(d.q1)} to ${mfmt(d.q3)}` : '') },
+      { key: 'share', label: fo.short, num: true, value: (d) => (d.n ? d.share : null), format: (v) => (v === null ? '' : IG.fmt.pct(v)) },
+    ], flat, { sortable: false });
+  }
+
+  /* 6. Record list, sorted and paged */
+  const COLS = [
+    { k: 'name', l: cap(one), s: (r) => r.id, cell: (r) => esc(rname(r)) },
+    { k: 'outcome', l: ONAME, s: (r) => ORANK[r.outcome], cell: (r) => (OMAP[r.outcome] ? sw(OMAP[r.outcome].color) + esc(OMAP[r.outcome].short) : esc(r.outcome)) },
+    { k: ME.key, l: ME.name, n: true, s: (r) => r[ME.key], bar: true },
+    ...FACETS.map((f) => ({ k: f.key, l: f.column, s: (r) => (r[f.id] in f.idx ? f.idx[r[f.id]] : 1e9), cell: (r) => esc(f.label(r[f.id])) })),
+    ...FIELDS.filter((f) => f.list !== false).map((f) => (f.kind === 'number'
+      ? { k: 'x-' + f.key, l: f.column, n: true, s: (r) => r[f.key], cell: (r) => fmt(r[f.key], f.dp || 0) }
+      : { k: 'x-' + f.key, l: f.column, s: (r) => (f.idx ? (r[f.key] in f.idx ? f.idx[r[f.key]] : 1e9) : IG.label(f.key, r[f.key])), cell: (r) => esc(IG.label(f.key, r[f.key])) })),
+  ];
+  let limit = 50, listRows = [];
+  function renderList(xs) {
+    const s = sel(), v = (s ? xs.filter((r) => r.outcome === s) : xs).slice();
+    const sortK = COLS.some((c) => c.k === IG.state.get('sort')) ? IG.state.get('sort') : ME.key;
+    const dir = IG.state.get('dir') < 0 ? -1 : 1;
+    const col = COLS.find((c) => c.k === sortK);
+    v.sort((a, b) => { const va = col.s(a), vb = col.s(b); return (typeof va === 'string' ? String(va).localeCompare(vb) : (va ?? -1e18) - (vb ?? -1e18)) * dir || String(a.id).localeCompare(b.id); });
+    listRows = v;
+    $('list-caption').textContent = (S.list && S.list.caption ? S.list.caption + ' ' : '') +
+      `${fmt(v.length)} ${many} in view${OMAP[s] ? `, ${low(ONAME)}: ${OMAP[s].name}` : ''}. Sorted by ${low(col.l)}, ${dir < 0 ? 'highest' : 'lowest'} first; click a header to sort, a row for the full record.`;
+    const maxM = Math.max(1e-9, ...R.map((r) => Math.abs(+r[ME.key] || 0)));
+    const openId = IG.state.get('open');
+    const shown = v.slice(0, limit);
+    const host = $('list');
+    host.innerHTML = `<div class="ig-table-wrap"><table class="ig-table"><thead><tr>${COLS.map((c) => `<th scope="col" tabindex="0" class="${c.n ? 'ig-num' : ''}" data-k="${esc(c.k)}" aria-sort="${c.k === sortK ? (dir < 0 ? 'descending' : 'ascending') : 'none'}">${esc(c.l)}${c.k === sortK ? `<span class="ig-sort-arrow">${dir < 0 ? '↓' : '↑'}</span>` : ''}</th>`).join('')}</tr></thead>
+      <tbody>${shown.map((r, i) => `<tr data-i="${i}" tabindex="0" class="ig-clickable${r.id === openId ? ' ig-on' : ''}">${COLS.map((c) => c.bar
+        ? `<td class="ig-num"><span class="ig-inline-bar"><span class="ig-track"><i style="width:${(100 * Math.abs(+r[ME.key] || 0) / maxM).toFixed(1)}%"></i></span>${mfmt(r[ME.key])}</span></td>`
+        : `<td class="${c.n ? 'ig-num' : ''}">${c.cell(r)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+      ${v.length > limit ? `<button type="button" class="x-more">Show ${fmt(Math.min(50, v.length - limit))} more of ${fmt(v.length - limit)} remaining</button>` : ''}`;
+    host.querySelectorAll('th').forEach((th) => {
+      const go = () => {
+        const k = th.dataset.k, c = COLS.find((x) => x.k === k);
+        const d = sortK === k ? -dir : c.n ? -1 : 1;
+        IG.state.set({ sort: k, dir: d });
+      };
+      th.addEventListener('click', go);
+      th.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } });
+    });
+    host.querySelectorAll('tbody tr').forEach((tr) => {
+      const r = listRows[+tr.dataset.i];
+      tr.addEventListener('click', () => IG.state.set('open', r.id));
+      tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') IG.state.set('open', r.id); });
+    });
+    const more = host.querySelector('.x-more');
+    if (more) more.addEventListener('click', () => { limit += 50; renderList(base()); });
+  }
+
+  /* 7. Record reader: the full record and how its peers fared */
+  const panel = IG.panel({ label: `${cap(one)} record`, onClose: () => IG.state.set('open', '') });
+  const PEERS = ((D.reader && D.reader.peers) || FACETS.slice(0, 2).map((f) => f.id)).map((id) => FMAP[id]).filter(Boolean);
+  function renderReader() {
+    const id = IG.state.get('open'), r = id && R.find((x) => String(x.id) === String(id));
+    document.querySelectorAll('#list tbody tr').forEach((tr) => { const x = listRows[+tr.dataset.i]; tr.classList.toggle('ig-on', !!(x && r && x.id === r.id)); });
+    if (!r) { panel.close(); return; }
+    const o = OMAP[r.outcome] || { name: r.outcome, color: 'var(--ig-neutral)', desc: '' };
+    const row = (k, v) => `<tr><th>${k}</th><td>${v}</td></tr>`;
+    const peers = R.filter((x) => PEERS.every((f) => x[f.id] === r[f.id]));
+    const pc = countOut(peers), pm = peers.map((x) => x[ME.key]);
+    const peerNames = PEERS.map((f) => low(f.name)).join(' and ');
+    const html = `<p style="margin:0 0 4px">${sw(o.color, 14)}<b>${esc(o.name)}</b></p><p class="x-desc">${esc(o.desc || '')}</p>
+      <table class="ig-kv">
+      ${row(esc(ME.name), `<b>${mfmt(r[ME.key])}</b>`)}
+      ${FACETS.map((f) => row(esc(f.name), esc(f.label(r[f.id])) + (f.note(r[f.id]) ? ` <span class="ig-muted">(${esc(f.note(r[f.id]))})</span>` : ''))).join('')}
+      ${FIELDS.map((f) => row(esc(f.name), f.kind === 'number' ? fmt(r[f.key], f.dp || 0) : esc(IG.label(f.key, r[f.key])))).join('')}
+      ${row('Record ID', esc(r.id))}
+      </table>
+      ${PEERS.length ? `<h4>${esc(cap(many))} with the same ${esc(peerNames)}</h4>
+      <p style="margin:0 0 8px">${fmt(peers.length)} ${esc(many)} share this ${esc(one)}'s ${esc(peerNames)}: ${PEERS.map((f) => esc(f.label(r[f.id]))).join(', ')}.
+        Median ${esc(low(ME.name))}: <b>${mfmt(median(pm))}</b>; this ${esc(one)}: ${mfmt(r[ME.key])}.</p>
+      <div class="x-pbar">${OUT.filter((x) => pc[x.id]).map((x) => `<i style="flex:${pc[x.id]} 1 0;background:${x.color}"></i>`).join('')}</div>
+      <table class="ig-kv">${OUT.map((x) => row(`${sw(x.color)}${esc(x.name)}`, `${pct(pc[x.id], peers.length)} <span class="ig-muted">(${fmt(pc[x.id])})</span>`)).join('')}</table>` : ''}
+      <p style="margin-top:14px"><span class="ig-sim-note" data-ig="simulated-note"></span></p>`;
+    panel.open((body) => { body.innerHTML = html; }, { kicker: `${cap(one)} record`, title: rname(r) });
+    IG.simNote(M);
+  }
+
+  function render() {
+    IG.tooltip.hide();
+    const xs = base();
+    renderTiles(xs);
+    renderStatus(xs);
+    renderPanels();
+    renderDots();
+    renderList(xs);
+    renderReader();
+  }
+  IG.state.subscribe((st, changed) => {
+    if (changed.every((k) => k === 'open')) { renderReader(); return; }
+    if (changed.every((k) => k === 'open' || k === 'sort' || k === 'dir')) { renderList(base()); renderReader(); return; }
+    limit = 50;
+    render();
+  });
+  IG.redraw(renderDots);
+  render();
+})();
+</script>
+<script>/*@extra-js*/</script>
+</body>
+</html>

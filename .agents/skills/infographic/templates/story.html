@@ -1,0 +1,839 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infographic</title>
+<!--
+  Story template: the only template with scroll-driven steps. A pinned dot plot (one row per item) sits beside
+  step cards. Each step re-sorts the rows by a measure, highlights a set, paints roles, fades items in or out and
+  draws its own notes, reference lines and bands. Step buttons, arrow keys and #step-N links jump between steps;
+  prefers-reduced-motion (or a ?static query) shows every step as its own static chart. Explorable sections follow:
+  a filter bar (chips by group), small multiples over time per group, a scatter with an x-measure switch, and an
+  inline record reader that shows where an item stood at every step.
+
+  Data shape (checked against story.schema.json; see references/template-story.md):
+  {
+    "meta": {"title", "dek", "simulated", "source", "period", "tiles": [{"value", "label", "detail"}],
+             "method": ["..."], "limits": ["..."]},
+    "labels": {"group": {"g1": "Plain name"}, "category": {"c1": "Plain name"}},
+    "noun": {"one": "item", "many": "items"}, "groupNoun": "groups", "groupNotes": {"g1": "Short note"},
+    "roles": {"r1": {"label": "Legend name", "color": 1}},        color: 1..8, "ink", "neutral" or "ghost"
+    "identity": {"paint": [{"match": Match, "role": "r1"}], "rest": "r2"},   colors for scatter and reader
+    "total": "measureKey",                                         summed in the filter count (optional)
+    "measures": {"m1": {"label", "axis", "format": "count|change|share|money|decimal", "dp", "unit",
+                        "better": "higher|lower", "judged": false, "missing": "text when null"}},
+    "items": [{"id", "name", "group", "category", "tags": ["t1"], "meta": ["..."], "values": {"m1": 1.2},
+               "series": [numbers per period]}],
+    "story": {"intro": ["..."], "steps": [{"title", "text": ["..."], "head", "sub", "measure", "sort", "order",
+              "highlight": Match, "paint": [...], "rest": "role", "fade": Match, "missing": "text",
+              "groupBy": {"values": {"g1": 0.4}, "notes": {"g1": "+40%"}},
+              "notes": [{"item", "text", "side"} | {"value", "group", "text"}],
+              "refs": [{"value", "label", "role", "side"}], "band": {"from", "to", "role", "label"}}]},
+    "trend": {...}, "scatter": {...}, "reader": {...}          each optional; their section is left out when absent
+  }
+  Match is {"by": "group|category|tag|id", "in": ["..."]}. Card text and intro paragraphs accept **bold** and
+  [[role|text]] (bold text with that role's color swatch).
+-->
+<style data-ig="lib">/*@house*/</style>
+<style>
+/* Story template only. Everything reads the house tokens. */
+.st-col { max-width: 680px; margin-left: auto; margin-right: auto; }
+.st-intro p { font: 17px/1.6 var(--ig-serif); color: var(--ig-ink-2); margin: 0 0 1em; }
+.st-byrow { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between;
+  border-top: 1px solid var(--ig-rule); padding-top: 10px; margin-top: 8px; font-size: 13.5px; color: var(--ig-muted); }
+.st-byrow .ig-byline { margin: 0; }
+.st-key .ig-sw { margin: 0 4px 0 1px; vertical-align: 0; }
+.ig-step h3 .st-num { color: var(--ig-muted); font-weight: 600; margin-right: 6px; }
+.ig-scrolly { margin-left: -20px; margin-right: -20px; }
+
+/* Pinned dot plot */
+.st-ax text { font-size: 11px; fill: var(--ig-muted); font-variant-numeric: tabular-nums; }
+.st-ax line { stroke: var(--ig-rule); }
+.st-ax line.st-zero { stroke: var(--ig-rule-2); stroke-width: 1.5; }
+.st-ax .st-ttl { font-size: 11.5px; fill: var(--ig-muted); }
+.st-lab { font-size: 10.5px; fill: var(--ig-ink-2); transition: opacity 0.4s; }
+.st-lab.st-hl { fill: var(--ig-ink); font-weight: 700; }
+.st-lab.st-dim { opacity: 0.45; }
+.st-lab.st-sel { fill: var(--ig-link); font-weight: 700; }
+.st-ghdr { font-size: 12px; font-weight: 700; fill: var(--ig-ink); }
+.st-ghdr tspan { font-weight: 400; fill: var(--ig-muted); }
+.st-ann { font-size: 12px; fill: var(--ig-ink); font-weight: 650; paint-order: stroke; stroke: var(--ig-sheet);
+  stroke-width: 4px; stroke-linejoin: round; }
+.st-ann.st-sub { font-weight: 400; fill: var(--ig-muted); font-size: 11.5px; }
+.st-mline { stroke-width: 1.5; stroke-dasharray: 3 3; }
+.st-mv { transition: transform 0.7s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s; }
+.st-dotg { transition: transform 0.7s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s; cursor: pointer; }
+.st-dotg circle.st-d { stroke: var(--ig-sheet); stroke-width: 1.2; transition: fill 0.4s; }
+.st-dotg circle.st-ring { fill: none; stroke: var(--ig-link); stroke-width: 2; opacity: 0; }
+.st-dotg.st-on circle.st-ring { opacity: 1; }
+.st-stem { transition: transform 0.7s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.5s, stroke 0.4s; stroke-width: 1.5; }
+.st-rowbg { fill: var(--ig-link-soft); }
+.ig-reduced .st-mv, .ig-reduced .st-dotg, .ig-reduced .st-stem, .ig-reduced .st-d { transition: none; }
+.ig-sstep .ig-sbox { height: 760px; }
+/* Cap the scroll spacing so a very tall window (or a full-page screenshot) does not stretch it. */
+.ig-steps { padding: min(30vh, 280px) 0 min(40vh, 380px); }
+.ig-step { margin-bottom: min(75vh, 700px); }
+
+/* Explore: filter bar, panels, scatter, reader */
+.st-explore { position: relative; }
+.st-fbar { position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  margin: 40px -54px 0; padding: 8px 54px; background: var(--ig-sheet); border-top: 1px solid var(--ig-rule);
+  border-bottom: 1px solid var(--ig-rule); }
+.st-fbar .ig-chips { margin: 0; }
+.st-h2 { font: 700 26px/1.22 var(--ig-serif); color: var(--ig-ink); margin: 56px auto 12px; }
+.st-figttl { font: 700 16px/1.3 var(--ig-sans); color: var(--ig-ink); margin: 22px 0 3px; }
+.st-evkey { font-size: 12.5px; color: var(--ig-muted); display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0 0 14px; }
+.st-evkey b { color: var(--ig-ink); }
+.st-mgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px 26px; }
+.st-mp { cursor: pointer; border-top: 2px solid var(--ig-ink); padding-top: 6px; transition: opacity 0.2s; }
+.st-mp.st-dim { opacity: 0.35; }
+.st-mp.st-on { border-top-color: var(--ig-link); }
+.st-mp .st-hd { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; line-height: 1.35; }
+.st-mp .st-hd b { font-weight: 700; }
+.st-mp .st-hd span { color: var(--ig-muted); text-align: right; }
+.st-mp .st-ro { font-size: 12px; color: var(--ig-muted); min-height: 17px; font-variant-numeric: tabular-nums; }
+.st-mp svg { width: 100%; height: 150px; display: block; overflow: visible; }
+.st-evl { stroke: var(--ig-muted); stroke-dasharray: 2 3; stroke-width: 1; }
+.st-evn { font-size: 10px; font-weight: 700; fill: var(--ig-muted); }
+.st-leader { stroke: var(--ig-ink); stroke-width: 1; fill: none; }
+.st-xh { stroke: var(--ig-ink); stroke-width: 1; }
+#st-scatter { width: 100%; height: 460px; display: block; }
+.st-sdot { cursor: pointer; transition: opacity 0.2s; stroke: var(--ig-sheet); stroke-width: 1; }
+.st-sdot.st-hollow { stroke-width: 2.2; }
+.st-sdot.st-dim { opacity: 0.15; }
+.st-sdot.st-on { stroke: var(--ig-link) !important; stroke-width: 3; }
+.st-ring { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--ig-neutral); }
+.st-rlist .st-ctl { display: flex; gap: 8px; align-items: center; color: var(--ig-muted); margin-bottom: 6px; font-size: 13px; }
+.st-ibar { display: block; height: 8px; border-radius: 0 2px 2px 0; }
+.st-nm small { display: block; font-weight: 400; color: var(--ig-muted); font-size: 11.5px; }
+.st-meta { font-size: 13.5px; color: var(--ig-muted); margin: 0 0 14px; }
+.st-kgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px; font-size: 13px; margin: 0 0 16px; }
+.st-kgrid h4 { font: 700 12.5px var(--ig-sans); color: var(--ig-ink); margin: 0 0 6px; padding-bottom: 4px; border-bottom: 2px solid var(--ig-ink); }
+.st-kgrid dl { margin: 0; display: grid; grid-template-columns: 1fr auto; gap: 3px 8px; }
+.st-kgrid dt { color: var(--ig-muted); }
+.st-kgrid dd { margin: 0; text-align: right; color: var(--ig-ink); font-weight: 650; font-variant-numeric: tabular-nums; }
+.st-h4 { font: 700 14px var(--ig-sans); color: var(--ig-ink); margin: 18px 0 4px; }
+#st-spark { width: 100%; height: 130px; display: block; overflow: visible; }
+.st-journey { border-collapse: collapse; font-size: 13px; width: 100%; margin-top: 6px; }
+.st-journey th, .st-journey td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--ig-rule); white-space: nowrap; }
+.st-journey th { font-weight: 650; color: var(--ig-ink); border-bottom-color: var(--ig-rule-2); }
+.st-journey .ig-num { text-align: right; font-variant-numeric: tabular-nums; color: var(--ig-ink); font-weight: 650; }
+.st-journey .st-m { color: var(--ig-muted); font-weight: 400; }
+.st-journey .st-wrap { white-space: normal; }
+.st-rbar { position: relative; display: inline-block; height: 8px; background: var(--ig-sunk); border-radius: 4px; width: 110px; }
+.st-rbar i { position: absolute; top: -2px; width: 12px; height: 12px; border-radius: 50%; background: var(--ig-ink); margin-left: -6px; }
+.st-rk { display: inline-flex; gap: 8px; align-items: center; }
+.st-method { border-top: 1px solid var(--ig-rule-2); margin-top: 56px; padding-top: 8px; font-size: 15px; }
+.st-method h2 { font: 700 22px/1.25 var(--ig-serif); color: var(--ig-ink); margin: 22px 0 8px; }
+.st-method li { margin: 5px 0; max-width: 80ch; }
+
+@media (max-width: 980px) {
+  .ig-scrolly { margin-left: 0; margin-right: 0; }
+  .ig-steps { padding-top: min(20vh, 200px); }
+  .ig-step { margin-bottom: min(70vh, 640px); }
+  .st-mgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .st-fbar { margin: 40px -18px 0; padding: 8px 18px; }
+  .st-mgrid { grid-template-columns: minmax(0, 1fr); }
+  .st-kgrid { grid-template-columns: 1fr 1fr; }
+  #st-scatter { height: 380px; }
+  .st-journey th:nth-child(4), .st-journey td:nth-child(4) { display: none; }
+  .ig-sstep .ig-sbox { height: 600px; }
+  .st-h2 { font-size: 22px; }
+}
+@media (max-width: 480px) {
+  .st-fbar { margin: 40px -14px 0; padding: 8px 14px; }
+  .ig-sstep .ig-sbox { height: 600px; }
+}
+/*@extra-css*/
+</style>
+<script data-ig="lib">/*@charts*/</script>
+</head>
+<body class="ig-page">
+<main class="ig-sheet" id="top">
+
+  <header class="ig-header st-col">
+    <h1 class="ig-headline" id="headline"></h1>
+    <p class="ig-dek" id="dek"></p>
+    <div class="st-byrow">
+      <span><span class="ig-byline" id="byline"></span> <span class="ig-sim-note" data-ig="simulated-note"></span></span>
+      <span class="ig-seg ig-theme" role="group" aria-label="Color theme"><button type="button" data-ig-theme="auto">Auto</button><button type="button" data-ig-theme="light">Light</button><button type="button" data-ig-theme="dark">Dark</button></span>
+    </div>
+  </header>
+  <div class="ig-tiles" id="tiles"></div>
+
+  <div class="st-col st-intro" id="intro"></div>
+
+  <section class="ig-scrolly" id="scrolly" aria-label="Story steps">
+    <div class="ig-figure">
+      <div id="stepnav"></div>
+      <div class="ig-fighead" id="fig-head"></div>
+      <div class="ig-figsub" id="fig-sub"></div>
+      <div class="ig-chartbox" data-ig="chart"><svg id="st-chart" role="img"></svg></div>
+    </div>
+    <div class="ig-steps" id="steps"></div>
+  </section>
+  <div class="ig-static-steps" id="static" aria-label="Story steps as static charts"></div>
+  <details class="ig-table-view" data-ig="table-view" id="story-table"><summary>Show these numbers as a table</summary></details>
+
+  <section class="st-explore" id="explore">
+    <div class="st-fbar" role="region" aria-label="Filter">
+      <span id="showing" aria-live="polite"></span><span class="ig-bar-sp"></span><span class="ig-chips" id="chips"></span>
+    </div>
+
+    <div id="sec-trend">
+      <h2 class="st-h2 st-col" id="trend-heading"></h2>
+      <p class="st-col ig-lede" id="trend-lede"></p>
+      <div class="st-figttl" id="trend-title"></div>
+      <p class="ig-caption" id="trend-caption"></p>
+      <div class="ig-legend"><span>Scale</span><span class="ig-seg" id="scale-seg"><button type="button" data-v="same">Same for all</button><button type="button" data-v="own">Each its own</button></span></div>
+      <div class="st-evkey" id="evkey"></div>
+      <div class="st-mgrid" id="mgrid" data-ig="chart"></div>
+      <details class="ig-table-view" data-ig="table-view" id="trend-table"><summary>Show these numbers as a table</summary></details>
+    </div>
+
+    <div id="sec-scatter">
+      <h2 class="st-h2 st-col" id="sc-heading"></h2>
+      <p class="st-col ig-lede" id="sc-lede"></p>
+      <div class="st-figttl" id="sc-title"></div>
+      <p class="ig-caption" id="sc-caption"></p>
+      <div class="ig-legend" id="sc-legend"></div>
+      <div data-ig="chart"><svg id="st-scatter" role="img"></svg></div>
+      <details class="ig-table-view" data-ig="table-view" id="sc-table"><summary>Show these numbers as a table</summary></details>
+    </div>
+
+    <div id="sec-reader">
+      <h2 class="st-h2 st-col" id="rd-heading"></h2>
+      <p class="st-col ig-lede" id="rd-lede"></p>
+      <div class="ig-reader" id="reader">
+        <div class="st-rlist"><div class="st-ctl"><label for="rsort">Sort by</label><select class="ig-select" id="rsort"></select></div>
+          <div class="ig-reader-list" id="rrows" role="list"></div></div>
+        <div class="ig-reader-detail" id="rdetail" aria-live="polite"></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="st-col st-method">
+    <h2 id="method-h">How this was made</h2>
+    <ul id="method"></ul>
+    <h2>Limits</h2>
+    <ul class="ig-limits" id="limits"></ul>
+    <footer class="ig-footer"><p><b data-ig="simulated-note"></b> <span id="footer-source"></span></p></footer>
+  </div>
+</main>
+
+<script id="ig-data" type="application/json">/*@data*/</script>
+<script>
+(function () {
+  'use strict';
+  const D = IG.data(), M = D.meta, MS = D.measures || {}, ITEMS = D.items || [];
+  const STORY = D.story || { steps: [] }, STEPS = STORY.steps || [];
+  const $ = (id) => document.getElementById(id);
+  const esc = IG.esc;
+  const sum = (a) => a.reduce((s, x) => s + (x || 0), 0);
+  const BYID = Object.fromEntries(ITEMS.map((it) => [it.id, it]));
+  const noun = Object.assign({ one: 'item', many: 'items' }, D.noun || {});
+  const GROUPS = Object.keys((D.labels || {}).group || {}).concat([...new Set(ITEMS.map((it) => it.group))]).filter((g, i, a) => g !== undefined && a.indexOf(g) === i);
+  const gname = (g) => IG.label('group', g), cname = (c) => IG.label('category', c);
+  const val = (it, k) => { const v = it.values ? it.values[k] : undefined; return v === undefined || v === null || !Number.isFinite(+v) ? null : +v; };
+  const reduced = IG.reducedMotion();
+
+  /* ------------------------------------------------ roles, matching and formats */
+  const BUILTIN = { ink: 'var(--ig-ink)', ghost: 'var(--ig-ghost)', neutral: 'var(--ig-neutral)' };
+  function roleColor(role) {
+    const r = (D.roles || {})[role];
+    if (r) return typeof r.color === 'number' ? IG.color.cat(r.color - 1) : BUILTIN[r.color] || BUILTIN.ink;
+    return BUILTIN[role] || BUILTIN.ink;
+  }
+  const roleLabel = (role) => ((D.roles || {})[role] || {}).label || '';
+  function matches(m, it) {
+    if (!m || !it) return false;
+    const vs = m.in || [];
+    if (m.by === 'group') return vs.includes(it.group);
+    if (m.by === 'category') return vs.includes(it.category);
+    if (m.by === 'tag') return (it.tags || []).some((t) => vs.includes(t));
+    if (m.by === 'id') return vs.includes(it.id);
+    return false;
+  }
+  function painted(spec, it, dflt) {
+    for (const p of (spec && spec.paint) || []) if (matches(p.match, it)) return p.role;
+    return (spec && spec.rest) || dflt || 'ink';
+  }
+  const ID = D.identity || {};
+  const idColor = (it) => roleColor(painted(ID, it, 'neutral'));
+  function fmtM(k, v, unit) {
+    const m = MS[k] || {};
+    if (v === null || v === undefined || !Number.isFinite(+v)) return 'n/a';
+    let s;
+    if (m.format === 'change') s = IG.fmt.delta(v, { pct: true, dp: m.dp || 0 });
+    else if (m.format === 'share') s = IG.fmt.pct(v, m.dp || 0);
+    else if (m.format === 'money') s = IG.fmt.money(v, { dp: m.dp, currency: m.currency });
+    else if (m.format === 'decimal') s = IG.fmt.num(v, m.dp === undefined ? 1 : m.dp);
+    else s = IG.fmt.num(v, m.dp || 0);
+    return unit && m.unit ? s + m.unit : s;
+  }
+  function tickFmt(k, v, step) {
+    const m = MS[k] || {};
+    if (Math.abs(v) < 1e-12) return '0';
+    const dp = step < 1 ? Math.min(3, Math.ceil(-Math.log10(step))) : 0;
+    if (m.format === 'change') return IG.fmt.delta(v, { pct: true, dp: Math.max(0, dp - 2) });
+    if (m.format === 'share') return IG.fmt.pct(v, Math.max(0, dp - 2));
+    if (m.format === 'money') return IG.fmt.money(v, { dp });
+    return Math.abs(v) >= 10000 ? IG.fmt.compact(v) : IG.fmt.num(v, dp);
+  }
+  const zeroBased = (k) => ['count', 'money', 'share', undefined].includes((MS[k] || {}).format);
+  const kindWord = (k) => ((MS[k] || {}).judged ? ' (judged)' : ' (measured)');
+  function rich(text) {
+    return esc(text)
+      .replace(/\[\[([A-Za-z0-9_-]+)\|([^\]]+)\]\]/g, (_, r, t) => `<b class="st-key"><i class="ig-sw ig-sw-dot" style="background:${roleColor(r)}"></i>${t}</b>`)
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  }
+  const isoLike = (p) => /^\d{4}-\d{2}(-\d{2})?$/.test(String(p));
+  const TR = D.trend || null;
+  const periodLabel = (i) => { const p = TR.periods[i]; return isoLike(p) ? IG.fmt.date(p, 'short') : String(p); };
+
+  /* ------------------------------------------------ header, tiles, intro, steps, notes */
+  IG.simNote(M);
+  document.title = M.title;
+  $('headline').textContent = M.title;
+  $('dek').textContent = M.dek;
+  $('byline').textContent = [M.source, M.period].filter(Boolean).join(', ');
+  IG.tiles($('tiles'), (M.tiles || []).map((t) => ({ value: t.value, label: t.label, note: t.detail })));
+  (STORY.intro || []).forEach((p) => $('intro').appendChild(Object.assign(document.createElement('p'), { innerHTML: rich(p) })));
+  STEPS.forEach((st, i) => {
+    const card = IG.el('div', { class: 'ig-step', tabindex: '0' });
+    card.innerHTML = `<h3><span class="st-num">${i + 1}</span>${esc(st.title)}</h3>` + (st.text || []).map((p) => `<p>${rich(p)}</p>`).join('');
+    $('steps').appendChild(card);
+  });
+  (M.method || []).forEach((t) => $('method').appendChild(IG.el('li', {}, t)));
+  if (!(M.method || []).length) { $('method-h').remove(); $('method').remove(); }
+  (M.limits || []).forEach((t) => $('limits').appendChild(IG.el('li', {}, t)));
+  $('footer-source').textContent = M.source ? 'Source: ' + M.source + '. Every number on this page is computed from the inlined data.' : '';
+
+  IG.state.init({ group: [], pick: '', scale: 'same', x: ((D.scatter || {}).x || [{}])[0].measure || '', sort: ((D.reader || {}).sort || ['name'])[0] });
+  const S = () => IG.state.get();
+  const inView = (it) => { const g = IG.state.get('group'); return !g.length || g.includes(it.group); };
+
+  /* ------------------------------------------------ the pinned dot plot */
+  function stepRole(st, it) {
+    for (const p of st.paint || []) if (matches(p.match, it)) return p.role;
+    if (st.highlight && !st.paint) return matches(st.highlight, it) ? 'ink' : (st.rest || 'ghost');
+    return st.rest || 'ink';
+  }
+  function makeChart(svg) {
+    let w = 700, h = 700, L = 210, R = 24, narrow = false, rows = {}, cur = -1;
+    const T = 34, B = 34;
+    const rowName = (it) => (narrow ? it.name : it.name + ', ' + gname(it.group));
+    function build() {
+      const box = svg.getBoundingClientRect();
+      w = Math.max(300, box.width || 700); h = Math.max(440, box.height || 700);
+      narrow = w < 620; L = narrow ? 118 : 210; R = narrow ? 10 : 24;
+      svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      let s = '<g class="st-ax"></g><g class="st-hdrs"></g><g class="st-means"></g>';
+      ITEMS.forEach((it) => {
+        s += `<g class="st-mv" data-id="${esc(it.id)}" style="transform:translate(0px,${h / 2}px)">
+          <rect class="st-rowbg" x="0" y="-6" width="${w}" height="12" opacity="0"/>
+          <text class="st-lab" x="${L - 10}" y="3.5" text-anchor="end">${esc(rowName(it))}</text>
+          <line class="st-stem" x1="0" x2="1" y1="0" y2="0" vector-effect="non-scaling-stroke" style="transform:translate(${L}px,0) scaleX(0)"/>
+          <g class="st-dotg" data-sid="${esc(it.id)}" style="transform:translate(${L}px,0px)"><circle class="st-ring" r="7"/><circle class="st-d" r="4"/></g>
+        </g>`;
+      });
+      s += '<g class="st-annos"></g>';
+      svg.innerHTML = s;
+      rows = {};
+      svg.querySelectorAll('.st-mv').forEach((g) => {
+        rows[g.dataset.id] = g;
+        const dg = g.querySelector('.st-dotg');
+        IG.tooltip.bind(dg, () => tipStory(g.dataset.id, cur));
+      });
+      if (cur >= 0) { const c = cur; cur = -1; apply(c); }
+    }
+    function apply(i) {
+      cur = i;
+      const st = STEPS[i], k = st.measure, sk = st.sort || k, dir = st.order === 'asc' ? 1 : -1;
+      const faded = (it) => matches(st.fade, it);
+      const vis = ITEMS.filter((it) => !faded(it));
+      const have = vis.filter((it) => val(it, k) !== null), none = vis.filter((it) => val(it, k) === null);
+      // The x domain covers the dots plus every reference value the step draws.
+      const extra = (st.refs || []).map((rf) => rf.value).concat(Object.values((st.groupBy && st.groupBy.values) || {}))
+        .concat(st.band ? [st.band.from, st.band.to] : []).concat((st.notes || []).filter((n) => n.value !== undefined).map((n) => n.value));
+      const vals = have.map((it) => val(it, k)).concat(extra.filter((v) => Number.isFinite(+v)).map(Number));
+      let lo, hi;
+      if (zeroBased(k)) { lo = 0; hi = Math.max(1e-9, ...vals) * 1.04; }
+      else { lo = Math.min(0, ...vals); hi = Math.max(0, ...vals); const pad = (hi - lo) * 0.06 || 0.05; lo = lo < 0 ? lo - pad : 0; hi += pad; }
+      const X = (v) => L + (v - lo) / (hi - lo) * (w - L - R), x0 = X(Math.max(lo, 0));
+      const sortVal = (it) => { const v = val(it, sk); return v === null ? -Infinity * dir : v; };
+      const byVal = (a, b) => (sortVal(a) - sortVal(b)) * dir || a.name.localeCompare(b.name);
+      const y = {}, hdrs = [];
+      const top = T + 8, bottom = h - B;
+      let rowH;
+      if (st.groupBy) {
+        const gv = st.groupBy.values || {};
+        const gs = GROUPS.filter((g) => have.some((it) => it.group === g))
+          .sort((a, b) => (gv[b] === undefined ? -Infinity : gv[b]) - (gv[a] === undefined ? -Infinity : gv[a]));
+        rowH = (bottom - top) / (have.length + gs.length * 1.5);
+        let yy = top;
+        gs.forEach((g) => {
+          hdrs.push({ g, y: yy + rowH });
+          yy += rowH * 1.5;
+          have.filter((it) => it.group === g).sort(byVal).forEach((it) => { y[it.id] = yy + rowH / 2; yy += rowH; });
+        });
+        none.forEach((it) => { y[it.id] = h + 40; });
+      } else {
+        const order = have.sort(byVal).concat(none);
+        rowH = (bottom - top) / Math.max(1, order.length);
+        order.forEach((it, n) => { y[it.id] = top + rowH * (n + 0.5); });
+      }
+      ITEMS.filter(faded).forEach((it) => { y[it.id] = h + 40; });
+      const fs = Math.max(8, Math.min(11, rowH * 0.92)), r = Math.max(2.6, Math.min(4.6, rowH * 0.38));
+
+      let ax = '';
+      const ticks = IG.ticks(lo, hi, narrow ? 4 : 6).filter((t) => t >= lo - 1e-9 && t <= hi + 1e-9);
+      const tstep = ticks.length > 1 ? ticks[1] - ticks[0] : 1;
+      ticks.forEach((t) => {
+        const v = Math.abs(t) < 1e-12 ? 0 : t;
+        ax += `<line class="${v === 0 ? 'st-zero' : ''}" x1="${X(v)}" x2="${X(v)}" y1="${T}" y2="${h - B + 4}"/><text x="${X(v)}" y="${h - B + 17}" text-anchor="middle">${esc(tickFmt(k, v, tstep))}</text>`;
+      });
+      ax += `<text class="st-ttl" x="${L + (w - L - R) / 2}" y="${h - 4}" text-anchor="middle">${esc((MS[k] || {}).axis || (MS[k] || {}).label || '')}</text>`;
+      svg.querySelector('.st-ax').innerHTML = ax;
+      const gNotes = (st.groupBy && st.groupBy.notes) || {};
+      svg.querySelector('.st-hdrs').innerHTML = hdrs.map((g) => `<text class="st-ghdr" x="${narrow ? 4 : L - 10}" y="${g.y}" text-anchor="${narrow ? 'start' : 'end'}">${esc(gname(g.g))}${gNotes[g.g] ? `<tspan> ${esc(gNotes[g.g])}</tspan>` : ''}</text>`).join('');
+
+      const pick = IG.state.get('pick');
+      ITEMS.forEach((it) => {
+        const g = rows[it.id];
+        if (!g) return;
+        const v = val(it, k), col = roleColor(stepRole(st, it)), hl = st.highlight ? matches(st.highlight, it) : false, sel = !!pick && it.id === pick;
+        const gone = y[it.id] > h;
+        g.style.transform = `translate(0px,${y[it.id]}px)`;
+        g.style.opacity = gone ? 0 : 1;
+        const lab = g.querySelector('.st-lab');
+        lab.style.fontSize = fs + 'px';
+        lab.classList.toggle('st-hl', !!hl);
+        lab.classList.toggle('st-dim', v === null || (!!st.highlight && !hl));
+        lab.classList.toggle('st-sel', sel);
+        const bg = g.querySelector('.st-rowbg');
+        bg.setAttribute('y', -rowH / 2); bg.setAttribute('height', rowH); bg.setAttribute('opacity', sel ? 1 : 0);
+        const stem = g.querySelector('.st-stem'), dg = g.querySelector('.st-dotg'), dot = dg.querySelector('.st-d');
+        const xv = v === null ? x0 : X(v);
+        stem.style.stroke = col;
+        stem.style.transform = `translate(${x0}px,0) scaleX(${xv - x0 || 0.001})`;
+        stem.style.opacity = v === null ? 0 : col === BUILTIN.ghost ? 0.5 : 0.35;
+        dg.style.transform = `translate(${xv}px,0px)`;
+        dg.style.opacity = v === null || gone ? 0 : 1;
+        dg.style.pointerEvents = v === null || gone ? 'none' : 'auto';
+        dot.style.fill = col; dot.setAttribute('r', r);
+        dg.querySelector('.st-ring').setAttribute('r', r + 3);
+        dg.classList.toggle('st-on', sel);
+      });
+
+      const an = [], means = [], plotMid = L + (w - L - R) * 0.6;
+      (st.refs || []).forEach((rf) => {
+        const xr = X(rf.value), right = rf.side !== 'left', c = roleColor(rf.role);
+        means.push(`<line class="st-mline" style="stroke:${c}" x1="${xr}" x2="${xr}" y1="${T}" y2="${h - B}"/><text class="st-ann" x="${xr + (right ? 5 : -5)}" y="${T - 8}" text-anchor="${right ? 'start' : 'end'}">${esc(rf.label)}</text>`);
+      });
+      if (st.groupBy && st.groupBy.values) {
+        hdrs.forEach((g) => {
+          const v = st.groupBy.values[g.g];
+          const ys = have.filter((it) => it.group === g.g).map((it) => y[it.id]);
+          if (v === undefined || v === null || !ys.length) return;
+          const first = have.find((it) => it.group === g.g);
+          means.push(`<line class="st-mline" style="stroke:${roleColor(stepRole(st, first))};stroke-dasharray:none;stroke-width:2.5" x1="${X(v)}" x2="${X(v)}" y1="${Math.min(...ys) - rowH / 2}" y2="${Math.max(...ys) + rowH / 2}"/>`);
+        });
+      }
+      if (st.band) {
+        const a = X(Math.min(st.band.from, st.band.to)), b = X(Math.max(st.band.from, st.band.to));
+        means.push(`<rect x="${a}" y="${T}" width="${Math.max(1, b - a)}" height="${h - B - T}" style="fill:${roleColor(st.band.role || 'ink')}" opacity=".08"/>`);
+        if (st.band.label) {
+          const yb = hdrs.length ? hdrs[hdrs.length - 1].y : T + 12;
+          an.push(`<text class="st-ann st-sub" x="${a + 4}" y="${yb}">${esc(st.band.label)}</text>`);
+        }
+      }
+      (st.notes || []).forEach((n) => {
+        if (n.item && BYID[n.item] && val(BYID[n.item], k) !== null && y[n.item] <= h) {
+          const xv = X(val(BYID[n.item], k)), yy = y[n.item];
+          // Keep the note inside the plot: flip sides when it would run into the labels or off the edge,
+          // and break it in two when neither side has room.
+          const tw = n.text.length * 6.4, roomR = w - 4 - (xv + 14), roomL = xv - 14 - L;
+          let right = n.side ? n.side === 'right' : xv < plotMid;
+          if (right && tw > roomR && roomL > roomR) right = false;
+          else if (!right && tw > roomL && roomR > roomL) right = true;
+          const dx = right ? 14 : -14, room = right ? roomR : roomL;
+          let lines = [n.text];
+          if (tw > room) {
+            const sp = [...n.text.matchAll(/ /g)].map((m) => m.index).sort((p, q) => Math.abs(p - n.text.length / 2) - Math.abs(q - n.text.length / 2));
+            if (sp.length) lines = [n.text.slice(0, sp[0]), n.text.slice(sp[0] + 1)];
+          }
+          const y0 = yy + 4 - (lines.length - 1) * 7;
+          an.push(`<line class="st-leader" x1="${xv + (right ? r + 2 : -r - 2)}" y1="${yy}" x2="${xv + dx * 0.7}" y2="${yy}"/><text class="st-ann" x="${xv + dx}" y="${y0}" text-anchor="${right ? 'start' : 'end'}">${lines.map((ln, li) => `<tspan x="${xv + dx}" dy="${li ? 14 : 0}">${esc(ln)}</tspan>`).join('')}</text>`);
+        } else if (n.value !== undefined) {
+          const xa = X(n.value), ys = n.group ? have.filter((it) => it.group === n.group).map((it) => y[it.id]) : [];
+          const yEnd = ys.length ? Math.min(...ys) - rowH / 2 - 1 : T + 12, flip = xa > L + (w - L - R) * 0.55;
+          an.push(`<line class="st-leader" x1="${xa}" y1="${yEnd}" x2="${xa}" y2="${T - 4}"/><text class="st-ann" x="${xa + (flip ? -5 : 5)}" y="${T - 6}" text-anchor="${flip ? 'end' : 'start'}">${esc(n.text)}</text>`);
+        }
+      });
+      if (st.missing && none.length && !st.groupBy) {
+        an.push(`<text class="st-ann st-sub" x="${L + 8}" y="${y[none[Math.floor(none.length / 2)].id] + 4}">${esc(st.missing)}</text>`);
+      }
+      svg.querySelector('.st-means').innerHTML = means.join('');
+      svg.querySelector('.st-annos').innerHTML = an.join('');
+    }
+    return { build, apply, get cur() { return cur; } };
+  }
+  function tipStory(id, i) {
+    const it = BYID[id], st = STEPS[i];
+    if (!it || !st) return '';
+    return { title: it.name, rows: [[st.head || (MS[st.measure] || {}).label, fmtM(st.measure, val(it, st.measure), true)]],
+      foot: [gname(it.group), it.category !== undefined ? cname(it.category) : null].filter(Boolean).join(' · ') + '. Click to open its record.' };
+  }
+
+  let main = null;
+  const statics = [];
+  if (!reduced && STEPS.length) {
+    main = makeChart($('st-chart')); main.build();
+    $('st-chart').setAttribute('aria-label', 'One row per ' + noun.one + '; the measure changes with each step');
+    // The pinned figure is sized in viewport units, so its height can change without a width change.
+    // Compare against the height the chart was drawn at: the first observation can already differ
+    // (the page settles after the first draw), and a chart left at a stale height letterboxes.
+    if ('ResizeObserver' in window) {
+      let lastH = Math.round($('st-chart').getBoundingClientRect().height), rt = 0;
+      new ResizeObserver((es) => {
+        const hh = Math.round(es[0].contentRect.height);
+        if (Math.abs(hh - lastH) < 8) return;
+        lastH = hh;
+        clearTimeout(rt); rt = setTimeout(() => main.build(), 120);
+      }).observe($('st-chart').parentNode);
+    }
+  }
+  const steps = STEPS.length ? IG.steps({
+    root: $('scrolly'), nav: $('stepnav'), staticBox: $('static'),
+    onStep(i) { $('fig-head').textContent = STEPS[i].head || STEPS[i].title; $('fig-sub').textContent = STEPS[i].sub || ''; main.apply(i); },
+    drawStatic(i, host) {
+      host.before(IG.el('div', { class: 'ig-fighead' }, STEPS[i].head || STEPS[i].title), IG.el('div', { class: 'ig-figsub' }, STEPS[i].sub || ''));
+      const svg = IG.svg('svg', { role: 'img', 'aria-label': STEPS[i].head || STEPS[i].title }, host);
+      const ch = makeChart(svg); ch.build(); ch.apply(i); statics.push(ch);
+    },
+  }) : null;
+  if (!STEPS.length) { $('scrolly').remove(); $('static').remove(); }
+
+  /* story table: every step's measure for every item */
+  const stepKeys = [...new Set(STEPS.map((st) => st.measure))];
+  if (STEPS.length) {
+    IG.tableView($('story-table'), [
+      { key: 'name', label: noun.one[0].toUpperCase() + noun.one.slice(1), value: (r) => r.name, cell: (r) => [r.name, IG.el('span', { class: 'ig-muted' }, ' ' + gname(r.group))] },
+      { key: 'category', label: 'Type', value: (r) => (r.category !== undefined ? cname(r.category) : '') },
+    ].concat(stepKeys.map((k) => ({ key: k, label: (MS[k] || {}).label || k, num: true, value: (r) => val(r, k), format: (v) => fmtM(k, v) }))),
+    ITEMS, { sort: { key: stepKeys[0], dir: -1 }, onRow: (r) => select(r.id) });
+  } else $('story-table').remove();
+
+  /* ------------------------------------------------ filter bar */
+  const TOTAL = D.total;
+  function filterBar() {
+    const st = S(), v = ITEMS.filter(inView);
+    let count = `${IG.fmt.num(v.length)} of ${IG.fmt.num(ITEMS.length)} ${noun.many}`;
+    if (TOTAL) count += `, ${fmtM(TOTAL, sum(v.map((it) => val(it, TOTAL))))}${(MS[TOTAL] || {}).unit || ''}`;
+    IG.showing($('showing'), st.group.length ? [st.group.map(gname).join(', ')] : [], () => IG.state.set('group', []),
+      { count: count + ' in view', empty: 'all ' + (D.groupNoun || 'groups') });
+    const chips = $('chips');
+    chips.textContent = '';
+    GROUPS.forEach((g) => chips.appendChild(IG.el('button', { type: 'button', class: 'ig-chip', 'aria-pressed': String(st.group.includes(g)), onclick: () => IG.state.toggle('group', g) },
+      [gname(g), IG.el('span', { class: 'ig-count' }, String(ITEMS.filter((it) => it.group === g).length))])));
+  }
+
+  /* ------------------------------------------------ small multiples over time */
+  let gWeekly = {};
+  function multiples() {
+    const grid = $('mgrid'), NP = TR.periods.length;
+    if (!grid.children.length) {
+      $('evkey').innerHTML = (TR.events || []).map((e, n) => `<span><b>${n + 1}</b> ${esc(e.label)}, ${esc(periodLabel(e.at))}</span>`).join('');
+      GROUPS.forEach((g) => {
+        const p = IG.el('div', { class: 'st-mp', 'data-g': g, role: 'button', tabindex: '0', 'aria-label': 'Filter to ' + gname(g) },
+          [IG.el('div', { class: 'st-hd' }, [IG.el('b', {}, gname(g)), IG.el('span', {}, (D.groupNotes || {})[g] || '')]), IG.el('div', { class: 'st-ro' })]);
+        p.appendChild(IG.svg('svg', { role: 'img', 'aria-label': (TR.title || '') + ': ' + gname(g) }));
+        grid.appendChild(p);
+      });
+      grid.addEventListener('click', (e) => { const p = e.target.closest('.st-mp'); if (p) IG.state.toggle('group', p.dataset.g); });
+      grid.addEventListener('keydown', (e) => { const p = e.target.closest('.st-mp'); if (p && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); p.click(); } });
+      grid.addEventListener('pointermove', (e) => {
+        const svg = e.target.closest('svg');
+        if (!svg || !svg._X) return;
+        const b = svg.getBoundingClientRect(), x = (e.clientX - b.left) * (svg._w / b.width);
+        crosshair(Math.max(0, Math.min(NP - 1, Math.round((x - svg._l) / (svg._w - svg._l - svg._r) * (NP - 1)))));
+      });
+      grid.addEventListener('pointerleave', () => crosshair(null));
+    }
+    const st = S(), gmax = Math.max(1, ...Object.values(gWeekly).flat());
+    const xt = NP <= 8 ? TR.periods.map((_, i) => i) : [0, 1, 2, 3].map((q) => Math.round(q * (NP - 1) / 4));
+    grid.querySelectorAll('.st-mp').forEach((p) => {
+      const g = p.dataset.g, ser = gWeekly[g], svg = p.querySelector('svg');
+      const w = svg.getBoundingClientRect().width || 340, H = 150, l = 40, r = 6, t = 14, b = 18;
+      const ymax = st.scale === 'same' ? gmax : Math.max(1, ...ser), tk = IG.ticks(0, ymax, 3), topv = tk[tk.length - 1];
+      const X = (i) => l + i / Math.max(1, NP - 1) * (w - l - r), Y = (v) => t + (1 - v / topv) * (H - t - b);
+      const col = roleColor(painted(TR, { group: g }, 'ink'));
+      let s = '<g class="st-ax">';
+      tk.forEach((v) => { s += `<line x1="${l}" x2="${w - r}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${l - 5}" y="${Y(v) + 4}" text-anchor="end">${esc(tickFmt('', v, tk[1] - tk[0]))}</text>`; });
+      xt.forEach((i, n) => { s += `<text x="${X(i)}" y="${H - 3}" text-anchor="${n ? 'middle' : 'start'}">${esc(periodLabel(i))}</text>`; });
+      s += '</g>';
+      if (TR.shade && matches(TR.shade.match, { group: g })) {
+        const a = TR.shade.from || 0, z = TR.shade.to === undefined ? NP - 1 : TR.shade.to;
+        s += `<rect x="${X(a)}" y="${t}" width="${X(z) - X(a)}" height="${H - t - b}" style="fill:${col}" opacity=".08"/>`;
+      }
+      (TR.events || []).forEach((e, n) => { s += `<line class="st-evl" x1="${X(e.at)}" x2="${X(e.at)}" y1="${t - 2}" y2="${H - b}"/><text class="st-evn" x="${X(e.at)}" y="${t - 4}" text-anchor="middle">${n + 1}</text>`; });
+      const pts = ser.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`);
+      s += `<path d="M${X(0)},${Y(0)}L${pts.join('L')}L${X(NP - 1)},${Y(0)}Z" style="fill:${col}" opacity=".09"/><path d="M${pts.join('L')}" style="fill:none;stroke:${col};stroke-width:1.6"/>`;
+      (TR.notes || []).filter((n) => n.group === g).forEach((n) => {
+        const xa = X(n.at), ya = Y(ser[n.at]), anchor = xa > w * 0.7 ? 'end' : xa < w * 0.3 ? 'start' : 'middle';
+        s += `<line class="st-leader" x1="${xa}" y1="${ya + 3}" x2="${xa}" y2="${ya + 16}"/><text class="st-ann st-sub" x="${xa}" y="${Math.min(H - b - 2, ya + 27)}" text-anchor="${anchor}">${esc(n.text)}</text>`;
+      });
+      s += `<g class="st-xhair" opacity="0"><line class="st-xh" y1="${t}" y2="${H - b}"/><circle r="3.5" style="fill:var(--ig-ink)"/></g><rect x="${l}" y="0" width="${Math.max(0, w - l - r)}" height="${H}" fill="transparent"/>`;
+      svg.setAttribute('viewBox', `0 0 ${w} ${H}`);
+      svg.innerHTML = s;
+      Object.assign(svg, { _X: X, _Y: Y, _l: l, _w: w, _r: r });
+      p.classList.toggle('st-dim', st.group.length > 0 && !st.group.includes(g));
+      p.classList.toggle('st-on', st.group.includes(g));
+      p.querySelector('.st-ro').textContent = totalLine(ser);
+    });
+    $('scale-seg').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === st.scale)));
+  }
+  const totalLine = (ser) => `${IG.fmt.num(sum(ser))} ${TR.unit || ''} ${TR.totalLabel || 'in total'}`.replace(/\s+/g, ' ');
+  function crosshair(i) {
+    $('mgrid').querySelectorAll('.st-mp').forEach((p) => {
+      const svg = p.querySelector('svg'), g = svg.querySelector('.st-xhair'), ser = gWeekly[p.dataset.g];
+      if (!g) return;
+      if (i === null) { g.setAttribute('opacity', 0); p.querySelector('.st-ro').textContent = totalLine(ser); return; }
+      const x = svg._X(i), y = svg._Y(ser[i]);
+      g.setAttribute('opacity', 1);
+      g.querySelector('line').setAttribute('x1', x); g.querySelector('line').setAttribute('x2', x);
+      g.querySelector('circle').setAttribute('cx', x); g.querySelector('circle').setAttribute('cy', y);
+      const ev = (TR.events || []).find((e) => e.at === i);
+      p.querySelector('.st-ro').innerHTML = `${esc(TR.periodName ? TR.periodName + ' ' : '')}${esc(periodLabel(i))}: <b>${IG.fmt.num(ser[i])}</b> ${esc(TR.unit || '')}${ev ? ' · ' + esc(ev.short || ev.label) : ''}`;
+    });
+  }
+  function trendTable() {
+    IG.tableView($('trend-table'), [{ key: 'p', label: TR.periodName || 'Period', value: (r) => r.i, format: (v) => periodLabel(v) }]
+      .concat(GROUPS.map((g) => ({ key: g, label: gname(g), num: true, value: (r) => gWeekly[g][r.i] })))
+      .concat([{ key: 'ev', label: 'Event', value: (r) => r.ev }]),
+    TR.periods.map((_, i) => ({ i, ev: ((TR.events || []).find((e) => e.at === i) || {}).label || '' })), { sort: { key: 'p', dir: 1 } });
+  }
+
+  /* ------------------------------------------------ scatter */
+  const SC = D.scatter || null;
+  const xOpt = () => SC.x.find((o) => o.measure === IG.state.get('x')) || SC.x[0];
+  function scatter() {
+    const el = $('st-scatter'), bb = el.getBoundingClientRect(), w = bb.width || 900, h = bb.height || 460;
+    const l = 52, r = 18, t = 22, b = 44, xo = xOpt(), xk = xo.measure, yk = SC.y, st = S(), pick = st.pick;
+    const pts = ITEMS.filter((it) => val(it, xk) !== null && val(it, yk) !== null);
+    const xs = pts.map((it) => val(it, xk)), ys = pts.map((it) => val(it, yk));
+    const [xlo0, xhi0] = IG.stats.extent(xs), [ylo0, yhi0] = IG.stats.extent(ys);
+    // Dots need no zero baseline: start at zero only when the data already sits near it.
+    const nearZero = (k, lo, hi) => zeroBased(k) && lo >= 0 && lo <= hi * 0.4;
+    const xlo = nearZero(xk, xlo0, xhi0) ? 0 : xlo0 - (xhi0 - xlo0) * 0.06, xhi = xhi0 + (xhi0 - xlo) * 0.05 || 1;
+    const ypad = (yhi0 - ylo0) * 0.08 || 0.5, ylo = nearZero(yk, ylo0, yhi0) ? 0 : ylo0 - ypad, yhi = yhi0 + ypad;
+    const X = (v) => l + (v - xlo) / (xhi - xlo) * (w - l - r), Y = (v) => t + (yhi - v) / (yhi - ylo) * (h - t - b);
+    const smax = SC.size ? Math.max(1e-9, ...pts.map((it) => val(it, SC.size) || 0)) : 1;
+    const R = (it) => (SC.size ? 3 + 7 * Math.sqrt(Math.max(0, val(it, SC.size) || 0) / smax) : 5);
+    const xt = IG.ticks(xlo, xhi, w < 600 ? 4 : 8).filter((v) => v >= xlo - 1e-9 && v <= xhi + 1e-9), yt = IG.ticks(ylo, yhi, 5).filter((v) => v >= ylo - 1e-9 && v <= yhi + 1e-9);
+    let s = '<g class="st-ax">';
+    xt.forEach((v) => { s += `<line x1="${X(v)}" x2="${X(v)}" y1="${t}" y2="${h - b}"/><text x="${X(v)}" y="${h - b + 16}" text-anchor="middle">${esc(tickFmt(xk, v, xt[1] - xt[0]))}</text>`; });
+    yt.forEach((v) => { s += `<line x1="${l}" x2="${w - r}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${l - 6}" y="${Y(v) + 4}" text-anchor="end">${esc(tickFmt(yk, v, yt[1] - yt[0]))}</text>`; });
+    s += `<text class="st-ttl" x="${(l + w - r) / 2}" y="${h - 6}" text-anchor="middle">${esc(((MS[xk] || {}).axis || xk) + kindWord(xk))}</text><text class="st-ttl" x="${l}" y="${t - 8}">${esc(((MS[yk] || {}).axis || yk) + kindWord(yk))}</text></g>`;
+    const mx = IG.stats.median(xs), my = IG.stats.median(ys);
+    s += `<line x1="${X(mx)}" x2="${X(mx)}" y1="${t}" y2="${h - b}" style="stroke:var(--ig-rule-2);stroke-dasharray:3 3"/><text class="st-ann st-sub" x="${X(mx) + 4}" y="${t + 10}">median</text>`;
+    s += `<line x1="${l}" x2="${w - r}" y1="${Y(my)}" y2="${Y(my)}" style="stroke:var(--ig-rule-2);stroke-dasharray:3 3"/><text class="st-ann st-sub" x="${l + 4}" y="${Y(my) - 5}">median ${esc(((MS[yk] || {}).label || "").toLowerCase())}</text>`;
+    const order = pts.slice().sort((a, c) => R(c) - R(a));
+    order.forEach((it) => {
+      const c = idColor(it), hollow = SC.hollow && matches(SC.hollow.match, it);
+      s += `<circle class="st-sdot${hollow ? ' st-hollow' : ''}${inView(it) ? '' : ' st-dim'}${pick === it.id ? ' st-on' : ''}" data-sid="${esc(it.id)}" cx="${X(val(it, xk))}" cy="${Y(val(it, yk))}" r="${R(it)}" style="fill:${hollow ? 'var(--ig-sheet)' : c};${hollow ? 'stroke:' + c : ''}"/>`;
+    });
+    (xo.notes || []).forEach((n, ni) => {
+      const it = BYID[n.item];
+      if (!it || val(it, xk) === null) return;
+      const cx = X(val(it, xk)), cy = Y(val(it, yk)), tw = n.text.length * 6.6;
+      let left = cx > w * 0.6;
+      if (!left && cx + 30 + tw > w - 4) left = true;
+      if (left && cx - 30 - tw < 4) left = false;
+      const dx = left ? -30 : 30, tx0 = left ? cx + dx - tw : cx + dx;
+      const clear = (dy) => cy + dy > t + 12 && cy + dy < h - b - 8 && !pts.some((q) => q !== it &&
+        Math.abs(Y(val(q, yk)) - (cy + dy)) < R(q) + 8 && X(val(q, xk)) + R(q) > tx0 - 2 && X(val(q, xk)) - R(q) < tx0 + tw + 2);
+      const tries = ni % 2 ? [34, -34, 50, -50, 18, -18, 66, -66] : [-10, 24, -26, 40, -42, 56, -58];
+      const dy = tries.find(clear) !== undefined ? tries.find(clear) : tries[0];
+      // Too long for the space on either side: break at the space nearest the middle.
+      const room = left ? cx + dx - 4 : w - 4 - (cx + dx);
+      let lines = [n.text];
+      if (tw > room) { const sp = [...n.text.matchAll(/ /g)].map((m) => m.index); const cut = sp.sort((p, q) => Math.abs(p - n.text.length / 2) - Math.abs(q - n.text.length / 2))[0]; if (cut) lines = [n.text.slice(0, cut), n.text.slice(cut + 1)]; }
+      s += `<line class="st-leader" x1="${cx + Math.sign(dx) * (R(it) + 2)}" y1="${cy}" x2="${cx + dx * 0.8}" y2="${cy + dy}"/><text class="st-ann" x="${cx + dx}" y="${cy + dy + 4}" text-anchor="${left ? 'end' : 'start'}">${lines.map((ln, li) => `<tspan x="${cx + dx}" dy="${li ? 14 : 0}">${esc(ln)}</tspan>`).join('')}</text>`;
+    });
+    el.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    el.setAttribute('aria-label', SC.title || '');
+    el.innerHTML = s;
+    el.querySelectorAll('.st-sdot').forEach((n) => IG.tooltip.bind(n, () => {
+      const it = BYID[n.dataset.sid];
+      const keys = [yk].concat(SC.x.map((o) => o.measure)).concat(SC.size ? [SC.size] : []).filter((k, i, a) => a.indexOf(k) === i);
+      return { title: it.name, rows: keys.map((k) => [(MS[k] || {}).label || k, fmtM(k, val(it, k), true)]), foot: gname(it.group) + '. Click to open its record.' };
+    }));
+    $('sc-seg') && $('sc-seg').querySelectorAll('button').forEach((bt) => bt.setAttribute('aria-pressed', String(bt.dataset.v === xk)));
+  }
+  function scatterLegend() {
+    const lg = $('sc-legend');
+    lg.textContent = '';
+    if (SC.x.length > 1) {
+      lg.appendChild(IG.el('span', {}, 'Horizontal'));
+      const seg = IG.el('span', { class: 'ig-seg', id: 'sc-seg' }, SC.x.map((o) => IG.el('button', { type: 'button', 'data-v': o.measure, onclick: () => IG.state.set('x', o.measure) }, o.button || (MS[o.measure] || {}).label || o.measure)));
+      lg.appendChild(seg);
+    }
+    const roles = (ID.paint || []).map((p) => p.role).concat(ID.rest ? [ID.rest] : []).filter((x, i, a) => a.indexOf(x) === i && roleLabel(x));
+    roles.forEach((ro) => lg.appendChild(IG.el('span', { class: 'ig-key' }, [IG.el('i', { class: 'ig-sw ig-sw-dot', style: { background: roleColor(ro) } }), roleLabel(ro)])));
+    if (SC.hollow && roleLabel(SC.hollow.role)) lg.appendChild(IG.el('span', { class: 'ig-key' }, [IG.el('i', { class: 'st-ring' }), roleLabel(SC.hollow.role)]));
+  }
+  function scatterTable() {
+    const keys = [SC.y].concat(SC.x.map((o) => o.measure)).concat(SC.size ? [SC.size] : []).filter((k, i, a) => a.indexOf(k) === i);
+    IG.tableView($('sc-table'), [{ key: 'name', label: noun.one[0].toUpperCase() + noun.one.slice(1), value: (r) => r.name, cell: (r) => [r.name, IG.el('span', { class: 'ig-muted' }, ' ' + gname(r.group))] }]
+      .concat(keys.map((k) => ({ key: k, label: (MS[k] || {}).label || k, num: true, value: (r) => val(r, k), format: (v) => fmtM(k, v) }))),
+    ITEMS, { sort: { key: SC.y, dir: 1 }, onRow: (r) => select(r.id) });
+  }
+
+  /* ------------------------------------------------ record reader */
+  const RD = D.reader || null;
+  const shownId = () => { const p = IG.state.get('pick'); const list = ITEMS.filter(inView); return p && BYID[p] ? p : list.length ? sortedList()[0].id : null; };
+  function sortedList() {
+    const k = IG.state.get('sort'), list = ITEMS.filter(inView);
+    if (k === 'name' || !MS[k]) return list.sort((a, b) => a.name.localeCompare(b.name));
+    const dir = (MS[k] || {}).better === 'lower' ? 1 : -1;
+    return list.sort((a, b) => { const p = val(a, k), q = val(b, k); if (p === null || q === null) return (p === null) - (q === null); return (p - q) * dir; });
+  }
+  function readerList() {
+    const k = IG.state.get('sort'), barK = (RD.sort || [])[0], list = sortedList(), cur = shownId();
+    const bmax = barK ? Math.max(1e-9, ...ITEMS.map((it) => Math.abs(val(it, barK) || 0))) : 1, showK = MS[k] ? k : barK;
+    const box = $('rrows');
+    box.textContent = '';
+    list.forEach((it) => box.appendChild(IG.el('button', { type: 'button', class: 'ig-reader-row', role: 'listitem', 'data-sid': it.id, 'aria-pressed': String(it.id === cur) }, [
+      IG.el('span', { class: 'ig-nm st-nm' }, [it.name, IG.el('small', {}, [gname(it.group), it.category !== undefined ? cname(it.category) : null].filter(Boolean).join(' · '))]),
+      IG.el('span', {}, barK ? IG.el('span', { class: 'st-ibar', style: { width: (Math.abs(val(it, barK) || 0) / bmax * 100).toFixed(1) + '%', background: idColor(it) } }) : null),
+      IG.el('span', { class: 'ig-num' }, showK ? fmtM(showK, val(it, showK)) : ''),
+    ])));
+  }
+  function rank(id, k) {
+    const dir = (MS[k] || {}).better === 'lower' ? 1 : -1;
+    const have = ITEMS.filter((it) => val(it, k) !== null).sort((a, b) => (val(a, k) - val(b, k)) * dir);
+    const n = have.findIndex((it) => it.id === id);
+    return n < 0 ? null : [n + 1, have.length];
+  }
+  function detail() {
+    const it = BYID[shownId()], box = $('rdetail');
+    if (!it) { box.textContent = 'Nothing matches the filter.'; return; }
+    const note = (D.groupNotes || {})[it.group];
+    let h = `<h3>${esc(it.name)}</h3><div class="st-meta">${esc(gname(it.group))}${note ? ' (' + esc(note.toLowerCase()) + ')' : ''}${it.category !== undefined ? ' · ' + esc(cname(it.category)) : ''}${(it.meta || []).map((m) => ' · ' + esc(m)).join('')}</div>`;
+    if ((RD.facts || []).length) {
+      h += '<div class="st-kgrid">' + RD.facts.map((f) => `<div><h4>${esc(f.title)}</h4><dl>${(f.rows || []).map((k) => `<dt>${esc(((MS[k] || {}).label || k) + ((MS[k] || {}).judged ? ', judged' : ''))}</dt><dd>${esc(fmtM(k, val(it, k), true))}</dd>`).join('')}</dl></div>`).join('') + '</div>';
+    }
+    if (TR && it.series) h += `<div class="st-h4">${esc(RD.seriesTitle || 'Over time')}</div><svg id="st-spark" role="img" aria-label="${esc(it.name)}"></svg><div class="ig-note" id="st-sparkro">Hover the line to read a value. Numbered lines are the events listed above the panels.</div>`;
+    if (STEPS.length) {
+      h += `<div class="st-h4">Where it stood at each step of the story</div><table class="st-journey"><thead><tr><th>Step</th><th>Measure</th><th class="ig-num">Value</th><th>Rank among ${esc(noun.many)}</th><th></th></tr></thead><tbody>` +
+        STEPS.map((st, i) => {
+          const k = st.measure, rk = rank(it.id, k);
+          return `<tr><td class="st-wrap">${i + 1}. ${esc(st.title)}</td><td class="st-m st-wrap">${esc((MS[k] || {}).label || k)}</td><td class="ig-num">${esc(fmtM(k, val(it, k)))}</td><td class="st-m">${rk ? `<span class="st-rk"><span class="st-rbar"><i style="left:${((rk[0] - 1) / Math.max(1, rk[1] - 1) * 100).toFixed(1)}%"></i></span>${rk[0]} of ${rk[1]}</span>` : esc((MS[k] || {}).missing || 'no value')}</td><td><button class="ig-linkbtn" type="button" data-go="${i}">Show</button></td></tr>`;
+        }).join('') + '</tbody></table>';
+    }
+    if (RD.compare) {
+      const c = RD.compare;
+      h += `<div class="st-h4">${esc(c.title || '')}</div><table class="st-journey"><thead><tr><th>Measure</th><th class="ig-num">${esc(c.left || '')}</th><th class="ig-num">${esc(c.right || '')}</th></tr></thead><tbody>` +
+        (c.rows || []).map((row) => {
+          const a = val(it, row.left), b = val(it, row.right), dv = a !== null && b !== null ? b - a : null;
+          const dtext = dv === null ? '' : (dv >= 0 ? '+' : '−') + fmtM(row.right, Math.abs(dv));
+          return `<tr><td>${esc(row.label)}</td><td class="ig-num">${esc(fmtM(row.left, a))}</td><td class="ig-num">${esc(fmtM(row.right, b))} <span class="st-m">${esc(dtext)}</span></td></tr>`;
+        }).join('') + '</tbody></table>';
+    }
+    box.innerHTML = h;
+    spark(it);
+  }
+  function spark(it) {
+    const el = $('st-spark');
+    if (!el || !it || !it.series) return;
+    const ser = it.series, NP = ser.length, w = el.getBoundingClientRect().width || 600, H = 130, l = 40, r = 8, t = 14, b = 18;
+    const tk = IG.ticks(0, Math.max(1, ...ser), 3), topv = tk[tk.length - 1];
+    const X = (i) => l + i / Math.max(1, NP - 1) * (w - l - r), Y = (v) => t + (1 - v / topv) * (H - t - b);
+    let g = '<g class="st-ax">';
+    tk.forEach((v) => { g += `<line x1="${l}" x2="${w - r}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${l - 5}" y="${Y(v) + 4}" text-anchor="end">${esc(tickFmt('', v, tk[1] - tk[0]))}</text>`; });
+    (NP <= 8 ? ser.map((_, i) => i) : [0, 1, 2, 3].map((q) => Math.round(q * (NP - 1) / 4))).forEach((i, n) => { g += `<text x="${X(i)}" y="${H - 3}" text-anchor="${n ? 'middle' : 'start'}">${esc(periodLabel(i))}</text>`; });
+    g += '</g>';
+    (TR.events || []).forEach((e, n) => { g += `<line class="st-evl" x1="${X(e.at)}" x2="${X(e.at)}" y1="${t - 2}" y2="${H - b}"/><text class="st-evn" x="${X(e.at)}" y="${t - 4}" text-anchor="middle">${n + 1}</text>`; });
+    g += `<path d="M${ser.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join('L')}" style="fill:none;stroke:${idColor(it)};stroke-width:1.6"/>`;
+    g += `<g class="st-xhair" opacity="0"><line class="st-xh" y1="${t}" y2="${H - b}"/><circle r="3.5" style="fill:var(--ig-ink)"/></g><rect x="${l}" y="0" width="${Math.max(0, w - l - r)}" height="${H}" fill="transparent"/>`;
+    el.setAttribute('viewBox', `0 0 ${w} ${H}`);
+    el.innerHTML = g;
+    el.onpointermove = (e) => {
+      const bb = el.getBoundingClientRect(), x = (e.clientX - bb.left) * (w / bb.width), i = Math.max(0, Math.min(NP - 1, Math.round((x - l) / (w - l - r) * (NP - 1))));
+      const xh = el.querySelector('.st-xhair');
+      xh.setAttribute('opacity', 1);
+      xh.querySelector('line').setAttribute('x1', X(i)); xh.querySelector('line').setAttribute('x2', X(i));
+      xh.querySelector('circle').setAttribute('cx', X(i)); xh.querySelector('circle').setAttribute('cy', Y(ser[i]));
+      $('st-sparkro').innerHTML = `${esc(TR.periodName ? TR.periodName + ' ' : '')}${esc(periodLabel(i))}: <b>${IG.fmt.num(ser[i])}</b> ${esc(TR.unit || '')}`;
+    };
+    el.onpointerleave = () => el.querySelector('.st-xhair').setAttribute('opacity', 0);
+  }
+
+  /* ------------------------------------------------ selection and wiring */
+  function select(id, opt = {}) {
+    IG.state.set('pick', id);
+    if (opt.scroll && RD) $('reader').scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+  }
+  document.addEventListener('click', (e) => {
+    const g = e.target.closest('[data-go]');
+    if (g && steps) { steps.go(+g.dataset.go, { scroll: true }); return; }
+    const t = e.target.closest('[data-sid]');
+    if (t) select(t.dataset.sid, { scroll: !t.closest('#reader') });
+  });
+  $('scale-seg').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) IG.state.set('scale', b.dataset.v); });
+
+  if (TR && TR.periods && GROUPS.length) {
+    GROUPS.forEach((g) => { gWeekly[g] = TR.periods.map((_, i) => sum(ITEMS.filter((it) => it.group === g).map((it) => (it.series || [])[i] || 0))); });
+    $('trend-heading').textContent = TR.heading || '';
+    $('trend-lede').textContent = TR.lede || '';
+    $('trend-title').textContent = TR.title || '';
+    $('trend-caption').textContent = TR.caption || '';
+    trendTable();
+  } else $('sec-trend').remove();
+  if (SC && SC.x && SC.x.length) {
+    $('sc-heading').textContent = SC.heading || '';
+    $('sc-lede').textContent = SC.lede || '';
+    $('sc-title').textContent = SC.title || '';
+    $('sc-caption').textContent = SC.caption || '';
+    scatterLegend();
+    scatterTable();
+  } else $('sec-scatter').remove();
+  if (RD) {
+    $('rd-heading').textContent = RD.heading || 'Look up any ' + noun.one;
+    $('rd-lede').textContent = RD.lede || '';
+    const sel = $('rsort');
+    (RD.sort || []).concat(['name']).forEach((k) => sel.appendChild(IG.el('option', { value: k }, k === 'name' ? 'Name' : (MS[k] || {}).label || k)));
+    sel.addEventListener('change', () => IG.state.set('sort', sel.value));
+  } else $('sec-reader').remove();
+  if (!(TR || SC || RD)) $('explore').remove();
+  const hasTrend = !!$('sec-trend'), hasSc = !!$('sec-scatter'), hasRd = !!$('sec-reader');
+
+  function render(st, changed) {
+    const all = !changed;
+    const has = (...ks) => all || ks.some((k) => changed.includes(k));
+    if ($('explore')) filterBar();
+    if (hasTrend && has('group', 'scale')) multiples();
+    if (hasSc && has('group', 'pick', 'x')) scatter();
+    if (hasRd && has('group', 'pick', 'sort')) { $('rsort').value = IG.state.get('sort'); readerList(); detail(); }
+    if (has('pick')) { if (main && main.cur >= 0) main.apply(main.cur); statics.forEach((c, i) => c.apply(i)); }
+  }
+  IG.state.subscribe(render);
+  render(S(), null);
+  IG.redraw(() => {
+    if (main) main.build();
+    statics.forEach((c) => c.build());
+    if (hasTrend) multiples();
+    if (hasSc) scatter();
+    if (hasRd) spark(BYID[shownId()]);
+  });
+})();
+</script>
+<script>/*@extra-js*/</script>
+</body>
+</html>

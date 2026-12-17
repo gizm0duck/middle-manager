@@ -1,0 +1,816 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comparison</title>
+<!--
+  Comparison template: a treatment group against a control group, before and after a change.
+  Every topic word comes from the data; the full shape is documented in comparison.schema.json
+  and references/template-comparison.md. In short:
+  {
+    "meta": {"title", "dek", "simulated", "source", "period", "limits": [...]},
+    "nouns": {"unit": "store", "units": "stores"},
+    "groups": {"treatment": {"name", "short"}, "control": {"name", "short"}},
+    "facets": {"segment": {"label", "all"}, "kind": {"label", "all"}},
+    "labels": {"segment": {id: name}, "kind": {id: name}},
+    "timeline": {"dates": [ISO dates], "step": "week", "before": [i, j], "after": [i, j], "start": i,
+                 "events": [{"at": i, "short", "label"}]},
+    "primary": {"id", "name", "noun", "one", "per", "more", "fewer"},
+    "measures": [{"id", "name", "short", "kind": "ratio|diff", "pool": "weighted|mean", "better": "higher|lower",
+                  "format": "num|money|share", "dp", "unit", "higher", "lower", "threshold", "judged", "cost"}],
+    "units": [{"id", "name", "group": "treatment|control", "segment", "kind", "series": [...],
+               "before": {measureId: value}, "after": {measureId: value}, "info": [[label, value]]}],
+    "sections": {"series", "effects", "scatter", "groups", "table": {"title", "caption"}},
+    "next": {"title", "body": [...]}
+  }
+  Durable UI state lives in IG.state (mirrored to the hash): seg, kind, show, pick, x, by.
+-->
+<style data-ig="lib">/*@house*/</style>
+<style>
+  /* Template-specific: group shapes, polarity colors and the richer comparison tiles. */
+  :root { --cmp-t: var(--ig-cat-1); --cmp-c: var(--ig-cat-2); --cmp-better: var(--ig-cat-3); --cmp-worse: var(--ig-cat-8); --cmp-same: var(--ig-neutral); }
+  .cmp-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); border-top: 2px solid var(--ig-ink); margin: 18px 0 6px; }
+  .cmp-tiles .ig-tile { padding-right: 14px; }
+  .cmp-j { display: block; font: 650 13px/1.35 var(--ig-sans); margin: 0 0 6px; }
+  .cmp-j.good { color: var(--ig-good); } .cmp-j.bad { color: var(--ig-bad); } .cmp-j.flat { color: var(--ig-muted); }
+  .cmp-raw { display: block; white-space: nowrap; font-size: 12.5px; color: var(--ig-muted); font-variant-numeric: tabular-nums; }
+  .cmp-raw b { font-weight: 600; }
+  .cmp-k { display: inline-block; width: 9px; height: 9px; margin-right: 5px; }
+  .cmp-ev { stroke: var(--ig-faint); stroke-width: 1; }
+  .cmp-win { fill: var(--ig-sunk); }
+  .cmp-winlbl { fill: var(--ig-muted); font-size: 12px; }
+  .cmp-hdr { fill: var(--ig-ink); font-size: 13px; font-weight: 650; }
+  .cmp-ghdr { fill: var(--ig-ink); font-size: 14px; font-weight: 650; }
+  .cmp-corner { fill: var(--ig-faint); font-size: 12.5px; font-style: italic; }
+  .cmp-row { fill: transparent; cursor: pointer; }
+  .cmp-row:hover { fill: var(--ig-sunk); }
+  .cmp-row.on { fill: var(--ig-link-soft); }
+  .cmp-u { transition: transform .75s cubic-bezier(.3,.7,.2,1), opacity .4s; cursor: pointer; }
+  .cmp-glink { cursor: pointer; text-decoration: underline; text-decoration-color: var(--ig-rule-2); }
+  .cmp-tabs { margin: 10px 0 4px; }
+  .cmp-tabs button { padding: 5px 12px; }
+  .cmp-rec { border: 1px solid var(--ig-rule-2); border-left: 3px solid var(--ig-ink); padding: 4px 20px 12px; margin: 14px 0; }
+  .cmp-rec h3 { font-size: 18px; }
+  .cmp-rec p { margin: 6px 0; max-width: 80ch; }
+  .cmp-gk { display: inline-block; vertical-align: 0; margin-right: 6px; }
+  #units-table .ig-table { min-width: 860px; }
+  @media (prefers-reduced-motion: reduce) { .cmp-u { transition: none; } }
+  .ig-reduced .cmp-u { transition: none; }
+  @media (max-width: 760px) {
+    .cmp-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cmp-tiles .ig-tile { border-right: 0; border-bottom: 1px solid var(--ig-rule); }
+    .cmp-tiles .ig-tile:nth-child(2n) { padding-left: 10px; border-left: 1px solid var(--ig-rule); }
+    .cmp-raw { white-space: normal; }
+  }
+</style>
+<style>/*@extra-css*/</style>
+<script data-ig="lib">/*@charts*/</script>
+</head>
+<body class="ig-page">
+
+<div class="ig-bar" role="region" aria-label="Filters">
+  <div class="ig-bar-in">
+    <label class="ig-ctl"><span id="f-seg-l"></span> <select class="ig-select" id="f-seg"></select></label>
+    <label class="ig-ctl"><span id="f-kind-l"></span> <select class="ig-select" id="f-kind"></select></label>
+    <span class="ig-ctl">Show <span class="ig-seg" id="f-show" role="radiogroup" aria-label="Which group the charts draw"></span></span>
+    <span class="ig-bar-sp"></span>
+    <span class="ig-seg ig-theme" role="group" aria-label="Color theme"><button type="button" data-ig-theme="auto">Auto</button><button type="button" data-ig-theme="light">Light</button><button type="button" data-ig-theme="dark">Dark</button></span>
+  </div>
+  <div class="ig-bar-row2" id="showing" aria-live="polite"></div>
+</div>
+
+<main class="ig-sheet">
+  <header class="ig-header">
+    <h1 class="ig-headline" id="headline"></h1>
+    <p class="ig-dek" id="dek"></p>
+    <p><span class="ig-sim-note" data-ig="simulated-note"></span></p>
+    <p class="ig-byline" id="byline"></p>
+  </header>
+  <div class="cmp-tiles" id="tiles" aria-live="polite"></div>
+  <p class="ig-note" id="tiles-note"></p>
+
+  <section class="ig-section" id="sec-series">
+    <h2 id="h-series"></h2>
+    <p class="ig-caption" id="c-series"></p>
+    <div class="ig-chart-host" data-ig="chart" id="series"></div>
+    <div class="ig-legend" id="series-lgd"></div>
+    <details data-ig="table-view" id="series-tbl"><summary>Show these numbers as a table</summary></details>
+  </section>
+
+  <section class="ig-section" id="sec-effects">
+    <h2 id="h-effects"></h2>
+    <p class="ig-caption" id="c-effects"></p>
+    <div class="ig-chart-host" data-ig="chart" id="effects"></div>
+    <div class="ig-legend" id="effects-lgd"></div>
+    <details data-ig="table-view" id="effects-tbl"><summary>Show these numbers as a table</summary></details>
+  </section>
+
+  <section class="ig-section" id="sec-scatter">
+    <h2 id="h-scatter"></h2>
+    <p class="ig-caption" id="c-scatter"></p>
+    <div class="ig-seg cmp-tabs" id="x-tabs" role="radiogroup" aria-label="Measure across"></div>
+    <div class="ig-chart-host" data-ig="chart" id="scatter"></div>
+    <div class="ig-legend" id="scatter-lgd"></div>
+    <details data-ig="table-view" id="scatter-tbl"><summary>Show these numbers as a table</summary></details>
+  </section>
+
+  <section class="ig-section" id="sec-groups">
+    <h2 id="h-groups"></h2>
+    <p class="ig-caption" id="c-groups"></p>
+    <div class="ig-seg cmp-tabs" id="by-tabs" role="radiogroup" aria-label="Group by"></div>
+    <div class="ig-chart-host" data-ig="chart" id="groups"></div>
+    <div class="ig-legend" id="groups-lgd"></div>
+    <details data-ig="table-view" id="groups-tbl"><summary>Show these numbers as a table</summary></details>
+  </section>
+
+  <section class="ig-section" id="sec-next" hidden>
+    <h2>What we would do next</h2>
+    <div class="cmp-rec"><h3 id="rec-title"></h3><div id="rec-body"></div>
+      <p class="ig-note">This is a judgment drawn from the measured numbers above, not a measurement.</p></div>
+  </section>
+
+  <section class="ig-section" id="sec-table">
+    <h2 id="h-table"></h2>
+    <p class="ig-caption" id="c-table"></p>
+    <p class="ig-note" id="t-count"></p>
+    <div id="units-table"></div>
+  </section>
+
+  <section class="ig-section" id="sec-limits">
+    <h2>How this was made, and its limits</h2>
+    <ul class="ig-limits" id="limits"></ul>
+  </section>
+
+  <footer class="ig-footer">
+    <p><b data-ig="simulated-note"></b> <span id="footer-source"></span></p>
+  </footer>
+</main>
+
+<script id="ig-data" type="application/json">/*@data*/</script>
+<script>
+(function () {
+'use strict';
+const D = IG.data(), M = D.meta, TL = D.timeline, P = D.primary, MS = D.measures || [];
+const $ = (id) => document.getElementById(id);
+const S = IG.svg, E = IG.el;
+const G = D.groups, NOUN = D.nouns || { unit: 'item', units: 'items' };
+const BW = TL.before, AW = TL.after, START = TL.start !== undefined ? TL.start : AW[0];
+const NT = TL.dates.length, EVENTS = TL.events || [];
+const STEP = TL.step || 'week';
+const ADJ = { day: 'daily', week: 'weekly', month: 'monthly' }[STEP] || 'per-period';
+const COL = { treatment: 'var(--cmp-t)', control: 'var(--cmp-c)' };
+const facets = D.facets || {};
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const plural = (n) => (n === 1 ? NOUN.unit : NOUN.units);
+
+/* ---------- Formatting ---------- */
+const pct = (v, dp = 0) => IG.fmt.delta(v, { pct: true, dp });
+const int = (v) => IG.fmt.num(v, 0);
+const dp = (m) => (m.dp !== undefined ? m.dp : m.format === 'money' ? 2 : 1);
+function fmtVal(m, v) {
+  if (m.format === 'money') return IG.fmt.money(v, { dp: dp(m), currency: m.currency });
+  if (m.format === 'share') return IG.fmt.num(v, dp(m)) + '%';
+  return IG.fmt.num(v, dp(m)) + (m.unit || '');
+}
+const chgUnit = (m) => (m.format === 'share' ? ' pts' : m.unit || '');
+function fmtChg(m, v, withUnit = true) {
+  if (m.kind === 'ratio') return pct(v);
+  return IG.fmt.delta(v, { dp: dp(m), unit: withUnit ? chgUnit(m) : '' });
+}
+const rawChg = (m, b, a) => (m.kind === 'ratio' ? pct(a / b - 1) : IG.fmt.delta(a - b, { dp: dp(m), unit: chgUnit(m) }));
+const dShort = (i) => IG.fmt.date(TL.dates[i], 'short');
+function periodEnd(i) {
+  const d = IG.toDate(TL.dates[i]);
+  if (STEP === 'week') d.setUTCDate(d.getUTCDate() + 6);
+  else if (STEP === 'month') { d.setUTCMonth(d.getUTCMonth() + 1); d.setUTCDate(0); }
+  return IG.fmt.date(d, 'short');
+}
+const win = (w) => `${dShort(w[0])} to ${periodEnd(w[1])}`;
+const stepTitle = (i) => (STEP === 'week' ? IG.fmt.week(TL.dates[i]) : STEP === 'month' ? IG.fmt.date(TL.dates[i], 'monthYear') : IG.fmt.date(TL.dates[i], 'long'));
+const mean = (a) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0);
+const sd = (a) => { const m = mean(a); return Math.sqrt(mean(a.map((v) => (v - m) ** 2))); };
+
+/* ---------- Pooling and the comparison ---------- */
+function pool(list, k) {
+  if (!list.length) return null;
+  const t = list.reduce((s, u) => s + u[k][P.id], 0);
+  const out = { n: list.length, t };
+  MS.forEach((m) => {
+    if (m.pool === 'mean') out[m.id] = mean(list.map((u) => u[k][m.id]));
+    else out[m.id] = list.reduce((s, u) => s + u[k][m.id] * u[k][P.id], 0) / (t || 1);
+    if (m.cost) out.__cost = out[m.id] * t;
+  });
+  return out;
+}
+const COSTM = MS.find((m) => m.cost);
+function compare(T, C) {
+  const tb = pool(T, 'before'), ta = pool(T, 'after'), cb = pool(C, 'before'), ca = pool(C, 'after');
+  if (!tb || !cb) return { tb, ta, cb, ca, ok: false };
+  const ratio = ca.t / cb.t;
+  const r = { tb, ta, cb, ca, ok: true, ratio, lift: ta.t / tb.t / ratio - 1, extra: ta.t - tb.t * ratio };
+  MS.forEach((m) => { r[m.id] = m.kind === 'ratio' ? (ta[m.id] / tb[m.id]) / (ca[m.id] / cb[m.id]) - 1 : (ta[m.id] - tb[m.id]) - (ca[m.id] - cb[m.id]); });
+  if (COSTM) r.extraCost = ta.__cost - tb.__cost * (ca.__cost / cb.__cost);
+  return r;
+}
+const UNITS = D.units, BYID = Object.fromEntries(UNITS.map((u) => [u.id, u]));
+const ALLT = UNITS.filter((u) => u.group === 'treatment'), ALLC = UNITS.filter((u) => u.group === 'control');
+const BASE = compare(ALLT, ALLC);
+UNITS.forEach((u) => {
+  const w = (u.series || []).slice(BW[0], BW[1] + 1);
+  u.noise = w.length > 2 ? sd(w.slice(1).map((v, i) => v - w[i])) / Math.SQRT2 : 0;
+  const b = u.before[P.id], a = u.after[P.id];
+  u.exp = b * BASE.ratio;
+  u.lift = u.exp ? a / u.exp - 1 : 0;
+  u.chg = b ? a / b - 1 : 0;
+  u.bandLo = BASE.ratio - 1 - (b ? u.noise / b : 0);
+  u.bandHi = BASE.ratio - 1 + (b ? u.noise / b : 0);
+  u.noiseRel = u.exp ? u.noise / u.exp : 0;
+  u.d = {};
+  MS.forEach((m) => {
+    u.d[m.id] = m.kind === 'ratio' ? (u.after[m.id] / u.before[m.id]) / (BASE.ca[m.id] / BASE.cb[m.id]) - 1
+      : (u.after[m.id] - u.before[m.id]) - (BASE.ca[m.id] - BASE.cb[m.id]);
+  });
+  u.outcome = a > u.exp + u.noise ? 'gain' : a < u.exp - u.noise ? 'loss' : 'noise';
+  u.segName = IG.label('segment', u.segment);
+  u.kindName = u.kind !== undefined ? IG.label('kind', u.kind) : '';
+});
+const OUTCOMES = [
+  { id: 'gain', name: 'Beat control by more than noise', color: 'var(--cmp-better)' },
+  { id: 'noise', name: `Within ${ADJ} noise`, color: 'var(--cmp-same)' },
+  { id: 'loss', name: 'Fell short of control by more than noise', color: 'var(--cmp-worse)' },
+];
+const OUT = Object.fromEntries(OUTCOMES.map((o) => [o.id, o]));
+const outTone = (u) => OUT[u.outcome].color;
+function tone(m, v) {
+  if (Math.abs(v) < (m.threshold || 0) || !m.better) return 'var(--cmp-same)';
+  return v * (m.better === 'lower' ? -1 : 1) > 0 ? 'var(--cmp-better)' : 'var(--cmp-worse)';
+}
+
+/* ---------- Segments, kinds and filters ---------- */
+const SEGS = Object.keys((D.labels || {}).segment || {}).filter((s) => UNITS.some((u) => u.segment === s));
+UNITS.forEach((u) => { if (!SEGS.includes(u.segment)) SEGS.push(u.segment); });
+const SEG_GROUPS = Object.fromEntries(SEGS.map((s) => [s, new Set(UNITS.filter((u) => u.segment === s).map((u) => u.group))]));
+const KINDS = Object.keys((D.labels || {}).kind || {}).filter((k) => UNITS.some((u) => u.kind === k));
+UNITS.forEach((u) => { if (u.kind !== undefined && !KINDS.includes(u.kind)) KINDS.push(u.kind); });
+
+IG.state.init({ seg: 'all', kind: 'all', show: 'both', pick: '', x: MS.length ? MS[MS.length - 1].id : '', by: 'segment' });
+const st = (k) => IG.state.get(k);
+function sides() {
+  const seg = st('seg'), kind = st('kind');
+  const ok = (u) => (kind === 'all' || u.kind === kind) && (seg === 'all' || u.segment === seg || !(SEG_GROUPS[seg] && SEG_GROUPS[seg].has(u.group)));
+  return { T: ALLT.filter(ok), C: ALLC.filter(ok) };
+}
+function visible() {
+  const { T, C } = sides(), show = st('show');
+  return [...(show !== 'control' ? T : []), ...(show !== 'treatment' ? C : [])];
+}
+const visSet = () => { const ids = new Set(visible().map((u) => u.id)); return (u) => ids.has(u.id); };
+const select = (id) => IG.state.set('pick', st('pick') === id ? '' : id);
+
+/* ---------- Small helpers ---------- */
+function shape(parent, treat, x, y, r, fill, extra) {
+  const a = Object.assign({ fill, stroke: 'var(--ig-sheet)', 'stroke-width': 2 }, extra || {});
+  if (treat) return S('circle', Object.assign({ cx: x, cy: y, r }, a), parent);
+  const q = r * 0.9;
+  return S('rect', Object.assign({ x: x - q, y: y - q, width: 2 * q, height: 2 * q, rx: 1.5 }, a), parent);
+}
+function legend(host, items) {
+  host.textContent = '';
+  items.forEach((it) => {
+    const s = S('svg', { width: it.w || 16, height: 14, 'aria-hidden': 'true' });
+    it.draw(s);
+    host.appendChild(E('span', { class: 'ig-key' }, [s, it.label]));
+  });
+}
+function unitTip(u) {
+  return {
+    title: u.name,
+    rows: [[`${P.name} ${P.per || ''}`.trim(), `${int(u.before[P.id])} → ${int(u.after[P.id])}`], ['Against control', pct(u.lift)],
+      ...MS.map((m) => [m.name, `${fmtVal(m, u.before[m.id])} → ${fmtVal(m, u.after[m.id])}`])],
+    foot: `${[u.segName, u.kindName, G[u.group].short].filter(Boolean).join(', ')}. ${OUT[u.outcome].name}. Click to pin.`,
+  };
+}
+function bindUnit(node, u) {
+  IG.tooltip.bind(node, () => unitTip(u));
+  node.setAttribute('tabindex', '0');
+  node.setAttribute('role', 'button');
+  node.setAttribute('aria-label', `${u.name}, ${u.segName}: ${P.noun} ${pct(u.lift)} against control`);
+  node.addEventListener('click', () => select(u.id));
+  node.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(u.id); } });
+}
+function segButtons(host, opts, key) {
+  host.textContent = '';
+  opts.forEach(([v, label]) => host.appendChild(E('button', { type: 'button', role: 'radio', 'data-v': v, 'aria-checked': 'false', onclick: () => IG.state.set(key, v) }, label)));
+}
+const segSync = (host, v) => host.querySelectorAll('button').forEach((b) => b.setAttribute('aria-checked', String(b.dataset.v === v)));
+
+/* ---------- Header, controls and static text ---------- */
+function initText() {
+  IG.simNote(M);
+  document.title = M.title;
+  $('headline').textContent = M.title;
+  $('dek').textContent = M.dek;
+  $('byline').textContent = [M.source, M.period, `Before ${win(BW)}, after ${win(AW)}.`].filter(Boolean).join('. ').replace(/\.\./g, '.');
+  const sec = D.sections || {};
+  ['series', 'effects', 'scatter', 'groups', 'table'].forEach((k) => {
+    const s = sec[k] || {};
+    $('h-' + k).textContent = s.title || '';
+    $('c-' + k).textContent = s.caption || '';
+  });
+  (M.limits || []).forEach((t) => $('limits').appendChild(E('li', {}, t)));
+  $('footer-source').textContent = (M.source ? 'Source: ' + M.source + '. ' : '') + 'Every number on this page is computed in the page from the inlined data.';
+  if (D.next && D.next.title) {
+    $('sec-next').hidden = false;
+    $('rec-title').textContent = D.next.title;
+    (D.next.body || []).forEach((t) => $('rec-body').appendChild(E('p', {}, t)));
+  }
+  // Controls
+  const fs = $('f-seg'), fk = $('f-kind');
+  $('f-seg-l').textContent = (facets.segment && facets.segment.label) || 'Segment';
+  $('f-kind-l').textContent = (facets.kind && facets.kind.label) || 'Kind';
+  fs.appendChild(E('option', { value: 'all' }, (facets.segment && facets.segment.all) || 'All segments'));
+  [['treatment', G.treatment.name], ['control', G.control.name], ['mixed', 'Both groups']].forEach(([g, lab]) => {
+    const list = SEGS.filter((s) => (g === 'mixed' ? SEG_GROUPS[s].size > 1 : SEG_GROUPS[s].size === 1 && SEG_GROUPS[s].has(g)));
+    if (!list.length) return;
+    const og = E('optgroup', { label: lab });
+    list.forEach((s) => og.appendChild(E('option', { value: s }, IG.label('segment', s))));
+    fs.appendChild(og);
+  });
+  if (KINDS.length) {
+    fk.appendChild(E('option', { value: 'all' }, (facets.kind && facets.kind.all) || 'All kinds'));
+    KINDS.forEach((k) => fk.appendChild(E('option', { value: k }, IG.label('kind', k))));
+  } else fk.closest('label').style.display = 'none';
+  fs.addEventListener('change', () => IG.state.set('seg', fs.value));
+  fk.addEventListener('change', () => IG.state.set('kind', fk.value));
+  segButtons($('f-show'), [['treatment', G.treatment.short], ['control', G.control.short], ['both', 'Both']], 'show');
+  segButtons($('x-tabs'), MS.map((m) => [m.id, m.name]), 'x');
+  const by = [['segment', (facets.segment && facets.segment.label) || 'Segment']];
+  if (KINDS.length) by.push(['kind', (facets.kind && facets.kind.label) || 'Kind']);
+  by.push(['outcome', 'Outcome']);
+  segButtons($('by-tabs'), by, 'by');
+}
+
+function renderBar() {
+  $('f-seg').value = st('seg'); $('f-kind').value = st('kind');
+  segSync($('f-show'), st('show'));
+  const { T, C } = sides(), seg = st('seg'), kind = st('kind');
+  const side = (g, list) => {
+    const name = seg !== 'all' && SEG_GROUPS[seg].has(g) ? IG.label('segment', seg) : G[g].name;
+    return `${name} (${list.length} ${plural(list.length)})`;
+  };
+  const parts = [side('treatment', T) + ' against ' + side('control', C)];
+  if (kind !== 'all') parts.push(IG.label('kind', kind) + ' only');
+  if (st('show') !== 'both') parts.push(`charts draw ${G[st('show')].short.toLowerCase()} only`);
+  if (st('pick') && BYID[st('pick')]) parts.push('pinned ' + BYID[st('pick')].name);
+  IG.showing($('showing'), parts, null);
+}
+
+/* ---------- Fact tiles ---------- */
+function renderTiles() {
+  const { T, C } = sides(), r = compare(T, C), host = $('tiles');
+  host.textContent = '';
+  const defs = [{ id: P.id, name: P.name, sub: `${P.noun} ${P.per || ''}, change against control`.replace(/\s+,/, ','),
+    v: () => pct(r.lift), raw: (x) => int(x.t), chg: (b, a) => pct(a.t / b.t - 1),
+    j: (v) => (v > 0.005 ? ['good', `${cap(P.more || 'more')} than control's trend`] : v < -0.005 ? ['bad', `${cap(P.fewer || 'fewer')} than control's trend`] : ['flat', 'Same as control']) }];
+  MS.forEach((m) => defs.push({ id: m.id, name: m.name, sub: m.sub || 'change against control', v: () => fmtChg(m, r[m.id]),
+    raw: (x) => fmtVal(m, x[m.id]), chg: (b, a) => rawChg(m, b[m.id], a[m.id]),
+    j: (v) => {
+      if (Math.abs(v) < (m.threshold || 0)) return ['flat', 'About the same as control'];
+      const up = v > 0, good = m.better ? (m.better === 'higher') === up : null;
+      const word = cap((up ? m.higher : m.lower) || (up ? 'higher' : 'lower')) + ' than control' + (good && m.judged ? ' (judged better)' : '');
+      return [good === null ? 'flat' : good ? 'good' : 'bad', word];
+    } }));
+  defs.forEach((d) => {
+    const t = E('div', { class: 'ig-tile' }, [E('span', { class: 'ig-tile-k' }, d.name), E('span', { class: 'ig-tile-l' }, d.sub)]);
+    host.appendChild(t);
+    if (!r.ok) { t.appendChild(E('span', { class: 'ig-tile-v' }, 'n/a')); return; }
+    t.appendChild(E('span', { class: 'ig-tile-v' }, d.v()));
+    const [cls, word] = d.j(d.id === P.id ? r.lift : r[d.id]);
+    t.appendChild(E('span', { class: 'cmp-j ' + cls }, word));
+    [['treatment', r.tb, r.ta], ['control', r.cb, r.ca]].forEach(([g, b, a]) => t.appendChild(E('span', { class: 'cmp-raw' }, [
+      E('span', { class: 'cmp-k', style: { background: COL[g], borderRadius: g === 'treatment' ? '50%' : '1px' } }),
+      G[g].short + ' ', E('b', {}, d.raw(b)), ' → ', E('b', {}, d.raw(a)), ` (${d.chg(b, a)})`])));
+  });
+  const cost = COSTM && r.ok && r.extra > 0 ? ` The extra ${int(r.extra)} ${P.noun} cost ${IG.fmt.money(Math.max(0, r.extraCost), { dp: 0 })} more to run, ${IG.fmt.money(r.extraCost / r.extra)} each.` : '';
+  $('tiles-note').textContent = r.ok
+    ? `Measured, pooled over ${r.tb.n} ${G.treatment.short.toLowerCase()} and ${r.cb.n} ${G.control.short.toLowerCase()} ${NOUN.units}.${cost}`
+    : `Pick filters that leave at least one ${NOUN.unit} in each group.`;
+}
+
+/* ---------- Time series: both groups indexed to the before window ---------- */
+function indexSeries(list) {
+  if (!list.length) return null;
+  const sums = TL.dates.map((_, i) => list.reduce((s, u) => s + (u.series[i] || 0), 0));
+  const base = mean(sums.slice(BW[0], BW[1] + 1));
+  return { sums, idx: sums.map((v) => (base ? (v / base) * 100 : 0)) };
+}
+function renderSeries() {
+  const host = $('series'), W = host.clientWidth || 900, narrow = W < 640;
+  const H = narrow ? 330 : 390;
+  const evRows = [];
+  const endW = Math.max(...(narrow ? [G.treatment.short, G.control.short, NOUN.unit] : [G.treatment.name, G.control.name]).map((t) => t.length)) * 6.8 + 24;
+  const m = { l: 40, r: Math.round(Math.min(narrow ? 120 : 230, Math.max(narrow ? 62 : 130, endW))), t: 20, b: 34 };
+  // Stagger event labels into rows so they never collide
+  const pre = EVENTS.map((ev) => {
+    const label = ev.short || ev.label, wEst = label.length * 6.6 + 8;
+    return { ev, label, wEst };
+  });
+  const { T, C } = sides(), show = st('show'), pick = st('pick');
+  const sp = show !== 'control' ? indexSeries(T) : null, sc = show !== 'treatment' ? indexSeries(C) : null;
+  const ss = pick && BYID[pick] ? indexSeries([BYID[pick]]) : null;
+  const all = [sp, sc, ss].filter(Boolean).flatMap((s) => s.idx).concat([100]);
+  const ticks = IG.ticks(Math.min(...all), Math.max(...all), 5);
+  const xr = IG.scale.linear([0, NT - 1], [m.l, W - m.r]);
+  const step = NT > 1 ? xr(1) - xr(0) : 10;
+  pre.forEach((p) => {
+    const ex = xr(p.ev.at) - step / 2;
+    let r = 0;
+    while (evRows[r] !== undefined && evRows[r] > ex - 4) r++;
+    evRows[r] = ex + p.wEst;
+    p.row = r; p.x = ex;
+  });
+  m.t = 20 + (EVENTS.length ? evRows.length * 16 + 4 : 0);
+  const svg = IG.frame(host, H, `${P.name} indexed to the before window, ${G.treatment.name} against ${G.control.name}`);
+  const y = IG.scale.linear([ticks[0], ticks[ticks.length - 1]], [H - m.b, m.t]);
+  [[BW, 'Before'], [AW, 'After']].forEach(([w, lab]) => {
+    S('rect', { x: xr(w[0]) - step / 2, y: m.t, width: xr(w[1]) - xr(w[0]) + step, height: H - m.b - m.t, class: 'cmp-win' }, svg);
+    S('text', { x: xr((w[0] + w[1]) / 2), y: m.t + 15, 'text-anchor': 'middle', class: 'cmp-winlbl', text: narrow ? lab : lab + ' window' }, svg);
+  });
+  IG.axis.left(svg, y, { x0: m.l, x1: W - m.r, ticks, base: 100, format: (v) => IG.fmt.num(v) });
+  // Month labels (or every few periods), skipping collisions
+  let last = -1, lastRight = -Infinity;
+  TL.dates.forEach((d, i) => {
+    const mm = IG.toDate(d).getUTCMonth();
+    const label = STEP === 'month' ? IG.fmt.date(d, i === 0 || mm === 0 ? 'monthYear' : 'month') : mm !== last ? IG.fmt.date(d, 'month') : null;
+    last = mm;
+    if (!label || xr(i) < lastRight + (narrow ? 14 : 8)) return;
+    lastRight = xr(i) + label.length * 6.6;
+    S('text', { x: xr(i), y: H - m.b + 18, class: 'ig-tick', text: label }, svg);
+  });
+  pre.forEach((p) => {
+    const ly = 14 + p.row * 16;
+    S('line', { x1: p.x, x2: p.x, y1: ly + 4, y2: H - m.b, class: 'cmp-ev' }, svg);
+    const t = S('text', { x: p.x + 3, y: ly, class: 'ig-ann' + (p.ev.at === START ? ' ig-ann-b' : ''), text: p.label, style: 'cursor:help' }, svg);
+    IG.tooltip.bind(t, () => ({ title: p.ev.label, foot: stepTitle(p.ev.at) }));
+  });
+  const path = (s) => s.idx.map((v, i) => `${i ? 'L' : 'M'}${xr(i).toFixed(1)},${y(v).toFixed(1)}`).join('');
+  if (ss) S('path', { d: path(ss), fill: 'none', stroke: 'var(--ig-ink)', 'stroke-width': 1.25, opacity: 0.7 }, svg);
+  [[sc, COL.control], [sp, COL.treatment]].forEach(([s, c]) => { if (s) S('path', { d: path(s), fill: 'none', stroke: c, 'stroke-width': 2, 'stroke-linejoin': 'round' }, svg); });
+  const ends = [];
+  if (sp) ends.push({ y: y(sp.idx[NT - 1]), text: narrow ? G.treatment.short : G.treatment.name, c: COL.treatment, t: true });
+  if (sc) ends.push({ y: y(sc.idx[NT - 1]), text: narrow ? G.control.short : G.control.name, c: COL.control, t: false });
+  if (ss) ends.push({ y: y(ss.idx[NT - 1]), text: narrow ? cap(NOUN.unit) : BYID[pick].name, c: 'var(--ig-ink)', t: BYID[pick].group === 'treatment' });
+  ends.forEach((e) => shape(svg, e.t, xr(NT - 1), e.y, 4, e.c));
+  IG.endLabels(svg, ends, { x: xr(NT - 1), dot: false, top: m.t, bottom: H - m.b, maxShift: 60 });
+  // The gap in the middle of the after window
+  if (sp && sc) {
+    const cmp = compare(T, C), wm = Math.round((AW[0] + AW[1]) / 2);
+    const y1 = y(sp.idx[wm]), y2 = y(sc.idx[wm]), bot = Math.max(y1, y2);
+    S('line', { x1: xr(wm), x2: xr(wm), y1: Math.min(y1, y2) + 5, y2: bot - 5, class: 'ig-leader' }, svg);
+    const ty = Math.max(bot + 22, H - m.b - 26);
+    S('line', { x1: xr(wm), x2: xr(wm), y1: bot + 4, y2: ty - 12, class: 'ig-leader' }, svg);
+    S('text', { x: xr(wm), y: ty, class: 'ig-ann ig-ann-b ig-halo', 'text-anchor': 'middle', text: `${G.treatment.short} ${pct(cmp.lift)} against control` }, svg);
+    S('text', { x: xr(wm), y: ty + 15, class: 'ig-ann ig-halo', 'text-anchor': 'middle', text: 'over the after window' }, svg);
+  }
+  // Crosshair readout
+  const ch = S('g', { opacity: 0, 'pointer-events': 'none' }, svg);
+  const cl = S('line', { y1: m.t, y2: H - m.b, stroke: 'var(--ig-ink)', 'stroke-width': 1 }, ch);
+  const dots = [[sp, COL.treatment], [sc, COL.control], [ss, 'var(--ig-ink)']].filter((d) => d[0]).map((d) => [d[0], S('circle', { r: 4, fill: d[1], stroke: 'var(--ig-sheet)', 'stroke-width': 2 }, ch)]);
+  const ov = S('rect', { x: m.l, y: m.t, width: W - m.l - m.r, height: H - m.t - m.b, fill: 'transparent' }, svg);
+  ov.addEventListener('pointermove', (e) => {
+    const b = svg.getBoundingClientRect(), px = (e.clientX - b.left) * (W / b.width);
+    const i = Math.max(0, Math.min(NT - 1, Math.round((px - m.l) / step)));
+    ch.setAttribute('opacity', 1); cl.setAttribute('x1', xr(i)); cl.setAttribute('x2', xr(i));
+    dots.forEach(([s, n]) => { n.setAttribute('cx', xr(i)); n.setAttribute('cy', y(s.idx[i])); });
+    const rows = [];
+    if (sp) rows.push([`${G.treatment.short}, ${int(sp.sums[i])} ${P.noun}`, IG.fmt.num(sp.idx[i]), COL.treatment]);
+    if (sc) rows.push([`${G.control.short}, ${int(sc.sums[i])} ${P.noun}`, IG.fmt.num(sc.idx[i]), COL.control]);
+    if (ss) rows.push([`${BYID[pick].name}, ${int(ss.sums[i])}`, IG.fmt.num(ss.idx[i]), 'var(--ig-ink)']);
+    const inB = i >= BW[0] && i <= BW[1], inA = i >= AW[0] && i <= AW[1];
+    const evs = EVENTS.filter((ev) => ev.at === i).map((ev) => ev.label).join('. ');
+    IG.tooltip.show(e, { title: stepTitle(i), rows, foot: (inB ? 'Before window. ' : inA ? 'After window. ' : '') + 'Index: before-window average = 100.' + (evs ? ' ' + evs + '.' : '') });
+  });
+  ov.addEventListener('pointerleave', () => { ch.setAttribute('opacity', 0); IG.tooltip.hide(); });
+  const line = (c, w = 2) => (s) => S('line', { x1: 0, x2: 16, y1: 7, y2: 7, stroke: c, 'stroke-width': w }, s);
+  const items = [];
+  if (sp) items.push({ label: G.treatment.name, draw: line(COL.treatment) });
+  if (sc) items.push({ label: G.control.name, draw: line(COL.control) });
+  if (ss) items.push({ label: 'Pinned ' + NOUN.unit, draw: line('var(--ig-ink)', 1.25) });
+  items.push({ label: 'Before and after windows', draw: (s) => S('rect', { x: 0, y: 1, width: 16, height: 12, class: 'cmp-win', stroke: 'var(--ig-rule-2)' }, s) });
+  if (EVENTS.length) items.push({ label: 'Dated event (hover the label)', draw: (s) => S('line', { x1: 8, x2: 8, y1: 0, y2: 14, class: 'cmp-ev' }, s) });
+  legend($('series-lgd'), items);
+  const cols = [{ key: 'i', label: STEP === 'week' ? 'Week of' : 'Period', value: (r) => r.i, format: (v) => dShort(v), sort: (r) => r.i }];
+  if (sp) cols.push({ key: 'ti', label: G.treatment.short + ' index', num: true, value: (r) => sp.idx[r.i], format: (v) => IG.fmt.num(v) }, { key: 'ts', label: G.treatment.short + ' ' + P.noun, num: true, value: (r) => sp.sums[r.i] });
+  if (sc) cols.push({ key: 'ci', label: G.control.short + ' index', num: true, value: (r) => sc.idx[r.i], format: (v) => IG.fmt.num(v) }, { key: 'cs', label: G.control.short + ' ' + P.noun, num: true, value: (r) => sc.sums[r.i] });
+  IG.tableView($('series-tbl'), cols, TL.dates.map((_, i) => ({ i })), { sort: { key: 'i', dir: 1 } });
+}
+
+/* ---------- Per-unit effects: dumbbell for the primary, change bars for each measure ---------- */
+const niceMax = (v) => { const t = IG.ticks(0, v || 1, 4); return t[t.length - 1]; };
+const SCALE = {
+  lo: Math.floor(Math.min(0, ...UNITS.map((u) => Math.min(u.chg, u.bandLo))) * 10) / 10,
+  hi: Math.max(0.1, Math.ceil(Math.max(...UNITS.map((u) => Math.max(u.chg, u.bandHi))) * 10) / 10),
+};
+MS.forEach((m) => { SCALE[m.id] = niceMax(Math.max(...UNITS.map((u) => Math.abs(u.d[m.id])))); });
+function renderEffects() {
+  const host = $('effects'), W = host.clientWidth || 900, narrow = W < 700;
+  const nc = MS.length + 1, labelW = narrow ? 0 : Math.min(250, Math.round(W * 0.22)), gap = narrow ? 10 : 18;
+  const colW = (W - labelW - (nc - 1) * gap) / nc;
+  const rowH = narrow ? 42 : 25, headH = 64, groupH = 34, annH = 20;
+  const vis = visible(), show = st('show'), pick = st('pick');
+  const groups = [];
+  if (show !== 'control') groups.push({ g: 'treatment' });
+  if (show !== 'treatment') groups.push({ g: 'control' });
+  groups.forEach((g) => { g.rows = vis.filter((u) => u.group === g.g).sort((a, b) => b.lift - a.lift); });
+  const flat = groups.flatMap((g) => g.rows);
+  const best = flat.length > 1 ? flat.reduce((a, b) => (b.lift > a.lift ? b : a)) : null;
+  const worst = flat.length > 1 ? flat.reduce((a, b) => (b.lift < a.lift ? b : a)) : null;
+  let H = headH + 20;
+  groups.forEach((g) => { H += groupH + g.rows.length * rowH + g.rows.filter((u) => u === best || u === worst).length * annH; });
+  const svg = IG.frame(host, H, `Each ${NOUN.unit}: ${P.name.toLowerCase()} before and after, and the change in each measure beyond control`);
+  const cx = (i) => labelW + i * (colW + gap);
+  const xt = IG.scale.linear([SCALE.lo, SCALE.hi], [cx(0) + 6, cx(0) + colW - 6]);
+  const xd = MS.map((m, i) => IG.scale.linear([-SCALE[m.id], SCALE[m.id]], [cx(i + 1) + 6, cx(i + 1) + colW - 6]));
+  const heads = [{ t: `${P.name} ${P.per || ''}`.trim(), n: P.name, s: 'change from before, tick = control', ns: 'vs before' },
+    ...MS.map((m) => ({ t: m.name, n: m.short || m.name, s: m.kind === 'ratio' ? 'change beyond control' : `${chgUnit(m).trim() || 'change'} beyond control`, ns: 'vs control' }))];
+  heads.forEach((c, i) => {
+    S('text', { x: cx(i), y: 16, class: 'cmp-hdr', text: narrow ? c.n : c.t }, svg);
+    S('text', { x: cx(i), y: 32, class: 'ig-label-2', text: narrow ? c.ns : c.s }, svg);
+  });
+  const tickY = headH - 8;
+  const tTicks = IG.ticks(SCALE.lo, SCALE.hi, narrow ? 2 : 4).filter((v) => v >= SCALE.lo - 1e-9 && v <= SCALE.hi + 1e-9);
+  tTicks.forEach((v) => S('text', { x: xt(v), y: tickY, class: 'ig-tick', 'text-anchor': 'middle', text: v === 0 ? '0' : pct(v) }, svg));
+  MS.forEach((m, i) => {
+    const R = SCALE[m.id];
+    (narrow ? [[R, 'end']] : [[-R, 'start'], [0, 'middle'], [R, 'end']]).forEach(([v, an]) => S('text', { x: xd[i](v), y: tickY, class: 'ig-tick', 'text-anchor': an, text: v === 0 ? '0' : fmtChg(m, v, false).replace(/\.0+(?=\D*$)/, '') }, svg));
+  });
+  const gl = S('g', {}, svg);
+  let yy = headH;
+  const bodyTop = headH + 2;
+  groups.forEach((g) => {
+    S('text', { x: 0, y: yy + 22, class: 'cmp-ghdr', text: `${G[g.g].name}: ${g.rows.length} ${plural(g.rows.length)}` }, svg);
+    yy += groupH;
+    g.rows.forEach((u) => {
+      const top = yy, mid = narrow ? top + 28 : top + rowH / 2;
+      const hit = S('rect', { x: 0, y: top, width: W, height: rowH, class: 'cmp-row' + (pick === u.id ? ' on' : '') }, svg);
+      bindUnit(hit, u);
+      if (narrow) {
+        const t = S('text', { x: 0, y: top + 12, class: 'ig-label', 'pointer-events': 'none', text: u.name }, svg);
+        S('tspan', { class: 'ig-label-2', dx: 6, text: u.segName }, t);
+      } else {
+        const t = S('text', { x: labelW - 12, y: mid + 4, class: 'ig-label', 'text-anchor': 'end', 'pointer-events': 'none' }, svg);
+        if (labelW > 210) S('tspan', { class: 'ig-label-2', text: u.segName + '  ' }, t);
+        t.appendChild(document.createTextNode(u.name));
+      }
+      const g2 = S('g', { 'pointer-events': 'none' }, svg);
+      S('rect', { x: xt(u.bandLo), y: mid - 7, width: Math.max(1, xt(u.bandHi) - xt(u.bandLo)), height: 14, class: 'ig-band-rect', rx: 2 }, g2);
+      S('line', { x1: xt(BASE.ratio - 1), x2: xt(BASE.ratio - 1), y1: mid - 7, y2: mid + 7, stroke: 'var(--ig-muted)', 'stroke-width': 1.5 }, g2);
+      S('line', { x1: xt(0), x2: xt(u.chg), y1: mid, y2: mid, stroke: outTone(u), 'stroke-width': 2.5 }, g2);
+      S('circle', { cx: xt(0), cy: mid, r: 4.5, fill: 'var(--ig-sheet)', stroke: 'var(--ig-ink)', 'stroke-width': 1.5 }, g2);
+      S('circle', { cx: xt(u.chg), cy: mid, r: 4.5, fill: 'var(--ig-ink)', stroke: 'var(--ig-sheet)', 'stroke-width': 1.5 }, g2);
+      MS.forEach((m, i) => {
+        const R = SCALE[m.id], v = u.d[m.id], x0 = xd[i](0), x1 = xd[i](Math.max(-R, Math.min(R, v))), c = tone(m, v);
+        S('line', { x1: x0, x2: x1, y1: mid, y2: mid, stroke: c, 'stroke-width': 2.5, 'stroke-linecap': 'round' }, g2);
+        S('circle', { cx: x1, cy: mid, r: 3.5, fill: c }, g2);
+      });
+      yy += rowH;
+      if (u === best || u === worst) {
+        const word = u === best ? 'Biggest gain' : u.lift < 0 ? 'Biggest drop' : 'Smallest gain';
+        S('line', { x1: xt(u.chg), x2: xt(u.chg), y1: mid + 6, y2: yy + 4, class: 'ig-leader' }, svg);
+        const tx = S('text', { x: narrow ? 0 : cx(0), y: yy + 15, class: 'ig-ann' }, svg);
+        S('tspan', { class: 'ig-ann-b', text: word + ': ' }, tx);
+        tx.appendChild(document.createTextNode(narrow ? `${u.name}, ${pct(u.lift)} against control`
+          : `${u.name}, ${pct(u.lift)} against control's trend (${int(u.before[P.id])} to ${int(u.after[P.id])} ${P.noun} ${P.per || ''}; ${MS.map((m) => fmtChg(m, u.d[m.id])).join(', ')})`.replace(' ;', ';')));
+        yy += annH;
+      }
+    });
+  });
+  [xt(0), ...xd.map((f) => f(0))].forEach((gx) => S('line', { x1: gx, x2: gx, y1: bodyTop, y2: yy, class: 'ig-axis-line' }, gl));
+  tTicks.filter((v) => v !== 0).forEach((v) => S('line', { x1: xt(v), x2: xt(v), y1: bodyTop, y2: yy, class: 'ig-grid' }, gl));
+  svg.insertBefore(gl, svg.firstChild);
+  svg.setAttribute('height', yy + 6); svg.setAttribute('viewBox', `0 0 ${W} ${yy + 6}`);
+  legend($('effects-lgd'), [
+    { label: 'Before-window average (the zero line)', draw: (s) => S('circle', { cx: 7, cy: 7, r: 4.5, fill: 'var(--ig-sheet)', stroke: 'var(--ig-ink)', 'stroke-width': 1.5 }, s) },
+    { label: 'After-window average', draw: (s) => S('circle', { cx: 7, cy: 7, r: 4.5, fill: 'var(--ig-ink)' }, s) },
+    { label: `Control's change (${pct(BASE.ratio - 1)}), with this ${NOUN.unit}'s ${ADJ} noise band`, w: 26, draw: (s) => { S('rect', { x: 2, y: 0, width: 22, height: 14, rx: 2, class: 'ig-band-rect' }, s); S('line', { x1: 13, x2: 13, y1: 0, y2: 14, stroke: 'var(--ig-muted)', 'stroke-width': 1.5 }, s); } },
+    { label: 'Better than control', draw: (s) => S('line', { x1: 0, x2: 16, y1: 7, y2: 7, stroke: 'var(--cmp-better)', 'stroke-width': 3 }, s) },
+    { label: 'Worse', draw: (s) => S('line', { x1: 0, x2: 16, y1: 7, y2: 7, stroke: 'var(--cmp-worse)', 'stroke-width': 3 }, s) },
+    { label: 'Within noise, or near zero', draw: (s) => S('line', { x1: 0, x2: 16, y1: 7, y2: 7, stroke: 'var(--cmp-same)', 'stroke-width': 3 }, s) },
+  ]);
+  IG.tableView($('effects-tbl'), [
+    { key: 'name', label: cap(NOUN.unit) },
+    { key: 'grp', label: 'Group', value: (u) => G[u.group].short },
+    { key: 'b', label: 'Before', num: true, value: (u) => u.before[P.id] },
+    { key: 'a', label: 'After', num: true, value: (u) => u.after[P.id] },
+    { key: 'exp', label: 'If like control', num: true },
+    { key: 'noise', label: cap(ADJ) + ' noise', num: true, format: (v) => '±' + int(v) },
+    ...MS.map((m) => ({ key: 'd_' + m.id, label: m.short || m.name, num: true, value: (u) => u.d[m.id], format: (v) => fmtChg(m, v) })),
+  ], flat, { sort: { key: 'grp', dir: -1 } });
+}
+
+/* ---------- Quadrant scatter: primary lift against one measure's change ---------- */
+function renderScatter() {
+  segSync($('x-tabs'), st('x'));
+  const host = $('scatter');
+  const m = MS.find((q) => q.id === st('x')) || MS[0];
+  if (!m) { $('sec-scatter').hidden = true; return; }
+  const W = host.clientWidth || 900, narrow = W < 640, H = narrow ? 380 : 470;
+  const mg = { l: narrow ? 46 : 62, r: 18, t: 16, b: 50 };
+  const svg = IG.frame(host, H, `${cap(NOUN.units)} by ${P.noun} against control, across ${m.name.toLowerCase()} beyond control`);
+  const vis = visSet(), shown = UNITS.filter(vis), pick = st('pick');
+  const xm = Math.max(1e-9, ...UNITS.map((u) => Math.abs(u.d[m.id]))) * 1.12;
+  const ylo = Math.min(-0.2, Math.min(...UNITS.map((u) => u.lift)) - 0.04), yhi = Math.max(0.1, ...UNITS.map((u) => u.lift)) + 0.06;
+  const x = IG.scale.linear([-xm, xm], [mg.l, W - mg.r]), y = IG.scale.linear([ylo, yhi], [H - mg.b, mg.t]);
+  const nb = IG.stats.median(UNITS.map((u) => u.noiseRel)) || 0;
+  S('rect', { x: mg.l, y: y(nb), width: W - mg.l - mg.r, height: Math.max(0, y(-nb) - y(nb)), class: 'ig-band-rect' }, svg);
+  S('text', { x: W - mg.r - 6, y: y(-nb) - 5, class: 'cmp-corner', 'text-anchor': 'end', text: `typical ${ADJ} noise` }, svg);
+  IG.axis.left(svg, y, { x0: mg.l, x1: W - mg.r, ticks: y.ticks(6), format: (v) => (v === 0 ? '0' : pct(v)) });
+  const xticks = IG.ticks(-xm, xm, narrow ? 4 : 8).filter((v) => Math.abs(v) <= xm);
+  xticks.forEach((v) => S('line', { x1: x(v), x2: x(v), y1: mg.t, y2: H - mg.b, class: v === 0 ? 'ig-axis-line' : 'ig-grid' }, svg));
+  IG.axis.bottom(svg, x, { y: H - mg.b, ticks: xticks, format: (v) => (v === 0 ? '0' : fmtChg(m, v)) });
+  S('text', { x: (mg.l + W - mg.r) / 2, y: H - 6, class: 'ig-axis-title', 'text-anchor': 'middle', text: `Change in ${m.name.toLowerCase()} beyond control` + (m.kind === 'diff' && chgUnit(m).trim() ? ` (${chgUnit(m).trim()})` : '') }, svg);
+  if (!narrow) S('text', { x: 0, y: 0, class: 'ig-axis-title', 'text-anchor': 'middle', transform: `translate(14,${(mg.t + H - mg.b) / 2}) rotate(-90)`, text: `${P.name} against control's trend` }, svg);
+  const q = (up, right) => {
+    const inQ = shown.filter((u) => u.lift > 0 === up && u.d[m.id] > 0 === right), nt = inQ.filter((u) => u.group === 'treatment').length;
+    return `${nt} ${G.treatment.short.toLowerCase()}, ${inQ.length - nt} ${G.control.short.toLowerCase()}`;
+  };
+  const avoid = [];
+  const corner = (attrs) => avoid.push(IG.boxOf(S('text', Object.assign({ class: 'cmp-corner' }, attrs), svg)));
+  [[true, false, mg.l + 8, mg.t + 14, 'start'], [true, true, W - mg.r - 8, mg.t + 14, 'end'], [false, false, mg.l + 8, H - mg.b - 8, 'start'], [false, true, W - mg.r - 8, H - mg.b - 8, 'end']].forEach(([up, right, qx, qy, an]) => {
+    const head = `${cap(up ? P.more || 'more' : P.fewer || 'fewer')}, ${right ? m.higher || 'higher' : m.lower || 'lower'}`;
+    if (!narrow) { corner({ x: qx, y: qy, 'text-anchor': an, text: `${head}: ${q(up, right)}` }); return; }
+    const dy = up ? 0 : -15;
+    corner({ x: qx, y: qy + dy, 'text-anchor': an, text: head });
+    corner({ x: qx, y: qy + dy + 15, 'text-anchor': an, text: q(up, right) });
+  });
+  const order = UNITS.slice().sort((a, b) => (a.group === b.group ? 0 : a.group === 'treatment' ? 1 : -1));
+  const g = S('g', {}, svg);
+  order.forEach((u) => {
+    const px = x(u.d[m.id]), py = y(u.lift), on = vis(u);
+    const gg = S('g', { class: on ? '' : 'ig-faded' }, g);
+    shape(gg, u.group === 'treatment', px, py, pick === u.id ? 7 : 5.5, COL[u.group], pick === u.id ? { stroke: 'var(--ig-ink)', 'stroke-width': 2.5 } : null);
+    if (on) { bindUnit(S('circle', { cx: px, cy: py, r: 12, class: 'ig-hit' }, gg), u); avoid.push([px, py]); }
+  });
+  if (shown.length) {
+    const top = shown.reduce((a, b) => (b.lift > a.lift ? b : a)), far = shown.reduce((a, b) => (b.d[m.id] > a.d[m.id] ? b : a));
+    const notes = [[top, [`Biggest gain: ${top.name},`, `${pct(top.lift)} ${P.noun}, ${fmtChg(m, top.d[m.id])}`]]];
+    if (far !== top) notes.push([far, [`Largest rise in ${m.name.toLowerCase()}: ${far.name},`, `${pct(far.lift)} ${P.noun}, ${fmtChg(m, far.d[m.id])}`]]);
+    notes.forEach(([u, text]) => IG.annotate(svg, { x: x(u.d[m.id]), y: y(u.lift), text, dy: 34, avoid, ring: false }));
+  }
+  legend($('scatter-lgd'), [
+    { label: G.treatment.name, draw: (s) => shape(s, true, 7, 7, 5, COL.treatment) },
+    { label: G.control.name, draw: (s) => shape(s, false, 7, 7, 5, COL.control) },
+    { label: `Typical ${ADJ} noise (median ${NOUN.unit}, ±${IG.fmt.pct(nb)})`, w: 20, draw: (s) => S('rect', { x: 0, y: 1, width: 18, height: 12, class: 'ig-band-rect' }, s) },
+    { label: 'Pinned ' + NOUN.unit, draw: (s) => S('circle', { cx: 7, cy: 7, r: 5, fill: 'none', stroke: 'var(--ig-ink)', 'stroke-width': 2 }, s) },
+  ]);
+  IG.tableView($('scatter-tbl'), [
+    { key: 'name', label: cap(NOUN.unit) },
+    { key: 'grp', label: 'Group', value: (u) => G[u.group].short },
+    { key: 'lift', label: P.name + ' vs control', num: true, format: (v) => pct(v) },
+    { key: 'dx', label: m.name + ' vs control', num: true, value: (u) => u.d[m.id], format: (v) => fmtChg(m, v) },
+  ], shown, { sort: { key: 'lift', dir: -1 } });
+}
+
+/* ---------- Unit chart: treatment units regrouped by segment, kind or outcome ---------- */
+let USVG = null;
+const UNODES = {};
+function renderGroups() {
+  segSync($('by-tabs'), st('by'));
+  const host = $('groups'), W = host.clientWidth || 900, narrow = W < 640;
+  const labelW = narrow ? 0 : 270, pitch = narrow ? 22 : 26, r = narrow ? 8 : 9.5;
+  const perRow = Math.max(4, Math.floor((W - labelW - 10) / pitch));
+  if (!USVG || !host.contains(USVG) || USVG.__w !== W) {
+    host.textContent = '';
+    USVG = S('svg', { class: 'ig-chart', role: 'img', 'aria-label': `${G.treatment.name} ${NOUN.units}, grouped` }, host);
+    USVG.__w = W;
+    USVG._labels = S('g', {}, USVG);
+    const dots = S('g', {}, USVG);
+    ALLT.forEach((u) => {
+      const g = S('g', { class: 'cmp-u' }, dots);
+      g._c = S('circle', { cx: 0, cy: 0, r, stroke: 'var(--ig-sheet)', 'stroke-width': 2 }, g);
+      g._ring = S('circle', { cx: 0, cy: 0, r: r + 3.5, fill: 'none', stroke: 'var(--ig-ink)', 'stroke-width': 2, opacity: 0 }, g);
+      bindUnit(g, u);
+      UNODES[u.id] = g;
+    });
+  }
+  const vis = visSet(), by = st('by'), pick = st('pick');
+  let groups;
+  if (by === 'kind') groups = KINDS.filter((k) => ALLT.some((u) => u.kind === k)).map((k) => ({ t: IG.label('kind', k), f: { kind: k }, m: (u) => u.kind === k }));
+  else if (by === 'outcome') groups = OUTCOMES.map((o) => ({ t: o.name, m: (u) => u.outcome === o.id }));
+  else groups = SEGS.filter((s) => SEG_GROUPS[s].has('treatment')).map((s) => ({ t: IG.label('segment', s), f: { seg: s }, m: (u) => u.segment === s }));
+  let y = 8;
+  const L = USVG._labels;
+  L.textContent = '';
+  const rows = [];
+  groups.forEach((g) => {
+    const mem = ALLT.filter(g.m).sort((a, b) => b.lift - a.lift), inView = mem.filter(vis);
+    const nRows = Math.max(1, Math.ceil(mem.length / perRow)), lh = narrow ? 36 : 0;
+    const blockH = Math.max(narrow ? 0 : 44, nRows * pitch) + lh + 14;
+    const gain = inView.filter((u) => u.outcome === 'gain').length;
+    const pooled = inView.length ? compare(inView, ALLC).lift : null;
+    const t = S('text', { x: 0, y: y + 14, class: 'ig-label ig-ann-b' + (g.f ? ' cmp-glink' : ''), text: g.t }, L);
+    if (g.f) {
+      t.setAttribute('tabindex', '0'); t.setAttribute('role', 'button'); t.setAttribute('aria-label', `Filter the page to ${g.t}`);
+      const go = () => IG.state.set(g.f);
+      t.addEventListener('click', go);
+      t.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    }
+    S('text', { x: 0, y: y + 31, class: 'ig-label-2', text: inView.length ? `${inView.length} in view, ${gain} beat control; pooled ${pct(pooled)}` : mem.length ? 'none in view' : `no ${NOUN.units}` }, L);
+    mem.forEach((u, i) => {
+      const n = UNODES[u.id];
+      n.style.transform = `translate(${labelW + r + 2 + (i % perRow) * pitch}px, ${y + lh + r + 4 + Math.floor(i / perRow) * pitch}px)`;
+      n._c.setAttribute('fill', outTone(u));
+      n._ring.setAttribute('opacity', pick === u.id ? 1 : 0);
+      n.classList.toggle('ig-faded', !vis(u));
+    });
+    rows.push({ name: g.t, n: mem.length, inView: inView.length, gain, pooled });
+    S('line', { x1: 0, x2: W, y1: y + blockH - 6, y2: y + blockH - 6, class: 'ig-grid' }, L);
+    y += blockH;
+  });
+  USVG.setAttribute('width', W); USVG.setAttribute('height', y); USVG.setAttribute('viewBox', `0 0 ${W} ${y}`);
+  legend($('groups-lgd'), OUTCOMES.map((o) => ({ label: o.name, draw: (s) => S('circle', { cx: 7, cy: 7, r: 5.5, fill: o.color }, s) })));
+  IG.tableView($('groups-tbl'), [
+    { key: 'name', label: 'Group' },
+    { key: 'n', label: G.treatment.short + ' ' + NOUN.units, num: true },
+    { key: 'inView', label: 'In view', num: true },
+    { key: 'gain', label: 'Beat control', num: true },
+    { key: 'pooled', label: 'Pooled vs control', num: true, format: (v) => (v === null ? 'n/a' : pct(v)) },
+  ], rows);
+}
+
+/* ---------- Sortable per-unit table ---------- */
+let TABLE = null;
+function renderTable() {
+  const rows = visible();
+  if (!TABLE) {
+    const mx = Math.max(1e-9, ...UNITS.map((u) => Math.abs(u.lift)));
+    const cols = [
+      { key: 'name', label: cap(NOUN.unit), sub: (facets.segment && facets.segment.label || '').toLowerCase(), cell: (u) => [u.name, E('span', { class: 'ig-sub' }, u.segName)] },
+      { key: 'group', label: 'Group', cell: (u) => { const s = S('svg', { width: 12, height: 12, class: 'cmp-gk', 'aria-hidden': 'true' }); shape(s, u.group === 'treatment', 6, 6, 4.5, COL[u.group], { stroke: 'none' }); return [s, G[u.group].short]; } },
+    ];
+    if (KINDS.length) cols.push({ key: 'kindName', label: (facets.kind && facets.kind.label) || 'Kind' });
+    cols.push(
+      { key: 'pa', label: `${P.name} ${P.per || ''}`.trim(), sub: 'before → after', num: true, value: (u) => u.after[P.id], cell: (u) => `${int(u.before[P.id])} → ${int(u.after[P.id])}` },
+      { key: 'lift', label: P.name, sub: 'vs control', num: true, cell: (u) => {
+        const s = S('svg', { width: 64, height: 10, 'aria-hidden': 'true', style: 'vertical-align:-1px;margin-right:6px' });
+        const w = (Math.abs(u.lift) / mx) * 30;
+        S('line', { x1: 32, x2: 32, y1: 0, y2: 10, class: 'ig-axis-line' }, s);
+        S('rect', { x: u.lift >= 0 ? 32 : 32 - w, y: 2, width: Math.max(1, w), height: 6, rx: 1, fill: outTone(u) }, s);
+        return [s, pct(u.lift)];
+      } },
+      ...MS.map((m) => ({ key: 'm_' + m.id, label: m.name, sub: m.kind === 'ratio' ? 'before → after, vs control' : 'after, vs control', num: true, value: (u) => u.d[m.id],
+        cell: (u) => [m.kind === 'ratio' ? `${fmtVal(m, u.before[m.id])} → ${fmtVal(m, u.after[m.id])}` : fmtVal(m, u.after[m.id]), E('span', { class: 'ig-delta' }, fmtChg(m, u.d[m.id]))] })),
+    );
+    TABLE = IG.table($('units-table'), { columns: cols, rows, sort: { key: 'lift', dir: -1 }, onRow: (u) => select(u.id), isOn: (u) => u.id === st('pick') });
+  } else TABLE.update(rows);
+  $('t-count').textContent = `${rows.length} of ${UNITS.length} ${NOUN.units} in view. Click a column to sort, a row to open it.`;
+}
+
+/* ---------- Pinned unit panel ---------- */
+const panel = IG.panel({ label: cap(NOUN.unit) + ' details', onClose: () => IG.state.set('pick', '') });
+function renderPanel() {
+  const u = BYID[st('pick')];
+  if (!u) { panel.close(); return; }
+  panel.open((body) => {
+    body.appendChild(E('p', {}, `${OUT[u.outcome].name}: ${int(u.after[P.id])} ${P.noun} ${P.per || ''} against ${int(u.exp)} had it moved like control (${ADJ} noise ±${int(u.noise)}).`.replace(/ +/g, ' ')));
+    const tb = E('tbody', {}, [[`${P.name}`, int(u.before[P.id]), int(u.after[P.id]), pct(u.lift)], ...MS.map((m) => [m.name, fmtVal(m, u.before[m.id]), fmtVal(m, u.after[m.id]), fmtChg(m, u.d[m.id])])]
+      .map((r) => E('tr', {}, r.map((c, i) => E('td', { class: i ? 'ig-num' : null }, c)))));
+    body.appendChild(E('div', { class: 'ig-table-wrap' }, E('table', { class: 'ig-table' }, [E('thead', {}, E('tr', {}, ['Measure', 'Before', 'After', 'Vs control'].map((h, i) => E('th', { class: i ? 'ig-num' : null }, h)))), tb])));
+    const W = 370, Ht = 96, sv = S('svg', { class: 'ig-chart', width: W, height: Ht, viewBox: `0 0 ${W} ${Ht}`, role: 'img', 'aria-label': `${P.name} each ${STEP}` });
+    body.appendChild(E('h4', {}, `${P.name} each ${STEP}`));
+    body.appendChild(sv);
+    const mx = Math.max(1, ...u.series), x = IG.scale.linear([0, NT - 1], [4, W - 4]), y = IG.scale.linear([0, mx], [Ht - 16, 6]);
+    [BW, AW].forEach((w) => S('rect', { x: x(w[0]) - 3, y: 6, width: x(w[1]) - x(w[0]) + 6, height: Ht - 22, class: 'cmp-win' }, sv));
+    S('line', { x1: x(START) - 3, x2: x(START) - 3, y1: 2, y2: Ht - 16, class: 'cmp-ev' }, sv);
+    S('path', { d: u.series.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(''), fill: 'none', stroke: COL[u.group], 'stroke-width': 2 }, sv);
+    S('line', { x1: x(AW[0]), x2: x(AW[1]), y1: y(u.exp), y2: y(u.exp), stroke: 'var(--ig-muted)', 'stroke-width': 1.5 }, sv);
+    S('text', { x: 4, y: Ht - 2, class: 'ig-tick', text: dShort(0) }, sv);
+    S('text', { x: W - 4, y: Ht - 2, class: 'ig-tick', 'text-anchor': 'end', text: dShort(NT - 1) }, sv);
+    S('text', { x: x(START), y: Ht - 2, class: 'ig-tick', 'text-anchor': 'middle', text: 'change starts' }, sv);
+    body.appendChild(E('p', { class: 'ig-note' }, 'Shaded: before and after windows. Gray line: the after window had it moved like control.'));
+    if (u.info && u.info.length) body.appendChild(E('table', { class: 'ig-kv' }, u.info.map((r) => E('tr', {}, [E('th', {}, r[0]), E('td', {}, r[1])]))));
+    const acts = E('div', { class: 'ig-acts' }, [E('button', { type: 'button', class: 'ig-btn', onclick: () => IG.state.set('seg', u.segment) }, 'Show only ' + u.segName)]);
+    if (u.kind !== undefined) acts.appendChild(E('button', { type: 'button', class: 'ig-btn', onclick: () => IG.state.set('kind', u.kind) }, 'Show only ' + u.kindName));
+    body.appendChild(acts);
+  }, { kicker: `${u.segName}, ${G[u.group].short}`, title: u.name });
+}
+
+/* ---------- Render ---------- */
+function renderAll(s, changed) {
+  const only = changed && changed.length === 1 ? changed[0] : null;
+  renderBar();
+  if (only === 'x') { renderScatter(); return; }
+  if (only === 'by') { renderGroups(); return; }
+  renderTiles(); renderSeries(); renderEffects(); renderScatter(); renderGroups(); renderTable(); renderPanel();
+}
+initText();
+IG.state.subscribe(renderAll);
+IG.redraw(() => { renderSeries(); renderEffects(); renderScatter(); renderGroups(); });
+renderAll();
+})();
+</script>
+<script>/*@extra-js*/</script>
+</body>
+</html>

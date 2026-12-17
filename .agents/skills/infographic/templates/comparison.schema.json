@@ -1,0 +1,182 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Comparison template data",
+  "description": "A treatment group against a control group over a before window and an after window. Every unit (store, school, team, clinic) belongs to one group, has a time series of the primary measure and before and after averages of every measure. The page pools each group, divides or subtracts control's change, and draws the effect with noise bands and its cost.",
+  "type": "object",
+  "required": ["meta", "groups", "nouns", "timeline", "primary", "measures", "units", "labels"],
+  "definitions": {
+    "heading": {
+      "type": "object",
+      "description": "A section's takeaway heading and a one-line caption that says how to read its chart.",
+      "required": ["title"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "description": "Section heading written as a takeaway, in sentence case."},
+        "caption": {"type": "string", "description": "One line on how to read the chart."}
+      }
+    },
+    "group": {
+      "type": "object",
+      "required": ["name", "short"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "description": "Plain name for the group, used in legends and group headers."},
+        "short": {"type": "string", "minLength": 1, "description": "One or two words, used on buttons, tiles and narrow screens."}
+      }
+    },
+    "values": {
+      "type": "object",
+      "description": "Average per period inside one window, keyed by measure id. Must hold primary.id and every measures[].id.",
+      "additionalProperties": {"type": "number"}
+    }
+  },
+  "properties": {
+    "meta": {
+      "type": "object",
+      "description": "Page words. Tiles are not listed here: the page computes one tile for the primary measure and one per measure, live with the filters.",
+      "required": ["title", "dek", "simulated", "source", "period", "limits"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "description": "Headline: the effect against control, with a number, and ideally its cost. One clause, two at most."},
+        "dek": {"type": "string", "minLength": 1, "description": "Two or three short sentences: what changed, where, from when, and what the control group is."},
+        "simulated": {"type": "boolean", "description": "True for dummy data; shows the dummy-data note at the top and in the footer."},
+        "simulatedNote": {"type": "string", "description": "Optional replacement for the default dummy-data note."},
+        "source": {"type": "string", "description": "Where the numbers come from."},
+        "period": {"type": "string", "description": "What time the data covers, in words. The byline adds the window dates."},
+        "locale": {"type": "string", "description": "Optional number and date locale, such as en-US."},
+        "limits": {"type": "array", "items": {"type": "string"}, "description": "One plain sentence per limit: windows, seasonality, randomization, events, judgments."}
+      }
+    },
+    "nouns": {
+      "type": "object",
+      "description": "What one unit is called.",
+      "required": ["unit", "units"],
+      "properties": {
+        "unit": {"type": "string", "minLength": 1, "description": "Singular, lower case, such as store."},
+        "units": {"type": "string", "minLength": 1, "description": "Plural, lower case, such as stores."}
+      }
+    },
+    "groups": {
+      "type": "object",
+      "required": ["treatment", "control"],
+      "properties": {
+        "treatment": {"$ref": "#/definitions/group", "description": "The group that got the change. Drawn in categorical slot 1, as circles."},
+        "control": {"$ref": "#/definitions/group", "description": "The comparison group. Drawn in categorical slot 2, as squares."}
+      }
+    },
+    "facets": {
+      "type": "object",
+      "description": "Names for the two filters. Optional; defaults are Segment and Kind.",
+      "properties": {
+        "segment": {"type": "object", "properties": {"label": {"type": "string", "description": "Filter label, such as Region."}, "all": {"type": "string", "description": "The all option, such as All regions."}}},
+        "kind": {"type": "object", "properties": {"label": {"type": "string", "description": "Filter label, such as Store format."}, "all": {"type": "string", "description": "The all option."}}}
+      }
+    },
+    "labels": {
+      "type": "object",
+      "description": "Plain names for ids. Order sets the order of filter options and groupings.",
+      "required": ["segment"],
+      "properties": {
+        "segment": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Segment id to plain name. A segment holding one group's units filters only that side; control stays whole."},
+        "kind": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Kind id to plain name. Optional; without it the kind filter is hidden."}
+      }
+    },
+    "timeline": {
+      "type": "object",
+      "required": ["dates", "before", "after"],
+      "properties": {
+        "dates": {"type": "array", "minItems": 4, "items": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"}, "description": "ISO start date of each period; units[].series align to it."},
+        "step": {"enum": ["day", "week", "month"], "description": "Period length. Drives tooltips and the word for noise (weekly noise). Default week."},
+        "before": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}, "description": "First and last period index of the before window, inclusive."},
+        "after": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 0}, "description": "First and last period index of the after window, inclusive."},
+        "start": {"type": "integer", "minimum": 0, "description": "Index where the change starts. Default after[0]."},
+        "events": {
+          "type": "array",
+          "description": "Dated events drawn as hairlines with short labels on the time series.",
+          "items": {"type": "object", "required": ["at", "label"], "properties": {
+            "at": {"type": "integer", "minimum": 0, "description": "Period index."},
+            "short": {"type": "string", "description": "One or two words shown on the chart."},
+            "label": {"type": "string", "description": "Full sentence shown on hover."}
+          }}
+        }
+      }
+    },
+    "primary": {
+      "type": "object",
+      "description": "The volume measure the effect is about (visits, sales, sign-ups). Pooled by sum and compared as a ratio to control.",
+      "required": ["id", "name", "noun"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "description": "Key in units[].before and after."},
+        "name": {"type": "string", "minLength": 1, "description": "Plain name, such as Visits."},
+        "noun": {"type": "string", "minLength": 1, "description": "Lower-case plural used in sentences, such as visits."},
+        "per": {"type": "string", "description": "Rate wording, such as a week."},
+        "more": {"type": "string", "description": "Phrase for a rise, such as more visits. Default more."},
+        "fewer": {"type": "string", "description": "Phrase for a fall. Default fewer."}
+      }
+    },
+    "measures": {
+      "type": "array",
+      "maxItems": 4,
+      "description": "Other outcomes and costs, each shown at the same size as the primary: a tile, a dumbbell column, a scatter axis and table columns.",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "kind"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "description": "Key in units[].before and after."},
+          "name": {"type": "string", "minLength": 1, "description": "Plain name, such as Cost per visit."},
+          "short": {"type": "string", "description": "Short column header for narrow screens."},
+          "sub": {"type": "string", "description": "Tile sub-label saying what the number is."},
+          "kind": {"enum": ["ratio", "diff"], "description": "ratio divides out control's relative change (shown as %); diff subtracts control's change (shown in the measure's unit)."},
+          "pool": {"enum": ["weighted", "mean"], "description": "weighted averages by the primary volume (per-visit measures); mean is a plain average across units. Default weighted."},
+          "better": {"enum": ["higher", "lower"], "description": "Which direction is better. Leave out when it is ambiguous; the marks then stay gray."},
+          "judged": {"type": "boolean", "description": "True when calling the better direction better is a judgment; the tile says so."},
+          "format": {"enum": ["num", "money", "share"], "description": "num with unit, money, or share (values already in percent; changes print as pts)."},
+          "dp": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Decimal places."},
+          "unit": {"type": "string", "description": "Suffix for num values, with its leading space, such as \" min\"."},
+          "currency": {"type": "string", "description": "ISO currency for money. Default USD."},
+          "higher": {"type": "string", "description": "Phrase for a rise, such as costlier. Used in tiles and scatter quadrants."},
+          "lower": {"type": "string", "description": "Phrase for a fall, such as cheaper."},
+          "threshold": {"type": "number", "minimum": 0, "description": "Changes smaller than this count as about the same (gray)."},
+          "cost": {"type": "boolean", "description": "Marks the running cost per primary unit. Needs pool weighted; the page then reports the extra cost and the cost per extra unit."}
+        }
+      }
+    },
+    "units": {
+      "type": "array",
+      "minItems": 2,
+      "description": "One record per unit. Both groups need at least one.",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "group", "segment", "series", "before", "after"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "description": "Stable id, used in the URL hash when pinned."},
+          "name": {"type": "string", "minLength": 1, "description": "Plain name."},
+          "group": {"enum": ["treatment", "control"], "description": "Which group the unit is in."},
+          "segment": {"type": "string", "description": "Segment id from labels.segment."},
+          "kind": {"type": "string", "description": "Kind id from labels.kind. Optional."},
+          "series": {"type": "array", "items": {"type": "number"}, "description": "Primary measure per period, aligned to timeline.dates. Its before-window changes set the noise band."},
+          "before": {"$ref": "#/definitions/values"},
+          "after": {"$ref": "#/definitions/values"},
+          "info": {"type": "array", "description": "Extra facts for the detail panel, as [label, value] string pairs.", "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "string"}}}
+        }
+      }
+    },
+    "sections": {
+      "type": "object",
+      "description": "Headings and captions for each section, computed from the data.",
+      "properties": {
+        "series": {"$ref": "#/definitions/heading", "description": "Both groups' indexed lines with the windows shaded."},
+        "effects": {"$ref": "#/definitions/heading", "description": "Per-unit dumbbells with noise bands and measure change bars."},
+        "scatter": {"$ref": "#/definitions/heading", "description": "Primary lift against one measure's change."},
+        "groups": {"$ref": "#/definitions/heading", "description": "Treatment units regrouped by segment, kind or outcome."},
+        "table": {"$ref": "#/definitions/heading", "description": "The sortable per-unit table."}
+      }
+    },
+    "next": {
+      "type": "object",
+      "description": "Optional recommendation, labeled on the page as a judgment. Leave out to hide the section.",
+      "required": ["title"],
+      "properties": {
+        "title": {"type": "string", "description": "The recommendation in one sentence."},
+        "body": {"type": "array", "items": {"type": "string"}, "description": "One or two short paragraphs: why, and the trade-off with its cost."}
+      }
+    }
+  }
+}

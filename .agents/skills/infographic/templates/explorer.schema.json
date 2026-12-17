@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Explorer template data",
+  "description": "Many records, each with one outcome level, several categorical facets and one numeric measure. The page asks which facets drive the outcome.",
+  "type": "object",
+  "required": ["meta", "outcome", "facets", "measure", "sections", "records"],
+  "$defs": {
+    "id": {"type": "string", "minLength": 1, "pattern": "^[^,&=#]+$", "description": "An identifier. No commas, ampersands, equals signs or hashes, because filter state is kept in the URL hash."},
+    "text": {"type": "string", "minLength": 1},
+    "idList": {"type": "array", "items": {"$ref": "#/$defs/id"}},
+    "nameMap": {"type": "object", "description": "Value id to plain text.", "additionalProperties": {"type": "string"}}
+  },
+  "properties": {
+    "meta": {
+      "type": "object",
+      "description": "Page header and footer text.",
+      "required": ["title", "dek", "simulated"],
+      "properties": {
+        "title": {"$ref": "#/$defs/text", "description": "Headline: a declarative takeaway with a real number. One clause, two at most."},
+        "dek": {"$ref": "#/$defs/text", "description": "Two to four short sentences under the headline: who was measured, over what period, how to use the page."},
+        "simulated": {"type": "boolean", "description": "True when any data is made up. Shows the dummy-data note at the top, in the footer, in the limits and in the record reader."},
+        "simulatedNote": {"type": "string", "description": "Replaces the default dummy-data note text."},
+        "source": {"type": "string", "description": "Where the records come from. Shown in the byline and the footer."},
+        "period": {"type": "string", "description": "The time the records cover. Shown in the byline."},
+        "locale": {"type": "string", "description": "BCP 47 locale for number formatting. Defaults to en-US."},
+        "limits": {"type": "array", "items": {"type": "string"}, "description": "One plain sentence per limit, listed before the template's own notes on the association score and margins of error."}
+      }
+    },
+    "noun": {
+      "type": "object",
+      "description": "What one record is, used in counts and captions. Defaults to record and records.",
+      "required": ["one", "many"],
+      "properties": {
+        "one": {"$ref": "#/$defs/text", "description": "Singular, lowercase: store."},
+        "many": {"$ref": "#/$defs/text", "description": "Plural, lowercase: stores."}
+      }
+    },
+    "outcome": {
+      "type": "object",
+      "description": "The outcome every record lands in. Drives the tiles, the segmented bar and every stacked bar.",
+      "required": ["levels"],
+      "properties": {
+        "name": {"type": "string", "description": "What the outcome is called in labels and captions. Defaults to Outcome."},
+        "levels": {
+          "type": "array", "minItems": 2, "maxItems": 6,
+          "description": "Outcome levels in order, usually best to worst. Each becomes a clickable tile. The first is the default focus for the bold shares.",
+          "items": {
+            "type": "object",
+            "required": ["id", "name"],
+            "properties": {
+              "id": {"$ref": "#/$defs/id", "description": "Matches record.outcome."},
+              "name": {"$ref": "#/$defs/text", "description": "Plain name, shown on tiles, legends and the reader."},
+              "short": {"type": "string", "description": "Short name for table headers and the list column."},
+              "desc": {"type": "string", "description": "The rule for this level, shown under its tile and in the reader."},
+              "slot": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Categorical color slot (--ig-cat-N). Defaults to the level's position. Keep it fixed per level."}
+            }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "description": "Optional caption under the segmented bar that adds up the top and bottom levels.",
+          "required": ["high", "low"],
+          "properties": {
+            "high": {"type": "object", "required": ["levels", "phrase"], "properties": {
+              "levels": {"$ref": "#/$defs/idList", "description": "Level ids to add up."},
+              "phrase": {"type": "string", "description": "Verb phrase after the count: rode at least most months."}}},
+            "low": {"type": "object", "required": ["levels", "phrase"], "properties": {
+              "levels": {"$ref": "#/$defs/idList", "description": "Level ids to add up."},
+              "phrase": {"type": "string", "description": "Verb phrase after the share."}}}
+          }
+        }
+      }
+    },
+    "facets": {
+      "type": "array", "minItems": 2, "maxItems": 9,
+      "description": "Categorical attributes. Each becomes a chip row, a small-multiple panel and a list column. Three or six fill the three-column grid evenly.",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "values"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id", "description": "Record key holding this facet's value id; also the labels map name."},
+          "name": {"$ref": "#/$defs/text", "description": "Chip row label and reader row label."},
+          "title": {"type": "string", "description": "Panel title, such as By region. Defaults to name."},
+          "column": {"type": "string", "description": "Short list and table header. Defaults to name."},
+          "values": {"$ref": "#/$defs/idList", "description": "Value ids in display order. Names come from labels[facet id]."},
+          "shortValues": {"$ref": "#/$defs/nameMap", "description": "Shorter value names for the dot plot at narrow widths."},
+          "notes": {"$ref": "#/$defs/nameMap", "description": "A short muted note per value, shown beside the group name in the dot plot and in the reader."}
+        }
+      }
+    },
+    "measure": {
+      "type": "object",
+      "description": "The numeric measure per record, shown in the dot plot, the list bar and the reader.",
+      "required": ["key", "name", "axis"],
+      "properties": {
+        "key": {"$ref": "#/$defs/id", "description": "Record key holding the number."},
+        "name": {"$ref": "#/$defs/text", "description": "Column header and reader label: Sales."},
+        "axis": {"$ref": "#/$defs/text", "description": "Dot plot axis title with its unit and period: Sales per store in 2026."},
+        "unit": {"type": "string", "description": "Plural unit word for notes."},
+        "dp": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Decimal places. Defaults to 0."}
+      }
+    },
+    "fields": {
+      "type": "array",
+      "description": "Extra record attributes shown in the reader and, unless list is false, as list columns. Not analyzed.",
+      "items": {
+        "type": "object",
+        "required": ["key", "name", "kind"],
+        "properties": {
+          "key": {"$ref": "#/$defs/id", "description": "Record key; also the labels map name for a category."},
+          "name": {"$ref": "#/$defs/text", "description": "Reader label."},
+          "column": {"type": "string", "description": "Short list header. Defaults to name."},
+          "kind": {"enum": ["number", "category"], "description": "number prints with dp decimals; category prints labels[key][value]."},
+          "values": {"$ref": "#/$defs/idList", "description": "Sort order for a category."},
+          "dp": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Decimal places for a number."},
+          "list": {"type": "boolean", "description": "False keeps the field out of the list. Defaults to true."}
+        }
+      }
+    },
+    "sections": {
+      "type": "object",
+      "description": "Section headings and captions. Headings are takeaways computed from the data.",
+      "required": ["panels"],
+      "properties": {
+        "panels": {"type": "object", "required": ["title"], "properties": {
+          "title": {"$ref": "#/$defs/text", "description": "Takeaway naming the facets that sort records most and least."},
+          "caption": {"type": "string", "description": "Replaces the default how-to-read caption."}}},
+        "dots": {"type": "object", "description": "Dot plot of the measure, grouped by one facet with rows for another. Leave out to hide the section.",
+          "required": ["title", "group", "split"],
+          "properties": {
+            "title": {"$ref": "#/$defs/text", "description": "Takeaway about the measure across the two facets."},
+            "group": {"$ref": "#/$defs/id", "description": "Facet id for the groups."},
+            "split": {"$ref": "#/$defs/id", "description": "Facet id for rows within each group. Its first and last values are compared in the annotation."},
+            "caption": {"type": "string", "description": "Sentence put before the default caption."},
+            "note": {"type": "string", "description": "Annotation template for the group with the widest gap. Placeholders: {group}, {a} and {b} (medians of the first and last rows), {first} and {last} (row names)."},
+            "minGroup": {"type": "integer", "minimum": 1, "description": "Rows smaller than this get a hollow dot and no annotation. Defaults to 30."}
+          }},
+        "list": {"type": "object", "properties": {
+          "title": {"type": "string", "description": "Record list heading. Defaults to Every <noun> in view, one row each."},
+          "caption": {"type": "string", "description": "Sentence put before the live count and sort note."}}}
+      }
+    },
+    "reader": {
+      "type": "object",
+      "description": "Record reader options.",
+      "properties": {
+        "peers": {"$ref": "#/$defs/idList", "description": "Facet ids that define a record's peer group in the reader. Defaults to the first two facets."}
+      }
+    },
+    "labels": {
+      "type": "object",
+      "description": "Plain names: labels[facet id or field key][value id] = name.",
+      "additionalProperties": {"$ref": "#/$defs/nameMap"}
+    },
+    "records": {
+      "type": "array", "minItems": 1,
+      "description": "One object per record. Facet ids, the measure key and field keys are read from it directly.",
+      "items": {
+        "type": "object",
+        "required": ["id", "outcome"],
+        "properties": {
+          "id": {"$ref": "#/$defs/id", "description": "Unique record id, shown muted in the reader."},
+          "name": {"type": "string", "description": "Plain record name for the list and reader. Defaults to the id."},
+          "outcome": {"$ref": "#/$defs/id", "description": "An outcome level id."}
+        }
+      }
+    }
+  }
+}

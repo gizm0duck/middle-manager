@@ -1,0 +1,271 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Story template data",
+  "description": "One object per page. A pinned dot plot with one row per item is changed by numbered step cards; explorable sections (trend, scatter, reader) follow. Every word on the page comes from here.",
+  "type": "object",
+  "required": ["meta", "labels", "measures", "items", "story"],
+  "properties": {
+    "meta": {
+      "description": "Header, fact tiles and the closing notes.",
+      "type": "object",
+      "required": ["title", "dek", "simulated", "tiles", "source", "period", "limits"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "description": "Headline: one declarative clause with a real number."},
+        "dek": {"type": "string", "minLength": 1, "description": "Two to four short sentences under the headline, at most one number each."},
+        "simulated": {"type": "boolean", "description": "true shows the dummy-data note near the top and in the footer."},
+        "simulatedNote": {"type": "string", "description": "Optional replacement for the default dummy-data note."},
+        "source": {"type": "string", "minLength": 1, "description": "Where the numbers come from; shown in the byline and footer."},
+        "period": {"type": "string", "minLength": 1, "description": "What time the numbers cover; shown in the byline."},
+        "locale": {"type": "string", "description": "Optional BCP 47 locale for number and date formats. Defaults to en-US."},
+        "tiles": {
+          "description": "Three to six fact tiles under the dek.",
+          "type": "array", "minItems": 3, "maxItems": 6,
+          "items": {
+            "type": "object", "required": ["value", "label", "detail"],
+            "properties": {
+              "value": {"type": "string", "minLength": 1, "description": "The big number, already formatted."},
+              "label": {"type": "string", "minLength": 1, "description": "What the number is."},
+              "detail": {"type": "string", "description": "What it is compared against."}
+            }
+          }
+        },
+        "method": {"type": "array", "items": {"type": "string"}, "description": "Optional bullets under 'How this was made'. The heading is left out when empty."},
+        "limits": {"type": "array", "items": {"type": "string"}, "description": "Bullets under 'Limits', one plain sentence each."}
+      }
+    },
+    "labels": {
+      "description": "Plain names for every id that appears on the page.",
+      "type": "object",
+      "required": ["group"],
+      "properties": {
+        "group": {"type": "object", "description": "Group id to name. Key order sets the order of chips, panels and group headers.", "additionalProperties": {"type": "string"}},
+        "category": {"type": "object", "description": "Category id to name, shown next to item names.", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "noun": {
+      "description": "What one item is called, for counts and table headers. Defaults to item and items.",
+      "type": "object", "required": ["one", "many"],
+      "properties": {"one": {"type": "string", "description": "Singular, lower case."}, "many": {"type": "string", "description": "Plural, lower case."}}
+    },
+    "groupNoun": {"type": "string", "description": "Plural name of the groups, used in 'Showing: all ...'. Defaults to groups."},
+    "groupNotes": {"type": "object", "description": "Optional short note per group id, shown on its trend panel and in the reader.", "additionalProperties": {"type": "string"}},
+    "roles": {
+      "description": "Named colors. Built-in roles ink, ghost and neutral always exist and need no entry.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "required": ["label", "color"],
+        "properties": {
+          "label": {"type": "string", "description": "Legend name for marks in this role."},
+          "color": {"description": "A categorical slot 1 to 8, or ink, neutral or ghost.", "anyOf": [{"type": "integer", "minimum": 1, "maximum": 8}, {"enum": ["ink", "neutral", "ghost"]}]}
+        }
+      }
+    },
+    "identity": {
+      "description": "How items are colored in the scatter, reader bars and sparkline.",
+      "$ref": "#/$defs/paintSpec"
+    },
+    "total": {"type": "string", "description": "Optional measure key summed in the filter count ('10 of 60 items, 5,400 visits in view')."},
+    "measures": {
+      "description": "Every number an item carries, keyed by measure id.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "object", "required": ["label", "format"],
+        "properties": {
+          "label": {"type": "string", "description": "Short name for tables, tooltips and the reader."},
+          "axis": {"type": "string", "description": "Axis title with its unit. Defaults to label."},
+          "format": {"enum": ["count", "change", "share", "money", "decimal"], "description": "count and money start axes at zero; change is a signed fraction (0.12 is +12%); share is a fraction shown as a percent."},
+          "dp": {"type": "integer", "minimum": 0, "maximum": 4, "description": "Decimal places."},
+          "currency": {"type": "string", "description": "ISO currency code for money. Defaults to USD."},
+          "unit": {"type": "string", "description": "Suffix in tooltips and the reader, with its leading space (' a week')."},
+          "better": {"enum": ["higher", "lower"], "description": "Sets rank direction and reader sort. Defaults to higher."},
+          "judged": {"type": "boolean", "description": "true for ratings and other judgments; axis titles then say judged instead of measured."},
+          "missing": {"type": "string", "description": "What a null means, shown in the reader's step table ('not open in winter')."}
+        }
+      }
+    },
+    "items": {
+      "description": "One row of the dot plot each.",
+      "type": "array", "minItems": 2,
+      "items": {
+        "type": "object", "required": ["id", "name", "group", "values"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "description": "Stable id, never shown."},
+          "name": {"type": "string", "minLength": 1, "description": "Plain display name."},
+          "group": {"type": "string", "description": "Key into labels.group."},
+          "category": {"type": "string", "description": "Optional key into labels.category."},
+          "tags": {"type": "array", "items": {"type": "string"}, "description": "Free tags for Match rules (by tag)."},
+          "meta": {"type": "array", "items": {"type": "string"}, "description": "Extra facts for the reader's subtitle line."},
+          "values": {"type": "object", "description": "Measure id to number, or null when it does not apply.", "additionalProperties": {"type": ["number", "null"]}},
+          "series": {"type": "array", "items": {"type": "number"}, "description": "One value per trend period; summed per group for the panels."}
+        }
+      }
+    },
+    "story": {
+      "description": "The scroll-driven part.",
+      "type": "object", "required": ["steps"],
+      "properties": {
+        "intro": {"type": "array", "items": {"type": "string"}, "description": "Paragraphs between the tiles and the steps. Accepts **bold** and [[role|text]]."},
+        "steps": {
+          "description": "Two to ten steps, in reading order.",
+          "type": "array", "minItems": 2, "maxItems": 10,
+          "items": {
+            "type": "object", "required": ["title", "text", "head", "measure"],
+            "properties": {
+              "title": {"type": "string", "description": "Card heading; also the step button's tooltip and the reader's step name."},
+              "text": {"type": "array", "items": {"type": "string"}, "description": "Card paragraphs. Accepts **bold** and [[role|text]]."},
+              "head": {"type": "string", "description": "Chart title above the pinned plot while this step is on."},
+              "sub": {"type": "string", "description": "One line on how to read the plot at this step."},
+              "measure": {"type": "string", "description": "Measure key that places the dots on the x axis."},
+              "sort": {"type": "string", "description": "Measure key that orders the rows. Defaults to measure."},
+              "order": {"enum": ["desc", "asc"], "description": "Row order. Defaults to desc, largest on top."},
+              "highlight": {"$ref": "#/$defs/match", "description": "Items drawn in ink with bold labels; the rest go to ghost unless paint is given."},
+              "paint": {"type": "array", "items": {"$ref": "#/$defs/paintRule"}, "description": "Role per matching item, first match wins."},
+              "rest": {"type": "string", "description": "Role for items no rule matched. Defaults to ink (ghost when only highlight is set)."},
+              "fade": {"$ref": "#/$defs/match", "description": "Items faded out and dropped from the layout at this step."},
+              "missing": {"type": "string", "description": "Note placed beside rows whose measure is null."},
+              "groupBy": {
+                "description": "Group the rows under headers, ordered by values (largest first).",
+                "type": "object",
+                "properties": {
+                  "values": {"type": "object", "additionalProperties": {"type": "number"}, "description": "Group id to a group-level value; drawn as a solid tick across that group's rows."},
+                  "notes": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Group id to muted text after the header name."}
+                }
+              },
+              "notes": {
+                "description": "One or two annotations with leader lines.",
+                "type": "array", "maxItems": 3,
+                "items": {
+                  "type": "object", "required": ["text"],
+                  "properties": {
+                    "text": {"type": "string", "description": "The note."},
+                    "item": {"type": "string", "description": "Item id to point at."},
+                    "side": {"enum": ["left", "right"], "description": "Which side of the dot the note sits on. Picked automatically when absent."},
+                    "value": {"type": "number", "description": "Instead of item: an x value; the note sits above the plot with a leader down."},
+                    "group": {"type": "string", "description": "With value: the leader stops at the top of this group's rows."}
+                  }
+                }
+              },
+              "refs": {
+                "description": "Dashed reference lines across the plot, such as group totals.",
+                "type": "array", "maxItems": 3,
+                "items": {
+                  "type": "object", "required": ["value", "label"],
+                  "properties": {
+                    "value": {"type": "number", "description": "x value."},
+                    "label": {"type": "string", "description": "Text above the line."},
+                    "role": {"type": "string", "description": "Line color role. Defaults to ink."},
+                    "side": {"enum": ["left", "right"], "description": "Side of the line the label sits on. Defaults to right."}
+                  }
+                }
+              },
+              "band": {
+                "description": "A shaded span between two x values.",
+                "type": "object", "required": ["from", "to"],
+                "properties": {
+                  "from": {"type": "number", "description": "One edge."},
+                  "to": {"type": "number", "description": "The other edge."},
+                  "role": {"type": "string", "description": "Tint role. Defaults to ink."},
+                  "label": {"type": "string", "description": "Muted text inside the band."}
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "trend": {
+      "description": "Optional small multiples: one panel per group, the sum of its items' series.",
+      "type": "object", "required": ["periods", "title"],
+      "properties": {
+        "heading": {"type": "string", "description": "Section heading as a takeaway."},
+        "lede": {"type": "string", "description": "Short paragraph under the heading."},
+        "title": {"type": "string", "description": "Chart title."},
+        "caption": {"type": "string", "description": "How to read and use the panels."},
+        "periods": {"type": "array", "minItems": 2, "items": {"type": "string"}, "description": "Period labels or ISO dates, one per series value."},
+        "periodName": {"type": "string", "description": "Word before a period in readouts ('Week of')."},
+        "unit": {"type": "string", "description": "Unit after values in readouts ('visits')."},
+        "totalLabel": {"type": "string", "description": "Words after a panel's total ('in the year'). Defaults to 'in total'."},
+        "events": {
+          "type": "array", "description": "Numbered dashed lines on every panel, listed above the grid.",
+          "items": {"type": "object", "required": ["at", "label"], "properties": {
+            "at": {"type": "integer", "minimum": 0, "description": "Period index."},
+            "label": {"type": "string", "description": "Full description for the key."},
+            "short": {"type": "string", "description": "Short form for the readout."}}}
+        },
+        "paint": {"type": "array", "items": {"$ref": "#/$defs/paintRule"}, "description": "Panel line color per group (match by group)."},
+        "rest": {"type": "string", "description": "Role for panels no rule matched. Defaults to ink."},
+        "shade": {
+          "type": "object", "required": ["match", "from"], "description": "Tinted span on matching group panels.",
+          "properties": {"match": {"$ref": "#/$defs/match"}, "from": {"type": "integer", "minimum": 0, "description": "First period index."}, "to": {"type": "integer", "minimum": 0, "description": "Last period index. Defaults to the end."}}
+        },
+        "notes": {
+          "type": "array", "maxItems": 4, "description": "Short notes under a point on one panel.",
+          "items": {"type": "object", "required": ["group", "at", "text"], "properties": {
+            "group": {"type": "string", "description": "Group id."}, "at": {"type": "integer", "minimum": 0, "description": "Period index."}, "text": {"type": "string", "description": "A few words."}}}
+        }
+      }
+    },
+    "scatter": {
+      "description": "Optional scatter of two measures, one dot per item, colored by identity.",
+      "type": "object", "required": ["y", "x"],
+      "properties": {
+        "heading": {"type": "string", "description": "Section heading as a takeaway."},
+        "lede": {"type": "string", "description": "Short paragraph under the heading."},
+        "title": {"type": "string", "description": "Chart title."},
+        "caption": {"type": "string", "description": "How to read it; say which axis is judged."},
+        "y": {"type": "string", "description": "Measure key on the vertical axis."},
+        "size": {"type": "string", "description": "Optional measure key for dot area."},
+        "x": {
+          "type": "array", "minItems": 1, "maxItems": 4, "description": "Horizontal measures; more than one adds a switch.",
+          "items": {"type": "object", "required": ["measure"], "properties": {
+            "measure": {"type": "string", "description": "Measure key."},
+            "button": {"type": "string", "description": "Switch label. Defaults to the measure label."},
+            "notes": {"type": "array", "maxItems": 2, "description": "Annotations for this view.",
+              "items": {"type": "object", "required": ["item", "text"], "properties": {"item": {"type": "string", "description": "Item id."}, "text": {"type": "string", "description": "The note."}}}}}}
+        },
+        "hollow": {"type": "object", "required": ["match"], "description": "Items drawn as rings, with a legend entry from role.",
+          "properties": {"match": {"$ref": "#/$defs/match"}, "role": {"type": "string", "description": "Role whose label names the rings."}}}
+      }
+    },
+    "reader": {
+      "description": "Optional inline record reader: list on the left, the open record on the right.",
+      "type": "object",
+      "properties": {
+        "heading": {"type": "string", "description": "Section heading."},
+        "lede": {"type": "string", "description": "Short paragraph under the heading."},
+        "sort": {"type": "array", "items": {"type": "string"}, "description": "Measure keys offered in 'Sort by' (Name is added). The first also sets the list bars."},
+        "seriesTitle": {"type": "string", "description": "Heading over the item's own line chart of its series. Defaults to 'Over time'."},
+        "facts": {"type": "array", "maxItems": 4, "description": "Columns of facts in the record.",
+          "items": {"type": "object", "required": ["title", "rows"], "properties": {"title": {"type": "string", "description": "Column heading."}, "rows": {"type": "array", "items": {"type": "string"}, "description": "Measure keys."}}}},
+        "compare": {"type": "object", "required": ["rows"], "description": "Optional two-column table with the change, such as before against after.",
+          "properties": {
+            "title": {"type": "string", "description": "Table heading."},
+            "left": {"type": "string", "description": "Left column header."},
+            "right": {"type": "string", "description": "Right column header."},
+            "rows": {"type": "array", "items": {"type": "object", "required": ["label", "left", "right"], "properties": {
+              "label": {"type": "string", "description": "Row name."}, "left": {"type": "string", "description": "Measure key."}, "right": {"type": "string", "description": "Measure key."}}}}}}
+      }
+    }
+  },
+  "$defs": {
+    "match": {
+      "description": "Selects items: by group, category, tag or id, matching any value in 'in'.",
+      "type": "object", "required": ["by", "in"],
+      "properties": {
+        "by": {"enum": ["group", "category", "tag", "id"], "description": "Which item field to test."},
+        "in": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Values that match."}
+      }
+    },
+    "paintRule": {
+      "type": "object", "required": ["match", "role"], "description": "Items that match get this role's color.",
+      "properties": {"match": {"$ref": "#/$defs/match"}, "role": {"type": "string", "description": "A key in roles, or ink, ghost or neutral."}}
+    },
+    "paintSpec": {
+      "type": "object", "description": "Paint rules plus a fallback role.",
+      "properties": {
+        "paint": {"type": "array", "items": {"$ref": "#/$defs/paintRule"}, "description": "First match wins."},
+        "rest": {"type": "string", "description": "Role for everything else. Defaults to neutral."}
+      }
+    }
+  }
+}
