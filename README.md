@@ -217,7 +217,7 @@ hidden. Peek behind the curtain anytime:
 
 ```bash
 mm doctor                              # harnesses, capability-matrix drift, schema, unusable worktree slots
-mm status --needs-me                   # every task waiting on you, oldest wait first
+mm status --needs-me                   # every task and plan review waiting on you, oldest first
 mm context show                        # how much of my context is left, and my pickup file
 mm setup --non-interactive --manager-provider claude --worker-provider codex
 mm config assessments --completed-runs 5 --max-days 14 --cooldown-days 7
@@ -318,6 +318,19 @@ for the Command Center, starting it); with Reduce Motion on, the mark holds stil
 any step fails, the animation stops, the window shows what went wrong, and an alert on it
 tells you what to run, with Try Again; when it can't find `mm`, Locate mm lets you pick
 your checkout's `bin/mm` and remembers it.
+
+The app opens `middle-manager://` links. Wherever `mm` hands you a page (`mm doc add`,
+`mm card add`, `mm map add`, a routine), it prints the browser URL on its
+`show the user:` line and the app's link on the next, `in the desktop app:`; `mm status`
+names it beside the Command Center's URL. `middle-manager://documents/brief` opens
+`/documents/brief`, with any query and `#` part kept, in the app's window and brings it
+forward, starting the app if it is not running. A link only ever opens a page on the
+Command Center's own local address; one that tries to name another host is refused.
+The packaged app declares the scheme in its Info.plist (`npm run package`) and
+registers it when it starts. Run from the checkout, `npm start` registers it only on
+Windows; on macOS and Linux it leaves the registration alone, because Electron there
+would make the bare Electron the opener of every link. For links you click, use the
+packaged app.
 
 The package is unsigned, so the first time you open it, Control-click it and choose
 Open. To sign and notarize it later, add `--osx-sign` and `--osx-notarize` (with

@@ -1201,15 +1201,12 @@ def tick(
     except Exception:  # noqa: BLE001 - a missing folder must never take the heartbeat down
         missing = []
     step("reading events and news")
-    marks = ",".join("?" for _ in NEEDS_ME)
-    needs_me = [
-        {**dict(r), "recent": _needs_me_recent(r["since"], now)}
-        for r in conn.execute(
-            f"SELECT id, status, title, updated_at AS since FROM tasks WHERE status IN ({marks}) "
-            "ORDER BY id",
-            NEEDS_ME,
-        ).fetchall()
-    ]
+    # A plan awaiting review is owed the manager too: resume and steer refuse until
+    # it is reviewed, so it is named and paced like a task that needs a decision.
+    plans: list[dict[str, Any]] = []
+    with contextlib.suppress(Exception):  # a plan must never take the heartbeat down
+        plans = _plans_awaiting(conn)
+    needs_me = needs_me_rows(needs_me_statuses(conn), plans, now)
     new_events: dict[str, int] = {}
     last_id = since_event_id
     for row in conn.execute(
@@ -1622,15 +1619,83 @@ def _needs_me_recent(since: object, now: datetime) -> bool:
     return (now - then).total_seconds() < NEEDS_ME_NAMED_SECONDS
 
 
+#: How a needs-me row names a task whose only wait is a plan awaiting review.
+PLAN_AWAITING = "plan awaiting review"
+
+
+def needs_me_statuses(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every task whose status waits on the manager, since its status last changed."""
+    marks = ",".join("?" for _ in NEEDS_ME)
+    return [
+        dict(r)
+        for r in conn.execute(
+            f"SELECT id, status, title, updated_at AS since FROM tasks WHERE status IN ({marks}) "
+            "ORDER BY id",
+            NEEDS_ME,
+        ).fetchall()
+    ]
+
+
+def _plans_awaiting(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    from middle_manager import plan_review
+
+    return plan_review.all_awaiting(conn)
+
+
+def needs_me_rows(
+    statuses: list[dict[str, Any]], plans: list[dict[str, Any]], now: datetime
+) -> list[dict[str, Any]]:
+    """One needs-me row per task: what its status waits on, its unreviewed plan, or both.
+
+    On 2026-12-17 two plans waited for review while every tick said "needs me: none
+    new": the line counted only task statuses, so the manager, who reads the ticks,
+    never heard a review was owed. ``plans`` are :func:`plan_review.all_awaiting`'s
+    entries, so a reviewed plan, a task that ended, or a newer note drops out.
+
+    A worker that posts a blocking plan and ends its turn waits on both, and is
+    still one task: its row keeps its status, notes the plan in ``plan_since``, and
+    is recent while either wait is, so it is never named and counted older at once.
+    A task waiting only on its plan reads as :data:`PLAN_AWAITING`.
+    """
+    rows: dict[int, dict[str, Any]] = {
+        int(r["id"]): {**r, "plan_since": None, "recent": _needs_me_recent(r["since"], now)}
+        for r in statuses
+    }
+    for plan in plans:
+        task_id = int(plan["task_id"])
+        recent = _needs_me_recent(plan["at"], now)
+        row = rows.get(task_id)
+        if row is None:
+            rows[task_id] = {
+                "id": task_id,
+                "status": PLAN_AWAITING,
+                "title": plan["title"],
+                "since": plan["at"],
+                "plan_since": plan["at"],
+                "recent": recent,
+            }
+        else:
+            row["plan_since"] = plan["at"]
+            row["recent"] = row["recent"] or recent
+    return [rows[task_id] for task_id in sorted(rows)]
+
+
+def _needs_piece(row: dict[str, Any]) -> str:
+    piece = f"t{row['id']} {row['status']}"
+    if row.get("title"):
+        piece += f' "{_short(row["title"], 40)}"'
+    if row.get("plan_since") is not None:
+        if row["status"] != PLAN_AWAITING:
+            piece += f" with a {PLAN_AWAITING}"
+        piece += f" (`mm review plan {row['id']}`)"
+    return piece
+
+
 def _needs_words(snapshot: dict[str, Any]) -> str:
     """The needs-me segment: recent tasks by name, older ones as one count when it is due."""
     rows = snapshot["needs_me"]
-    named = [
-        f"t{r['id']} {r['status']}" + (f' "{_short(r["title"], 40)}"' if r.get("title") else "")
-        for r in rows
-        if r.get("recent", True)
-    ]
-    older = len(rows) - len(named)
+    named = [_needs_piece(r) for r in rows if r.get("recent", True)]
+    older = sum(1 for r in rows if not r.get("recent", True))
     if older and snapshot.get("needs_me_older_due", True):
         tasks = "1 older task needs" if older == 1 else f"{older} older tasks need"
         named.append(f"{tasks} a decision: `{NEEDS_ME_COMMAND}`")
