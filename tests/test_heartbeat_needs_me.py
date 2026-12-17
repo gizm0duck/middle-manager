@@ -46,7 +46,8 @@ def test_a_task_that_needs_me_is_named_for_a_day_then_counted(home) -> None:
     old = [_needs_me(conn, f"old question {n}", days_ago=3) for n in range(3)]
 
     line = watch.render(watch.tick(conn, announce=False))
-    assert f'needs me: t{fresh} blocked "pick a database", ' in line
+    # Nobody has acted on it for over two intervals, so it is marked unseen too.
+    assert f'needs me: t{fresh} blocked "pick a database" (unseen 2 h 24 min), ' in line
     assert "3 older tasks need a decision: `mm status --needs-me`" in line
     for task_id in old:
         assert f"t{task_id} " not in line

@@ -130,7 +130,10 @@ When a session starts with a pickup prompt, do what it says *before speaking*:
    harness-tracked background task, which the harness reclaims first under memory
    pressure) — a daemon that died with the old terminal takes every in-flight worker
    with it. Start the heartbeat the same way: `mm watch --detach`, and arm `mm watch
-   --follow` as a harness background monitor so its ticks wake you. Then `mm reconcile` (dead runners →
+   --follow` with whatever turns each output line into an event, so its ticks wake
+   you: in Claude Code the Monitor tool (re-arm it when it expires), never a background
+   shell command (Bash `run_in_background`), which reports only when it exits, so
+   no tick is ever seen. Then `mm reconcile` (dead runners →
    `needs_recovery`) and `mm health` (silent workers). Resume what dropped with
    `mm resume <id>`; check a quiet worker's latest report with `mm task <id>` and steer
    or resume it.
