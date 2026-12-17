@@ -25,7 +25,9 @@ one checkpoint written from memory of the spec. This is the order.
 
 A worker's plan note is reviewed before the worker proceeds and before the user is
 asked anything about it. `mm resume` and `mm steer` refuse while the newest note is
-an unreviewed plan; `mm board` and `mm health` list the plans waiting on you.
+an unreviewed plan; `mm board`, `mm health` and `mm status --needs-me` list the plans
+waiting on you, and the heartbeat names each under "needs me" with `mm review plan
+<id>` until you review it, so a tick that says one is your cue to review it.
 
 - **Start from the latest remote and the repo's rules.** Unless the brief names a
   ref, `mm repo sync <name>` first and note the commit you checked against. Then

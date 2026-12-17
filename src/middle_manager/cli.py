@@ -2974,37 +2974,44 @@ def _cmd_status_needs_me() -> int:
     """Every task waiting on the user, oldest wait first: the heartbeat names only a day's."""
     from datetime import UTC, datetime
 
-    from middle_manager import board, health
+    from middle_manager import health, plan_review, watch
     from middle_manager.state import init_db
 
-    marks = ",".join("?" for _ in board.NEEDS_ME)
-    rows = (
-        init_db()
-        .execute(
-            f"SELECT id, status, title, updated_at FROM tasks WHERE status IN ({marks}) "
-            "ORDER BY updated_at, id",
-            board.NEEDS_ME,
-        )
-        .fetchall()
-    )
+    conn = init_db()
+    now = datetime.now(UTC)
+    # A plan awaiting review gates the worker's resume and steer: the heartbeat names
+    # it under "needs me", so this list, which its count line points at, has it too,
+    # one row per task however many things the task waits on.
+    rows = watch.needs_me_rows(watch.needs_me_statuses(conn), plan_review.all_awaiting(conn), now)
     if not rows:
         print("needs me: nothing is waiting on you")
         return 0
-    print(f"needs me: {len(rows)} task(s), oldest wait first")
-    now = datetime.now(UTC)
-    for row in rows:
-        waited = ""
+
+    def waited(at: object) -> str:
         try:
-            since = datetime.fromisoformat(str(row["updated_at"]))
-            if since.tzinfo is None:
-                since = since.replace(tzinfo=UTC)
-            waited = f" for {health.humanize(int((now - since).total_seconds()))}"
+            since = datetime.fromisoformat(str(at))
         except (TypeError, ValueError):
-            pass
+            return ""
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=UTC)
+        return f" for {health.humanize(int((now - since).total_seconds()))}"
+
+    def oldest(row: dict) -> tuple[str, int]:
+        waits = [str(at) for at in (row["since"], row["plan_since"]) if at is not None]
+        return (min(waits), row["id"])
+
+    print(f"needs me: {len(rows)} task(s), oldest wait first")
+    for row in sorted(rows, key=oldest):
         task_id = row["id"]
-        print(
-            f'  task {task_id} {row["status"]}{waited}: "{row["title"]}" (`mm task show {task_id}`)'
-        )
+        words, commands = [], []
+        if row["status"] != watch.PLAN_AWAITING:
+            words.append(f"{row['status']}{waited(row['since'])}")
+        if row["plan_since"] is not None:
+            words.append(f"{watch.PLAN_AWAITING}{waited(row['plan_since'])}")
+            commands.append(f"`mm review plan {task_id}`")
+        if row["status"] != watch.PLAN_AWAITING:
+            commands.append(f"`mm task show {task_id}`")
+        print(f'  task {task_id} {", ".join(words)}: "{row["title"]}" ({", ".join(commands)})')
     return 0
 
 
