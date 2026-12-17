@@ -177,12 +177,18 @@ function openAppLink(link) {
 
 /**
  * Make this app the one that opens middle-manager:// links. A packaged app declares
- * the scheme in its Info.plist (`npm run package`); run from the checkout
- * (`npm start`), Electron is told to start this app's folder when a link is opened.
+ * the scheme in its Info.plist (`npm run package`). Run from the checkout
+ * (`npm start`), only Windows can be told to start this app's folder; on macOS and
+ * Linux the registration is skipped so the bare Electron never becomes the opener.
  */
 function registerScheme() {
-  if (app.isPackaged) app.setAsDefaultProtocolClient(launch.APP_SCHEME);
-  else app.setAsDefaultProtocolClient(launch.APP_SCHEME, process.execPath, [app.getAppPath()]);
+  const args = launch.schemeRegistration({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    appPath: app.getAppPath(),
+  });
+  if (args) app.setAsDefaultProtocolClient(...args);
 }
 
 /**

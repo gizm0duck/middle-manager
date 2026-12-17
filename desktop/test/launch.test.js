@@ -155,13 +155,30 @@ test('a second launch hands its link over on its command line', () => {
   assert.equal(launch.appLinkIn(undefined), null);
 });
 
-test('the app registers middle-manager:// from the checkout and declares it when packaged', () => {
+test('a packaged app registers the scheme alone; from the checkout only Windows registers', () => {
+  const where = { execPath: '/x/electron', appPath: '/x/desktop' };
+  for (const platform of ['darwin', 'win32', 'linux']) {
+    assert.deepEqual(launch.schemeRegistration({ platform, isPackaged: true, ...where }),
+      ['middle-manager'], platform);
+  }
+  assert.deepEqual(launch.schemeRegistration({ platform: 'win32', isPackaged: false, ...where }),
+    ['middle-manager', '/x/electron', ['/x/desktop']]);
+  // Elsewhere Electron ignores the path and arguments, so an unpackaged run would make the
+  // bare Electron the opener of every link: it registers nothing instead.
+  for (const platform of ['darwin', 'linux']) {
+    assert.equal(launch.schemeRegistration({ platform, isPackaged: false, ...where }), null, platform);
+  }
+});
+
+test('the app registers middle-manager:// by that rule and declares it when packaged', () => {
   const root = path.join(__dirname, '..');
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   assert.equal(launch.APP_SCHEME, 'middle-manager');
   assert.match(pkg.scripts.package, / --protocol=middle-manager --protocol-name="Middle Manager" /);
   const main = fs.readFileSync(path.join(root, 'src', 'main.js'), 'utf8');
-  assert.match(main, /setAsDefaultProtocolClient\(launch\.APP_SCHEME, process\.execPath, \[app\.getAppPath\(\)\]\)/);
+  assert.match(main, /launch\.schemeRegistration\(\{\s*platform: process\.platform,\s*isPackaged: app\.isPackaged,/);
+  assert.match(main, /if \(args\) app\.setAsDefaultProtocolClient\(\.\.\.args\);/);
+  assert.equal((main.match(/setAsDefaultProtocolClient/g) || []).length, 1, 'one registration, by the rule');
   // A link that launches the app on macOS comes before ready, so it is listened for first.
   assert.ok(main.indexOf("app.on('open-url'") < main.indexOf('app.whenReady()'));
   assert.match(main, /app\.on\('second-instance', \(event, argv\) => \{/);

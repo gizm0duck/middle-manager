@@ -240,6 +240,21 @@ function appLinkTarget(link, origin) {
   return isLocal(target.href, origin) ? target.href : null;
 }
 
+/**
+ * How the app makes itself the opener of ``middle-manager://`` links: the arguments for
+ * ``app.setAsDefaultProtocolClient``, or null to leave the registration alone. A
+ * packaged app names only the scheme (its Info.plist or installer declares it). Run
+ * from the checkout, only Windows takes the executable and the app's folder to start;
+ * Electron ignores those everywhere else, so on macOS and Linux an unpackaged run would
+ * register the bare Electron it runs under, and a link would open an empty Electron
+ * window instead of the installed app. There it registers nothing.
+ */
+function schemeRegistration({ platform, isPackaged, execPath, appPath }) {
+  if (isPackaged) return [APP_SCHEME];
+  if (platform === 'win32') return [APP_SCHEME, execPath, [appPath]];
+  return null;
+}
+
 /** The ``middle-manager://`` link on a command line (how a second launch hands one over). */
 function appLinkIn(argv) {
   if (!Array.isArray(argv)) return null;
@@ -399,7 +414,7 @@ function stopChild(child, graceMs = 3000) {
 
 module.exports = {
   APP_SCHEME, LaunchError, MM_BIN_ENV, STEPS, appLinkIn, appLinkTarget, cleanSections, connect,
-  findMm, isExternal, isLocal, menuTitle,
+  findMm, isExternal, isLocal, menuTitle, schemeRegistration,
   notFound, withMmPath,
   loginShellEnv, mmEnv, onPath, originOf, parseStatus, readSettings, repoAround, signal, stopChild,
 };
