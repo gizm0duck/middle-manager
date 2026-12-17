@@ -2972,40 +2972,44 @@ def _cmd_status_needs_me() -> int:
     """Every task waiting on the user, oldest wait first: the heartbeat names only a day's."""
     from datetime import UTC, datetime
 
-    from middle_manager import board, health, plan_review
+    from middle_manager import health, plan_review, watch
     from middle_manager.state import init_db
 
     conn = init_db()
-    marks = ",".join("?" for _ in board.NEEDS_ME)
-    # (since, task id, what it waits on, title, the command that answers it)
-    waits = [
-        (str(row["updated_at"]), row["id"], row["status"], row["title"], "mm task show")
-        for row in conn.execute(
-            f"SELECT id, status, title, updated_at FROM tasks WHERE status IN ({marks})",
-            board.NEEDS_ME,
-        ).fetchall()
-    ]
+    now = datetime.now(UTC)
     # A plan awaiting review gates the worker's resume and steer: the heartbeat names
-    # it under "needs me", so this list, which its count line points at, has it too.
-    waits += [
-        (str(e["at"]), e["task_id"], "plan awaiting review", e["title"], "mm review plan")
-        for e in plan_review.all_awaiting(conn)
-    ]
-    if not waits:
+    # it under "needs me", so this list, which its count line points at, has it too,
+    # one row per task however many things the task waits on.
+    rows = watch.needs_me_rows(watch.needs_me_statuses(conn), plan_review.all_awaiting(conn), now)
+    if not rows:
         print("needs me: nothing is waiting on you")
         return 0
-    print(f"needs me: {len({w[1] for w in waits})} task(s), oldest wait first")
-    now = datetime.now(UTC)
-    for at, task_id, what, title, command in sorted(waits, key=lambda w: (w[0], w[1])):
-        waited = ""
+
+    def waited(at: object) -> str:
         try:
-            since = datetime.fromisoformat(at)
-            if since.tzinfo is None:
-                since = since.replace(tzinfo=UTC)
-            waited = f" for {health.humanize(int((now - since).total_seconds()))}"
+            since = datetime.fromisoformat(str(at))
         except (TypeError, ValueError):
-            pass
-        print(f'  task {task_id} {what}{waited}: "{title}" (`{command} {task_id}`)')
+            return ""
+        if since.tzinfo is None:
+            since = since.replace(tzinfo=UTC)
+        return f" for {health.humanize(int((now - since).total_seconds()))}"
+
+    def oldest(row: dict) -> tuple[str, int]:
+        waits = [str(at) for at in (row["since"], row["plan_since"]) if at is not None]
+        return (min(waits), row["id"])
+
+    print(f"needs me: {len(rows)} task(s), oldest wait first")
+    for row in sorted(rows, key=oldest):
+        task_id = row["id"]
+        words, commands = [], []
+        if row["status"] != watch.PLAN_AWAITING:
+            words.append(f"{row['status']}{waited(row['since'])}")
+        if row["plan_since"] is not None:
+            words.append(f"{watch.PLAN_AWAITING}{waited(row['plan_since'])}")
+            commands.append(f"`mm review plan {task_id}`")
+        if row["status"] != watch.PLAN_AWAITING:
+            commands.append(f"`mm task show {task_id}`")
+        print(f'  task {task_id} {", ".join(words)}: "{row["title"]}" ({", ".join(commands)})')
     return 0
 
 
