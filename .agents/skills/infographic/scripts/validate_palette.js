@@ -22,6 +22,7 @@
  *   node validate_palette.js "#257de0,#f47230,#00b894,#f2a600,#ee7fac,#008a17,#6a4ce2,#ec4647" --mode light
  *   node validate_palette.js "#338ced,#e76624,..." --mode dark --surface "#191919"
  *   node validate_palette.js "#84b9f3,#519ced,#2370cd,#0f4a96" --ordinal
+ *   node validate_palette.js "#d3ebda,#addbbb,#94c9a6" --tiles --surface "#fbfbf9"   (a ramp filled behind values)
  *
  * Usage (browser - as a module script):
  *   <body data-palette="#257de0,#f47230,..." data-mode="light">
@@ -47,7 +48,10 @@ const NORMAL_FLOOR = 15.0; // OKLab Delta E×100, worst pair on the active pairl
 const CONTRAST_MIN = 3.0; // WCAG vs surface
 const DEFAULT_SURFACE = { light: "#ffffff", dark: "#191919" };
 const ORDINAL_MIN_DL = 0.06; // min OKLCH delta L between adjacent steps
-const ORDINAL_LIGHT_FLOOR = 2.0; // lightest step: WCAG contrast vs surface
+const ORDINAL_LIGHT_FLOOR = 2.0; // lightest step: WCAG contrast vs surface, for discrete marks
+// A ramp filled behind a printed value (a heat-grid tile) needs its pale end only to read as a
+// drawn tile, not as a mark on its own: 1.2:1 keeps the full range usable (--tiles).
+const ORDINAL_TILE_FLOOR = 1.2;
 
 // Machado, Oliveira & Fernandes (2009) CVD transforms at severity 1.0 (linear RGB).
 const MACHADO = {
@@ -219,7 +223,8 @@ export function validate(palette, { mode = "light", surface, pairs = "adjacent" 
   return { report, ok };
 }
 
-export function validateOrdinal(palette, { mode = "light", surface } = {}) {
+export function validateOrdinal(palette, { mode = "light", surface, tiles = false } = {}) {
+  const floor = tiles ? ORDINAL_TILE_FLOOR : ORDINAL_LIGHT_FLOOR;
   /* Ordered categories (funnel stages, size tiers, time buckets rendered as
      discrete marks) take a one-hue ramp, not categorical hues. The categorical
      checks FAIL a correct ramp by design (it spans the lightness band; light
@@ -253,9 +258,9 @@ export function validateOrdinal(palette, { mode = "light", surface } = {}) {
   const byL = [...palette].sort((a, b) => oklch(a)[0] - oklch(b)[0]);
   const lightest = mode === "light" ? byL[byL.length - 1] : byL[0];
   const cr = contrast(lightest, surface);
-  if (cr < ORDINAL_LIGHT_FLOOR) ok = false;
-  report.push(["Light-end contrast", cr >= ORDINAL_LIGHT_FLOOR,
-    `${lightest} at ${cr.toFixed(2)}:1 vs surface` + (cr >= ORDINAL_LIGHT_FLOOR ? "" : ` \u2014 below ${ORDINAL_LIGHT_FLOOR}:1 floor`)]);
+  if (cr < floor) ok = false;
+  report.push(["Light-end contrast", cr >= floor,
+    `${lightest} at ${cr.toFixed(2)}:1 vs surface` + (cr >= floor ? "" : ` \u2014 below ${floor}:1 floor`) + (tiles ? " (tiles)" : "")]);
 
   // Single hue - an ordinal ramp is one hue; a hue jump means it's categorical.
   const hues = palette.map(okhue);
@@ -300,6 +305,7 @@ if (typeof process !== "undefined" && process.argv && process.argv[1] && process
     const eq = a.indexOf("="); if (eq > 0) { val = a.slice(eq + 1); a = a.slice(0, eq); }
     if (VALUE_FLAGS.has(a)) { opts[a.slice(2)] = val ?? args[++i]; }
     else if (a === "--ordinal") { opts.ordinal = true; }
+    else if (a === "--tiles") { opts.ordinal = true; opts.tiles = true; }
     else if (a.startsWith("--")) { console.error(`unknown flag: ${a}`); process.exit(2); }
     else if (positional === null) { positional = a; }
     else { console.error(`unexpected extra positional: ${a}`); process.exit(2); }
@@ -310,7 +316,7 @@ if (typeof process !== "undefined" && process.argv && process.argv[1] && process
     }
   }
   const palette = splitColors(positional);
-  if (!palette.length) { console.error("usage: node validate_palette.js \"#hex,#hex,...\" [--mode light|dark] [--surface #hex] [--pairs adjacent|all] [--ordinal]"); process.exit(2); }
+  if (!palette.length) { console.error("usage: node validate_palette.js \"#hex,#hex,...\" [--mode light|dark] [--surface #hex] [--pairs adjacent|all] [--ordinal] [--tiles]"); process.exit(2); }
   const mode = opts.mode || "light";
   // An empty/whitespace-only surface counts as absent (falls back to the
   // default), preserving the pre-boundary falsy behavior.
@@ -319,7 +325,7 @@ if (typeof process !== "undefined" && process.argv && process.argv[1] && process
   const badHex = [...palette, surface].filter((c) => !isHexColor(c));
   if (badHex.length) { console.error(`invalid hex value(s): ${badHex.join(", ")} \u2014 expected #rrggbb`); process.exit(2); }
   const pairs = opts.pairs || "adjacent";
-  const result = opts.ordinal ? validateOrdinal(palette, { mode, surface }) : validate(palette, { mode, surface, pairs });
+  const result = opts.ordinal ? validateOrdinal(palette, { mode, surface, tiles: !!opts.tiles }) : validate(palette, { mode, surface, pairs });
   printReport(result, { mode, surface, ordinal: !!opts.ordinal, n: palette.length });
   process.exit(result.ok ? 0 : 1);
 }
@@ -334,7 +340,8 @@ if (typeof document !== "undefined") {
     const pairs = b.dataset.pairs || "adjacent";
     const rawSurface = b.dataset.surface != null ? stripWs(b.dataset.surface) : "";
     const surface = rawSurface || DEFAULT_SURFACE[mode];
-    const ordinal = "ordinal" in b.dataset;
+    const tiles = "tiles" in b.dataset;
+    const ordinal = tiles || "ordinal" in b.dataset;
     // Same input boundary as the CLI (stripWs/splitColors/isHexColor), plus
     // the CLI's enum choices: a bad data-mode otherwise throws at BAND[mode],
     // and a bad data-pairs silently downgrades to the weaker adjacent check.
@@ -345,7 +352,7 @@ if (typeof document !== "undefined") {
       // Module top level - no `return` here; skip validating instead.
       console.warn(`validate_palette: ${!palette.length ? "empty palette" : badEnum ? `unrecognized ${badEnum}` : `invalid hex value(s): ${badHex.join(", ")} \u2014 expected #rrggbb`} \u2014 not validating`);
     } else {
-      const result = ordinal ? validateOrdinal(palette, { mode, surface }) : validate(palette, { mode, surface, pairs });
+      const result = ordinal ? validateOrdinal(palette, { mode, surface, tiles }) : validate(palette, { mode, surface, pairs });
       console.table(result.report.map(([name, state, detail]) => ({ check: name, result: GLYPH[state] ?? state, detail })));
       if (!result.ok) console.warn("validate_palette: FAILED \u2014 fix the marked checks");
     }

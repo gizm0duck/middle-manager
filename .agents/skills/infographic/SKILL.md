@@ -88,7 +88,8 @@ These come from `references/criteria.md`, which is the full checklist.
 
 Templates use only the `--ig-*` tokens and `ig-` classes from `assets/house.css`. To apply a brand, change the
 token blocks at the top of `house.css` (light and both dark blocks), then re-run `scripts/validate_palette.js` on
-the categorical and sequential colors in both modes. Never hard-code a color in a template. If the `dataviz`
+the categorical and sequential colors in both modes (`--tiles` for the sequential ramp, whose palest step must
+still read as a drawn tile). Never hard-code a color in a template. If the `dataviz`
 skill is installed, follow it for chart forms, mark specs and palette checks; `references/data.md` summarizes
 what these pages need.
 

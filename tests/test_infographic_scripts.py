@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -437,3 +439,56 @@ def test_a_blocked_request_is_a_page_error_in_real_chrome(tmp_path, monkeypatch,
         "blocked request (Content-Security-Policy img-src): https://example.com/pixel.png" in errors
     )
     assert (tmp_path / "shots" / "narrow.png").is_file()
+
+
+# The sequential ramp shades heat-grid tiles behind printed values. On 2026-12-17 the
+# palest step was the sheet's own color, so the worst value in a column read as an
+# empty cell rather than a drawn tile. Step 0 now clears the --tiles floor in every mode.
+
+
+def _block_tokens(css: str, start: str) -> dict[str, str]:
+    """The --ig-* hex tokens of the first rule that opens with ``start``."""
+    import re
+
+    body = css[css.index(start) :]
+    body = body[: body.index("}")]
+    return dict(re.findall(r"(--ig-[a-z0-9-]+):\s*(#[0-9a-fA-F]{6})", body))
+
+
+def _palette_check(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["node", str(SCRIPTS / "validate_palette.js"), *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize(
+    "mode, start", [("light", ":root {"), ("dark", 'html[data-theme="dark"] {')]
+)
+def test_the_shipped_sequential_ramp_reads_as_tiles_down_to_its_palest_step(mode, start):
+    tokens = _block_tokens((SKILL / "assets" / "house.css").read_text(), start)
+    sheet = (
+        tokens.get("--ig-sheet")
+        or _block_tokens((SKILL / "assets" / "house.css").read_text(), ":root {")["--ig-sheet"]
+    )
+    ramp = ",".join(tokens[f"--ig-seq-{i}"] for i in range(7))
+    result = _palette_check(ramp, "--tiles", "--mode", mode, "--surface", sheet)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "(tiles)" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_a_palest_step_equal_to_the_sheet_fails_the_tiles_check_and_marks_keep_2_to_1():
+    old = "#f6fcf8,#c4e3cd,#94c9a6,#66af81,#449163,#2e724a,#175533"
+    tiles = _palette_check(old, "--tiles", "--mode", "light", "--surface", "#fbfbf9")
+    assert tiles.returncode == 1
+    assert "below 1.2:1 floor" in tiles.stdout
+    marks = _palette_check(
+        "#d3ebda,#addbbb,#94c9a6", "--ordinal", "--mode", "light", "--surface", "#fbfbf9"
+    )
+    assert marks.returncode == 1
+    assert "below 2:1 floor" in marks.stdout

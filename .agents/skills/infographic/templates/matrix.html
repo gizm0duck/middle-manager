@@ -319,7 +319,8 @@
   const rgbOf = (s) => (String(s).match(/[\d.]+/g) || [0, 0, 0]).slice(0, 3).map(Number);
   function neitherFill(t) {
     const a = rgbOf(IG.color.token('--ig-sheet')), b = rgbOf(IG.color.token('--ig-cat-1'));
-    const u = clamp(isNum(t) ? t : 0, 0, 1) * 0.92;
+    // Start a visible step in from the sheet, like --ig-seq-0, so the lowest value is still a drawn tile.
+    const u = 0.16 + clamp(isNum(t) ? t : 0, 0, 1) * 0.76;
     return 'rgb(' + a.map((x, i) => Math.round(x + (b[i] - x) * u)).join(', ') + ')';
   }
   function cellFill(m, v) {
