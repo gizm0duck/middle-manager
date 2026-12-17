@@ -26,6 +26,13 @@ hashchange event is dispatched, and a query state is applied with
 history.replaceState where the browser allows it. An "ig:state" event with the
 raw string as event.detail is dispatched on window in both cases.
 
+No network: the copy also gets check.py's Content-Security-Policy at the top
+of <head>, ahead of the harness, so a page that lacks the policy is held to it
+anyway. Every request the policy refuses is a page error (the harness listens
+for securitypolicyviolation), and so is a resource that fails to load. Chrome
+itself runs with every host name unresolvable and every request sent to a proxy
+that is not there, so nothing reaches the network even if a policy allowed it.
+
 Dark: Chrome runs with --force-dark-mode and preferredColorScheme=0, and the
 harness sets data-theme="dark" on <html>.
 
@@ -51,6 +58,12 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, SCRIPT_DIR)
+sys.dont_write_bytecode = True
+
+from check import REQUIRED_CSP  # noqa: E402
+
 MAX_HEIGHT = 16000
 BAND = 1800
 NARROW = 420
@@ -62,9 +75,17 @@ MAC_APPS = [
     "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
     "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
 ]
+#: Chrome flags that keep every request off the network: no host name resolves,
+#: and every request, loopback included, goes to a proxy on a port nothing serves.
+NETWORK_BLOCK = [
+    "--host-resolver-rules=MAP * ~NOTFOUND",
+    "--proxy-server=http://127.0.0.1:9",
+    "--proxy-bypass-list=<-loopback>",
+]
 PATH_NAMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"]
 
-HARNESS = r"""<style data-ig="harness">*,*::before,*::after{transition:none!important;animation:none!important}</style>
+HARNESS = r"""<meta http-equiv="Content-Security-Policy" content="__CSP__">
+<style data-ig="harness">*,*::before,*::after{transition:none!important;animation:none!important}</style>
 <script data-ig="harness">
 (function () {
   var C = __CONFIG__;
@@ -92,6 +113,10 @@ HARNESS = r"""<style data-ig="harness">*,*::before,*::after{transition:none!impo
     if (file === C.file && line > C.offset) line -= C.offset;
     var where = file ? " (" + file + ":" + line + ":" + e.colno + ")" : "";
     errs.push("error: " + (e.message || msg(e.error)) + where);
+  }, true);
+  document.addEventListener("securitypolicyviolation", function (e) {
+    errs.push("blocked request (Content-Security-Policy " + e.effectiveDirective + "): " +
+      (e.blockedURI || "inline"));
   }, true);
   window.addEventListener("unhandledrejection", function (e) {
     errs.push("unhandled rejection: " + msg(e.reason));
@@ -159,7 +184,7 @@ HARNESS = r"""<style data-ig="harness">*,*::before,*::after{transition:none!impo
 
 WRAPPER = """<!doctype html>
 <html><head><meta charset="utf-8"><title>narrow</title>
-<style>html,body{margin:0;padding:0;background:#888}iframe{display:block;border:0;width:__W__px;height:900px}</style>
+<style>html,body{margin:0;padding:0;background:#888}iframe{display:block;border:0;width:__W__px;height:__H__px}</style>
 <script>
 window.addEventListener("message", function (e) {
   var d = e.data || {};
@@ -198,6 +223,47 @@ def find_chrome(explicit):
     return None
 
 
+def narrow_wrapper(src, height):
+    """The page that frames the copy at NARROW px wide, starting at `height` px tall."""
+    return (
+        WRAPPER.replace("__W__", str(NARROW))
+        .replace("__H__", str(int(height)))
+        .replace("__SRC__", htmllib.escape(src))
+    )
+
+
+def harness_for(cfg):
+    """The harness with its config and policy filled in, safe inside <script> and an attribute."""
+    config = json.dumps(cfg).replace("</", "<\\/").replace("<!--", "\\u003c!--")
+    return HARNESS.replace("__CSP__", htmllib.escape(REQUIRED_CSP)).replace("__CONFIG__", config)
+
+
+def chrome_args(binary, profile, budget, url, width, height, dark, screenshot=None):
+    """The Chrome command line for one pass; the network is always blocked."""
+    args = [
+        binary,
+        "--headless=new",
+        "--disable-gpu",
+        "--hide-scrollbars",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-networking",
+        "--run-all-compositor-stages-before-draw",
+        *NETWORK_BLOCK,
+        f"--user-data-dir={profile}",
+        f"--virtual-time-budget={budget}",
+        f"--window-size={width},{height}",
+    ]
+    if dark:
+        args += ["--force-dark-mode", "--blink-settings=preferredColorScheme=0"]
+    else:
+        args += ["--blink-settings=preferredColorScheme=1"]
+    args += [f"--screenshot={screenshot}"] if screenshot else ["--dump-dom"]
+    args.append(url)
+    return args
+
+
 def inject(page, harness):
     m = re.search(r"<head\b[^>]*>", page, re.I)
     if m:
@@ -215,26 +281,9 @@ class Chrome:
         self.budget = budget_ms
 
     def run(self, url, width, height, dark, screenshot=None):
-        args = [
-            self.binary,
-            "--headless=new",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-extensions",
-            "--disable-background-networking",
-            "--run-all-compositor-stages-before-draw",
-            f"--user-data-dir={self.profile}",
-            f"--virtual-time-budget={self.budget}",
-            f"--window-size={width},{height}",
-        ]
-        if dark:
-            args += ["--force-dark-mode", "--blink-settings=preferredColorScheme=0"]
-        else:
-            args += ["--blink-settings=preferredColorScheme=1"]
-        args += [f"--screenshot={screenshot}"] if screenshot else ["--dump-dom"]
-        args.append(url)
+        args = chrome_args(
+            self.binary, self.profile, self.budget, url, width, height, dark, screenshot
+        )
         try:
             p = subprocess.run(args, capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
@@ -340,16 +389,14 @@ def main(argv=None):
             os.makedirs(os.path.join(work, variant))
             copy = os.path.join(work, variant, fname)
             with open(copy, "w", encoding="utf-8") as fh:
-                fh.write(inject(page, HARNESS.replace("__CONFIG__", json.dumps(cfg))))
+                fh.write(inject(page, harness_for(cfg)))
             results[variant] = (Path(copy).as_uri() + suffix, args.width, variant == "dark")
 
         narrow_src = "../light/" + quote(fname) + suffix
         os.makedirs(os.path.join(work, "narrow"))
         wrapper = os.path.join(work, "narrow", "narrow.html")
         with open(wrapper, "w", encoding="utf-8") as fh:
-            fh.write(
-                WRAPPER.replace("__W__", str(NARROW)).replace("__SRC__", htmllib.escape(narrow_src))
-            )
+            fh.write(narrow_wrapper(narrow_src, 900))
         results["narrow"] = (Path(wrapper).as_uri(), NARROW, False)
 
         summary = []

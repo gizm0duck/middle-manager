@@ -9,9 +9,21 @@ rest.
 python3 scripts/check.py page.html
 ```
 
-Fails on: em dashes, banned phrases, any reference to another file or URL (`src`, `href` on `link`, `@import`,
-`url()`, `fetch`, `XMLHttpRequest`), storage APIs (`localStorage`, `sessionStorage`, `indexedDB`,
-`document.cookie`), and a missing dummy-data note when `meta.simulated` is true.
+Fails on: a missing, misplaced or weaker Content-Security-Policy, a `<meta http-equiv="refresh">`, em dashes,
+banned phrases, any reference to another file or URL (`src`, `href` on `link`, `@import`, `url()`, `fetch`,
+`XMLHttpRequest`), storage APIs (`localStorage`, `sessionStorage`, `indexedDB`, `document.cookie`), and a missing
+dummy-data note when `meta.simulated` is true.
+
+The policy is what keeps the page off the network, not the patterns: the browser refuses any request it doesn't
+allow, however the page makes it (an image or script created in JavaScript, a worker, a CSS `url()` set from
+JavaScript, a frame). Every template has it right after `<meta charset>`:
+
+```
+default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:;
+base-uri 'none'; form-action 'none'
+```
+
+It must sit in `<head>` before every element but `<meta>` and `<title>`, and may be stricter but never looser.
 
 Warns on: label text that looks like a code (all caps with digits, snake_case, kebab-case ids), a headline over 20
 words or with a semicolon, more `data-ig="chart"` elements than `data-ig="table-view"` elements, and web links
@@ -32,7 +44,8 @@ It runs headless Chrome (Chrome or Chromium must be installed; pass `--chrome <p
 
 - `light.png` and `dark.png` at 1400 px wide, cut into 1800 px bands
 - `narrow.png` at 420 px, rendered through an iframe so media queries apply
-- `errors.txt` with anything the page's error collector caught (it must be empty)
+- `errors.txt` with anything the page's error collector caught (it must be empty), including every request the
+  policy blocked. The copy it screenshots carries the same policy, and Chrome runs with the network blocked.
 
 Options: `--state "#step-3"` or `--state "?metric=cost"` to force a state, and `--click "<css selector>"` (repeatable)
 to run clicks in order before the screenshot. Run it for at least one click-through of the main filter and one

@@ -33,9 +33,20 @@ data-ig attributes read by this script:
     data-ig="simulated-note"  element that the template fills with the dummy-data
                               note at runtime; its presence satisfies that check
 
-Fails on: em dashes, banned phrases, external resources, storage APIs, local
-file references that break the single-file rule, and a missing dummy-data note
-when meta.simulated is true.
+No network. Every page carries, in <head> before any other element but <meta>
+and <title>, the Content-Security-Policy in REQUIRED_CSP: nothing loads from
+anywhere, inline scripts and styles run, and images and fonts come only from
+data: URLs. That policy, not the patterns below, is what keeps a page off the
+network: the browser refuses `new Image().src = "https://..."`, a script made
+with a remote src, a Worker, a CSS url() set from JavaScript and a remote image
+inside an <iframe srcdoc> alike. check.py fails a page whose policy is missing,
+misplaced or weaker than that one, and a <meta http-equiv="refresh">, which the
+policy cannot stop. The patterns below only name what a page tried to load.
+
+Fails on: em dashes, banned phrases, a missing or weaker Content-Security-Policy,
+a meta refresh, external resources, storage APIs, local file references that
+break the single-file rule, and a missing dummy-data note when meta.simulated
+is true.
 Warns on: code-like label text, long or semicolon headlines, charts without a
 table view, web links that lack target="_blank" rel="noopener".
 """
@@ -58,6 +69,37 @@ BANNED = [
     ("it's worth noting", re.compile(r"\b(?:it['’]?s|it\s+is)\s+worth\s+noting\b", re.I)),
     ("interestingly", re.compile(r"\binterestingly\b", re.I)),
 ]
+
+#: The policy every page carries, as a <meta http-equiv="Content-Security-Policy">.
+#: Nothing loads from the network; inline scripts and styles run; images and
+#: fonts only from data: URLs; no <base> and no form submission.
+REQUIRED_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
+)
+#: The most each directive may allow. A directive not named here may allow nothing.
+CSP_ALLOWED = {
+    "script-src": {"'unsafe-inline'"},
+    "script-src-elem": {"'unsafe-inline'"},
+    "script-src-attr": {"'unsafe-inline'"},
+    "style-src": {"'unsafe-inline'"},
+    "style-src-elem": {"'unsafe-inline'"},
+    "style-src-attr": {"'unsafe-inline'"},
+    "img-src": {"data:"},
+    "font-src": {"data:"},
+}
+#: Directives the policy must state, because nothing falls back to default-src for them.
+CSP_REQUIRED = ("default-src", "base-uri", "form-action")
+#: Directives that load nothing and restrict, so any value is fine.
+CSP_HARMLESS = {
+    "upgrade-insecure-requests",
+    "block-all-mixed-content",
+    "sandbox",
+    "require-trusted-types-for",
+    "trusted-types",
+}
+#: Elements that may come before the policy in <head>.
+BEFORE_CSP_OK = {"html", "head", "meta", "title"}
 
 STORAGE = re.compile(r"\b(localStorage|sessionStorage|indexedDB)\b|\bdocument\s*\.\s*cookie\b")
 EXTERNAL_URL = re.compile(r"^\s*(?:https?:)?//", re.I)
@@ -133,6 +175,8 @@ class PageParser(HTMLParser):
         self.links = []  # (line, href, target, rel)
         self.ig_counts = {}
         self.h1 = []
+        self.metas = []  # dict(line, http_equiv, content, in_head, first)
+        self._active_seen = False
         self._raw = None
 
     def handle_starttag(self, tag, attrs):
@@ -144,6 +188,18 @@ class PageParser(HTMLParser):
     def _start(self, tag, attrs, closed):
         line = self.getpos()[0]
         a = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        if tag == "meta":
+            self.metas.append(
+                {
+                    "line": line,
+                    "http_equiv": a.get("http-equiv", "").strip().lower(),
+                    "content": a.get("content", ""),
+                    "in_head": "head" in self.stack,
+                    "first": not self._active_seen,
+                }
+            )
+        elif tag not in BEFORE_CSP_OK:
+            self._active_seen = True
         ig = a.get("data-ig")
         if ig:
             for token in ig.split():
@@ -275,6 +331,82 @@ def code_like(text, whole_label=False):
     return seen
 
 
+def parse_csp(policy):
+    """Return {directive: [sources]} for a policy, keeping the first of a repeated directive."""
+    out = {}
+    for part in policy.split(";"):
+        tokens = part.split()
+        if not tokens:
+            continue
+        name = tokens[0].lower()
+        if name not in out:
+            out[name] = [s.lower() for s in tokens[1:]]
+    return out
+
+
+def csp_weaknesses(policy):
+    """Return the ways a policy allows more than REQUIRED_CSP (empty when it is as strict)."""
+    directives = parse_csp(policy)
+    problems = []
+    for name in CSP_REQUIRED:
+        if directives.get(name) != ["'none'"]:
+            got = " ".join(directives[name]) if name in directives else "missing"
+            problems.append(f"{name} must be 'none' (got {got})")
+    for name, sources in directives.items():
+        if name in CSP_REQUIRED or name in CSP_HARMLESS:
+            continue
+        if name in ("report-uri", "report-to"):
+            problems.append(f"{name} sends violation reports over the network")
+            continue
+        allowed = CSP_ALLOWED.get(name, set()) | {"'none'"}
+        extra = [s for s in sources if s not in allowed]
+        if extra:
+            most = " ".join(sorted(allowed - {"'none'"})) or "'none'"
+            problems.append(f"{name} allows {' '.join(extra)} (at most {most})")
+    return problems
+
+
+def csp_failures(metas):
+    """Return failure messages for the page's Content-Security-Policy meta tags."""
+    policies = [m for m in metas if m["http_equiv"] == "content-security-policy"]
+    if not policies:
+        return [
+            (
+                None,
+                "no Content-Security-Policy meta tag; add "
+                f'<meta http-equiv="Content-Security-Policy" content="{REQUIRED_CSP}"> '
+                "right after <meta charset>",
+            )
+        ]
+    # Every policy is enforced, so one strict, well-placed policy is enough.
+    found = []
+    for m in policies:
+        if not m["in_head"]:
+            found.append((m["line"], "the Content-Security-Policy meta tag is outside <head>"))
+            continue
+        if not m["first"]:
+            found.append(
+                (
+                    m["line"],
+                    "the Content-Security-Policy meta tag comes after other elements; "
+                    "put it right after <meta charset> so it covers everything",
+                )
+            )
+            continue
+        weak = csp_weaknesses(m["content"])
+        if not weak:
+            return []
+        found.append(
+            (
+                m["line"],
+                "the Content-Security-Policy is weaker than required: "
+                + "; ".join(weak)
+                + f'. Use "{REQUIRED_CSP}"',
+            )
+        )
+    return found
+
+
 def run_checks(html):
     """Return (failures, warnings, info); each a list of dicts with check, line, message."""
     failures, warnings, info = [], [], []
@@ -339,6 +471,17 @@ def run_checks(html):
                     f'"{name}" in {where}: "{snippet(text, m.start(), m.end())}"',
                     line,
                 )
+
+    # No network: the policy, then a meta refresh, which the policy cannot stop.
+    for ln, msg in csp_failures(parser.metas):
+        fail("csp", msg, ln)
+    for m in parser.metas:
+        if m["http_equiv"] == "refresh":
+            fail(
+                "external",
+                f'<meta http-equiv="refresh" content="{m["content"]}"> reloads or leaves the page',
+                m["line"],
+            )
 
     # External resources and storage: all scripts and styles, library included.
     for ln, tag, attr, val in parser.resources:
