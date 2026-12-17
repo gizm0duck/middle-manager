@@ -2972,37 +2972,40 @@ def _cmd_status_needs_me() -> int:
     """Every task waiting on the user, oldest wait first: the heartbeat names only a day's."""
     from datetime import UTC, datetime
 
-    from middle_manager import board, health
+    from middle_manager import board, health, plan_review
     from middle_manager.state import init_db
 
+    conn = init_db()
     marks = ",".join("?" for _ in board.NEEDS_ME)
-    rows = (
-        init_db()
-        .execute(
-            f"SELECT id, status, title, updated_at FROM tasks WHERE status IN ({marks}) "
-            "ORDER BY updated_at, id",
+    # (since, task id, what it waits on, title, the command that answers it)
+    waits = [
+        (str(row["updated_at"]), row["id"], row["status"], row["title"], "mm task show")
+        for row in conn.execute(
+            f"SELECT id, status, title, updated_at FROM tasks WHERE status IN ({marks})",
             board.NEEDS_ME,
-        )
-        .fetchall()
-    )
-    if not rows:
+        ).fetchall()
+    ]
+    # A plan awaiting review gates the worker's resume and steer: the heartbeat names
+    # it under "needs me", so this list, which its count line points at, has it too.
+    waits += [
+        (str(e["at"]), e["task_id"], "plan awaiting review", e["title"], "mm review plan")
+        for e in plan_review.all_awaiting(conn)
+    ]
+    if not waits:
         print("needs me: nothing is waiting on you")
         return 0
-    print(f"needs me: {len(rows)} task(s), oldest wait first")
+    print(f"needs me: {len({w[1] for w in waits})} task(s), oldest wait first")
     now = datetime.now(UTC)
-    for row in rows:
+    for at, task_id, what, title, command in sorted(waits, key=lambda w: (w[0], w[1])):
         waited = ""
         try:
-            since = datetime.fromisoformat(str(row["updated_at"]))
+            since = datetime.fromisoformat(at)
             if since.tzinfo is None:
                 since = since.replace(tzinfo=UTC)
             waited = f" for {health.humanize(int((now - since).total_seconds()))}"
         except (TypeError, ValueError):
             pass
-        task_id = row["id"]
-        print(
-            f'  task {task_id} {row["status"]}{waited}: "{row["title"]}" (`mm task show {task_id}`)'
-        )
+        print(f'  task {task_id} {what}{waited}: "{title}" (`{command} {task_id}`)')
     return 0
 
 

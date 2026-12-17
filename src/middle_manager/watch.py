@@ -1210,6 +1210,10 @@ def tick(
             NEEDS_ME,
         ).fetchall()
     ]
+    # A plan awaiting review is owed the manager too: resume and steer refuse until
+    # it is reviewed, so it is named and paced like a task that needs a decision.
+    with contextlib.suppress(Exception):  # a plan must never take the heartbeat down
+        needs_me += plans_awaiting_review(conn, now)
     new_events: dict[str, int] = {}
     last_id = since_event_id
     for row in conn.execute(
@@ -1622,15 +1626,52 @@ def _needs_me_recent(since: object, now: datetime) -> bool:
     return (now - then).total_seconds() < NEEDS_ME_NAMED_SECONDS
 
 
+#: What a needs-me row is when it is a plan awaiting review rather than a status.
+PLAN_REVIEW_KIND = "plan_review"
+
+
+def plans_awaiting_review(conn: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+    """Every live task's unreviewed plan, as needs-me rows paced from when it was posted.
+
+    On 2026-12-17 two plans waited for review while every tick said "needs me: none
+    new": the line counted only task statuses, so the manager, who reads the ticks,
+    never heard a review was owed. A reviewed plan, or a task that ended, drops out
+    (:func:`plan_review.all_awaiting`).
+    """
+    from middle_manager import plan_review
+
+    return [
+        {
+            "id": entry["task_id"],
+            "kind": PLAN_REVIEW_KIND,
+            "status": "plan awaiting review",
+            "title": entry["title"],
+            "since": entry["at"],
+            "recent": _needs_me_recent(entry["at"], now),
+        }
+        for entry in sorted(plan_review.all_awaiting(conn), key=lambda e: e["task_id"])
+    ]
+
+
+def _needs_piece(row: dict[str, Any]) -> str:
+    piece = f"t{row['id']} {row['status']}"
+    if row.get("title"):
+        piece += f' "{_short(row["title"], 40)}"'
+    if row.get("kind") == PLAN_REVIEW_KIND:
+        piece += f" (`mm review plan {row['id']}`)"
+    return piece
+
+
+def _task_count(rows: list[dict[str, Any]]) -> int:
+    """How many tasks the rows name: one task can wait on a decision and a plan review."""
+    return len({r["id"] for r in rows})
+
+
 def _needs_words(snapshot: dict[str, Any]) -> str:
     """The needs-me segment: recent tasks by name, older ones as one count when it is due."""
     rows = snapshot["needs_me"]
-    named = [
-        f"t{r['id']} {r['status']}" + (f' "{_short(r["title"], 40)}"' if r.get("title") else "")
-        for r in rows
-        if r.get("recent", True)
-    ]
-    older = len(rows) - len(named)
+    named = [_needs_piece(r) for r in rows if r.get("recent", True)]
+    older = _task_count([r for r in rows if not r.get("recent", True)])
     if older and snapshot.get("needs_me_older_due", True):
         tasks = "1 older task needs" if older == 1 else f"{older} older tasks need"
         named.append(f"{tasks} a decision: `{NEEDS_ME_COMMAND}`")
@@ -2701,7 +2742,7 @@ def _idle_words(snapshot: dict[str, Any]) -> str:
         owed.append(f"{merges}, see `mm status`")
     # Tasks that still need a decision let the heartbeat go quiet once their daily
     # line is said, but the quiet (or exit) line still says they wait.
-    waiting = len(snapshot.get("needs_me") or [])
+    waiting = _task_count(snapshot.get("needs_me") or [])
     if waiting:
         tasks = "1 task still needs" if waiting == 1 else f"{waiting} tasks still need"
         owed.append(f"{tasks} a decision, see `{NEEDS_ME_COMMAND}`")
