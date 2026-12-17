@@ -39,11 +39,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from middle_manager import awake, board, companions, git_door, health, process_group
+from middle_manager import awake, board, companions, git_door, health, process_group, unseen
 from middle_manager.paths import mm_home, run_dir
 from middle_manager.state import init_db
 
 DEFAULT_INTERVAL_SECONDS = 300.0
+
+#: How the listener is armed so each tick wakes the manager. On 2026-12-17 it was a
+#: background shell command, which wakes the session only when it exits, and every
+#: tick went unread.
+LISTENER_HOW = (
+    "in Claude Code, with the Monitor tool, so each tick line is a notification; "
+    "never a background Bash command, which reports only when it exits"
+)
 
 # Statuses that mean "the manager owes this task an action" right now.
 # A failed task is one too: its worker ended without a result, and only a resume
@@ -1061,6 +1069,7 @@ def tick(
     announce: bool = True,
     looks: ForgeLooks | None = None,
     step: Callable[[str], None] | None = None,
+    interval: float | None = None,
 ) -> dict[str, Any]:
     """One snapshot of team state, plus the events that arrived since ``since_event_id``.
 
@@ -1073,6 +1082,9 @@ def tick(
     forge (:class:`ForgeLooks`); without it every branch is asked about. ``step`` is
     told the name of each step as it starts (:class:`TickSteps`), so a slow tick
     names the step that was slow and a stuck one the step it is stuck in.
+    ``interval`` is the heartbeat's own, which sets when a needs-me item nobody has
+    acted on is marked unseen (:mod:`middle_manager.unseen`); a look uses the running
+    heartbeat's.
     """
     step = step or (lambda name: None)
     conn = conn or init_db()
@@ -1207,6 +1219,10 @@ def tick(
     with contextlib.suppress(Exception):  # a plan must never take the heartbeat down
         plans = _plans_awaiting(conn)
     needs_me = needs_me_rows(needs_me_statuses(conn), plans, now)
+    # One the manager has not acted on for two intervals is marked, so the miss is
+    # said on the line itself (2026-12-17: a plan named for 20 minutes, never heard).
+    with contextlib.suppress(Exception):  # a mark must never take the heartbeat down
+        unseen.mark(conn, needs_me, now, interval)
     new_events: dict[str, int] = {}
     last_id = since_event_id
     for row in conn.execute(
@@ -1688,6 +1704,8 @@ def _needs_piece(row: dict[str, Any]) -> str:
         if row["status"] != PLAN_AWAITING:
             piece += f" with a {PLAN_AWAITING}"
         piece += f" (`mm review plan {row['id']}`)"
+    if row.get("unseen_seconds") is not None:
+        piece += f" ({unseen.words(row['unseen_seconds'])})"
     return piece
 
 
@@ -2372,7 +2390,7 @@ def heartbeat_line(*, owed: Owed) -> str:
     notes = "".join(f"; {n}" for n in (found.note(), listener.note()) if n)
     beat = found.pid
     why = f" ({'; '.join(owed.duties)})" if owed.duties and not owed.in_flight else ""
-    fix = "arm `mm watch --follow` in your harness so its ticks wake you"
+    fix = f"arm `mm watch --follow` in your harness so its ticks wake you ({LISTENER_HOW})"
     if beat is None:
         if listener.pid is not None:
             # A listener with no heartbeat refuses a second `--follow`; it is already
@@ -2869,6 +2887,7 @@ def _run(interval, once, as_json, exit_when_idle, out, sleep, clock, tee, mono=N
                 announce=not once,
                 looks=looks,
                 step=steps,
+                interval=None if once else interval,
             )
         if steps is not None:
             steps("pacing and saying the line")

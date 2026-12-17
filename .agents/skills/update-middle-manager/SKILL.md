@@ -57,8 +57,8 @@ prompt; step 7 follows it. Note the harness commit you are on:
 
 Stop all three, with the code you are about to replace:
 
-1. The listener: end the `mm watch --follow` you armed as your harness background
-   monitor (its harness task). `mm status` must no longer say "listener armed".
+1. The listener: end the `mm watch --follow` you armed as your harness monitor
+   (in Claude Code, stop its Monitor). `mm status` must no longer say "listener armed".
 2. The heartbeat: `mm watch --stop`. `mm status` must say the heartbeat is not
    running (`heartbeat: not running`, or `heartbeat: NOT RUNNING` while work waits).
 3. The supervisor: `mm supervisor stop`. `mm supervisor status` must say no
@@ -142,8 +142,10 @@ Every step is idempotent; run all of them, in order:
 ## 6. Restart, detached
 
 `mm supervisor start` (never `serve` in a harness background task) and
-`mm watch --detach`, then re-arm `mm watch --follow` as your harness background
-monitor (the old one ended in step 3). Confirm with `mm supervisor status` — it says `(detached)`,
+`mm watch --detach`, then re-arm `mm watch --follow` (the old one ended in step 3)
+with whatever turns each output line into an event: in Claude Code the Monitor tool,
+re-armed whenever it expires; never a background shell command (Bash
+`run_in_background`), which reports only when it exits, so its ticks are never seen. Confirm with `mm supervisor status` — it says `(detached)`,
 names the log and the code it serves, and no line says to restart it — and
 `mm status`, whose heartbeat line says the listener is armed and whose `app:`
 line gives the Command Center's address. The supervisor starts the app itself;

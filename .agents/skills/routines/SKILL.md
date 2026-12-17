@@ -217,7 +217,9 @@ app is never closed that way, only by your judgment or `mm app ack`. To drop a w
 yourself, `mm app ack <id> --note "<why>"` on its request closes it as failed.
 
 **The heartbeat pattern.** The heartbeat drives every schedule (`mm watch
---detach`, with `mm watch --follow` armed in your harness so its ticks wake you).
+--detach`, with `mm watch --follow` armed in your harness so its ticks wake you: the
+Monitor tool in Claude Code, never a background shell command, which reports only when
+it exits).
 When a tick names routines as due (`routines due: …`), run
 
 ```bash

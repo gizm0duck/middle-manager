@@ -199,9 +199,12 @@ def stop_block_reason(conn, payload: dict[str, Any] | None = None) -> str | None
     flight or waiting on the manager, an empty todo ledger means "what's next" would
     be lost to the next compaction. And a reply full of "1B", "§5", "rev3" offloads
     the reader's context onto the user — the harness hands the reply back once, with
-    the labels named, so it goes out described plainly. Both are skipped for
-    framework-development sessions (``MM_DEV``); the ledger gate also when nothing is
-    open. All reasons found are returned together so one bounce covers everything.
+    the labels named, so it goes out described plainly. A needs-me item nobody has
+    acted on for two heartbeat intervals is named once (:func:`unseen.stop_reason`):
+    on 2026-12-17 a plan waited 20 minutes because the ticks naming it never woke
+    the manager. All three are skipped for framework-development sessions
+    (``MM_DEV``); the ledger gate also when nothing is open. All reasons found are
+    returned together so one bounce covers everything.
     """
     from middle_manager import assessments, board, plain_language
 
@@ -228,6 +231,12 @@ def stop_block_reason(conn, payload: dict[str, Any] | None = None) -> str | None
         plain = plain_language.stop_reason_for(payload or {})
         if plain:
             reasons.append(plain)
+    with contextlib.suppress(Exception):  # a hook that cannot read state stays quiet
+        from middle_manager import unseen
+
+        missed = unseen.stop_reason(conn)
+        if missed:
+            reasons.append(missed)
     with contextlib.suppress(Exception):  # a hook must never break the harness
         from middle_manager.command_center import wake
 

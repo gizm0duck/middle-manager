@@ -368,8 +368,9 @@ def render_pickup_prompt(
         "1. Reconnect to the team: `./bin/mm supervisor status` — if it's down, start it "
         "detached (`./bin/mm supervisor start`; never as a harness background task) — then "
         "`./bin/mm reconcile` and `./bin/mm health` to find dead or stuck workers; start "
-        "the heartbeat with `./bin/mm watch --detach` and arm `./bin/mm watch --follow` as a "
-        "background monitor in your harness, so its ticks wake you.",
+        "the heartbeat with `./bin/mm watch --detach` and arm `./bin/mm watch --follow` in "
+        "your harness so each tick wakes you (in Claude Code, with the Monitor tool; never a "
+        "background Bash command, which reports only when it exits).",
         f"2. Read the handoff snapshot at `{path}` (as of {data['generated_at']}: "
         f"{summary}) — it holds the ledger, every open run and task, and the known risks "
         "at handoff to verify on resume.",
