@@ -441,7 +441,7 @@ def _cmd_doc(args: argparse.Namespace) -> int:
                 if row["revision"] > 1:
                     print("changed: " + (", ".join(changed) if changed else "nothing"))
             area = docs.area(row["kind"])
-            print(f"show the user: {server.url(app_policy().port)}{area}/{row['key']}")
+            print(server.show_the_user(server.url(app_policy().port), f"/{area}/{row['key']}"))
             return 0
         if args.doc_cmd == "list":
             rows = docs.list_docs(conn)
@@ -564,7 +564,7 @@ def _cmd_map(args: argparse.Namespace) -> int:
                 print("changed: " + (", ".join(titles[c] for c in changed) or "nothing"))
             for note in notes:
                 print(f"note: {note}")
-            print(f"show the user: {base}/maps/{row['key']}")
+            print(server.show_the_user(base, f"/maps/{row['key']}"))
             return 0
         if args.map_cmd == "list":
             rows = maps.list_maps(conn)
@@ -636,7 +636,7 @@ def _cmd_map(args: argparse.Namespace) -> int:
                     )
             for w in spec["walks"]:
                 print(f"walk {w['id']} ({w['mode']}): {' -> '.join(titles[p] for p in w['path'])}")
-            print(f"\nshow the user: {base}/maps/{row['key']}")
+            print("\n" + server.show_the_user(base, f"/maps/{row['key']}"))
             return 0
         if args.map_cmd == "comments":
             row = maps.get(conn, args.key)
@@ -715,7 +715,7 @@ def _schedule_dict(conn, routine) -> dict | None:
 
 
 def _cmd_due(conn, args: argparse.Namespace, base: str) -> int:
-    from middle_manager.command_center import routines
+    from middle_manager.command_center import routines, server
 
     routines.record_heartbeat()
     notes = routines.unsaid_losses()
@@ -761,7 +761,8 @@ def _cmd_due(conn, args: argparse.Namespace, base: str) -> int:
         else:
             print(f"  run {row['run_id']} {row['status']}: {row['error'] or row['summary']}")
             print(f"  logs: {Path(row['run_dir']) / 'logs'}")
-        print(f"  show the user: {base}/routines/{row['routine']}")
+        shown = server.show_the_user(base, f"/routines/{row['routine']}")
+        print("  " + shown.replace("\n", "\n  "))
     return 0
 
 
@@ -911,7 +912,7 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                 f"{routine.name} {'is now' if changed else 'was already'} {state}. "
                 f"{_schedule_text(conn, routine)}"
             )
-            print(f"show the user: {base}/routines/{routine.name}")
+            print(server.show_the_user(base, f"/routines/{routine.name}"))
             return 0
         if cmd == "new":
             routine = routines.scaffold(args.name, args.title, args.goal)
@@ -920,7 +921,7 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                 "next: write scripts/ and SKILL.md so they do the real work, then "
                 f"`mm routine run {routine.name}`"
             )
-            print(f"show the user: {base}/routines/{routine.name}")
+            print(server.show_the_user(base, f"/routines/{routine.name}"))
             return 0
         if cmd == "show":
             routine = routines.load(args.name)
@@ -959,7 +960,7 @@ def _cmd_routine(args: argparse.Namespace) -> int:
             print(f"  view: {kinds}")
             for r in rows:
                 print(f"  run {r['run_id']} {r['status']}: {r['summary'] or r['error'] or ''}")
-            print(f"show the user: {base}/routines/{routine.name}")
+            print(server.show_the_user(base, f"/routines/{routine.name}"))
             return 0
         if cmd == "run":
             routine = routines.load(args.name)
@@ -1002,7 +1003,7 @@ def _cmd_routine(args: argparse.Namespace) -> int:
                 raise routines.RoutineError(f"{args.draft} is not valid JSON: {exc}") from exc
             key, verb = routines.suggest(conn, title=args.title, why=args.why, draft=draft)
             print(f"{verb}: card {key} is on the deck (Create it, Not now, Never for this)")
-            print(f"show the user: {base}/#card={key}")
+            print(server.show_the_user(base, f"/#card={key}"))
             return 0
     except (routines.RoutineError, OSError, UnicodeDecodeError) as exc:
         print(str(exc), file=sys.stderr)

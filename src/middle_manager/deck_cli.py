@@ -138,6 +138,10 @@ def _cmd_card(args: argparse.Namespace) -> int:
             verb = f"revised (revision {card.revision})" if revised else "added"
             print(f"card {card.key} {verb}")
             print(f"deck: {path} ({line})")
+            from middle_manager.command_center import server
+            from middle_manager.config import app_policy
+
+            print(server.show_the_user(server.url(app_policy().port), f"/#card={card.key}"))
             return 0
         if args.card_cmd == "withdraw":
             deck.withdraw(conn, args.key)

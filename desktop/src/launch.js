@@ -205,6 +205,62 @@ function isLocal(url, origin) {
   }
 }
 
+/** The URL scheme the app registers; `mm` prints these links beside the browser's. */
+const APP_SCHEME = 'middle-manager';
+
+/**
+ * Where a ``middle-manager://`` link opens: the same path, query and hash on the
+ * Command Center (``origin``), or null for anything that is not one of its own pages.
+ * ``middle-manager://documents/brief?x#y`` is ``<origin>/documents/brief?x#y``; the
+ * link's host is the path's first segment, and ``middle-manager:///documents/brief``
+ * means the same. A link with a user, a password or a port, a host that is not a plain
+ * path segment, or a path that would leave the origin (``//other.example``, a
+ * backslash) is refused, so a link can never point the window at another host.
+ */
+function appLinkTarget(link, origin) {
+  if (!origin || typeof link !== 'string') return null;
+  let u;
+  try {
+    u = new URL(link);
+  } catch (e) {
+    return null;
+  }
+  if (u.protocol !== `${APP_SCHEME}:` || u.username || u.password || u.port) return null;
+  if (u.host && !/^[\w.-]+$/.test(u.host)) return null;
+  const pathname = u.host ? `/${u.host}${u.pathname}` : (u.pathname || '/');
+  if (!pathname.startsWith('/') || pathname.startsWith('//') || /\\|%5c/i.test(pathname)) {
+    return null;
+  }
+  let target;
+  try {
+    target = new URL(origin + pathname + u.search + u.hash);
+  } catch (e) {
+    return null;
+  }
+  return isLocal(target.href, origin) ? target.href : null;
+}
+
+/**
+ * How the app makes itself the opener of ``middle-manager://`` links: the arguments for
+ * ``app.setAsDefaultProtocolClient``, or null to leave the registration alone. A
+ * packaged app names only the scheme (its Info.plist or installer declares it). Run
+ * from the checkout, only Windows takes the executable and the app's folder to start;
+ * Electron ignores those everywhere else, so on macOS and Linux an unpackaged run would
+ * register the bare Electron it runs under, and a link would open an empty Electron
+ * window instead of the installed app. There it registers nothing.
+ */
+function schemeRegistration({ platform, isPackaged, execPath, appPath }) {
+  if (isPackaged) return [APP_SCHEME];
+  if (platform === 'win32') return [APP_SCHEME, execPath, [appPath]];
+  return null;
+}
+
+/** The ``middle-manager://`` link on a command line (how a second launch hands one over). */
+function appLinkIn(argv) {
+  if (!Array.isArray(argv)) return null;
+  return argv.find((a) => typeof a === 'string' && a.startsWith(`${APP_SCHEME}:`)) || null;
+}
+
 /** May this link leave for the default browser? Only web and mail links do. */
 function isExternal(url) {
   try {
@@ -357,7 +413,8 @@ function stopChild(child, graceMs = 3000) {
 }
 
 module.exports = {
-  LaunchError, MM_BIN_ENV, STEPS, cleanSections, connect, findMm, isExternal, isLocal, menuTitle,
+  APP_SCHEME, LaunchError, MM_BIN_ENV, STEPS, appLinkIn, appLinkTarget, cleanSections, connect,
+  findMm, isExternal, isLocal, menuTitle, schemeRegistration,
   notFound, withMmPath,
   loginShellEnv, mmEnv, onPath, originOf, parseStatus, readSettings, repoAround, signal, stopChild,
 };

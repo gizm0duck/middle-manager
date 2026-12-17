@@ -83,7 +83,9 @@ never have to ask them to paste anything back.
    off when the question goes away. The app shows the change on the next load.
 2. Tell the user in one line that it is waiting for them, with the app's URL
    (`mm app` prints it and opens their browser on it, `http://127.0.0.1:7717/`
-   by default; a single card is `<url>#card=<key>`). A card's body keeps formatting
+   by default; a single card is `<url>#card=<key>`, and `mm card add` prints it).
+   When the user runs the desktop app, give the `middle-manager://` link that
+   `mm` prints on its `in the desktop app:` line instead. A card's body keeps formatting
    and drops scripts, styles, forms and ids. Never point them at a Lavish page or a file path. End
    your turn; never hold it open for the answer.
 3. Their answer arrives as an `app_card_answered` event: `mm wait`, `mm watch`

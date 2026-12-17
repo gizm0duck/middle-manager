@@ -27,7 +27,9 @@ you put it up, step back, and pick up their answers when they arrive.
 
 The Command Center is a local web app (`mm app` prints its URL, by default
 `http://127.0.0.1:7717/`) that the supervisor runs, rendered live from mm's state
-in the house design. You don't author its pages; you author cards and proposals:
+in the house design. Each command below that hands over a page prints its browser
+URL (`show the user:`) and, on the next line, its `middle-manager://` link for the
+desktop app; give the user the app link when they run the desktop app. You don't author its pages; you author cards and proposals:
 
 ```bash
 mm card add --key K --title "…" --body-file body.html \

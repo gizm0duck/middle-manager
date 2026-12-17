@@ -1293,7 +1293,13 @@ reply sent from the Command Center is no longer evidence the user wrote it. This
 change of effort, not of kind: a worker could already read the token file under
 `<MM_HOME>/command-center/` and post with it. A future worker with reduced tools must
 also be denied the Command Center's port, or it keeps this reach. Point the user there,
-never at a file path or a Lavish page. Its sections are the sidebar down the left of
+never at a file path or a Lavish page. Every command that hands over a page (`mm doc
+add`, `mm card add`, `mm map add`, `mm map show`, the routine commands) prints the
+browser URL on its `show the user:` line and the desktop app's link on the next
+(`in the desktop app: middle-manager://documents/<key>`), and `mm status` names the
+app's link beside the URL. When the user runs the Mac app (`desktop/`), give them the
+`middle-manager://` link: it opens that page in the app's window instead of a browser
+tab. Otherwise give the browser URL. Its sections are the sidebar down the left of
 every page (icons only in a narrow window): *Your desk* (the deck, at the top of the home
 page, above the plan and Live operations), *Workstreams* (every piece of work you
 coordinate with the user, active first, each with its tasks, linked items, outside links

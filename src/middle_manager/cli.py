@@ -2964,7 +2964,9 @@ def _status_app_line(ping: dict | None) -> str:
     if "app_url" not in ping:  # a supervisor too old to say: what the config asks for
         return f"app:     http://127.0.0.1:{policy.port}/"
     if ping.get("app_url"):
-        return f"app:     {ping['app_url']}"
+        from middle_manager.command_center import server
+
+        return f"app:     {ping['app_url']} (desktop app: {server.app_link('/')})"
     return f"app:     not running ({ping.get('app_error') or 'it did not start'})"
 
 
