@@ -496,14 +496,15 @@
     main = makeChart($('st-chart')); main.build();
     $('st-chart').setAttribute('aria-label', 'One row per ' + noun.one + '; the measure changes with each step');
     // The pinned figure is sized in viewport units, so its height can change without a width change.
+    // Compare against the height the chart was drawn at: the first observation can already differ
+    // (the page settles after the first draw), and a chart left at a stale height letterboxes.
     if ('ResizeObserver' in window) {
-      let lastH = 0, rt = 0;
+      let lastH = Math.round($('st-chart').getBoundingClientRect().height), rt = 0;
       new ResizeObserver((es) => {
         const hh = Math.round(es[0].contentRect.height);
         if (Math.abs(hh - lastH) < 8) return;
-        const first = !lastH;
         lastH = hh;
-        if (!first) { clearTimeout(rt); rt = setTimeout(() => main.build(), 120); }
+        clearTimeout(rt); rt = setTimeout(() => main.build(), 120);
       }).observe($('st-chart').parentNode);
     }
   }

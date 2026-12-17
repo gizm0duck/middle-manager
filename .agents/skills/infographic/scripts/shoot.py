@@ -37,6 +37,10 @@ Dark: Chrome runs with --force-dark-mode and preferredColorScheme=0, and the
 harness sets data-theme="dark" on <html>.
 
 Narrow: a wrapper page frames the copy at 420 px wide so media queries apply.
+The screenshot pass starts the frame at the height the first pass measured, the
+way light and dark start at it, so a page sized in viewport units lays out once
+at that height. (A frame grown after load would be captured before the page
+could redraw for its new height.)
 
 Chrome lookup order: --chrome, the CHROME environment variable, the usual
 macOS app locations, then google-chrome, google-chrome-stable, chromium,
@@ -411,6 +415,9 @@ def main(argv=None):
             for e in errors:
                 all_errors.setdefault(e, []).append(name)
             h = min(max(height or 900, 200), MAX_HEIGHT)
+            if name == "narrow":
+                with open(wrapper, "w", encoding="utf-8") as fh:
+                    fh.write(narrow_wrapper(narrow_src, h))
             png = os.path.join(out_dir, f"{name}.png")
             if os.path.exists(png):
                 os.unlink(png)

@@ -18,6 +18,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -378,6 +379,39 @@ def test_read_dom_returns_done_height_and_errors():
 
     assert shoot.read_dom(dom) == (True, 2400, ["error: x < y", "blocked request"])
     assert shoot.read_dom("<html></html>") == (False, None, [])
+
+
+def test_the_narrow_screenshot_starts_its_frame_at_the_measured_height(tmp_path, monkeypatch):
+    # A frame grown after load is captured before the page redraws for its new
+    # height, which left the story chart letterboxed at 420 px. The screenshot
+    # pass now starts the frame at the height the first pass measured.
+    frames = {}
+
+    class FakeChrome:
+        def __init__(self, binary, workdir, budget_ms):
+            pass
+
+        def run(self, url, width, height, dark, screenshot=None):
+            if url.startswith("file://") and "narrow.html" in url:
+                path = Path(unquote(url[len("file://") :]))
+                frames.setdefault("dump" if screenshot is None else "shot", path.read_text())
+            if screenshot is None:
+                return (
+                    '<html data-ig-height="5000" data-ig-done="1"><pre id="ig-errors"></pre></html>'
+                )
+            Path(screenshot).write_bytes(b"png")
+            return None
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(shoot, "find_chrome", lambda explicit: "chrome")
+    monkeypatch.setattr(shoot, "Chrome", FakeChrome)
+    monkeypatch.setattr(shoot, "cut_bands", lambda png, name, out_dir: [])
+    page = tmp_path / "page.html"
+    page.write_text(_page(), encoding="utf-8")
+
+    assert shoot.main([str(page), "--out", str(tmp_path / "shots")]) == 0
+    assert "height:900px" in frames["dump"]
+    assert "height:5000px" in frames["shot"]
 
 
 @pytest.mark.integration
