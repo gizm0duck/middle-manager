@@ -11,6 +11,7 @@ from middle_manager.command_center import server
 from middle_manager.config import app_policy
 from middle_manager.state import init_db
 from test_maps import _spec
+from test_routines import _scheduled
 
 BRIEF = "# Brief\n\n## Where it stands\n\nOn track.\n"
 
@@ -21,11 +22,11 @@ def base(mm_home) -> str:
     return server.url(app_policy().port).rstrip("/")
 
 
-def _lines(out: str, base: str, path: str) -> None:
+def _lines(out: str, base: str, path: str, indent: str = "") -> None:
     """The browser line exactly as before, and the app's link on the very next line."""
     lines = out.splitlines()
-    at = lines.index(f"show the user: {base}{path}")
-    assert lines[at + 1] == f"in the desktop app: middle-manager:/{path}"
+    at = lines.index(f"{indent}show the user: {base}{path}")
+    assert lines[at + 1] == f"{indent}in the desktop app: middle-manager:/{path}"
     # A script that takes the first "show the user:" line still gets the browser URL.
     first = next(
         line.split("show the user:", 1)[1].strip() for line in lines if "show the user:" in line
@@ -72,6 +73,24 @@ def test_card_add_prints_where_the_card_opens(base, capsys) -> None:
     out = capsys.readouterr().out
     assert "card guides added" in out
     _lines(out, base, "/#card=guides")
+
+
+def test_routine_commands_print_the_app_link(base, capsys) -> None:
+    assert cli.main(["routine", "new", "digest", "--title", "Digest", "--goal", "Sum up."]) == 0
+    _lines(capsys.readouterr().out, base, "/routines/digest")
+    _scheduled(every="10m")
+    for argv in (["routine", "show", "check"], ["routine", "pause", "check"]):
+        assert cli.main(argv) == 0
+        _lines(capsys.readouterr().out, base, "/routines/check")
+
+
+@pytest.mark.integration
+def test_routine_due_start_prints_the_app_link_under_each_run(base, capsys) -> None:
+    _scheduled(every="10m")
+    assert cli.main(["routine", "due", "--start"]) == 0
+    out = capsys.readouterr().out
+    assert "check (" in out and "succeeded" in out
+    _lines(out, base, "/routines/check", indent="  ")
 
 
 def test_status_names_the_app_link_beside_the_command_center_url(mm_home, monkeypatch) -> None:
