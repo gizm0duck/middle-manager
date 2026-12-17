@@ -1,6 +1,6 @@
 ---
 name: infographic
-description: Build an interactive, explorable infographic page from any dataset, as one self-contained HTML file with linked filters, drill-down views, annotated charts, fact tiles, table views, and light and dark modes. Six templates cover record explorers, multi-section arguments, metric matrices, before-and-after or treatment-against-control comparisons, scroll-driven stories, and time series. Use when someone asks for an infographic, an interactive data page, an explorable or drill-down report, a data story, scrollytelling, a visual results page, or "make this data into something people can explore". For a single chart, use the dataviz skill instead.
+description: Build an interactive, explorable infographic page from any dataset, as one self-contained HTML file with linked filters, drill-down views, annotated charts, fact tiles, table views, and light and dark modes. Six templates cover record explorers, multi-section arguments, metric matrices, before-and-after or treatment-against-control comparisons, scroll-driven stories, and time series. Use when someone asks for an infographic, an interactive data page, an explorable or drill-down report, a data story, scrollytelling, a visual results page, or "make this data into something people can explore". For a single chart, not a page, use a dataviz skill if one is available.
 ---
 
 # Interactive infographics
@@ -33,7 +33,13 @@ Do these in order. Don't skip the last three.
 6. **Check and look:** follow `references/verify.md`. Run `scripts/shoot.py` for light, dark and 420 px, plus at
    least one scripted click-through, then read every screenshot band yourself and fix what you see.
 7. **Re-check the numbers** in the headline, dek and tiles against the data.
-8. **Hand over** the path, what you verified, and what you couldn't (real scrolling, hover, touch).
+8. **Hand over** the page as a file. Work in its own folder,
+   `<MM_HOME>/exports/infographics/<short-name>/`: the prep script, `data.json`, `page.html` and `shots/` all go
+   there, never in a managed repository's checkout or the Middle Manager repository. Give the user the absolute
+   path to `page.html` (it opens in any browser by double-click or `open <path>`) and send the file itself when
+   it goes to someone else. It isn't a Command Center document (`mm doc add`): those render in frames that run no
+   scripts, so the page would not work there. Say what you verified and what you couldn't (real scrolling, hover,
+   touch).
 
 ## Templates
 
@@ -72,7 +78,9 @@ These come from `references/criteria.md`, which is the full checklist.
 - **Color follows the entity**, in the fixed categorical order, with a legend plus direct labels.
 - **Simulated data says so** on the page, near the top and in the footer.
 - **One self-contained file**: no external requests, fonts or images by URL, and no localStorage,
-  sessionStorage, IndexedDB or cookies. State lives in memory and the URL hash.
+  sessionStorage, IndexedDB or cookies. State lives in memory and the URL hash. Every template carries a
+  Content-Security-Policy meta tag that lets the browser load nothing from the network (inline scripts and
+  styles, `data:` images and fonts only); keep it, and `check.py` fails a page without it.
 - **Works in light and dark** (system setting plus a manual toggle) **and at 420 px**.
 - **Plain American English, sentence case, no em dashes.** `check.py` enforces the mechanical parts.
 
@@ -102,8 +110,8 @@ what these pages need.
 | Script | Does |
 |---|---|
 | `scripts/build.py --template <name> --data <json> --out <html>` | Validates data, inlines assets, runs checks |
-| `scripts/check.py <html> [--json]` | Static checks: em dashes, banned phrases, external requests, storage, dummy note, codes, table views |
-| `scripts/shoot.py <html> --out <dir> [--state ...] [--click ...]` | Headless Chrome screenshots in light, dark and 420 px, plus page errors |
+| `scripts/check.py <html> [--json]` | Static checks: the no-network Content-Security-Policy, em dashes, banned phrases, external requests, storage, dummy note, codes, table views |
+| `scripts/shoot.py <html> --out <dir> [--state ...] [--click ...]` | Headless Chrome screenshots in light, dark and 420 px, with the network blocked, plus page errors (a blocked request is one) |
 | `node scripts/validate_palette.js "<hex,...>" --mode light\|dark` | Color-blind and contrast checks for a palette |
 
 `shoot.py` needs Chrome or Chromium and may need to run outside a sandbox.

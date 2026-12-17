@@ -91,8 +91,12 @@ follow it** instead of improvising from memory. Available skills:
   or time series, with linked filters, drill-downs, fact tiles, table views and
   light and dark modes. A prep script computes every number into one JSON file,
   `scripts/build.py` renders it, and `scripts/check.py` (and `scripts/shoot.py`
-  screenshots, where Chrome runs) verify it before it is shown. For one chart, not
-  a page, it isn't the right tool.
+  screenshots, where Chrome runs) verify it before it is shown. Its policy lets
+  the page load nothing from the network. The page is a file, not a Command
+  Center document (those frames run no scripts): build it in
+  `<MM_HOME>/exports/infographics/<short-name>/`, never in a managed checkout or
+  this repository, and hand the user its absolute path. For one chart, not a
+  page, it isn't the right tool.
 - **`chat-research`**: the retrieval playbook for any research in the team's
   conversations and connected sources: load what is already known and keep a
   cursor per item (`mm watermark`), pick the lookup for the job (distinctive
