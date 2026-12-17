@@ -310,3 +310,30 @@ def is_running(port: int, timeout: float = 0.5) -> bool:
         return False
     finally:
         conn.close()
+
+
+#: The custom URL scheme the desktop app registers (desktop/src/main.js): a
+#: ``middle-manager://documents/<key>`` link opens that page in the app's window.
+APP_SCHEME = "middle-manager"
+
+
+def app_link(path: str) -> str:
+    """The desktop app's link to ``path``, a Command Center path such as ``/maps/k``.
+
+    The path's first segment becomes the link's host, as a link a person reads:
+    ``/documents/brief`` is ``middle-manager://documents/brief``, and ``/#card=k``
+    is ``middle-manager://#card=k``. The app maps it back onto its own origin.
+    """
+    if not path.startswith("/"):
+        path = f"/{path}"
+    return f"{APP_SCHEME}:/{path}"
+
+
+def show_the_user(base: str, path: str) -> str:
+    """The lines that hand the user a page: the browser URL first, then the app's link.
+
+    ``base`` is the Command Center's URL (:func:`url`). The browser line stays exactly
+    ``show the user: <url>`` because scripts read it (a routine finds the first line
+    that says it); the app's link is a line of its own.
+    """
+    return f"show the user: {base.rstrip('/')}{path}\nin the desktop app: {app_link(path)}"
