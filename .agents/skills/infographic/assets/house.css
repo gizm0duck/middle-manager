@@ -5,7 +5,7 @@
    html[data-theme="dark"]; keep those two identical). Every component rule reads tokens,
    never raw colors, and charts.js reads the same tokens at runtime, so nothing else needs
    to change. After changing --ig-cat-* or --ig-seq-*, re-run scripts/validate_palette.js
-   in both modes against the --ig-sheet color of that mode.
+   in both modes against the --ig-sheet color of that mode (--tiles for --ig-seq-*).
 
    Theme: the page follows the system setting. html[data-theme="light"] or
    html[data-theme="dark"] forces a mode; IG.theme sets that attribute.
@@ -17,10 +17,12 @@
                                 mode slots 2 to 5 sit below 3:1 on the sheet, so marks in them
                                 need direct labels or the table view
      --ig-seq-0 .. --ig-seq-6   magnitude, one hue; 0 is the worst or lowest value, 6 the best
-                                or highest. Light mode runs white to deep green; dark mode runs
-                                from near the sheet to bright green. The low steps fade into the
-                                sheet on purpose; for discrete ordered marks use steps 3 to 6
-                                (light) or 2 to 6 (dark), which clear 2:1
+                                or highest. Light mode runs pale to deep green; dark mode runs
+                                from dim to bright green. Step 0 is a visible tile, never the
+                                sheet's own color, so the worst value in a heat grid still reads
+                                as a drawn tile (it clears 1.2:1, the --tiles floor); for discrete
+                                ordered marks use steps 3 to 6 (light) or 2 to 6 (dark), which
+                                clear 2:1
      --ig-div-*                 polarity: two hues with a neutral midpoint
      --ig-good, --ig-bad        status text, always next to a word
 */
@@ -50,7 +52,7 @@
   --ig-dim: rgba(251, 251, 249, 0.72); /* veil over what a brush leaves out */
   --ig-cat-1: #257de0; --ig-cat-2: #f47230; --ig-cat-3: #00b894; --ig-cat-4: #f2a600;
   --ig-cat-5: #ee7fac; --ig-cat-6: #008a17; --ig-cat-7: #6a4ce2; --ig-cat-8: #ec4647;
-  --ig-seq-0: #f6fcf8; --ig-seq-1: #c4e3cd; --ig-seq-2: #94c9a6; --ig-seq-3: #66af81;
+  --ig-seq-0: #d3ebda; --ig-seq-1: #addbbb; --ig-seq-2: #94c9a6; --ig-seq-3: #66af81;
   --ig-seq-4: #449163; --ig-seq-5: #2e724a; --ig-seq-6: #175533;
   --ig-div-neg: #ec4647; --ig-div-mid: #efefef; --ig-div-pos: #257de0;
   --ig-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px rgba(0, 0, 0, 0.05);
@@ -70,7 +72,7 @@
     --ig-dim: rgba(28, 31, 36, 0.72);
     --ig-cat-1: #338ced; --ig-cat-2: #e76624; --ig-cat-3: #00a888; --ig-cat-4: #d28e05;
     --ig-cat-5: #e24d8b; --ig-cat-6: #0aac23; --ig-cat-7: #9887ef; --ig-cat-8: #eb6263;
-    --ig-seq-0: #212c25; --ig-seq-1: #2e4937; --ig-seq-2: #366849; --ig-seq-3: #40895d;
+    --ig-seq-0: #24362a; --ig-seq-1: #2e4937; --ig-seq-2: #366849; --ig-seq-3: #40895d;
     --ig-seq-4: #4faa73; --ig-seq-5: #6ec990; --ig-seq-6: #9be5b4;
     --ig-div-neg: #eb6263; --ig-div-mid: #383838; --ig-div-pos: #338ced;
     --ig-shadow: none;
@@ -88,7 +90,7 @@ html[data-theme="dark"] {
   --ig-dim: rgba(28, 31, 36, 0.72);
   --ig-cat-1: #338ced; --ig-cat-2: #e76624; --ig-cat-3: #00a888; --ig-cat-4: #d28e05;
   --ig-cat-5: #e24d8b; --ig-cat-6: #0aac23; --ig-cat-7: #9887ef; --ig-cat-8: #eb6263;
-  --ig-seq-0: #212c25; --ig-seq-1: #2e4937; --ig-seq-2: #366849; --ig-seq-3: #40895d;
+  --ig-seq-0: #24362a; --ig-seq-1: #2e4937; --ig-seq-2: #366849; --ig-seq-3: #40895d;
   --ig-seq-4: #4faa73; --ig-seq-5: #6ec990; --ig-seq-6: #9be5b4;
   --ig-div-neg: #eb6263; --ig-div-mid: #383838; --ig-div-pos: #338ced;
   --ig-shadow: none;
